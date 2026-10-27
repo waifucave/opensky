@@ -152,7 +152,7 @@ func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
 
 // The open callback is delivered on the main queue. A semaphore wait on this
 // thread would block that queue, so the main thread pumps the run loop instead.
-func waitForCallback(_ box: LaunchBox, _ deadline: Date) {
+private func waitForCallback(_ box: LaunchBox, _ deadline: Date) {
     if Thread.isMainThread {
         while !box.done && Date() < deadline {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))

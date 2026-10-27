@@ -1,0 +1,654 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { createMemoryBackend } from "../src/backends/memory.mjs";
+import { setupBrowserRuntime } from "../src/browser/runtime.mjs";
+import { SkyError } from "../src/errors.mjs";
+import { canonicalKey, durationSeconds, toPlaywrightCombo, toXdotoolCombo } from "../src/keys.mjs";
+import { anthropicToActions } from "../src/openai/anthropic.mjs";
+import { Computer, createMemoryDisplay, parseComputerCall } from "../src/openai/computer.mjs";
+import { applyOpenAIActions } from "../src/openai/sky-adapter.mjs";
+import { pngSize } from "../src/png.mjs";
+import { evaluateConfirmation } from "../src/policy.mjs";
+import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
+import { Sky } from "../src/sky.mjs";
+import { diffTrees } from "../src/tree.mjs";
+
+export const BEHAVIORS = [
+  "sky.list_apps",
+  "sky.get_app_state",
+  "sky.get_app_state.disableDiff",
+  "sky.get_app_state.diff",
+  "sky.get_app_state.unread_text",
+  "sky.get_app_state.background_launch",
+  "sky.get_app_state.settle_1s",
+  "sky.get_app_state.settle_loading",
+  "sky.click.element_index",
+  "sky.click.coordinates",
+  "sky.click.element_index_wins",
+  "sky.click.out_of_bounds",
+  "sky.click.bad_index",
+  "sky.click.button_count_modifier_duration",
+  "sky.drag",
+  "sky.paste.restore",
+  "sky.perform_secondary_action",
+  "sky.perform_secondary_action.unknown",
+  "sky.press_key",
+  "sky.scroll",
+  "sky.select_text",
+  "sky.select_text.ambiguous",
+  "sky.select_text.cursor",
+  "sky.set_value",
+  "sky.type_text.newline",
+  "sky.policy.block",
+  "sky.policy.hook",
+  "sky.turn_ended",
+  "sky.screenshot.file_url",
+  "repl.persist",
+  "repl.js_reset",
+  "repl.turn_ended",
+  "repl.alias",
+  "repl.output_limit",
+  "repl.tools",
+  "browser.explicit_no_fallback",
+  "browser.extension_missing",
+  "browser.getDefault",
+  "browser.stale_tab_does_not_drop_browser",
+  "openai.actions",
+  "openai.safety",
+  "openai.output_ga",
+  "openai.output_preview",
+  "openai.scroll_pixels",
+  "openai.hidpi",
+  "openai.sky_adapter",
+  "anthropic.scroll_and_gaps",
+  "keys.aliases",
+  "tree.diff_uses_current_index",
+  "policy.modes",
+];
+
+function skyWith(backend, extras = {}) {
+  return new Sky(backend, {
+    now: extras.now ?? (() => 5_000),
+    sleep: extras.sleep ?? (async () => {}),
+    shotDir: extras.shotDir,
+    policyHook: extras.policyHook,
+    preapproved: extras.preapproved,
+  });
+}
+
+async function check(results, id, fn) {
+  try {
+    await fn();
+    results.push({ id, status: "pass" });
+  } catch (error) {
+    results.push({
+      id,
+      status: "fail",
+      detail: error instanceof Error ? error.stack ?? error.message : String(error),
+    });
+  }
+}
+
+export async function runContract() {
+  const results = [];
+  const shotDir = await mkdtemp(path.join(tmpdir(), "opensky-contract-"));
+  const backend = createMemoryBackend();
+  const sky = skyWith(backend, { shotDir });
+
+  await check(results, "sky.list_apps", async () => {
+    const apps = await sky.list_apps();
+    assert.equal(apps[0].id, "com.opensky.Notes");
+    assert.equal(apps[0].isRunning, false);
+    assert.equal(apps[0].useCount, 0);
+  });
+
+  await check(results, "sky.get_app_state.background_launch", async () => {
+    await sky.get_app_state({ app: "Notes" });
+    const launch = backend.events.find((event) => event.type === "launch");
+    assert.equal(launch.background, true);
+    assert.equal(launch.activate, false);
+  });
+
+  await check(results, "sky.get_app_state", async () => {
+    const state = await sky.get_app_state({ app: "com.opensky.Notes" });
+    assert.match(state.text, /accessibility-tree/);
+    assert.match(state.text, /Body/);
+    assert.match(state.screenshot.url, /^file:/);
+  });
+
+  await check(results, "sky.screenshot.file_url", async () => {
+    const state = await sky.get_app_state({ app: "Notes", disableDiff: true });
+    const bytes = await readFile(new URL(state.screenshot.url));
+    const size = pngSize(bytes);
+    assert.equal(size.width, 320);
+    assert.equal(size.height, 200);
+  });
+
+  await check(results, "sky.get_app_state.disableDiff", async () => {
+    await sky.set_value({ app: "Notes", element_index: 1, value: "alpha beta alpha" });
+    const state = await sky.get_app_state({ app: "Notes", disableDiff: true });
+    assert.match(state.text, /^accessibility-tree/);
+  });
+
+  await check(results, "sky.get_app_state.diff", async () => {
+    const first = await sky.get_app_state({ app: "Notes", disableDiff: true });
+    void first.text;
+    await sky.set_value({ app: "Notes", element_index: 1, value: "changed" });
+    const second = await sky.get_app_state({ app: "Notes" });
+    assert.match(second.text, /accessibility-diff/);
+    assert.match(second.text, /changed/);
+  });
+
+  await check(results, "sky.get_app_state.unread_text", async () => {
+    const quiet = skyWith(createMemoryBackend(), { shotDir });
+    const first = await quiet.get_app_state({ app: "Notes" });
+    void first.screenshot;
+    await quiet.set_value({ app: "Notes", element_index: 1, value: "changed" });
+    const second = await quiet.get_app_state({ app: "Notes" });
+    assert.match(second.text, /^accessibility-tree/);
+  });
+
+  await check(results, "sky.get_app_state.settle_1s", async () => {
+    const sleeps = [];
+    let clock = 0;
+    const local = createMemoryBackend();
+    const timed = skyWith(local, {
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+    });
+    await timed.get_app_state({ app: "Notes" });
+    await timed.click({ app: "Notes", x: 30, y: 50 });
+    await timed.get_app_state({ app: "Notes" });
+    assert.equal(sleeps[0], 1000);
+  });
+
+  await check(results, "sky.get_app_state.settle_loading", async () => {
+    const sleeps = [];
+    let clock = 0;
+    const local = createMemoryBackend();
+    local.setLoading(true);
+    const timed = skyWith(local, {
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+        if (clock >= 1400) local.setLoading(false);
+      },
+    });
+    await timed.click({ app: "Notes", x: 30, y: 50 });
+    await timed.get_app_state({ app: "Notes" });
+    assert.ok(sleeps[0] === 1000);
+    assert.ok(sleeps.includes(200));
+  });
+
+  await check(results, "sky.click.element_index_wins", async () => {
+    backend.events.length = 0;
+    await sky.click({ app: "Notes", element_index: 2, x: 30, y: 50 });
+    const click = backend.events.find((event) => event.type === "click");
+    assert.equal(click.x, 160);
+    assert.equal(click.y, 262);
+  });
+
+  await check(results, "sky.click.element_index", async () => {
+    const click = backend.events.filter((event) => event.type === "click").at(-1);
+    assert.equal(click.targeted, true);
+  });
+
+  await check(results, "sky.click.coordinates", async () => {
+    await sky.click({ app: "Notes", x: 30, y: 50 });
+    const click = backend.events.filter((event) => event.type === "click").at(-1);
+    assert.equal(click.x, 130);
+    assert.equal(click.y, 130);
+  });
+
+  await check(results, "sky.click.out_of_bounds", async () => {
+    await assert.rejects(
+      () => sky.click({ app: "Notes", x: 500, y: 10 }),
+      (error) => error instanceof SkyError && error.code === "out_of_bounds",
+    );
+  });
+
+  await check(results, "sky.click.bad_index", async () => {
+    const before = backend.events.length;
+    await assert.rejects(
+      () => sky.click({ app: "Notes", element_index: 99 }),
+      (error) => error.code === "element_not_found",
+    );
+    assert.equal(backend.events.length, before);
+  });
+
+  await check(results, "sky.click.button_count_modifier_duration", async () => {
+    await sky.click({
+      app: "Notes",
+      x: 30,
+      y: 50,
+      mouse_button: "right",
+      click_count: 2,
+      key: "shift",
+      duration: 0.05,
+    });
+    const click = backend.events.filter((event) => event.type === "click").at(-1);
+    assert.equal(click.button, "right");
+    assert.equal(click.count, 2);
+    assert.equal(click.key, "shift");
+    assert.equal(click.duration, 0.05);
+  });
+
+  await check(results, "sky.drag", async () => {
+    await sky.drag({ app: "Notes", from_x: 10, from_y: 10, to_x: 40, to_y: 40 });
+    const drag = backend.events.find((event) => event.type === "drag");
+    assert.equal(drag.fromX, 110);
+    assert.equal(drag.toY, 120);
+  });
+
+  await check(results, "sky.paste.restore", async () => {
+    await sky.paste({ app: "Notes", text: "**hi**", format: "md" });
+    await sky.paste({ app: "Notes", text: "<b>hi</b>", format: "html" });
+    await sky.paste({ app: "Notes", text: "hello", format: "text" });
+    const board = await backend.clipboardGet();
+    assert.equal(board.text, "original-clipboard");
+    const value = backend.snapshot("Notes").nodes[1].value;
+    assert.match(value, /hello/);
+  });
+
+  await check(results, "sky.perform_secondary_action", async () => {
+    await sky.perform_secondary_action({ app: "Notes", element_index: 2, action: "press" });
+    assert.ok(backend.events.some((event) => event.type === "secondary" && event.action === "press"));
+  });
+
+  await check(results, "sky.perform_secondary_action.unknown", async () => {
+    await assert.rejects(
+      () => sky.perform_secondary_action({ app: "Notes", element_index: 2, action: "invented" }),
+      (error) => error.code === "unknown_action",
+    );
+  });
+
+  await check(results, "sky.press_key", async () => {
+    await sky.press_key({ app: "Notes", key: "super+c" });
+    const key = backend.events.filter((event) => event.type === "key").at(-1);
+    assert.equal(key.key, "super+c");
+    assert.equal(key.targeted, true);
+  });
+
+  await check(results, "sky.scroll", async () => {
+    await sky.scroll({ app: "Notes", element_index: 1, direction: "down", pages: 1 });
+    const scroll = backend.events.filter((event) => event.type === "scroll").at(-1);
+    assert.equal(scroll.direction, "down");
+    assert.equal(scroll.clicks, 1);
+    await sky.scroll({ app: "Notes", x: 30, y: 50, direction: "u", pages: 2 });
+    const up = backend.events.filter((event) => event.type === "scroll").at(-1);
+    assert.equal(up.direction, "up");
+  });
+
+  await check(results, "sky.select_text", async () => {
+    await sky.set_value({ app: "Notes", element_index: 1, value: "alpha beta alpha" });
+    await sky.select_text({ app: "Notes", element_index: 1, text: "alpha", suffix: " beta" });
+    const selected = backend.events.filter((event) => event.type === "select_text").at(-1);
+    assert.equal(selected.start, 0);
+  });
+
+  await check(results, "sky.select_text.ambiguous", async () => {
+    await assert.rejects(
+      () => sky.select_text({ app: "Notes", element_index: 1, text: "alpha" }),
+      (error) => error.code === "ambiguous_match",
+    );
+  });
+
+  await check(results, "sky.select_text.cursor", async () => {
+    await sky.select_text({
+      app: "Notes",
+      element_index: 1,
+      text: "beta",
+      selection_type: "cursor_after",
+    });
+    const selected = backend.events.filter((event) => event.type === "select_text").at(-1);
+    assert.equal(selected.selectionType, "cursor_after");
+    assert.equal(selected.caret, 10);
+  });
+
+  await check(results, "sky.set_value", async () => {
+    await sky.set_value({ app: "Notes", element_index: 1, value: "zeta" });
+    assert.equal(backend.snapshot("Notes").nodes[1].value, "zeta");
+  });
+
+  await check(results, "sky.type_text.newline", async () => {
+    await sky.type_text({ app: "Notes", text: "ñ\n" });
+    const typed = backend.events.filter((event) => event.type === "type").at(-1);
+    assert.equal(typed.text, "ñ\n");
+    assert.ok(backend.events.some((event) => event.type === "key" && event.key === "Return"));
+  });
+
+  await check(results, "sky.policy.block", async () => {
+    await assert.rejects(
+      () => sky.click({ app: "Notes", x: 10, y: 10, category: "delete_data" }),
+      (error) => error.code === "confirmation_required",
+    );
+    await assert.rejects(
+      () => sky.click({ app: "Notes", x: 10, y: 10, category: "password_change_submit" }),
+      (error) => error.code === "confirmation_required",
+    );
+    const allowed = skyWith(createMemoryBackend(), { preapproved: ["login"] });
+    await allowed.click({ app: "Notes", x: 10, y: 10, category: "login" });
+    await allowed.click({ app: "Notes", x: 10, y: 10, category: "cookie_consent" });
+  });
+
+  await check(results, "sky.policy.hook", async () => {
+    const hooked = skyWith(createMemoryBackend(), {
+      policyHook: async () => ({ allow: true }),
+    });
+    await hooked.click({ app: "Notes", x: 10, y: 10, category: "send_or_publish" });
+  });
+
+  await check(results, "sky.turn_ended", async () => {
+    const local = createMemoryBackend();
+    let sets = 0;
+    const original = local.clipboardSet.bind(local);
+    local.clipboardSet = async (data) => {
+      sets += 1;
+      if (sets === 2) throw new Error("restore failed");
+      await original(data);
+    };
+    const localSky = skyWith(local);
+    await assert.rejects(() => localSky.paste({ app: "Notes", text: "x", format: "text" }));
+    await localSky.turnEnded({ hook_event_name: "Stop", session_id: "s", turn_id: "t" });
+    assert.equal((await local.clipboardGet()).text, "original-clipboard");
+    assert.equal(localSky.turnEvents.at(-1).turn_id, "t");
+    assert.ok(local.events.some((event) => event.type === "release_keys"));
+  });
+
+  await check(results, "keys.aliases", async () => {
+    assert.equal(toXdotoolCombo("CMD+ENTER"), "super+Return");
+    assert.equal(toPlaywrightCombo("ctrl+ArrowDown"), "Control+ArrowDown");
+    assert.equal(canonicalKey("PAGEUP"), "Page_Up");
+    assert.equal(durationSeconds(1000), 1);
+    assert.equal(durationSeconds(2), 2);
+  });
+
+  await check(results, "tree.diff_uses_current_index", async () => {
+    const previous = {
+      nodes: [
+        { index: 0, role: "window", name: "Notes", parentIndex: null, depth: 0, value: "", actions: [], bounds: { x: 0, y: 0, width: 1, height: 1 } },
+        { index: 1, role: "text", name: "Body", parentIndex: 0, depth: 1, value: "a", actions: [], bounds: { x: 0, y: 0, width: 1, height: 1 } },
+      ],
+    };
+    const next = {
+      nodes: [
+        { index: 0, role: "window", name: "Notes", parentIndex: null, depth: 0, value: "", actions: [], bounds: { x: 0, y: 0, width: 1, height: 1 } },
+        { index: 4, role: "text", name: "Body", parentIndex: 0, depth: 1, value: "b", actions: [], bounds: { x: 0, y: 0, width: 1, height: 1 } },
+      ],
+    };
+    const diff = diffTrees(previous, next);
+    assert.match(diff.text, /\[4\]/);
+  });
+
+  await check(results, "policy.modes", async () => {
+    assert.equal(evaluateConfirmation("password_change_submit").handoff, true);
+    assert.equal(evaluateConfirmation("delete_data").confirm, true);
+    assert.equal(evaluateConfirmation("login").confirm, true);
+    assert.equal(evaluateConfirmation("login", { preapproved: ["login"] }).confirm, false);
+    assert.equal(evaluateConfirmation("download_file").mode, "allow");
+    assert.equal(evaluateConfirmation("not_a_category").reason, "outside_taxonomy");
+  });
+
+  await check(results, "openai.actions", async () => {
+    const display = createMemoryDisplay({ width: 200, height: 100 });
+    const computer = new Computer(display, { width: 200, height: 100, sleep: async () => {} });
+    await computer.runCall({
+      call_id: "c1",
+      actions: [
+        { type: "move", x: 5, y: 6 },
+        { type: "click", x: 1, y: 2, button: "left", keys: ["SHIFT"] },
+        { type: "double_click", x: 3, y: 4 },
+        { type: "drag", path: [[0, 0], { x: 8, y: 9 }] },
+        { type: "keypress", keys: ["CTRL", "C"] },
+        { type: "scroll", x: 1, y: 1, scroll_x: 0, scroll_y: 250 },
+        { type: "type", text: "hi" },
+        { type: "wait", ms: 5 },
+        { type: "screenshot" },
+      ],
+    });
+    assert.ok(display.events.some((event) => event.type === "move" && event.x === 5));
+    assert.ok(display.events.some((event) => event.type === "click" && event.count === 2));
+    assert.deepEqual(display.events.find((event) => event.type === "drag").path, [{ x: 0, y: 0 }, { x: 8, y: 9 }]);
+    assert.deepEqual(
+      display.events.filter((event) => event.type === "keydown" || event.type === "keyup").map((event) => `${event.type}:${event.key}`),
+      ["keydown:shift", "keyup:shift", "keydown:ctrl", "keydown:c", "keyup:c", "keyup:ctrl"],
+    );
+    const scroll = display.events.find((event) => event.type === "scroll");
+    assert.equal(scroll.clicksY, 3);
+    assert.equal(display.events.find((event) => event.type === "type").text, "hi");
+  });
+
+  await check(results, "openai.scroll_pixels", async () => {
+    const actions = parseComputerCall({ action: { type: "scroll", x: 0, y: 0, scroll_x: -100, scroll_y: 0 } });
+    assert.equal(actions[0].scroll_x, -100);
+  });
+
+  await check(results, "openai.safety", async () => {
+    const display = createMemoryDisplay({ width: 20, height: 20 });
+    const computer = new Computer(display, { width: 20, height: 20 });
+    await assert.rejects(
+      () => computer.runCall({
+        call_id: "c",
+        action: { type: "click", x: 1, y: 1 },
+        pending_safety_checks: [{ id: "sc", code: "policy", message: "check" }],
+      }),
+      (error) => error.code === "safety_check_required",
+    );
+    assert.equal(display.events.length, 0);
+  });
+
+  await check(results, "openai.output_ga", async () => {
+    const display = createMemoryDisplay({ width: 20, height: 10 });
+    const computer = new Computer(display, { width: 20, height: 10 });
+    const output = await computer.runCall({
+      call_id: "call_1",
+      action: { type: "screenshot" },
+      pending_safety_checks: [{ id: "sc" }],
+      acknowledged_safety_checks: [{ id: "sc" }],
+    });
+    assert.equal(output.type, "computer_call_output");
+    assert.equal(output.output.type, "computer_screenshot");
+    assert.equal(output.output.detail, "original");
+    assert.match(output.output.image_url, /^data:image\/png;base64,/);
+    const size = pngSize(Buffer.from(output.output.image_url.split(",")[1], "base64"));
+    assert.deepEqual(size, { width: 20, height: 10 });
+  });
+
+  await check(results, "openai.output_preview", async () => {
+    const display = createMemoryDisplay({ width: 20, height: 10, environment: "browser", currentUrl: "https://example.test/a" });
+    const computer = new Computer(display, { width: 20, height: 10, environment: "browser", generation: "preview" });
+    const output = await computer.runCall({ call_id: "p", action: { type: "screenshot" } });
+    assert.equal(output.output.type, "input_image");
+    assert.equal(output.output.current_url, "https://example.test/a");
+  });
+
+  await check(results, "openai.hidpi", async () => {
+    const display = createMemoryDisplay({ width: 1440, height: 900 });
+    const computer = new Computer(display, { width: 1440, height: 900, scale: 2 });
+    await computer.runCall({ call_id: "h", action: { type: "click", x: 10, y: 12, button: "left" } });
+    const click = display.events.find((event) => event.type === "click");
+    assert.equal(click.x, 20);
+    assert.equal(click.y, 24);
+  });
+
+  await check(results, "openai.sky_adapter", async () => {
+    const local = createMemoryBackend();
+    const localSky = skyWith(local);
+    const gaps = await applyOpenAIActions(localSky, "Notes", [
+      { type: "move", x: 1, y: 1 },
+      { type: "type", text: "z" },
+      { type: "scroll", x: 10, y: 10, scroll_y: -100, scroll_x: 0 },
+      { type: "wait", ms: 1 },
+    ], { sleep: async () => {} });
+    assert.deepEqual(gaps, ["move"]);
+    assert.equal(local.snapshot("Notes").nodes[1].value.endsWith("z") || local.snapshot("Notes").nodes[1].value.includes("z"), true);
+  });
+
+  await check(results, "anthropic.scroll_and_gaps", async () => {
+    const scroll = anthropicToActions("scroll", { scroll_direction: "up", scroll_amount: 2, coordinate: [4, 5] });
+    assert.equal(scroll.actions[0].scroll_y, -200);
+    const zoom = anthropicToActions("zoom", { region: [0, 0, 10, 10] });
+    assert.equal(zoom.supported, false);
+    const triple = anthropicToActions("triple_click", { coordinate: [1, 2] });
+    assert.equal(triple.actions[0].click_count, 3);
+  });
+
+  await check(results, "repl.persist", async () => {
+    const { createReplSession } = await import("../src/repl/session.mjs");
+    const session = await createReplSession(skyWith(createMemoryBackend()));
+    await session.eval("const marker = 2");
+    const value = await session.eval("marker + 1");
+    assert.match(value.text, /3/);
+    session.close();
+  });
+
+  await check(results, "repl.alias", async () => {
+    const { createReplSession } = await import("../src/repl/session.mjs");
+    const session = await createReplSession(skyWith(createMemoryBackend()));
+    const value = await session.eval('const mod = await import("@oai/sky"); mod.sky.target');
+    assert.match(value.text, /linux/);
+    session.close();
+  });
+
+  await check(results, "repl.js_reset", async () => {
+    const { createReplSession } = await import("../src/repl/session.mjs");
+    const session = await createReplSession(skyWith(createMemoryBackend()));
+    await session.eval("const marker = 2");
+    session.reset();
+    const value = await session.eval("typeof marker");
+    assert.match(value.text, /undefined/);
+    session.close();
+  });
+
+  await check(results, "repl.output_limit", async () => {
+    const { createReplSession } = await import("../src/repl/session.mjs");
+    const session = await createReplSession(skyWith(createMemoryBackend()), { outputCharLimit: 32 });
+    const value = await session.eval('"x".repeat(100)');
+    assert.match(value.text, /truncated/);
+    session.close();
+  });
+
+  await check(results, "repl.tools", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const messages = [];
+    const parser = createFrameParser((message) => messages.push(message));
+    output.on("data", (chunk) => parser(chunk));
+    const attached = await attachMcp({ input, output, sky: skyWith(createMemoryBackend()), outputCharLimit: 1000 });
+    input.write(encodeMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }));
+    input.write(encodeMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" }));
+    input.write(encodeMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "js", arguments: { code: "1+1" } },
+    }));
+    input.write(encodeMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "turn_ended", arguments: { hook_event_name: "Stop", session_id: "s", turn_id: "t" } },
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const names = messages.find((message) => message.id === 2).result.tools.map((tool) => tool.name);
+    assert.deepEqual(names, ["js", "js_reset", "turn_ended", "js_add_node_module_dir"]);
+    const js = messages.find((message) => message.id === 3).result;
+    assert.match(js.content[0].text, /2/);
+    attached.close();
+  });
+
+  await check(results, "repl.turn_ended", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const messages = [];
+    const parser = createFrameParser((message) => messages.push(message));
+    output.on("data", (chunk) => parser(chunk));
+    const local = skyWith(createMemoryBackend());
+    const attached = await attachMcp({ input, output, sky: local });
+    input.write(encodeMessage({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "turn_ended", arguments: { hook_event_name: "Stop", session_id: "sid", turn_id: "tid" } },
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const body = messages.find((message) => message.id === 7).result.content[0].text;
+    assert.match(body, /"turn_id":"tid"/);
+    attached.close();
+  });
+
+  await check(results, "browser.explicit_no_fallback", async () => {
+    const launches = [];
+    const runtime = await setupBrowserRuntime({
+      launch: async (spec) => {
+        launches.push(spec);
+        if (spec.channel) throw new Error("channel missing");
+        return { browser: { on() {}, async close() {} }, context: {} };
+      },
+    });
+    await assert.rejects(() => runtime.agent.browsers.get("chrome"), /chrome/);
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].channel, "chrome");
+  });
+
+  await check(results, "browser.extension_missing", async () => {
+    const runtime = await setupBrowserRuntime({ launch: async () => { throw new Error("unused"); } });
+    await assert.rejects(
+      () => runtime.agent.browsers.get("extension"),
+      (error) => error.code === "browser_extension_missing" && /Settings/.test(error.message),
+    );
+  });
+
+  await check(results, "browser.getDefault", async () => {
+    const runtime = await setupBrowserRuntime({
+      launch: async (spec) => ({ browser: { on() {}, async close() {} }, context: {}, spec }),
+    });
+    const browser = await runtime.agent.browsers.getDefault();
+    assert.equal(browser.name, "iab");
+    const named = await runtime.agent.browsers.get("firefox");
+    assert.equal(named.name, "firefox");
+  });
+
+  await check(results, "browser.stale_tab_does_not_drop_browser", async () => {
+    const pages = [];
+    const runtime = await setupBrowserRuntime({
+      launch: async () => ({
+        browser: {
+          on() {},
+          async close() { this.disconnected = true; },
+        },
+        context: {
+          async newPage() {
+            const page = {
+              async goto(url) { this._url = url; },
+              url() { return this._url ?? "about:blank"; },
+              async close() { this._closed = true; },
+            };
+            pages.push(page);
+            return page;
+          },
+        },
+      }),
+    });
+    const browser = await runtime.agent.browsers.get("dot");
+    const first = await browser.tabs.new();
+    const second = await browser.tabs.new();
+    await first.close();
+    assert.equal(second.url(), "about:blank");
+    await browser.close();
+    await assert.rejects(() => browser.tabs.new(), (error) => error.code === "browser_disconnected");
+  });
+
+  const seen = new Set(results.map((result) => result.id));
+  for (const id of BEHAVIORS) {
+    if (!seen.has(id)) results.push({ id, status: "fail", detail: "behavior was not executed" });
+  }
+  return results;
+}

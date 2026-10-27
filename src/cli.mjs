@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+import { createSky } from "./sky.mjs";
+import { Computer, createMemoryDisplay } from "./openai/computer.mjs";
+import { anthropicToActions } from "./openai/anthropic.mjs";
+import { anthropicTools, computerTool, jsTool } from "./openai/schema.mjs";
+import { resolveModel, runLoop } from "./loop.mjs";
+import { createReplSession } from "./repl/session.mjs";
+import { serveStdio } from "./repl/server.mjs";
+import { runParity } from "../parity/run.mjs";
+
+const args = process.argv.slice(2);
+const command = args[0] && !args[0].startsWith("--") ? args[0] : "help";
+const flags = parseFlags(args[0] && !args[0].startsWith("--") ? args.slice(1) : args);
+
+if (command === "help" || flags.help) {
+  console.log(`opensky commands
+  repl              MCP REPL on stdio (js, js_reset, turn_ended, js_add_node_module_dir)
+  doctor            Check the desktop backend
+  js --code CODE    Evaluate one script against sky
+  loop              OpenRouter tool loop. --model sonnet|deepseek. --mock when you have no key
+  parity            Run the local parity scenarios and write parity-report.json and parity-report.md
+  macos-parity      Same entry as node scripts/macos-parity.mjs
+
+  --backend memory|linux|macos|windows
+  --schema js|openai|anthropic
+`);
+  process.exit(0);
+}
+
+const backendName = flags.backend ?? (command === "loop" || command === "js" ? "memory" : undefined);
+
+if (command === "repl") {
+  const sky = await createSky({ backendName: backendName ?? "memory" });
+  await serveStdio(sky);
+} else if (command === "doctor") {
+  const sky = await createSky({ backendName });
+  const report = await sky.backend.doctor?.() ?? { platform: sky.target };
+  console.log(JSON.stringify(report, null, 2));
+  await sky.backend.close?.();
+} else if (command === "js") {
+  const sky = await createSky({ backendName: backendName ?? "memory" });
+  const session = await createReplSession(sky);
+  const result = await session.eval(flags.code ?? "await sky.list_apps()");
+  console.log(result.text);
+  session.close();
+  await sky.backend.close?.();
+  process.exit(result.isError ? 1 : 0);
+} else if (command === "loop") {
+  const sky = flags.backend === "browser"
+    ? null
+    : await createSky({ backendName: backendName ?? "memory" });
+  const schema = flags.schema ?? "js";
+  const tools = schema === "openai" ? [computerTool()] : schema === "anthropic" ? anthropicTools() : [jsTool()];
+  const mock = flags.mock || !process.env.OPENROUTER_API_KEY;
+  const session = sky ? await createReplSession(sky) : null;
+  const display = createMemoryDisplay({ width: 1280, height: 720, environment: "linux" });
+  const computer = new Computer(display, { width: 1280, height: 720 });
+  const result = await runLoop({
+    model: resolveModel(flags.model),
+    schema,
+    mock,
+    tools,
+    task: flags.task,
+    execute: async (call) => executeCall(call, { schema, session, sky, computer }),
+  });
+  console.log(JSON.stringify({ model: result.model, mock, last: result.messages.at(-1) }, null, 2));
+  session?.close();
+  await sky?.backend.close?.();
+} else if (command === "parity") {
+  const report = await runParity({ backend: flags.backend ?? "memory" });
+  console.log(report.markdownPath);
+  process.exit(report.failed ? 1 : 0);
+} else if (command === "macos-parity") {
+  const { runMacParity } = await import("../scripts/macos-parity.mjs");
+  const code = await runMacParity(process.argv.slice(3));
+  process.exit(code);
+} else {
+  console.error(`Unknown command ${command}`);
+  process.exit(2);
+}
+
+async function executeCall(call, context) {
+  const name = call.function?.name;
+  const args = JSON.parse(call.function?.arguments || "{}");
+  if (name === "js") {
+    const evaluated = await context.session.eval(args.code);
+    return evaluated.text;
+  }
+  if (name === "computer") {
+    const output = await context.computer.runCall({ call_id: call.id, ...args });
+    return { type: output.output.type, detail: output.output.detail ?? null };
+  }
+  const translated = anthropicToActions(name, args);
+  if (!translated.supported) return translated;
+  const output = await context.computer.runCall({ call_id: call.id, actions: translated.actions });
+  return { type: output.output.type };
+}
+
+function parseFlags(argv) {
+  const out = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (!arg.startsWith("--")) continue;
+    const key = arg.slice(2);
+    const next = argv[index + 1];
+    if (next == null || next.startsWith("--")) out[key] = true;
+    else {
+      out[key] = next;
+      index += 1;
+    }
+  }
+  return out;
+}

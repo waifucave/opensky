@@ -1,0 +1,384 @@
+import { spawn } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { macosDriverPath } from "../src/backends/macos.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const DEFAULT_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+
+const TASKS = [
+  ["list_apps", "Call sky.list_apps() and do not touch other apps."],
+  ["get_app_state", "Call sky.get_app_state({ app: \"TextEdit\" }) and read the text."],
+  ["type_text", "Call sky.type_text to insert the marker into TextEdit."],
+  ["press_key", "Call sky.press_key with key \"Return\" in TextEdit."],
+  ["click", "Call sky.click on the TextEdit document, using element_index when the tree has one."],
+  ["scroll", "Call sky.scroll in TextEdit, direction down, pages 0.25."],
+  ["drag", "Call sky.drag a short distance inside the TextEdit window."],
+  ["paste", "Call sky.paste with format text, then confirm the previous clipboard is restored."],
+  ["set_value", "Call sky.set_value on the editable text element if the tree exposes one."],
+  ["select_text", "Call sky.select_text on the marker, with a prefix or suffix if the match would be ambiguous."],
+  ["perform_secondary_action", "Call sky.perform_secondary_action only if that action name is listed on the element. If none is listed, say so and do not invent a name."],
+];
+
+export function referenceEnv(base = process.env) {
+  const env = { ...base };
+  delete env.OPENAI_API_KEY;
+  delete env.CODEX_API_KEY;
+  delete env.OPENAI_API_TOKEN;
+  return env;
+}
+
+export function codexExecArgs({ workdir, lastMessage, prompt }) {
+  return [
+    "exec",
+    "--json",
+    "--skip-git-repo-check",
+    "--ephemeral",
+    "--enable",
+    "computer_use",
+    "--sandbox",
+    "danger-full-access",
+    "-c",
+    'approval_policy="never"',
+    "-c",
+    'computer_use.macos.bundle_ids={"com.apple.TextEdit"="allow"}',
+    "--cd",
+    workdir,
+    "--output-last-message",
+    lastMessage,
+    prompt,
+  ];
+}
+
+export function taskPrompt(id, instruction, marker) {
+  return [
+    "Use the Computer Use plugin through its normal JavaScript REPL.",
+    "Import sky from \"@oai/sky\" if sky is not already global.",
+    "Target only TextEdit, bundle id com.apple.TextEdit.",
+    "Do not close documents you did not create. Do not type into any other app.",
+    instruction,
+    `The marker for this task is ${JSON.stringify(marker)}.`,
+    `When you are finished, reply with one JSON object and no other text: {"id":${JSON.stringify(id)},"ok":true}.`,
+  ].join(" ");
+}
+
+export async function runMacParity(argv = []) {
+  const flags = parseFlags(argv);
+  const outDir = flags.out ?? process.cwd();
+  await mkdir(outDir, { recursive: true });
+  const report = {
+    generatedAt: new Date().toISOString(),
+    platform: process.platform,
+    codexPath: flags.codex ?? process.env.OPENSKY_CODEX ?? DEFAULT_CODEX,
+    reference: [],
+    ours: [],
+    permissions: null,
+    notes: [
+      "The reference side runs the bundled Codex CLI with codex exec. It does not attach to private ChatGPT IPC and it does not read auth files.",
+      "OPENAI_API_KEY, CODEX_API_KEY, and OPENAI_API_TOKEN are removed from the child environment. The CLI keeps using the signed-in session already on this Mac.",
+      "Reference failures are recorded. They do not by themselves fail the process. Our backend failures do.",
+    ],
+  };
+  if (process.platform !== "darwin") {
+    report.notes.push("This command is for the Mac. It wrote this report and did not launch Codex.");
+    return finish(report, outDir, 2);
+  }
+  await ensureInstall();
+  report.permissions = await prepareHelper();
+  report.ours = await runOurs();
+  if (!flags["skip-reference"]) {
+    report.reference = await runReference(report.codexPath, outDir);
+  }
+  const oursFailed = report.ours.some((item) => item.status === "fail");
+  return finish(report, outDir, oursFailed ? 1 : 0);
+}
+
+async function ensureInstall() {
+  const { existsSync } = await import("node:fs");
+  if (existsSync(path.join(root, "node_modules"))) return;
+  await runCommand("npm", ["install"], root);
+}
+
+async function prepareHelper() {
+  const source = path.join(root, "drivers/macos/SkyDriver.swift");
+  const binary = macosDriverPath();
+  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices"], root);
+  const { createMacosBackend } = await import("../src/backends/macos.mjs");
+  const backend = createMacosBackend({ binary });
+  try {
+    const ping = await backend.permissions(true);
+    return {
+      helper: binary,
+      accessibility: Boolean(ping.accessibility),
+      screenRecording: Boolean(ping.screenRecording),
+      steps: permissionSteps(binary),
+    };
+  } finally {
+    await backend.close?.();
+  }
+}
+
+function permissionSteps(binary) {
+  return [
+    "Open System Settings, then Privacy & Security, then Accessibility.",
+    "Enable the terminal you used to launch this script.",
+    `Enable the helper binary ${binary}. If it is missing, run this script once so macOS can prompt, then toggle the helper on.`,
+    "Open System Settings, then Privacy & Security, then Screen Recording.",
+    "Enable the same terminal and the same helper.",
+    "Quit the terminal completely and open it again.",
+    "Run node scripts/macos-parity.mjs again.",
+  ];
+}
+
+async function runOurs() {
+  const { createSky } = await import("../src/sky.mjs");
+  const sky = await createSky({ backendName: "macos" });
+  const results = [];
+  const marker = `opensky-${Date.now()}`;
+  try {
+    let appId = "TextEdit";
+    await record(results, "list_apps", async () => {
+      const apps = await sky.list_apps();
+      if (!Array.isArray(apps)) throw new Error("list_apps did not return an array");
+    });
+    await record(results, "get_app_state", async () => {
+      const state = await sky.get_app_state({ app: "TextEdit" });
+      appId = state.app;
+      if (!state.screenshot?.url?.startsWith("file:")) throw new Error(`screenshot url ${state.screenshot?.url}`);
+      if (!state.text) throw new Error("empty tree");
+    });
+    await record(results, "type_text", async () => {
+      await sky.type_text({ app: appId, text: marker });
+      const state = await sky.get_app_state({ app: appId, disableDiff: true });
+      if (!state.text.includes(marker)) throw new Error("marker was not visible in the tree");
+    });
+    await record(results, "press_key", async () => {
+      await sky.press_key({ app: appId, key: "Left" });
+    });
+    await record(results, "click", async () => {
+      await sky.click({ app: appId, x: 40, y: 40, mouse_button: "left", click_count: 1 });
+    });
+    await record(results, "scroll", async () => {
+      await sky.scroll({ app: appId, x: 40, y: 40, direction: "down", pages: 0.25 });
+    });
+    await record(results, "drag", async () => {
+      await sky.drag({ app: appId, from_x: 30, from_y: 30, to_x: 80, to_y: 50 });
+    });
+    await record(results, "paste", async () => {
+      const before = await sky.backend.clipboardGet();
+      await sky.paste({ app: appId, text: `${marker}-paste`, format: "text" });
+      const after = await sky.backend.clipboardGet();
+      if (after.text !== before.text) throw new Error("clipboard was not restored");
+    });
+    await record(results, "set_value", async () => {
+      const snapshot = await sky.backend.tree({ id: appId });
+      const node = snapshot.nodes.find((item) => item.value != null && item.role !== "window");
+      if (!node) throw new Error("no value element");
+      await sky.set_value({ app: appId, element_index: node.index, value: marker });
+    });
+    await record(results, "select_text", async () => {
+      const snapshot = await sky.backend.tree({ id: appId });
+      const node = snapshot.nodes.find((item) => String(item.value ?? "").includes(marker));
+      if (!node) throw new Error("marker was not in a value");
+      await sky.select_text({ app: appId, element_index: node.index, text: marker });
+    });
+    const secondarySnapshot = await sky.backend.tree({ id: appId });
+    const secondaryNode = secondarySnapshot.nodes.find((item) => (item.actions ?? []).length);
+    if (!secondaryNode) {
+      results.push({
+        id: "perform_secondary_action",
+        status: "inconclusive",
+        detail: "TextEdit exposed no secondary action",
+      });
+    } else {
+      await record(results, "perform_secondary_action", async () => {
+        await sky.perform_secondary_action({
+          app: appId,
+          element_index: secondaryNode.index,
+          action: secondaryNode.actions[0],
+        });
+      });
+    }
+    await record(results, "turn_ended", async () => {
+      const result = await sky.turnEnded({ hook_event_name: "Stop", session_id: "parity", turn_id: "1" });
+      if (result.turn_id !== "1") throw new Error("turn id was not echoed");
+    });
+  } finally {
+    await sky.backend.close?.();
+  }
+  results.push({
+    id: "cleanup",
+    status: "note",
+    detail: `TextEdit may still show marker ${marker}. Delete that text if you do not want to keep it. This script does not close your other documents.`,
+  });
+  return results;
+}
+
+async function runReference(codexPath, outDir) {
+  const { existsSync } = await import("node:fs");
+  if (!existsSync(codexPath)) {
+    return [{ id: "codex", status: "not_run", detail: `Bundled codex was not found at ${codexPath}` }];
+  }
+  const workdir = path.join(outDir, "parity-work");
+  await mkdir(workdir, { recursive: true });
+  await runCommand("git", ["init"], workdir).catch(() => {});
+  const discovery = [];
+  for (const args of [["--version"], ["plugin", "list"], ["exec", "--help"]]) {
+    const result = await runCommand(codexPath, args, workdir, { timeoutMs: 20000, allowFail: true });
+    discovery.push({ args, code: result.code, stdout: clip(result.stdout), stderr: clip(result.stderr) });
+  }
+  const cases = [];
+  for (const [id, instruction] of TASKS) {
+    const marker = `opensky-${id}-${Date.now()}`;
+    const lastMessage = path.join(workdir, `${id}-last.txt`);
+    const prompt = taskPrompt(id, instruction, marker);
+    const args = codexExecArgs({ workdir, lastMessage, prompt });
+    const forbidden = args.some((arg) => /token|authorization|api[_-]?key/i.test(arg));
+    if (forbidden) {
+      cases.push({ id, status: "fail", detail: "refusing to pass a credential-looking argument" });
+      continue;
+    }
+    const result = await runCommand(codexPath, args, workdir, {
+      timeoutMs: Number(process.env.OPENSKY_REFERENCE_TIMEOUT_MS ?? 180000),
+      allowFail: true,
+      env: referenceEnv(),
+    });
+    let last = "";
+    try {
+      last = await (await import("node:fs/promises")).readFile(lastMessage, "utf8");
+    } catch {
+      last = "";
+    }
+    const observed = await observeTextEdit(marker);
+    let status = "inconclusive";
+    if (result.code == null) status = "timeout";
+    else if (observed) status = "pass";
+    else if (result.code !== 0) status = "fail";
+    cases.push({
+      id,
+      status,
+      exitCode: result.code,
+      observed,
+      lastMessage: clip(last),
+      stderr: clip(result.stderr),
+    });
+  }
+  return [{ id: "discovery", status: "note", discovery }, ...cases];
+}
+
+async function observeTextEdit(marker) {
+  const script = `tell application "TextEdit"
+    if (count of documents) is 0 then return ""
+    return text of document 1
+  end tell`;
+  const result = await runCommand("osascript", ["-e", script], root, { allowFail: true, timeoutMs: 10000 });
+  return result.stdout.includes(marker);
+}
+
+async function record(results, id, fn) {
+  try {
+    await fn();
+    results.push({ id, status: "pass" });
+  } catch (error) {
+    results.push({ id, status: "fail", detail: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function finish(report, outDir, code) {
+  const { writeFile } = await import("node:fs/promises");
+  const jsonPath = path.join(outDir, "parity-report.json");
+  const markdownPath = path.join(outDir, "parity-report.md");
+  await writeFile(jsonPath, JSON.stringify(report, null, 2));
+  await writeFile(markdownPath, render(report));
+  console.log(markdownPath);
+  return code;
+}
+
+function render(report) {
+  const lines = [
+    "# macOS parity report",
+    "",
+    `Generated ${report.generatedAt} on ${report.platform}.`,
+    "",
+    `Codex binary: \`${report.codexPath}\`.`,
+    "",
+  ];
+  if (report.permissions) {
+    lines.push("## Permissions", "");
+    lines.push(`Accessibility trusted: ${report.permissions.accessibility}.`);
+    lines.push(`Screen Recording allowed: ${report.permissions.screenRecording}.`);
+    lines.push("");
+    for (const step of report.permissions.steps) lines.push(`- ${step}`);
+    lines.push("");
+  }
+  lines.push("## Our backend", "");
+  lines.push(table(report.ours));
+  lines.push("", "## Reference Codex CLI", "");
+  lines.push(table(report.reference));
+  lines.push("", "## Notes", "");
+  for (const note of report.notes) lines.push(`- ${note}`);
+  lines.push("");
+  return lines.join("\n");
+}
+
+function table(rows) {
+  if (!rows?.length) return "No rows.";
+  const lines = ["| Id | Status | Detail |", "| --- | --- | --- |"];
+  for (const row of rows) {
+    const detail = (row.detail ?? row.lastMessage ?? "").replaceAll("|", "\\|").split("\n")[0];
+    lines.push(`| ${row.id} | ${row.status} | ${detail} |`);
+  }
+  return lines.join("\n");
+}
+
+function parseFlags(argv) {
+  const out = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (!arg.startsWith("--")) continue;
+    const key = arg.slice(2);
+    const next = argv[index + 1];
+    if (next == null || next.startsWith("--")) out[key] = true;
+    else {
+      out[key] = next;
+      index += 1;
+    }
+  }
+  return out;
+}
+
+function clip(value) {
+  return String(value ?? "").slice(0, 2000);
+}
+
+function runCommand(command, args, cwd, options = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd,
+      env: options.env ?? process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+    }, options.timeoutMs ?? 60000);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ code: options.allowFail ? 127 : 1, stdout, stderr: `${stderr}\n${error.message}` });
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const code = await runMacParity(process.argv.slice(2));
+  process.exit(code);
+}

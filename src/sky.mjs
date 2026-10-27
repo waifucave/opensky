@@ -1,0 +1,373 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { SkyError } from "./errors.mjs";
+import { durationSeconds, toXdotoolCombo } from "./keys.mjs";
+import { evaluateConfirmation } from "./policy.mjs";
+import { diffTrees, findNode, formatTree } from "./tree.mjs";
+
+const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
+const DIRECTIONS = new Map([
+  ["up", "up"], ["u", "up"],
+  ["down", "down"], ["d", "down"],
+  ["left", "left"], ["l", "left"],
+  ["right", "right"], ["r", "right"],
+]);
+
+function required(value, name) {
+  if (value == null || value === "") throw new SkyError("missing_argument", `${name} is required`);
+  return value;
+}
+
+export class Sky {
+  constructor(backend, options = {}) {
+    this.backend = backend;
+    this.target = backend.platform === "macos" ? "mac" : backend.platform;
+    this.now = options.now ?? (() => Date.now());
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.policyHook = options.policyHook ?? null;
+    this.preapproved = options.preapproved ?? [];
+    this.shotDir = options.shotDir ?? path.join(tmpdir(), "opensky-shots");
+    this.usage = new Map();
+    this.trees = new Map();
+    this.previousTextRead = new Map();
+    this.lastActionAt = new Map();
+    this.clipboardDirty = null;
+    this.heldKeys = [];
+    this.turnEvents = [];
+  }
+
+  setPolicyHook(hook) {
+    this.policyHook = hook;
+  }
+
+  resetSession() {
+    this.trees.clear();
+    this.previousTextRead.clear();
+    this.lastActionAt.clear();
+    this.clipboardDirty = null;
+    this.heldKeys = [];
+  }
+
+  async list_apps() {
+    const apps = await this.backend.listApps();
+    return apps.map((app) => {
+      const usage = this.usage.get(app.id) ?? {};
+      return {
+        id: app.id,
+        displayName: app.displayName,
+        path: app.path,
+        isRunning: Boolean(app.isRunning),
+        lastUsedDate: usage.lastUsedDate,
+        useCount: usage.useCount ?? 0,
+      };
+    });
+  }
+
+  async get_app_state(args) {
+    const query = required(args?.app, "app");
+    const app = await this.backend.ensureApp(query, { background: true });
+    await this.#settle(app.id);
+    const snapshot = await this.backend.tree(app);
+    this.trees.set(app.id, snapshot);
+    const screenshot = await this.#screenshot(app, snapshot);
+    const full = formatTree(snapshot);
+    const previous = this.previousTextRead.get(app.id);
+    const forceFull = previous ? !previous.read : false;
+    const rendered = args?.disableDiff || forceFull || !previous
+      ? { kind: "full", text: full }
+      : diffTrees(previous.snapshot, snapshot);
+    const state = {
+      app: app.id,
+      screenshot,
+    };
+    let read = false;
+    Object.defineProperty(state, "text", {
+      enumerable: true,
+      get() {
+        read = true;
+        return rendered.text;
+      },
+    });
+    this.previousTextRead.set(app.id, {
+      snapshot,
+      get read() {
+        return read;
+      },
+    });
+    this.#noteUse(app.id);
+    return state;
+  }
+
+  async click(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("click", args);
+    const point = this.#point(app, args, true);
+    const button = args.mouse_button ?? "left";
+    if (!BUTTONS.has(button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${button}`);
+    const count = args.click_count ?? 1;
+    if (!Number.isInteger(count) || count < 1 || count > 10) {
+      throw new SkyError("invalid_argument", "click_count must be an integer from 1 to 10");
+    }
+    await this.backend.click({
+      app,
+      x: point.screenX,
+      y: point.screenY,
+      button,
+      count,
+      key: args.key ? toXdotoolCombo(args.key) : undefined,
+      duration: durationSeconds(args.duration),
+    });
+    this.#markAction(app.id);
+  }
+
+  async drag(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("drag", args);
+    const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
+    const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
+    await this.backend.drag({
+      app,
+      fromX: from.screenX,
+      fromY: from.screenY,
+      toX: to.screenX,
+      toY: to.screenY,
+    });
+    this.#markAction(app.id);
+  }
+
+  async paste(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("paste", args);
+    const format = required(args.format, "format");
+    if (!["text", "md", "html"].includes(format)) {
+      throw new SkyError("invalid_argument", "format must be text, md, or html");
+    }
+    required(args.text, "text");
+    const saved = await this.backend.clipboardGet();
+    this.clipboardDirty = saved;
+    try {
+      await this.backend.clipboardSet({ text: args.text, format });
+      const combo = this.target === "mac" ? "super+v" : "ctrl+v";
+      await this.backend.pressKey({ app, key: combo, duration: 0 });
+    } finally {
+      await this.backend.clipboardSet(saved);
+      this.clipboardDirty = null;
+    }
+    this.#markAction(app.id);
+  }
+
+  async perform_secondary_action(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("perform_secondary_action", args);
+    const node = this.#node(app, required(args.element_index, "element_index"));
+    const action = required(args.action, "action");
+    if (!(node.actions ?? []).includes(action)) {
+      throw new SkyError(
+        "unknown_action",
+        `Element ${node.index} does not expose action ${JSON.stringify(action)}`,
+        { actions: node.actions ?? [] },
+      );
+    }
+    await this.backend.secondary({ app, elementIndex: node.index, action });
+    this.#markAction(app.id);
+  }
+
+  async press_key(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("press_key", args);
+    const key = toXdotoolCombo(required(args.key, "key"));
+    const duration = durationSeconds(args.duration);
+    this.heldKeys.push({ app: app.id, key });
+    try {
+      await this.backend.pressKey({ app, key, duration });
+    } finally {
+      this.heldKeys = this.heldKeys.filter((item) => item.key !== key || item.app !== app.id);
+    }
+    this.#markAction(app.id);
+  }
+
+  async scroll(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("scroll", args);
+    const direction = DIRECTIONS.get(args?.direction);
+    if (!direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
+    const pages = args.pages == null ? 1 : Number(args.pages);
+    if (!Number.isFinite(pages) || pages <= 0) throw new SkyError("invalid_argument", "pages must be a positive number");
+    const point = this.#point(app, args, true);
+    const node = args.element_index == null ? null : this.#node(app, args.element_index);
+    const span = direction === "up" || direction === "down"
+      ? (node?.bounds?.height || app.window?.height || 400)
+      : (node?.bounds?.width || app.window?.width || 400);
+    const clicks = Math.max(1, Math.round((pages * span) / 100));
+    await this.backend.scroll({
+      app,
+      x: point.screenX,
+      y: point.screenY,
+      direction,
+      clicks,
+      pages,
+    });
+    this.#markAction(app.id);
+  }
+
+  async select_text(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("select_text", args);
+    const node = this.#node(app, required(args.element_index, "element_index"));
+    const text = required(args.text, "text");
+    const selectionType = args.selection_type ?? "text";
+    if (!["text", "cursor_before", "cursor_after"].includes(selectionType)) {
+      throw new SkyError("invalid_argument", "selection_type must be text, cursor_before, or cursor_after");
+    }
+    await this.backend.selectText({
+      app,
+      elementIndex: node.index,
+      text,
+      prefix: args.prefix,
+      suffix: args.suffix,
+      selectionType,
+    });
+    this.#markAction(app.id);
+  }
+
+  async set_value(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("set_value", args);
+    const node = this.#node(app, required(args.element_index, "element_index"));
+    if (args.value == null) throw new SkyError("missing_argument", "value is required");
+    await this.backend.setValue({ app, elementIndex: node.index, value: String(args.value) });
+    this.#markAction(app.id);
+  }
+
+  async type_text(args) {
+    const app = await this.#app(args?.app);
+    await this.#guard("type_text", args);
+    if (typeof args.text !== "string") throw new SkyError("missing_argument", "text is required");
+    await this.backend.typeText({ app, text: args.text });
+    this.#markAction(app.id);
+  }
+
+  async turnEnded(payload = {}) {
+    this.turnEvents.push({ ...payload, at: this.now() });
+    await this.backend.releaseKeys?.();
+    if (this.clipboardDirty) {
+      await this.backend.clipboardSet(this.clipboardDirty);
+      this.clipboardDirty = null;
+    }
+    this.heldKeys = [];
+    return {
+      ok: true,
+      hook_event_name: payload.hook_event_name ?? null,
+      session_id: payload.session_id ?? null,
+      turn_id: payload.turn_id ?? null,
+    };
+  }
+
+  async #app(query) {
+    const app = await this.backend.ensureApp(required(query, "app"), { background: true });
+    if (!this.trees.has(app.id)) {
+      this.trees.set(app.id, await this.backend.tree(app));
+    }
+    app.window = this.trees.get(app.id).window;
+    return app;
+  }
+
+  #node(app, index) {
+    const snapshot = this.trees.get(app.id);
+    const node = findNode(snapshot, index);
+    if (!node) {
+      throw new SkyError("element_not_found", `No element_index ${index} in the latest tree for ${app.id}`);
+    }
+    return node;
+  }
+
+  #point(app, args, preferElement) {
+    if (args.element_index != null && (preferElement || args.x == null || args.y == null)) {
+      const node = this.#node(app, args.element_index);
+      const x = node.bounds.x + Math.floor(node.bounds.width / 2);
+      const y = node.bounds.y + Math.floor(node.bounds.height / 2);
+      return this.#windowPoint(app, x, y);
+    }
+    if (args.x == null || args.y == null) {
+      throw new SkyError("missing_argument", "Provide element_index or both x and y");
+    }
+    return this.#windowPoint(app, args.x, args.y);
+  }
+
+  #windowPoint(app, x, y) {
+    const window = this.trees.get(app.id)?.window;
+    if (!window) throw new SkyError("no_window", `No key window for ${app.id}`);
+    if (x < 0 || y < 0 || x >= window.width || y >= window.height) {
+      throw new SkyError("out_of_bounds", `Coordinate ${x},${y} is outside ${window.width}x${window.height}`);
+    }
+    return {
+      x,
+      y,
+      screenX: window.screenX + x,
+      screenY: window.screenY + y,
+    };
+  }
+
+  async #guard(action, args) {
+    const category = args?.policyCategory ?? args?.category ?? null;
+    const decision = evaluateConfirmation(category, { preapproved: this.preapproved });
+    if (this.policyHook) {
+      const result = await this.policyHook({ action, args, category, decision });
+      if (result && result.allow === false) {
+        throw new SkyError("confirmation_required", result.message || `Blocked ${action}`, decision);
+      }
+      return;
+    }
+    if (decision.handoff || decision.confirm) {
+      throw new SkyError(
+        "confirmation_required",
+        `Policy blocked ${action} for category ${category}`,
+        decision,
+      );
+    }
+  }
+
+  #markAction(appId) {
+    this.lastActionAt.set(appId, this.now());
+  }
+
+  #noteUse(appId) {
+    const usage = this.usage.get(appId) ?? { useCount: 0 };
+    usage.useCount += 1;
+    usage.lastUsedDate = new Date(this.now()).toISOString();
+    this.usage.set(appId, usage);
+  }
+
+  async #settle(appId) {
+    const acted = this.lastActionAt.get(appId);
+    if (acted == null) return;
+    const elapsed = this.now() - acted;
+    if (elapsed < 1000) await this.sleep(1000 - elapsed);
+    const start = this.now();
+    while (this.now() - start < 5000) {
+      const loading = await this.backend.isLoading?.(appId);
+      if (!loading) return;
+      await this.sleep(200);
+    }
+  }
+
+  async #screenshot(app, snapshot) {
+    await mkdir(this.shotDir, { recursive: true });
+    const file = path.join(this.shotDir, `${app.id.replace(/[^\w.-]+/g, "_")}-${this.now()}.png`);
+    const image = await this.backend.screenshot({ app, snapshot, path: file });
+    if (image?.bytes && !image.fileWritten) await writeFile(file, image.bytes);
+    return {
+      url: pathToFileURL(image?.path ?? file).href,
+      width: image.width,
+      height: image.height,
+    };
+  }
+}
+
+export async function createSky(options = {}) {
+  const { createBackend } = await import("./backends/index.mjs");
+  const backend = options.backend ?? await createBackend(options);
+  return new Sky(backend, options);
+}

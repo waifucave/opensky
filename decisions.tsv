@@ -1,0 +1,6 @@
+ts	phase	decision	why	evidence	result
+2026-10-27T10:51:00Z	start	picked up the opensky package and the Mac harness change	this run starts after the sky core existed and before tests	scripts/macos-parity.mjs	open
+2026-10-27T10:55:00Z	frame	kept one Sky class over a backend	the method list is fixed, so a second design bakeoff would only rename files	src/sky.mjs	open
+2026-10-27T11:05:00Z	reference	drive ChatGPT only through codex exec	the user forbade private IPC and token reuse	scripts/macos-parity.mjs	open
+2026-10-27T11:20:00Z	verify	npm test passed 5 of 5	memory contract, Linux GTK fixture, Chromium Firefox and WebKit screenshots, and the codex argv check	test output from node --test	tests green
+2026-10-27T11:20:00Z	linux	xclip clipboard set is left running after two seconds	xclip serves the selection and otherwise blocks the driver	drivers/linux/driver.py	linux fixture paste passed

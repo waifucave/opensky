@@ -1,3 +1,149 @@
-# New repo
+# opensky
 
-This repo was created by a Cursor cloud agent.
+opensky is a computer-use library for an agent harness. The primary API is a `sky` object in a persistent Node REPL. The same methods run on macOS, Windows, Linux, and a local browser. A second adapter accepts OpenAI computer-use actions and runs them on that same machinery.
+
+## Install
+
+Node 22 or newer.
+
+```bash
+npm install
+```
+
+Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `xdotool`, `xclip`, and `ffmpeg` on X11. A Wayland-only session returns `wayland_input_unavailable` unless `ydotool` is installed, and pointer routing through ydotool is not implemented.
+
+macOS builds the helper with:
+
+```bash
+swiftc -O -o drivers/macos/opensky-sky-driver drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices
+```
+
+`node scripts/macos-parity.mjs` compiles that helper for you.
+
+Windows runs `drivers/windows/driver.ps1` with PowerShell. That driver is unverified here.
+
+## Permissions on a Mac
+
+1. Open System Settings, then Privacy & Security, then Accessibility.
+2. Enable your terminal.
+3. Enable `drivers/macos/opensky-sky-driver` after the first run creates it.
+4. Open System Settings, then Privacy & Security, then Screen Recording.
+5. Enable the same terminal and the same helper.
+6. Quit the terminal and open it again.
+7. Run the command again.
+
+The first run asks macOS for those permissions. Until both are granted, screenshots and clicks fail with a driver error.
+
+## Commands
+
+```bash
+node src/cli.mjs doctor --backend memory
+node src/cli.mjs js --code 'await sky.list_apps()'
+node src/cli.mjs repl
+node src/cli.mjs loop --model sonnet --mock
+node src/cli.mjs parity
+node scripts/macos-parity.mjs
+```
+
+`loop` calls `https://openrouter.ai/api/v1/chat/completions`. The key is `OPENROUTER_API_KEY`. Without a key, pass `--mock`. `--model sonnet` is `anthropic/claude-sonnet-5.5`. `--model deepseek` is `deepseek/deepseek-v4.1-flash-1017` (the 17 October 2026 snapshot). The unversioned id `deepseek/deepseek-v4.1-flash` is an older snapshot and is not the default.
+
+`--schema js` is the default and exposes the `js` tool. `--schema openai` exposes one `computer` function whose actions use the public computer-use names. `--schema anthropic` exposes member tools and translates the ones that have an OpenAI action. `zoom`, `cursor_position`, `left_mouse_down`, and `left_mouse_up` are refused.
+
+## sky
+
+`sky.target` is `mac`, `windows`, or `linux`.
+
+| Method | What it does |
+| --- | --- |
+| `list_apps()` | Id, display name, path, running flag, last use, use count. |
+| `get_app_state({ app, disableDiff })` | Launches the app in the background if needed. Returns a file URL PNG of the key window and accessibility text. |
+| `click({ app, element_index, x, y, mouse_button, click_count, key, duration })` | `element_index` wins when both an index and a point are present. |
+| `drag({ app, from_x, from_y, to_x, to_y })` | Window-relative points. |
+| `paste({ app, text, format })` | `format` is `text`, `md`, or `html`. The previous clipboard is restored. |
+| `perform_secondary_action({ app, element_index, action })` | The action must already be listed on that element. |
+| `press_key({ app, key, duration })` | xdotool-style keys, sent to that app. |
+| `scroll({ app, element_index, x, y, direction, pages })` | Direction is `up`, `down`, `left`, `right`, or `u`, `d`, `l`, `r`. |
+| `select_text({ app, element_index, text, prefix, suffix, selection_type })` | `selection_type` is `text`, `cursor_before`, or `cursor_after`. |
+| `set_value({ app, element_index, value })` | Sets an editable value. |
+| `type_text({ app, text })` | Newlines become Return. |
+
+`app` is a display name, a path, or a bundle id. Coordinates are pixels of that window's screenshot, origin at the top left. A point outside the window throws `out_of_bounds`.
+
+After an action, the next `get_app_state` waits until one second has passed, then up to five more seconds while the tree reports a loading control. The default text is a diff against the previous tree. `disableDiff: true` returns the full tree. If the previous `text` property was never read, the next call also returns the full tree.
+
+`duration` is seconds. A number above 30 is treated as milliseconds. Holds are capped at 10 seconds.
+
+Confirmation categories are not inferred from pixels. Pass `category` on an action. Handoff and confirm categories throw `confirmation_required` unless `setPolicyHook` returns `{ allow: true }`. Preapproval categories pass only when that id is in `preapproved`.
+
+Inside the REPL, `import("@oai/sky")` resolves to this package. That alias exists only in the opensky REPL. The npm name is `opensky`.
+
+The REPL speaks MCP on stdio. The tools are `js`, `js_reset`, `turn_ended`, and `js_add_node_module_dir`. `turn_ended` releases keys and restores a clipboard left dirty when a paste was interrupted. `js` output is truncated at 100000 characters.
+
+## Browser
+
+```js
+import { setupBrowserRuntime } from "./src/index.mjs";
+const { agent } = await setupBrowserRuntime();
+const browser = await agent.browsers.get("chromium");
+const tab = await browser.tabs.new();
+```
+
+Names are `dot`, `iab`, `chrome`, `edge`, `extension`, `firefox`, `webkit`, and `chromium`. An explicit name never falls back to another browser. `dot` and `iab` are local Chromium stand-ins, not the ChatGPT in-app browser. `extension` throws and tells you to open Settings, then Computer use. `getDefault()` opens `iab`. Screenshots use CSS pixels, so a `deviceScaleFactor` of 2 does not change the PNG size.
+
+## OpenAI actions
+
+The secondary adapter accepts `click`, `double_click`, `drag`, `keypress`, `move`, `screenshot`, `scroll`, `type`, and `wait`. Positive `scroll_y` scrolls down. One wheel click is 100 pixels. The returned screenshot stays at the declared width and height. Device pixels are `model pixel * scale`.
+
+Pending safety checks must be echoed in `acknowledged_safety_checks` or the call throws before any input. GA output uses `computer_screenshot` and `detail: "original"`. Preview output uses `input_image` and, for a browser, `current_url`.
+
+`move` has no sky method. `applyOpenAIActions` reports it as a gap and still runs the other actions. `back` and `forward` buttons throw on the browser.
+
+## Parity on your Mac
+
+One command:
+
+```bash
+node scripts/macos-parity.mjs
+```
+
+It installs dependencies if needed, compiles the helper, asks for Accessibility and Screen Recording, runs our backend against TextEdit, and then runs the bundled Codex CLI:
+
+`/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`
+
+Each reference task is `codex exec --json --skip-git-repo-check --ephemeral --enable computer_use --sandbox danger-full-access` with a prompt that names one sky method and TextEdit. The script writes `parity-report.json` and `parity-report.md`.
+
+The script does not read `auth.json`, does not copy tokens, and strips `OPENAI_API_KEY`, `CODEX_API_KEY`, and `OPENAI_API_TOKEN` from the child. The CLI still uses the ChatGPT session already signed in on that Mac, because that is the normal `codex exec` path. Override the binary with `--codex /path/to/codex` or `OPENSKY_CODEX`. Skip the model calls with `--skip-reference`. Each reference task times out after 180 seconds unless `OPENSKY_REFERENCE_TIMEOUT_MS` is set.
+
+TextEdit may keep a document that contains the marker. The script does not close your other documents.
+
+## Tests
+
+```bash
+npm test
+```
+
+`test/contract.test.mjs` covers the sky contract, the REPL, the OpenAI adapter, and browser selection rules on the memory double. `test/linux.test.mjs` drives a GTK fixture when `DISPLAY` is set. `test/browser.test.mjs` launches Playwright. macOS and Windows are not executed on this Linux VM.
+
+Install browsers before the browser test:
+
+```bash
+npx playwright install chromium firefox webkit
+```
+
+## Gaps
+
+- The ChatGPT helper cannot run on this Linux VM. The Mac script is the comparison.
+- Codex's open-source tree configures computer use and names the REPL tools. It does not contain the sky driver. Behavior here follows the public method list, not a decompile.
+- Linux input is XTest through xdotool after the window is activated. A grab by the window manager can still see a Super chord. ydotool is detected and then refused.
+- Windows implements launch, tree, click, drag, scroll, type, and clipboard. `set_value`, `select_text`, `perform_secondary_action`, and screenshot return `not_wired`. `press_key` uses SendKeys, which is not per-window.
+- Anthropic `zoom`, cursor position, and mouse down or up are refused.
+- OpenRouter's public Messages schema used for this work did not list a native computer tool. Claude is given function tools, not a claim of native computer-tool passthrough.
+- HiDPI on macOS is handled by resizing the screencapture to the window's point size. That path is not executed here.
+
+## Sources
+
+Public OpenAI guides: [computer use](https://developers.openai.com/api/docs/guides/tools-computer-use), [integration](https://developers.openai.com/api/docs/guides/tools-computer-use-integration), and [SDK drivers](https://developers.openai.com/api/docs/guides/tools-computer-use-sdk-drivers).
+
+OpenRouter model list: `https://openrouter.ai/api/v1/models`. Sonnet 5.5 id `anthropic/claude-sonnet-5.5`. DeepSeek V4.1 Flash current snapshot `deepseek/deepseek-v4.1-flash-1017`.
+
+Codex CLI flags were read from the Apache-2.0 tree `codex-rs/exec/src/cli.rs` and `codex-rs/utils/cli/src/shared_options.rs`. See NOTICE.

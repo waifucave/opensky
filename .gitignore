@@ -1,0 +1,10 @@
+agent-tools/
+uploads/
+.env
+.env.*
+*.png
+parity-report.json
+parity-report.md
+parity-work/
+drivers/macos/opensky-sky-driver
+.DS_Store

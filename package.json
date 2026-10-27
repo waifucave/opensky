@@ -1,0 +1,21 @@
+{
+  "name": "opensky",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Script-based computer use. A sky-style JavaScript API, a Node REPL, and desktop and browser backends.",
+  "bin": {
+    "opensky": "src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "parity": "node parity/run.mjs",
+    "macos-parity": "node scripts/macos-parity.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.56.1"
+  }
+}

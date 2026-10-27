@@ -1,0 +1,14 @@
+This package is an independent implementation.
+
+The Node REPL tool names and the turn_ended hook shape were checked against
+the Apache-2.0 Codex CLI at https://github.com/openai/codex
+(codex-rs/plugin/src/bundled_hooks.rs, codex-rs/core/tests/suite/hooks.rs,
+codex-rs/protocol/src/mcp.rs, codex-rs/app-server/tests/suite/v2/guardian_v2.rs).
+No Codex source is copied into this repository.
+
+The desktop driver inside the ChatGPT app is not part of that repository.
+This package does not include that app's code, prompts, or assets.
+
+OpenAI computer-use action names follow the public Responses API guides:
+https://developers.openai.com/api/docs/guides/tools-computer-use
+https://developers.openai.com/api/docs/guides/tools-computer-use-integration

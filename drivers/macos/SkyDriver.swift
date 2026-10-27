@@ -1,7 +1,24 @@
 import Cocoa
+import ApplicationServices
 import CoreGraphics
 
 let maxNodes = 2500
+
+// These are the CFString values of the kAX* globals. Swift 6 imports those
+// globals as mutable, so naming them is a concurrency error on the macOS 26 SDK.
+private enum AX {
+    static let position = "AXPosition"
+    static let size = "AXSize"
+    static let focusedWindow = "AXFocusedWindow"
+    static let windows = "AXWindows"
+    static let children = "AXChildren"
+    static let role = "AXRole"
+    static let title = "AXTitle"
+    static let description = "AXDescription"
+    static let value = "AXValue"
+    static let selectedTextRange = "AXSelectedTextRange"
+    static let trustedPrompt = "AXTrustedCheckOptionPrompt"
+}
 
 func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = nil) {
     var payload: [String: Any] = ["ok": ok]
@@ -47,8 +64,8 @@ func axString(_ element: AXUIElement, _ attribute: String) -> String {
 
 func axFrame(_ element: AXUIElement) -> CGRect? {
     guard
-        let position = axCopy(element, kAXPositionAttribute as String),
-        let size = axCopy(element, kAXSizeAttribute as String)
+        let position = axCopy(element, AX.position),
+        let size = axCopy(element, AX.size)
     else { return nil }
     var point = CGPoint.zero
     var box = CGSize.zero
@@ -94,18 +111,22 @@ func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
     let config = NSWorkspace.OpenConfiguration()
     config.activates = false
     config.addsToRecentItems = false
-    let semaphore = DispatchSemaphore(value: 0)
-    var opened: NSRunningApplication?
-    var openError: Error?
+    let box = LaunchBox()
     NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
-        opened = app
-        openError = error
-        semaphore.signal()
+        box.app = app
+        box.error = error
+        box.semaphore.signal()
     }
-    _ = semaphore.wait(timeout: .now() + 5)
-    if let openError { try fail("launch_failed", openError.localizedDescription) }
-    guard let opened else { try fail("launch_failed", "\(query) did not launch") }
+    _ = box.semaphore.wait(timeout: .now() + 5)
+    if let openError = box.error { try fail("launch_failed", openError.localizedDescription) }
+    guard let opened = box.app else { try fail("launch_failed", "\(query) did not launch") }
     return opened
+}
+
+private final class LaunchBox: @unchecked Sendable {
+    var app: NSRunningApplication?
+    var error: (any Error)?
+    let semaphore = DispatchSemaphore(value: 0)
 }
 
 func elementApp(_ app: NSRunningApplication) -> AXUIElement {
@@ -113,21 +134,21 @@ func elementApp(_ app: NSRunningApplication) -> AXUIElement {
 }
 
 func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
-    if let window = axCopy(app, kAXFocusedWindowAttribute as String) {
+    if let window = axCopy(app, AX.focusedWindow) {
         return (window as! AXUIElement)
     }
-    if let windows = axCopy(app, kAXWindowsAttribute as String) as? [AXUIElement], let first = windows.first {
+    if let windows = axCopy(app, AX.windows) as? [AXUIElement], let first = windows.first {
         return first
     }
     return nil
 }
 
 func children(_ element: AXUIElement) -> [AXUIElement] {
-    axCopy(element, kAXChildrenAttribute as String) as? [AXUIElement] ?? []
+    axCopy(element, AX.children) as? [AXUIElement] ?? []
 }
 
 func roleName(_ element: AXUIElement) -> String {
-    axString(element, kAXRoleAttribute as String)
+    axString(element, AX.role)
 }
 
 func actions(_ element: AXUIElement) -> [String] {
@@ -156,13 +177,13 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
         let rect = axFrame(element) ?? frame
         let index = nodes.count
         elements.append(element)
-        let value = axCopy(element, kAXValueAttribute as String) as? String
+        let value = axCopy(element, AX.value) as? String
         nodes.append([
             "index": index,
             "role": roleName(element),
-            "name": axString(element, kAXTitleAttribute as String).isEmpty
-                ? axString(element, kAXDescriptionAttribute as String)
-                : axString(element, kAXTitleAttribute as String),
+            "name": axString(element, AX.title).isEmpty
+                ? axString(element, AX.description)
+                : axString(element, AX.title),
             "value": value as Any,
             "bounds": [
                 "x": Int(rect.minX - frame.minX),
@@ -329,7 +350,7 @@ func pressKey(_ message: [String: Any], _ tree: BuiltTree) {
 func setValue(_ message: [String: Any], _ tree: BuiltTree) throws {
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
-    let error = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
+    let error = AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString)
     if error != .success { try fail("not_editable", "Element did not accept a value (\(error.rawValue))") }
 }
 
@@ -339,7 +360,7 @@ func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: 
     let prefix = text(message["prefix"])
     let suffix = text(message["suffix"])
     let mode = text(message["selectionType"]) ?? "text"
-    let haystack = axCopy(element, kAXValueAttribute as String) as? String ?? ""
+    let haystack = axCopy(element, AX.value) as? String ?? ""
     var matches: [Int] = []
     var search = haystack.startIndex
     while search <= haystack.endIndex {
@@ -361,7 +382,7 @@ func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: 
     let caret = mode == "cursor_before" ? start : end
     var range = CFRange(location: mode == "text" ? start : caret, length: mode == "text" ? needle.utf16.count : 0)
     if let value = AXValueCreate(.cfRange, &range) {
-        let error = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value)
+        let error = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, value)
         if error != .success { try fail("select_failed", "Could not set the selection (\(error.rawValue))") }
     }
     return ["start": start, "end": end, "caret": caret]
@@ -434,8 +455,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         let prompt = message["prompt"] as? Bool ?? false
         let trusted: Bool
         if prompt {
-            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-            let options = [key: true] as CFDictionary
+            let options = [AX.trustedPrompt: true] as CFDictionary
             trusted = AXIsProcessTrustedWithOptions(options)
         } else {
             trusted = AXIsProcessTrusted()
@@ -506,7 +526,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         return ["ok": true]
     case "is_loading":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
-        return ["loading": try isLoading(try buildTree(app))]
+        return ["loading": isLoading(try buildTree(app))]
     case "release_keys":
         for code: CGKeyCode in [55, 56, 58, 59] {
             postKey(ProcessInfo.processInfo.processIdentifier, code, false, [])

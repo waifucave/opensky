@@ -1,0 +1,446 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  CHROME_STORE_ORIGIN,
+  DEV_ORIGIN,
+  EDGE_STORE_ORIGIN,
+  installBrowserHost,
+  launcherSource,
+} from "../src/browser/host-manifest.mjs";
+import { ExtensionClient } from "../src/browser/extension-client.mjs";
+import {
+  createFrameParser,
+  encodeFrame,
+  encodeFrameBytes,
+  OUTBOUND_MAX,
+  rpcError,
+  rpcResult,
+  sanitizeJsonText,
+} from "../src/browser/native-frame.mjs";
+import { readPeer } from "../src/browser/peer.mjs";
+import { setupBrowserRuntime } from "../src/browser/runtime.mjs";
+import { solidPng } from "../src/png.mjs";
+
+const hostScript = fileURLToPath(new URL("../src/browser/native-host.mjs", import.meta.url));
+const DEV_ORIGIN_ARG = DEV_ORIGIN;
+
+test("native frames round-trip, skip an oversize frame, and flatten newlines", () => {
+  const frames = [];
+  const oversized = [];
+  const parser = createFrameParser({
+    max: 32,
+    onMessage: (message) => frames.push(message),
+    onOversize: (length) => oversized.push(length),
+  });
+  const encoded = encodeFrame({ ok: 1 });
+  parser(encoded.subarray(0, 2));
+  assert.equal(frames.length, 0);
+  parser(encoded.subarray(2));
+  const tooBig = Buffer.from(`{"pad":"${"x".repeat(40)}"}`);
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(tooBig.length, 0);
+  parser(Buffer.concat([header, tooBig, encodeFrame({ after: true })]));
+  assert.deepEqual(frames, [{ ok: 1 }, { after: true }]);
+  assert.equal(oversized.length, 1);
+  assert.equal(sanitizeJsonText("{\n\"a\": 1\r}"), '{ "a": 1 }');
+  assert.throws(() => encodeFrameBytes(Buffer.alloc(OUTBOUND_MAX + 1)), /outbound frame/);
+});
+
+test("manifest install writes only existing browsers and never deletes", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "osky-manifest-"));
+  const chrome = path.join(home, ".config", "google-chrome");
+  const hosts = path.join(chrome, "NativeMessagingHosts");
+  await mkdir(hosts, { recursive: true });
+  await writeFile(path.join(hosts, "other.json"), "{}\n");
+  const scriptPath = "/opt/opensky/src/browser/native-host.mjs";
+  const execPath = "/usr/bin/node";
+  const dry = await installBrowserHost({
+    home,
+    platform: "linux",
+    execPath,
+    scriptPath,
+    dryRun: true,
+  });
+  assert.equal(dry.name, "com.opensky.browser");
+  assert.equal(dry.wouldWrite.length, 1);
+  assert.equal(await stat(path.join(hosts, "other.json")).then(() => true), true);
+  await assert.rejects(stat(dry.wouldWrite[0]), { code: "ENOENT" });
+
+  const installed = await installBrowserHost({ home, platform: "linux", execPath, scriptPath });
+  assert.deepEqual(installed.wrote, dry.wouldWrite);
+  const manifest = JSON.parse(await readFile(installed.wrote[0], "utf8"));
+  assert.equal(manifest.name, "com.opensky.browser");
+  assert.equal(manifest.type, "stdio");
+  assert.deepEqual(manifest.allowed_origins, [CHROME_STORE_ORIGIN, EDGE_STORE_ORIGIN]);
+  assert.equal(manifest.path, installed.launcherPath);
+  const launcher = await readFile(installed.launcherPath, "utf8");
+  assert.equal(launcher.includes("OPENSKY_BROWSER_HOST_TEST"), false);
+  assert.match(launcher, /\/usr\/bin\/node/);
+  assert.match(launcher, /native-host\.mjs/);
+  assert.equal((await stat(installed.launcherPath)).mode & 0o111, 0o111);
+  assert.equal(await readFile(path.join(hosts, "other.json"), "utf8"), "{}\n");
+  const again = await installBrowserHost({ home, platform: "linux", execPath, scriptPath });
+  assert.deepEqual(again.unchanged, installed.wrote);
+  assert.deepEqual(again.wrote, []);
+
+  const devHome = await mkdtemp(path.join(tmpdir(), "osky-dev-"));
+  await mkdir(path.join(devHome, ".config", "chromium"), { recursive: true });
+  const dev = await installBrowserHost({ home: devHome, platform: "linux", dev: true, execPath, scriptPath });
+  const devManifest = JSON.parse(await readFile(dev.wrote[0], "utf8"));
+  assert.equal(devManifest.name, "com.opensky.browser.dev");
+  assert.deepEqual(devManifest.allowed_origins, [CHROME_STORE_ORIGIN, EDGE_STORE_ORIGIN, DEV_ORIGIN]);
+  assert.match(await readFile(dev.launcherPath, "utf8"), /OPENSKY_BROWSER_DEV=1/);
+
+  const macHome = await mkdtemp(path.join(tmpdir(), "osky-mac-"));
+  await mkdir(path.join(macHome, "Library", "Application Support", "Google", "Chrome"), { recursive: true });
+  const mac = await installBrowserHost({ home: macHome, platform: "darwin", execPath, scriptPath });
+  assert.equal(mac.wrote.length, 1);
+  assert.match(mac.wrote[0], /Google\/Chrome\/NativeMessagingHosts\/com\.opensky\.browser\.json$/);
+
+  const winHome = await mkdtemp(path.join(tmpdir(), "osky-win-"));
+  const localAppData = path.join(winHome, "Local");
+  const registered = [];
+  const win = await installBrowserHost({
+    home: winHome,
+    platform: "win32",
+    localAppData,
+    execPath: "C:\\Program Files\\nodejs\\node.exe",
+    scriptPath: "C:\\opensky\\native-host.mjs",
+    registryExists: (key) => key === "Software\\Google\\Chrome",
+    registryWrite: (key, value) => registered.push([key, value]),
+  });
+  assert.equal(win.wrote.length, 1);
+  assert.deepEqual(registered, [[
+    "Software\\Google\\Chrome\\NativeMessagingHosts\\com.opensky.browser",
+    win.wrote[0],
+  ]]);
+  const winLauncher = await readFile(win.launcherPath, "utf8");
+  assert.match(winLauncher, /node\.exe/);
+  assert.equal(winLauncher.includes("OPENSKY_BROWSER_HOST_TEST"), false);
+  assert.equal(launcherSource({ execPath, scriptPath, dev: false, platform: "linux" }).includes("OPENSKY_BROWSER_HOST_TEST"), false);
+});
+
+test("linux peer credentials name this process", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "osky-peer-"));
+  const sock = path.join(dir, "s.sock");
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(sock, resolve));
+  try {
+    const client = net.connect(sock);
+    await new Promise((resolve, reject) => {
+      client.once("connect", resolve);
+      client.once("error", reject);
+    });
+    const peer = readPeer(client);
+    client.destroy();
+    assert.equal(peer.available, true);
+    assert.equal(peer.pid, process.pid);
+    assert.equal(peer.uid, process.getuid());
+  } finally {
+    server.close();
+  }
+});
+
+test("host rejects an origin that is not on its allowlist", async () => {
+  const child = spawn(process.execPath, [hostScript, "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"], {
+    env: { ...process.env, OPENSKY_BROWSER_DEV: "" },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  const code = await new Promise((resolve) => child.once("exit", resolve));
+  assert.equal(code, 1);
+});
+
+test("host refuses a runtime whose token does not match", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "osky-unverified-"));
+  const sock = path.join(dir, "browser.sock");
+  await writeFile(path.join(dir, "browser.pid"), `${process.pid}\n`, { mode: 0o600 });
+  await writeFile(path.join(dir, "browser.token"), "secret", { mode: 0o600 });
+  const server = net.createServer((socket) => {
+    socket.write(`${JSON.stringify({
+      jsonrpc: "2.0",
+      method: "bridge.hello",
+      params: { token: "nope", pid: process.pid },
+    })}\n`);
+  });
+  await new Promise((resolve) => server.listen(sock, resolve));
+  const child = spawn(process.execPath, [hostScript, DEV_ORIGIN_ARG], {
+    env: hostEnv(sock),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const messages = [];
+  const parser = createFrameParser({ onMessage: (message) => messages.push(message) });
+  child.stdout.on("data", (chunk) => parser(chunk));
+  try {
+    const status = await waitFor(messages, (message) => message.method === "host.status", 3000);
+    assert.equal(status.params.daemon, "unverified");
+  } finally {
+    child.kill();
+    server.close();
+  }
+});
+
+test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "osky-host-"));
+  const sock = path.join(dir, "browser.sock");
+  const client = new ExtensionClient({ socketPath: sock });
+  const stderr = [];
+  const messages = [];
+  let hold = false;
+  let badShot = false;
+  let child;
+  t.after(() => {
+    child?.kill();
+  });
+  const seen = [];
+
+  function send(value) {
+    child.stdin.write(Buffer.isBuffer(value) ? value : encodeFrame(value));
+  }
+
+  function answer(message) {
+    if (hold) return;
+    seen.push(message);
+    const reply = (result) => send(rpcResult(message.id, result));
+    const fail = (code, text, data = {}) => send(rpcError(message.id, { message: text, data: { code, ...data } }));
+    if (message.method === "tabs.mute") return fail("not_allowed", "mute is refused");
+    if (message.method === "tabs.create") {
+      return reply({
+        tab: {
+          tabKey: "41",
+          url: message.params.url,
+          title: "New Tab",
+          active: false,
+          agent: true,
+          group: "opensky · work",
+          sessionId: message.params.sessionId,
+        },
+      });
+    }
+    if (message.method === "tabs.list") {
+      return reply({
+        tabs: [
+          { tabKey: "41", url: "https://example.com/", title: "Example", active: false, agent: true, group: "opensky · work" },
+          { tabKey: "99", url: "https://user.example/", title: "Mine", active: true, agent: false, group: "Personal" },
+        ],
+      });
+    }
+    if (message.method === "debugger.attach") return reply({ viewport: [1280, 720], dpr: 1 });
+    if (message.method === "cdp.subscribe" || message.method === "overlay" || message.method === "ping" || message.method === "tabs.close") {
+      return reply({});
+    }
+    if (message.method === "cdp.send") return answerCdp(message, reply);
+    return fail("not_allowed", `${message.method} is not handled by the fake`);
+  }
+
+  function answerCdp(message, reply) {
+    const { method, params } = message.params;
+    if (method === "Page.getFrameTree") {
+      return reply({ result: { frameTree: { frame: { id: "F1", url: "https://example.com/" } } } });
+    }
+    if (method === "Page.createIsolatedWorld") {
+      assert.equal(params.worldName, "winter");
+      assert.equal(params.grantUniversalAccess, undefined);
+      assert.equal(params.grantUniveralAccess, undefined);
+      return reply({ result: { executionContextId: 3 } });
+    }
+    if (method === "Page.navigate") {
+      reply({ result: { frameId: "F1", loaderId: "L1" } });
+      send({
+        jsonrpc: "2.0",
+        method: "cdp.event",
+        params: { tabKey: "41", method: "Page.loadEventFired", params: {} },
+      });
+      return;
+    }
+    if (method === "Page.captureScreenshot") {
+      const width = badShot ? 1 : params.clip.width;
+      const height = badShot ? 1 : params.clip.height;
+      return reply({ result: { data: solidPng(width, height).toString("base64") } });
+    }
+    if (method === "Runtime.evaluate") {
+      assert.equal(params.contextId, 3);
+      const expression = params.expression;
+      let value = null;
+      if (expression.includes("outerHTML")) value = "<html><body>ok</body></html>";
+      else if (expression.includes("document.title")) value = "Example";
+      else if (expression.includes("location.href")) value = "https://example.com/";
+      else if (expression.includes("querySelector")) {
+        value = expression.includes("Boolean(")
+          ? !expression.includes("missing")
+          : (expression.includes("missing") ? null : { x: 4, y: 6 });
+      } else if (expression.includes("visit")) {
+        value = [{ index: 0, role: "body", name: "ok", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }];
+      }
+      return reply({ result: { result: { type: "string", value } } });
+    }
+    return reply({ result: {} });
+  }
+
+  try {
+    child = spawn(process.execPath, [hostScript, DEV_ORIGIN_ARG], {
+      env: hostEnv(sock, { OPENSKY_BROWSER_RETRY_MS: "80" }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stderr.on("data", (chunk) => stderr.push(chunk));
+    child.stdin.on("error", () => {});
+    const parser = createFrameParser({
+      onMessage(message) {
+        messages.push(message);
+        if (message.id != null && String(message.id).startsWith("d")) answer(message);
+      },
+    });
+    child.stdout.on("data", (chunk) => parser(chunk));
+
+    send({ jsonrpc: "2.0", id: "e9", method: "ping", params: {} });
+    const disconnected = await waitFor(messages, (message) => message.id === "e9", 3000);
+    assert.equal(disconnected.error.data.code, "disconnected");
+
+    await client.listen();
+    assert.equal((await stat(sock)).mode & 0o777, 0o600);
+    const connected = await waitFor(messages, (message) => message.method === "host.status" && message.params.daemon === "connected", 3000);
+    assert.deepEqual(connected.params, { daemon: "connected" });
+
+    const helloReady = client.waitForHello(3000);
+    const helloBody = [
+      "{",
+      '  "jsonrpc": "2.0",',
+      '  "id": "e0",',
+      '  "method": "hello",',
+      '  "params": { "protocol": 0, "extensionVersion": "0.1.0", "instanceId": "old" }',
+      "}",
+    ].join("\n");
+    send(encodeFrameBytes(helloBody));
+    const mismatch = await waitFor(messages, (message) => message.id === "e0", 3000);
+    assert.equal(mismatch.error.data.code, "protocol_mismatch");
+    assert.match(mismatch.error.message, /update Winter for Chrome/);
+
+    send({
+      jsonrpc: "2.0",
+      id: "e1",
+      method: "hello",
+      params: {
+        protocol: 1,
+        extensionVersion: "1.2.0",
+        instanceId: "11111111-1111-1111-1111-111111111111",
+        features: ["cdp3", "mute", "group", "tabFacts"],
+      },
+    });
+    const helloFrame = await waitFor(messages, (message) => message.id === "e1", 3000);
+    const hello = await helloReady;
+    assert.equal(helloFrame.result.protocol, 1);
+    assert.deepEqual(helloFrame.result.backend, { id: "opensky", name: "opensky" });
+    assert.equal(hello.backend.name, "opensky");
+
+    for (const method of ["tabs.present", "windows.list", "history.search", "bookmarks.search", "downloads.arm", "watch.arm", "watch.cancel"]) {
+      await assert.rejects(
+        () => client.request(method, {}),
+        (error) => error.code === "not_allowed",
+      );
+    }
+    await assert.rejects(
+      () => client.request("tabs.keep", { tabKey: "41", group: "Personal" }),
+      (error) => error.code === "not_allowed",
+    );
+    assert.equal(seen.some((message) => ["tabs.present", "windows.list", "history.search", "bookmarks.search", "downloads.arm", "watch.arm"].includes(message.method)), false);
+
+    const runtime = await setupBrowserRuntime({
+      extensionClient: client,
+      viewport: { width: 1280, height: 720 },
+    });
+    const browser = await runtime.agent.browsers.get("extension");
+    assert.equal(await runtime.agent.browsers.get("extension"), browser);
+    const tab = await browser.tabs.new();
+    assert.equal(await tab.goto("https://example.com/"), "https://example.com/");
+    assert.equal(await tab.title(), "Example");
+    assert.match(await tab.content(), /ok/);
+    assert.match(await tab.snapshot(), /\[0\] body "ok"/);
+    await tab.click({ selector: "#go" });
+    await tab.click({ element_index: 0 });
+    await tab.type("hi");
+    await tab.press("ctrl+a");
+    await tab.scroll({ deltaY: 120 });
+    const shot = await tab.screenshot();
+    assert.equal(shot.width, 1280);
+    assert.equal(shot.height, 720);
+    badShot = true;
+    await assert.rejects(() => tab.screenshot(), (error) => error.code === "screenshot_size");
+    badShot = false;
+    const listed = await browser.tabs.list();
+    assert.deepEqual(listed.map((item) => item.tabKey), ["41"]);
+
+    const before = seen.length;
+    await assert.rejects(() => tab.goto("file:///etc/passwd"), (error) => error.code === "invalid_argument");
+    await assert.rejects(
+      () => client.request("cdp.send", { tabKey: "41", method: "Runtime.evaluate", params: { expression: "1" } }),
+      (error) => error.code === "not_allowed",
+    );
+    await assert.rejects(
+      () => client.request("cdp.send", {
+        tabKey: "41",
+        method: "Page.createIsolatedWorld",
+        params: { frameId: "F1", worldName: "main", grantUniveralAccess: true },
+      }),
+      (error) => error.code === "not_allowed",
+    );
+    assert.equal(seen.length, before);
+    assert.equal(seen.some((message) => message.method === "tabs.present"), false);
+    assert.ok(seen.some((message) => message.method === "cdp.send" && message.params.method === "Page.createIsolatedWorld"));
+    assert.ok(seen.some((message) => message.method === "cdp.send" && message.params.method === "Input.insertText" && message.params.params.text === "hi"));
+    assert.ok(seen.some((message) => message.method === "cdp.send" && message.params.method === "Input.dispatchMouseEvent" && message.params.params.type === "mousePressed" && message.params.params.x === 5));
+
+    await assert.rejects(
+      () => client.request("tabs.mute", { tabKey: "41", muted: true }),
+      (error) => error.code === "not_allowed" && error.details.code === "not_allowed",
+    );
+    assert.deepEqual(await client.request("ping", {}), {});
+
+    send({ jsonrpc: "2.0", method: "stop.pressed", params: { tabKey: "41" } });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await assert.rejects(
+      () => tab.click({ x: 1, y: 1 }),
+      (error) => error.code === "not_allowed" && /stopped opensky/.test(error.message),
+    );
+
+    hold = true;
+    const pending = client.request("ping", {});
+    child.stdin.end();
+    await assert.rejects(pending, (error) => error.code === "browser_disconnected");
+    assert.equal(browser.disconnected, true);
+    assert.equal(tab.closed, true);
+    assert.equal(client.released, true);
+    await assert.rejects(() => tab.url(), (error) => error.code === "browser_disconnected" || error.code === "tab_closed");
+  } catch (error) {
+    const detail = Buffer.concat(stderr).toString();
+    if (detail) error.message = `${error.message}\n${detail}`;
+    throw error;
+  } finally {
+    child?.kill();
+    await client.close().catch(() => {});
+  }
+});
+
+function hostEnv(socketPath, extra = {}) {
+  return {
+    ...process.env,
+    OPENSKY_BROWSER_DEV: "1",
+    OPENSKY_BROWSER_SOCKET: socketPath,
+    OPENSKY_BROWSER_HOST_TEST: "",
+    ...extra,
+  };
+}
+
+async function waitFor(messages, predicate, ms) {
+  const start = Date.now();
+  while (Date.now() - start < ms) {
+    const index = messages.findIndex(predicate);
+    if (index >= 0) return messages.splice(index, 1)[0];
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for a frame: ${JSON.stringify(messages)}`);
+}

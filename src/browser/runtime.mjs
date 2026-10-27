@@ -1,6 +1,8 @@
 import { SkyError } from "../errors.mjs";
 import { pngSize } from "../png.mjs";
 import { toPlaywrightCombo } from "../keys.mjs";
+import { ExtensionClient } from "./extension-client.mjs";
+import { ExtensionBrowser } from "./extension-session.mjs";
 
 const NAMES = ["dot", "iab", "chrome", "edge", "extension", "firefox", "webkit", "chromium"];
 
@@ -9,7 +11,9 @@ const DOCS = {
     "opensky starts a local Playwright browser.",
     "dot and iab are local Chromium stand-ins. They are not the ChatGPT in-app browser.",
     "An explicit browser name never falls back to a different browser.",
-    "If the extension browser is requested, install it from Settings, then Computer use.",
+    "extension drives the user's Chromium browser through Winter for Chrome.",
+    "Install the host with `opensky browser-host install`, then turn on “Let opensky use this browser too” in the Winter popup.",
+    "Installing the host does not grant access. opensky only drives tabs it opened.",
   ].join("\n"),
   "chrome-troubleshooting": [
     "chrome uses Playwright's Chrome channel.",
@@ -37,6 +41,15 @@ class Agent {
     this.launch = options.launch ?? defaultLaunch;
     this.viewport = options.viewport ?? { width: 1280, height: 720 };
     this.deviceScaleFactor = options.deviceScaleFactor ?? 1;
+    this.extensionClient = options.extensionClient ?? null;
+    this.extensionInjected = Boolean(options.extensionClient);
+    this.extensionTimeoutMs = options.extensionTimeoutMs;
+    this.extensionSocketPath = options.extensionSocketPath;
+    this.extensionDev = options.extensionDev;
+    this.extensionHome = options.extensionHome;
+    this.extensionBrowser = null;
+    this.extensionOpen = null;
+    this.wiredClients = new WeakSet();
     this.documentation = {
       get: (name) => {
         const text = DOCS[name];
@@ -58,12 +71,7 @@ class Agent {
 
   async #open(name) {
     if (!NAMES.includes(name)) throw new SkyError("unknown_browser", `Unknown browser ${name}`);
-    if (name === "extension") {
-      throw new SkyError(
-        "browser_extension_missing",
-        "The browser extension is not connected. Open Settings, then Computer use, and install the extension.",
-      );
-    }
+    if (name === "extension") return this.#openExtension();
     const spec = specFor(name);
     let launched;
     try {
@@ -79,6 +87,44 @@ class Agent {
       );
     }
     return new BrowserSession(name, launched, this.viewport);
+  }
+
+  async #openExtension() {
+    if (this.extensionBrowser && !this.extensionBrowser.disconnected) return this.extensionBrowser;
+    if (!this.extensionOpen) {
+      this.extensionOpen = this.#startExtension().catch((error) => {
+        this.extensionOpen = null;
+        throw error;
+      });
+    }
+    return this.extensionOpen;
+  }
+
+  async #startExtension() {
+    const timeoutMs = this.extensionTimeoutMs ?? 8000;
+    if (!this.extensionInjected && (!this.extensionClient || this.extensionClient.closing)) {
+      this.extensionClient = new ExtensionClient({
+        socketPath: this.extensionSocketPath,
+        dev: this.extensionDev,
+        home: this.extensionHome,
+      });
+    }
+    const client = this.extensionClient;
+    if (!this.wiredClients.has(client)) {
+      this.wiredClients.add(client);
+      client.onRelease(() => {
+        this.extensionOpen = null;
+      });
+    }
+    try {
+      if (!this.extensionInjected) await client.listen();
+      await client.waitForHello(timeoutMs);
+    } catch (error) {
+      if (!this.extensionInjected && !client.hello) await client.close().catch(() => {});
+      throw error;
+    }
+    this.extensionBrowser = new ExtensionBrowser(client, this.viewport);
+    return this.extensionBrowser;
   }
 }
 

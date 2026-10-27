@@ -7,6 +7,7 @@ import { resolveModel, runLoop } from "./loop.mjs";
 import { createReplSession } from "./repl/session.mjs";
 import { serveStdio } from "./repl/server.mjs";
 import { runParity } from "../parity/run.mjs";
+import { installBrowserHost } from "./browser/host-manifest.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0] && !args[0].startsWith("--") ? args[0] : "help";
@@ -20,6 +21,8 @@ if (command === "help" || flags.help) {
   loop              OpenRouter tool loop. --model sonnet|deepseek. --mock when you have no key
   parity            Run the local parity scenarios and write parity-report.json and parity-report.md
   macos-parity      Same entry as node scripts/macos-parity.mjs
+  browser-host install [--dev] [--dry-run]
+                    Install the Winter native-messaging host. This grants nothing by itself.
 
   --backend memory|linux|macos|windows
   --schema js|openai|anthropic
@@ -74,6 +77,16 @@ if (command === "repl") {
   const { runMacParity } = await import("../scripts/macos-parity.mjs");
   const code = await runMacParity(process.argv.slice(3));
   process.exit(code);
+} else if (command === "browser-host") {
+  if (args[1] !== "install") {
+    console.error("Usage: opensky browser-host install [--dev] [--dry-run]");
+    process.exit(2);
+  }
+  const result = await installBrowserHost({
+    dev: Boolean(flags.dev),
+    dryRun: Boolean(flags["dry-run"] || flags.dryRun),
+  });
+  console.log(formatHostInstall(result));
 } else {
   console.error(`Unknown command ${command}`);
   process.exit(2);
@@ -94,6 +107,26 @@ async function executeCall(call, context) {
   if (!translated.supported) return translated;
   const output = await context.computer.runCall({ call_id: call.id, actions: translated.actions });
   return { type: output.output.type };
+}
+
+function formatHostInstall(result) {
+  const lines = [
+    `Host ${result.name}`,
+    `Launcher ${result.launcherPath}`,
+  ];
+  const written = result.dryRun ? result.wouldWrite ?? [] : result.wrote;
+  lines.push(result.dryRun ? "Would write:" : "Wrote:");
+  if (!written.length && !(result.unchanged ?? []).length) {
+    lines.push("  no installed Chromium browser support directory was found");
+  }
+  for (const file of written) lines.push(`  ${file}`);
+  for (const file of result.unchanged ?? []) lines.push(`  unchanged ${file}`);
+  for (const key of result.dryRun ? result.wouldRegister ?? [] : result.registry ?? []) {
+    lines.push(`  registry HKCU\\${key}\\NativeMessagingHosts\\${result.name}`);
+  }
+  lines.push("Installing the host does not grant access. In Winter for Chrome, turn on “Let opensky use this browser too”.");
+  lines.push("Quit the browser and open it again if it was already running so it reloads native messaging hosts.");
+  return lines.join("\n");
 }
 
 function parseFlags(argv) {

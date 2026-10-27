@@ -599,10 +599,15 @@ export async function runContract() {
   });
 
   await check(results, "browser.extension_missing", async () => {
-    const runtime = await setupBrowserRuntime({ launch: async () => { throw new Error("unused"); } });
+    const directory = await mkdtemp(path.join(tmpdir(), "opensky-ext-"));
+    const runtime = await setupBrowserRuntime({
+      launch: async () => { throw new Error("unused"); },
+      extensionTimeoutMs: 150,
+      extensionSocketPath: path.join(directory, "browser.sock"),
+    });
     await assert.rejects(
       () => runtime.agent.browsers.get("extension"),
-      (error) => error.code === "browser_extension_missing" && /Settings/.test(error.message),
+      (error) => error.code === "browser_extension_missing" && /Let opensky use this browser too/.test(error.message),
     );
   });
 

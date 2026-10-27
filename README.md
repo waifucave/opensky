@@ -88,7 +88,27 @@ const browser = await agent.browsers.get("chromium");
 const tab = await browser.tabs.new();
 ```
 
-Names are `dot`, `iab`, `chrome`, `edge`, `extension`, `firefox`, `webkit`, and `chromium`. An explicit name never falls back to another browser. `dot` and `iab` are local Chromium stand-ins, not the ChatGPT in-app browser. `extension` throws and tells you to open Settings, then Computer use. `getDefault()` opens `iab`. Screenshots use CSS pixels, so a `deviceScaleFactor` of 2 does not change the PNG size.
+Names are `dot`, `iab`, `chrome`, `edge`, `extension`, `firefox`, `webkit`, and `chromium`. An explicit name never falls back to another browser. `dot` and `iab` are local Chromium stand-ins, not the ChatGPT in-app browser. `getDefault()` opens `iab`. Playwright screenshots use CSS pixels, so a `deviceScaleFactor` of 2 does not change the PNG size.
+
+`extension` does not ship a Chrome extension. It reuses Winter for Chrome. The extension connects only while its popup switch “Let opensky use this browser too” is on. That switch is off by default. opensky drives only tabs it opened, in a group named “opensky · …”, and it never calls the view-moving `tabs.present` method. Page reads run in an isolated world named `winter`. Clicks, typing, scrolling, and screenshots go through the extension's allowlisted CDP methods. There is no main-world JavaScript.
+
+If the host is never contacted, `browsers.get("extension")` throws `browser_extension_missing` and tells you to install the host and turn the switch on.
+
+### Install the browser host
+
+```bash
+node src/cli.mjs browser-host install
+node src/cli.mjs browser-host install --dev
+node src/cli.mjs browser-host install --dry-run
+```
+
+`--dev` installs `com.opensky.browser.dev` and also allows the unpacked extension id `jikdcokcpbacalfeipkognejnlnobbbf`. The default host is `com.opensky.browser` and allows the Chrome Web Store id `flfkppajaamjgfmdljlklfdffkdcmicc` and the Edge id `bapmmpefcbjabfdfeehimdhldpjaoemd`. The command writes a launcher that runs this repo's `src/browser/native-host.mjs` with the absolute path of the current Node binary, because Chrome's PATH is too small to find `node`. It writes a manifest only where a browser support directory already exists, and it never deletes a manifest.
+
+- macOS: `~/Library/Application Support/<browser>/NativeMessagingHosts/com.opensky.browser.json` for Chrome, Chrome Beta, Dev, Canary, Chrome for Testing, Chromium, Edge and its channels, Brave and its channels, Vivaldi, Opera and its channels, and Arc, when that browser's support directory exists. The launcher is `~/.opensky/host/opensky-browser-host`. Dev uses `~/.opensky-dev`.
+- Linux: `~/.config/<browser>/NativeMessagingHosts/com.opensky.browser.json` for `google-chrome` and its channels, `chromium`, `microsoft-edge` and its channels, Brave, Opera, and Vivaldi, when that directory exists.
+- Windows: one manifest at `%LOCALAPPDATA%\opensky\com.opensky.browser.json`, plus an HKCU value under `Software\<browser>\NativeMessagingHosts\com.opensky.browser` for Chrome, Chromium, Edge, Brave, Vivaldi, and Opera when that browser's key already exists. The launcher is a `.cmd` that calls `node`. Dev uses the pipe `\\.\pipe\opensky-browser-dev` and the host name `com.opensky.browser.dev`.
+
+The browser starts the host. The host connects to the opensky process on `~/.opensky/run/browser.sock` (mode `0600`; dev is `~/.opensky-dev/run/browser.sock`; Windows uses `\\.\pipe\opensky-browser`). On Linux the host checks `SO_PEERCRED`, and on macOS `LOCAL_PEERPID`, and it requires the runtime's pid and token. Installing the manifest does not let the extension in. Quit the browser and open it again after installing so it reloads the host list. Then turn on the Winter popup switch.
 
 ## OpenAI actions
 
@@ -122,7 +142,7 @@ TextEdit may keep a document that contains the marker. The script does not close
 npm test
 ```
 
-`test/contract.test.mjs` covers the sky contract, the REPL, the OpenAI adapter, and browser selection rules on the memory double. `test/linux.test.mjs` drives a GTK fixture when `DISPLAY` is set. `test/browser.test.mjs` launches Playwright. macOS and Windows are not executed on this Linux VM.
+`test/contract.test.mjs` covers the sky contract, the REPL, the OpenAI adapter, and browser selection rules on the memory double. `test/extension-host.test.mjs` speaks the Winter native-messaging protocol to a fake extension. `test/linux.test.mjs` drives a GTK fixture when `DISPLAY` is set. `test/browser.test.mjs` launches Playwright. macOS and Windows are not executed on this Linux VM.
 
 Install browsers before the browser test:
 
@@ -139,6 +159,7 @@ npx playwright install chromium firefox webkit
 - Anthropic `zoom`, cursor position, and mouse down or up are refused.
 - OpenRouter's public Messages schema used for this work did not list a native computer tool. Claude is given function tools, not a claim of native computer-tool passthrough.
 - HiDPI on macOS is handled by resizing the screencapture to the window's point size. That path is not executed here.
+- The browser host is tested with a fake extension that speaks the native-messaging protocol. A real Winter for Chrome install, the popup consent switch, the extension's CDP allowlist, macOS `LOCAL_PEERPID`, and the Windows named-pipe ACL were not run here. Screenshot device pixels on a real Chrome tab are therefore unverified. The clip asks for CSS pixels at scale 1.
 
 ## Sources
 

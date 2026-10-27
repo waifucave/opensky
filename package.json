@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Script-based computer use. A sky-style JavaScript API, a Node REPL, and desktop and browser backends.",
   "bin": {
-    "opensky": "src/cli.mjs"
+    "opensky": "src/cli.mjs",
+    "opensky-browser-host": "src/browser/native-host.mjs"
   },
   "engines": {
     "node": ">=22"

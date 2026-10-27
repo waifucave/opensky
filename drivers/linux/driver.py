@@ -220,14 +220,27 @@ def launch_entry(entry):
         env=env,
     )
     deadline = time.time() + 5
+    found = None
     while time.time() < deadline:
         time.sleep(0.2)
         for app in running_apps():
             app["title"] = window_title(app["atspi"])
+            appeared = None
             if app["pid"] and entry["exec"][0] in cmdline(app["pid"]):
-                return app
-            if matches(app, entry["displayName"]) or matches(app, entry["id"]):
-                return app
+                appeared = app
+            elif matches(app, entry["displayName"]) or matches(app, entry["id"]):
+                appeared = app
+            if appeared is None:
+                continue
+            found = appeared
+            try:
+                if not is_loading(build_tree(appeared)):
+                    return appeared
+            except Exception:
+                pass
+            break
+    if found is not None:
+        return found
     fail("launch_failed", f"Launched {entry['displayName']} but it did not appear in AT-SPI")
 
 
@@ -704,20 +717,20 @@ def handle(message):
         app = resolve(message["query"], launch=True)
         return {"app": public_app(app)}
     if cmd == "tree":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         if not app.get("isRunning"):
             fail("app_not_found", f"{message['query']} is not running")
         return {"snapshot": build_tree(app)}
     if cmd == "screenshot":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         return screenshot(build_tree(app), message["path"])
     if cmd == "click":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         tree = build_tree(app)
         click(tree, message["x"], message["y"], message.get("button") or "left", message.get("count") or 1, message.get("key"), message.get("duration") or 0)
         return {"ok": True}
     if cmd == "drag":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         tree = build_tree(app)
         ensure_xtest()
         activate(tree.get("windowId"))
@@ -725,25 +738,25 @@ def handle(message):
         run(["xdotool", "mousemove", "--sync", str(int(message["toX"])), str(int(message["toY"])), "mouseup", "1"])
         return {"ok": True}
     if cmd == "scroll":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         tree = build_tree(app)
         scroll(tree, message["x"], message["y"], message["direction"], message["clicks"])
         return {"ok": True, "clicks": message["clicks"], "direction": message["direction"]}
     if cmd == "type_text":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         type_text(build_tree(app), message.get("text") or "")
         return {"ok": True}
     if cmd == "press_key":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         press_key(build_tree(app), message["key"], message.get("duration") or 0)
         return {"ok": True, "targeted": True}
     if cmd == "set_value":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         tree = build_tree(app)
         set_value(app, tree, int(message["elementIndex"]), message.get("value") or "")
         return {"ok": True}
     if cmd == "select_text":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         tree = build_tree(app)
         result = select_text(
             app,
@@ -756,7 +769,7 @@ def handle(message):
         )
         return result
     if cmd == "secondary":
-        app = resolve(message["query"], launch=False)
+        app = resolve(message["query"], launch=True)
         tree = build_tree(app)
         secondary(app, tree, int(message["elementIndex"]), message["action"])
         return {"ok": True}

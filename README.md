@@ -110,7 +110,7 @@ It installs dependencies if needed, compiles the helper, asks for Accessibility 
 
 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`
 
-Each reference task is `codex exec --json --skip-git-repo-check --ephemeral --enable computer_use --sandbox danger-full-access` with a prompt that names one sky method and TextEdit. The script writes `parity-report.json` and `parity-report.md`.
+Each reference task is `codex exec --json --skip-git-repo-check --ephemeral --enable computer_use --sandbox danger-full-access` with a prompt that names one sky method and TextEdit. TextEdit does not need to be open. `get_app_state` and each action launch it in the background when it is not running, then wait up to 5 seconds for a window that is no longer loading. A failed step is recorded in the report instead of aborting the run. The script writes `parity-report.json` and `parity-report.md`.
 
 The script does not read `auth.json`, does not copy tokens, and strips `OPENAI_API_KEY`, `CODEX_API_KEY`, and `OPENAI_API_TOKEN` from the child. The CLI still uses the ChatGPT session already signed in on that Mac, because that is the normal `codex exec` path. Override the binary with `--codex /path/to/codex` or `OPENSKY_CODEX`. Skip the model calls with `--skip-reference`. Each reference task times out after 180 seconds unless `OPENSKY_REFERENCE_TIMEOUT_MS` is set.
 

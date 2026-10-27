@@ -98,34 +98,91 @@ func match(_ app: NSRunningApplication, _ query: String) -> Bool {
     }
 }
 
+func applicationRoots() -> [String] {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return [
+        "/System/Applications",
+        "/System/Applications/Utilities",
+        "/Applications",
+        "/Applications/Utilities",
+        (home as NSString).appendingPathComponent("Applications"),
+    ]
+}
+
+func applicationURL(_ query: String) -> URL? {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return nil }
+    if trimmed.hasPrefix("/") {
+        if FileManager.default.fileExists(atPath: trimmed) { return URL(fileURLWithPath: trimmed) }
+        if !trimmed.hasSuffix(".app"), FileManager.default.fileExists(atPath: trimmed + ".app") {
+            return URL(fileURLWithPath: trimmed + ".app")
+        }
+        return nil
+    }
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) { return url }
+    let fileName = trimmed.hasSuffix(".app") ? trimmed : trimmed + ".app"
+    for root in applicationRoots() {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { continue }
+        guard let found = names.first(where: { $0.caseInsensitiveCompare(fileName) == .orderedSame }) else { continue }
+        return URL(fileURLWithPath: (root as NSString).appendingPathComponent(found))
+    }
+    return nil
+}
+
 func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
     if let app = running().first(where: { match($0, query) }) { return app }
     guard launch else { try fail("app_not_found", "No running app matches \(query)") }
-    let url: URL?
-    if query.hasPrefix("/") || query.hasSuffix(".app") {
-        url = URL(fileURLWithPath: query)
-    } else {
-        url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query)
-    }
-    guard let url else { try fail("app_not_found", "No app matches \(query)") }
+    guard let url = applicationURL(query) else { try fail("app_not_found", "No app matches \(query)") }
     let config = NSWorkspace.OpenConfiguration()
     config.activates = false
     config.addsToRecentItems = false
     let box = LaunchBox()
+    let deadline = Date().addingTimeInterval(5)
     NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
         box.app = app
         box.error = error
+        box.done = true
         box.semaphore.signal()
     }
-    _ = box.semaphore.wait(timeout: .now() + 5)
+    waitForCallback(box, deadline)
     if let openError = box.error { try fail("launch_failed", openError.localizedDescription) }
     guard let opened = box.app else { try fail("launch_failed", "\(query) did not launch") }
-    return opened
+    return waitUntilReady(opened, query, deadline)
+}
+
+// The open callback is delivered on the main queue. A semaphore wait on this
+// thread would block that queue, so the main thread pumps the run loop instead.
+func waitForCallback(_ box: LaunchBox, _ deadline: Date) {
+    if Thread.isMainThread {
+        while !box.done && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        return
+    }
+    let remaining = deadline.timeIntervalSinceNow
+    if remaining > 0 { _ = box.semaphore.wait(timeout: .now() + remaining) }
+}
+
+func waitUntilReady(_ app: NSRunningApplication, _ query: String, _ deadline: Date) -> NSRunningApplication {
+    var current = app
+    while Date() < deadline {
+        if let refreshed = running().first(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
+            current = refreshed
+        }
+        if let built = try? buildTree(current), !isLoading(built) { return current }
+        if Thread.isMainThread {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
+        } else {
+            usleep(200_000)
+        }
+    }
+    return current
 }
 
 private final class LaunchBox: @unchecked Sendable {
     var app: NSRunningApplication?
     var error: (any Error)?
+    var done = false
     let semaphore = DispatchSemaphore(value: 0)
 }
 
@@ -473,17 +530,17 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return ["app": publicApp(app)]
     case "tree":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         return ["snapshot": try buildTree(app).snapshot]
     case "screenshot":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         return try screenshot(message, try buildTree(app))
     case "click":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         click(message, try buildTree(app))
         return ["ok": true]
     case "drag":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         let tree = try buildTree(app)
         let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
         let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
@@ -492,7 +549,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         mouse(tree.pid, .leftMouseUp, to, .left)
         return ["ok": true]
     case "scroll":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         let tree = try buildTree(app)
         let direction = text(message["direction"]) ?? "down"
         let clicks = Int(number(message["clicks"]) ?? 1)
@@ -501,22 +558,22 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         event?.postToPid(tree.pid)
         return ["ok": true]
     case "type_text":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         typeText(message, try buildTree(app))
         return ["ok": true]
     case "press_key":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         pressKey(message, try buildTree(app))
         return ["ok": true, "targeted": true]
     case "set_value":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         try setValue(message, try buildTree(app))
         return ["ok": true]
     case "select_text":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         return try selectText(message, try buildTree(app))
     case "secondary":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
         try secondary(message, try buildTree(app))
         return ["ok": true]
     case "clipboard_get":

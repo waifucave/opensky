@@ -73,14 +73,22 @@ function ResolveApp($query, $launch) {
   }
   if (-not $launch) { Fail "app_not_found" "No running app matches $query" }
   Start-Process $query -WindowStyle Normal | Out-Null
-  Start-Sleep -Milliseconds 800
-  foreach ($window in (RunningApps)) {
-    $app = PublicApp $window
-    if ($app.displayName -eq $query -or $app.path -eq $query -or $app.id -eq $query) {
-      return @{ window = $window; app = $app }
+  $deadline = (Get-Date).AddSeconds(5)
+  do {
+    foreach ($window in (RunningApps)) {
+      $app = PublicApp $window
+      if ($app.id -eq $query -or $app.displayName -eq $query -or $app.path -eq $query) {
+        return @{ window = $window; app = $app }
+      }
     }
-  }
+    if ((Get-Date) -ge $deadline) { break }
+    Start-Sleep -Milliseconds 200
+  } while ($true)
   Fail "launch_failed" "Launched $query but no window appeared"
+}
+
+function EnsureTarget($message) {
+  if ($message.query) { ResolveApp $message.query $true | Out-Null }
 }
 
 function Tree($found) {
@@ -146,10 +154,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         Reply $message.id $true @{ app = $found.app } $null
       }
       "tree" {
-        $found = ResolveApp $message.query $false
+        $found = ResolveApp $message.query $true
         Reply $message.id $true @{ snapshot = (Tree $found) } $null
       }
       "click" {
+        EnsureTarget $message
         $down = 0x0002
         $up = 0x0004
         if ($message.button -eq "right" -or $message.button -eq "r") { $down = 0x0008; $up = 0x0010 }
@@ -162,6 +171,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         Reply $message.id $true @{ ok = $true } $null
       }
       "type_text" {
+        EnsureTarget $message
         Add-Type -AssemblyName System.Windows.Forms
         [System.Windows.Forms.SendKeys]::SendWait(($message.text -replace "`n", "{ENTER}"))
         Reply $message.id $true @{ ok = $true } $null
@@ -183,12 +193,14 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         Reply $message.id $true @{ X = $p.X; Y = $p.Y } $null
       }
       "drag" {
+        EnsureTarget $message
         SendMouse 0x0002 $message.fromX $message.fromY 0
         SendMouse 0x0001 $message.toX $message.toY 0
         SendMouse 0x0004 $message.toX $message.toY 0
         Reply $message.id $true @{ ok = $true } $null
       }
       "scroll" {
+        EnsureTarget $message
         $delta = 120
         if ($message.direction -eq "up" -or $message.direction -eq "left") { $delta = -120 }
         $clicks = 1
@@ -197,14 +209,15 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         Reply $message.id $true @{ ok = $true } $null
       }
       "press_key" {
+        EnsureTarget $message
         Add-Type -AssemblyName System.Windows.Forms
         [System.Windows.Forms.SendKeys]::SendWait([string]$message.key)
         Reply $message.id $true @{ ok = $true; targeted = $false } $null
       }
-      "screenshot" { Fail "not_wired" "Windows screenshot is not wired in this driver yet" }
-      "set_value" { Fail "not_wired" "Windows set_value is not wired in this driver yet" }
-      "select_text" { Fail "not_wired" "Windows select_text is not wired in this driver yet" }
-      "secondary" { Fail "not_wired" "Windows perform_secondary_action is not wired in this driver yet" }
+      "screenshot" { EnsureTarget $message; Fail "not_wired" "Windows screenshot is not wired in this driver yet" }
+      "set_value" { EnsureTarget $message; Fail "not_wired" "Windows set_value is not wired in this driver yet" }
+      "select_text" { EnsureTarget $message; Fail "not_wired" "Windows select_text is not wired in this driver yet" }
+      "secondary" { EnsureTarget $message; Fail "not_wired" "Windows perform_secondary_action is not wired in this driver yet" }
       default { Fail "unknown_command" "Unknown command $cmd" }
     }
   } catch {

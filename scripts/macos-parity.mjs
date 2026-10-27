@@ -80,18 +80,41 @@ export async function runMacParity(argv = []) {
       "Reference failures are recorded. They do not by themselves fail the process. Our backend failures do.",
     ],
   };
-  if (process.platform !== "darwin") {
-    report.notes.push("This command is for the Mac. It wrote this report and did not launch Codex.");
-    return finish(report, outDir, 2);
+  let code = 0;
+  try {
+    if (process.platform !== "darwin") {
+      report.notes.push("This command is for the Mac. It wrote this report and did not launch Codex.");
+      code = 2;
+    } else {
+      await ensureInstall();
+      try {
+        report.permissions = await prepareHelper();
+      } catch (error) {
+        report.ours = [{ id: "prepare", status: "fail", detail: errorMessage(error) }];
+        code = 1;
+      }
+      if (code === 0) {
+        try {
+          report.ours = await runOurs();
+        } catch (error) {
+          report.ours = [{ id: "run", status: "fail", detail: errorMessage(error) }];
+        }
+        if (!flags["skip-reference"]) {
+          try {
+            report.reference = await runReference(report.codexPath, outDir);
+          } catch (error) {
+            report.reference = [{ id: "reference", status: "fail", detail: errorMessage(error) }];
+          }
+        }
+        if (report.ours.some((item) => item.status === "fail")) code = 1;
+      }
+    }
+  } catch (error) {
+    report.notes.push(errorMessage(error));
+    if (!report.ours.length) report.ours = [{ id: "run", status: "fail", detail: errorMessage(error) }];
+    code = 1;
   }
-  await ensureInstall();
-  report.permissions = await prepareHelper();
-  report.ours = await runOurs();
-  if (!flags["skip-reference"]) {
-    report.reference = await runReference(report.codexPath, outDir);
-  }
-  const oursFailed = report.ours.some((item) => item.status === "fail");
-  return finish(report, outDir, oursFailed ? 1 : 0);
+  return finish(report, outDir, code);
 }
 
 async function ensureInstall() {
@@ -134,6 +157,10 @@ function permissionSteps(binary) {
 async function runOurs() {
   const { createSky } = await import("../src/sky.mjs");
   const sky = await createSky({ backendName: "macos" });
+  return collectBackendSteps(sky);
+}
+
+export async function collectBackendSteps(sky) {
   const results = [];
   const marker = `opensky-${Date.now()}`;
   try {
@@ -183,29 +210,39 @@ async function runOurs() {
       if (!node) throw new Error("marker was not in a value");
       await sky.select_text({ app: appId, element_index: node.index, text: marker });
     });
-    const secondarySnapshot = await sky.backend.tree({ id: appId });
-    const secondaryNode = secondarySnapshot.nodes.find((item) => (item.actions ?? []).length);
-    if (!secondaryNode) {
-      results.push({
-        id: "perform_secondary_action",
-        status: "inconclusive",
-        detail: "TextEdit exposed no secondary action",
-      });
-    } else {
-      await record(results, "perform_secondary_action", async () => {
-        await sky.perform_secondary_action({
-          app: appId,
-          element_index: secondaryNode.index,
-          action: secondaryNode.actions[0],
+    try {
+      const secondarySnapshot = await sky.backend.tree({ id: appId });
+      const secondaryNode = (secondarySnapshot.nodes ?? []).find((item) => (item.actions ?? []).length);
+      if (!secondaryNode) {
+        results.push({
+          id: "perform_secondary_action",
+          status: "inconclusive",
+          detail: "TextEdit exposed no secondary action",
         });
-      });
+      } else {
+        await record(results, "perform_secondary_action", async () => {
+          await sky.perform_secondary_action({
+            app: appId,
+            element_index: secondaryNode.index,
+            action: secondaryNode.actions[0],
+          });
+        });
+      }
+    } catch (error) {
+      results.push({ id: "perform_secondary_action", status: "fail", detail: errorMessage(error) });
     }
     await record(results, "turn_ended", async () => {
       const result = await sky.turnEnded({ hook_event_name: "Stop", session_id: "parity", turn_id: "1" });
       if (result.turn_id !== "1") throw new Error("turn id was not echoed");
     });
+  } catch (error) {
+    results.push({ id: "run", status: "fail", detail: errorMessage(error) });
   } finally {
-    await sky.backend.close?.();
+    try {
+      await sky.backend?.close?.();
+    } catch (error) {
+      results.push({ id: "close", status: "fail", detail: errorMessage(error) });
+    }
   }
   results.push({
     id: "cleanup",
@@ -276,12 +313,16 @@ async function observeTextEdit(marker) {
   return result.stdout.includes(marker);
 }
 
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 async function record(results, id, fn) {
   try {
     await fn();
     results.push({ id, status: "pass" });
   } catch (error) {
-    results.push({ id, status: "fail", detail: error instanceof Error ? error.message : String(error) });
+    results.push({ id, status: "fail", detail: errorMessage(error) });
   }
 }
 

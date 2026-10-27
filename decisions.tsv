@@ -4,3 +4,4 @@ ts	phase	decision	why	evidence	result
 2026-10-27T11:05:00Z	reference	drive ChatGPT only through codex exec	the user forbade private IPC and token reuse	scripts/macos-parity.mjs	open
 2026-10-27T11:20:00Z	verify	npm test passed 5 of 5	memory contract, Linux GTK fixture, Chromium Firefox and WebKit screenshots, and the codex argv check	test output from node --test	tests green
 2026-10-27T11:20:00Z	linux	xclip clipboard set is left running after two seconds	xclip serves the selection and otherwise blocks the driver	drivers/linux/driver.py	linux fixture paste passed
+2026-10-27T12:10:00Z	parity	launch a named app that is not running, and record a failed step	the first Mac run died on TextEdit with app_not_found and wrote no report	drivers/macos/SkyDriver.swift	npm test 6/6

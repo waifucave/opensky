@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { SkyError } from "../src/errors.mjs";
+import { normalizeKeySpec, splitCombo, toMacCombo, toXdotoolCombo } from "../src/keys.mjs";
+import { Sky } from "../src/sky.mjs";
+import { assignStableIds, cleanActionName, diffTrees, formatTree } from "../src/tree.mjs";
+
+test("uppercase letters and punctuation keys", () => {
+  assert.equal(normalizeKeySpec("A"), "shift+a");
+  assert.equal(toXdotoolCombo("C"), "c");
+  assert.equal(toXdotoolCombo("Shift+B"), "shift+b");
+  assert.equal(toXdotoolCombo("control+option+PageDown"), "ctrl+alt+Page_Down");
+  assert.equal(toXdotoolCombo("esc"), "Escape");
+  assert.deepEqual(splitCombo("!"), ["shift", "1"]);
+  assert.equal(toMacCombo("plus").keys[0].code, 69);
+  assert.equal(toMacCombo("minus").keys[0].code, 27);
+  assert.equal(toMacCombo("+").keys[0].code, 69);
+  assert.equal(toMacCombo("-").keys[0].code, 27);
+  assert.equal(toMacCombo("shift").flags.includes("maskShift"), true);
+  assert.throws(
+    () => toMacCombo("notakey"),
+    (error) => error instanceof SkyError && error.code === "key_not_found" && error.message.includes("keyNotFound(\"notakey\")"),
+  );
+});
+
+test("action names keep only the Name field", () => {
+  assert.equal(cleanActionName("Name:Copy\nTarget:0x0\nSelector:(null)"), "Copy");
+  assert.equal(cleanActionName("AXPress"), "AXPress");
+});
+
+test("empty groups collapse and bounds stay hidden", () => {
+  const snapshot = assignStableIds({
+    appName: "Finder",
+    windowTitle: "Finder",
+    focusedIndex: 2,
+    selectedText: "",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Finder", value: "", parentIndex: null, depth: 0, actions: [], states: [] },
+      { index: 1, role: "AXGroup", name: "", value: "", description: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+      { index: 2, role: "AXButton", name: "Desktop", value: "", parentIndex: 1, depth: 2, actions: ["AXPress"], states: [], bounds: { x: 1, y: 2, width: 3, height: 4 } },
+    ],
+  }, null);
+  const text = formatTree(snapshot);
+  assert.match(text, /^Window: "Finder", App: Finder\./);
+  assert.equal(text.includes("group"), false);
+  assert.match(text, /button "Desktop"/);
+  assert.match(text, /Secondary Actions: AXPress/);
+  assert.equal(text.includes("bounds="), false);
+  assert.match(text, /The focused UI element is 2 button/);
+  assert.match(text, /Selected text:/);
+  const shown = formatTree(snapshot, { showBounds: true });
+  assert.match(shown, /bounds=/);
+});
+
+test("bounds-only diffs stay quiet and ids stay put", () => {
+  const first = assignStableIds({
+    appName: "Notes",
+    windowTitle: "Notes",
+    nodes: [
+      { index: 0, role: "window", name: "Notes", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "text", name: "Body", value: "alpha", parentIndex: 0, depth: 1 },
+    ],
+  }, null);
+  const moved = structuredClone(first);
+  moved.nodes[1].bounds = { x: 9, y: 9, width: 10, height: 10 };
+  assert.match(diffTrees(first, moved).text, /no change/i);
+
+  const grown = {
+    appName: "Notes",
+    windowTitle: "Notes",
+    nodes: [
+      { index: 0, role: "window", name: "Notes", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "button", name: "New", value: "", parentIndex: 0, depth: 1 },
+      { index: 2, role: "text", name: "Body", value: "alpha", parentIndex: 0, depth: 1 },
+    ],
+  };
+  const second = assignStableIds(grown, first);
+  assert.equal(second.nodes.find((node) => node.name === "Body").index, 1);
+  assert.equal(second.nodes.find((node) => node.name === "New").index, 2);
+  assert.equal(second.nodes.find((node) => node.name === "Body").driverIndex, 2);
+});
+
+test("stable ids still address the same element after the walk shifts", async () => {
+  let nodes = [
+    { role: "window", name: "Notes", value: "", bounds: { x: 0, y: 0, width: 100, height: 100 }, actions: [], states: [], depth: 0, parentIndex: null },
+    { role: "text", name: "Body", value: "alpha", bounds: { x: 0, y: 0, width: 80, height: 40 }, actions: [], states: ["editable"], depth: 1, parentIndex: 0, editable: true },
+  ];
+  let written = null;
+  const backend = {
+    platform: "linux",
+    async ensureApp() {
+      return { id: "notes", displayName: "Notes", path: "/Applications/Notes.app", isRunning: true };
+    },
+    async tree() {
+      return {
+        app: "notes",
+        appName: "Notes",
+        windowTitle: "Notes",
+        window: { screenX: 0, screenY: 0, width: 100, height: 100 },
+        focusedIndex: 1,
+        nodes: nodes.map((node, index) => ({ ...node, index })),
+      };
+    },
+    async screenshot() {
+      return { width: 100, height: 100, fileWritten: true, path: "/tmp/opensky-test.png" };
+    },
+    async isLoading() {
+      return false;
+    },
+    async setValue({ elementIndex, value }) {
+      written = elementIndex;
+      nodes[elementIndex].value = value;
+    },
+  };
+  const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
+  const first = await sky.get_app_state({ app: "Notes" });
+  void first.text;
+  nodes = [
+    nodes[0],
+    { role: "button", name: "New", value: "", bounds: { x: 0, y: 0, width: 10, height: 10 }, actions: [], states: [], depth: 1, parentIndex: 0 },
+    { ...nodes[1], parentIndex: 0, depth: 1 },
+  ];
+  const second = await sky.get_app_state({ app: "Notes" });
+  assert.match(second.text, /button "New"/);
+  await sky.set_value({ app: "Notes", element_index: 1, value: "zeta" });
+  assert.equal(written, 2);
+  assert.equal(nodes[2].value, "zeta");
+  assert.equal(nodes[1].value, "");
+});

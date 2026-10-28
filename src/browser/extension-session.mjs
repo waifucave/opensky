@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { SkyError } from "../errors.mjs";
-import { splitCombo } from "../keys.mjs";
+import { normalizeKeySpec, splitCombo } from "../keys.mjs";
 import { pngSize } from "../png.mjs";
 import { assertPageUrl, CDP_EVENTS, isOpenskyGroup } from "./cdp-policy.mjs";
+import { collectNodes, selectorPoint, serializeDocument } from "./page-dom.mjs";
 
 const MOD_BIT = { alt: 1, ctrl: 2, super: 4, shift: 8 };
 const MOD_KEY = {
@@ -94,6 +95,7 @@ export class ExtensionBrowser {
     this.pages.push(tab);
     try {
       await tab.prepare();
+      await tab.waitForDocument();
     } catch (error) {
       tab.closed = true;
       await this.client.request("tabs.close", { tabKey: tab.tabKey }).catch(() => {});
@@ -117,6 +119,10 @@ class ExtensionTab {
     this.tabKey = String(described.tabKey);
     this.urlCache = described.url || "about:blank";
     this.titleCache = described.title || "";
+    this.viewport = {
+      width: browser.viewport?.width ?? 1280,
+      height: browser.viewport?.height ?? 720,
+    };
     this.closed = false;
     this.stoppedByUser = false;
     this.attached = false;
@@ -147,7 +153,7 @@ class ExtensionTab {
     const attached = await this.client.request("debugger.attach", { tabKey: this.tabKey });
     const [width, height] = attached?.viewport ?? [];
     if (Number.isInteger(width) && Number.isInteger(height)) {
-      this.browser.viewport = { width, height };
+      this.viewport = { width, height };
     }
     this.dpr = attached?.dpr ?? 1;
     this.attached = true;
@@ -183,7 +189,34 @@ class ExtensionTab {
 
   async content() {
     this.#alive();
-    return this.#eval("document.documentElement ? document.documentElement.outerHTML : ''");
+    return this.#eval(`(${serializeDocument.toString()})()`);
+  }
+
+  async waitForDocument() {
+    this.#alive();
+    const deadline = Date.now() + this.loadTimeoutMs;
+    do {
+      let ready = null;
+      let title = null;
+      try {
+        ready = await this.#eval("document.readyState");
+      } catch {
+        ready = null;
+      }
+      try {
+        title = await this.#eval("document.title");
+      } catch {
+        title = null;
+      }
+      if (typeof title === "string") this.titleCache = title;
+      const blank = !this.urlCache || this.urlCache === "about:blank";
+      const settled = ready === "complete" || ready === "interactive";
+      const titled = typeof title === "string" && title.length > 0;
+      if ((settled && (titled || blank)) || (titled && ready == null)) break;
+      if (Date.now() >= deadline) break;
+      await delay(40);
+    } while (Date.now() < deadline);
+    await this.#rememberPage();
   }
 
   async click(target) {
@@ -219,7 +252,7 @@ class ExtensionTab {
   async press(key) {
     this.#alive();
     await this.#overlay();
-    const parts = splitCombo(key);
+    const parts = splitCombo(normalizeKeySpec(key));
     const mods = parts.filter((part) => MOD_KEY[part]);
     const keys = parts.filter((part) => !MOD_KEY[part]);
     let modifiers = 0;
@@ -241,8 +274,8 @@ class ExtensionTab {
 
   async scroll(options = {}) {
     this.#alive();
-    const x = options.x ?? this.browser.viewport.width / 2;
-    const y = options.y ?? this.browser.viewport.height / 2;
+    const x = options.x ?? this.viewport.width / 2;
+    const y = options.y ?? this.viewport.height / 2;
     const delta = deltas(options);
     await this.#overlay({ x, y, kind: "scroll" });
     await this.#cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
@@ -251,18 +284,19 @@ class ExtensionTab {
 
   async screenshot() {
     this.#alive();
-    const width = this.browser.viewport.width;
-    const height = this.browser.viewport.height;
+    const width = this.viewport.width;
+    const height = this.viewport.height;
     // Winter removes the border, cursor, and pill when overlay.active is false.
     // Give the compositor a frame to drop those pixels before the surface capture.
     await this.#overlay({ active: false });
     try {
       await delay(OVERLAY_SETTLE_MS);
+      const origin = await this.#viewportOrigin();
       const shot = await this.#cdp("Page.captureScreenshot", {
         format: "png",
         fromSurface: true,
         captureBeyondViewport: false,
-        clip: { x: 0, y: 0, width, height, scale: 1 },
+        clip: { x: origin.x, y: origin.y, width, height, scale: 1 },
       });
       const bytes = Buffer.from(shot.data, "base64");
       const size = pngSize(bytes);
@@ -423,42 +457,29 @@ class ExtensionTab {
     await this.#cdp("Input.dispatchKeyEvent", params);
   }
 
+  async #viewportOrigin() {
+    try {
+      const metrics = await this.#cdp("Page.getLayoutMetrics", {});
+      const viewport = metrics?.cssVisualViewport ?? metrics?.visualViewport ?? {};
+      const x = Number(viewport.pageX);
+      const y = Number(viewport.pageY);
+      return {
+        x: Number.isFinite(x) ? x : 0,
+        y: Number.isFinite(y) ? y : 0,
+      };
+    } catch {
+      return { x: 0, y: 0 };
+    }
+  }
+
   async #selectorPoint(selector) {
-    const point = await this.#eval(`(() => {
-      const element = document.querySelector(${JSON.stringify(selector)});
-      if (!element || element.tagName === "WINTER-AGENT-OVERLAY") return null;
-      const rect = element.getBoundingClientRect();
-      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-    })()`);
+    const point = await this.#eval(`(${selectorPoint.toString()})(${JSON.stringify(selector)})`);
     if (!point) throw new SkyError("element_not_found", `No element matches ${selector}`);
     return point;
   }
 
   async #nodes() {
-    return await this.#eval(`(() => {
-      const root = document.body;
-      const nodes = [];
-      const visit = (element, depth) => {
-        if (!element || element.nodeType !== 1 || nodes.length >= 500) return;
-        if (element.tagName === "WINTER-AGENT-OVERLAY") return;
-        const rect = element.getBoundingClientRect();
-        nodes.push({
-          index: nodes.length,
-          role: element.getAttribute("role") || element.tagName.toLowerCase(),
-          name: element.getAttribute("aria-label") || (element.innerText || "").trim().slice(0, 80),
-          depth,
-          bounds: {
-            x: Math.round(rect.x),
-            y: Math.round(rect.y),
-            width: Math.round(rect.width),
-            height: Math.round(rect.height),
-          },
-        });
-        for (const child of element.children) visit(child, depth + 1);
-      };
-      if (root) visit(root, 0);
-      return nodes;
-    })()`);
+    return await this.#eval(`(${collectNodes.toString()})()`) ?? [];
   }
 
   #expectLoad() {

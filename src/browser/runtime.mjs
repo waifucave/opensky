@@ -1,4 +1,5 @@
 import { SkyError } from "../errors.mjs";
+import { collectNodes, serializeDocument } from "./page-dom.mjs";
 import { pngSize } from "../png.mjs";
 import { toPlaywrightCombo } from "../keys.mjs";
 import { ExtensionClient } from "./extension-client.mjs";
@@ -213,7 +214,7 @@ class Tab {
 
   async content() {
     this.#alive();
-    return this.playwright.content();
+    return this.playwright.evaluate(serializeDocument);
   }
 
   async click(target) {
@@ -296,29 +297,7 @@ class Tab {
   }
 
   async #nodes() {
-    return this.playwright.evaluate(() => {
-      const root = document.body;
-      const nodes = [];
-      const visit = (element, depth) => {
-        if (!element || element.nodeType !== 1 || nodes.length >= 500) return;
-        const rect = element.getBoundingClientRect();
-        nodes.push({
-          index: nodes.length,
-          role: element.getAttribute("role") || element.tagName.toLowerCase(),
-          name: element.getAttribute("aria-label") || (element.innerText || "").trim().slice(0, 80),
-          depth,
-          bounds: {
-            x: Math.round(rect.x),
-            y: Math.round(rect.y),
-            width: Math.round(rect.width),
-            height: Math.round(rect.height),
-          },
-        });
-        for (const child of element.children) visit(child, depth + 1);
-      };
-      if (root) visit(root, 0);
-      return nodes;
-    });
+    return this.playwright.evaluate(collectNodes);
   }
 }
 

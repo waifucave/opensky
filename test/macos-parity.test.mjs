@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { collectBackendSteps, codexExecArgs, referenceEnv, taskPrompt, DEFAULT_CODEX } from "../scripts/macos-parity.mjs";
+import path from "node:path";
+import { collectBackendSteps, codexExecArgs, judgeReferenceCase, referenceEnv, resolveOutDir, taskPrompt, DEFAULT_CODEX } from "../scripts/macos-parity.mjs";
 
 test("codex exec args stay on the public CLI", () => {
   const args = codexExecArgs({
@@ -34,6 +35,44 @@ test("reference env does not forward API keys", () => {
   assert.equal(env.OPENAI_API_TOKEN, undefined);
   assert.equal(env.CODEX_HOME, "/Users/example/.codex");
   assert.equal(env.PATH, "/usr/bin");
+});
+
+test("reference output paths are absolute and non-marker tasks are judged from the reply", () => {
+  assert.equal(path.isAbsolute(resolveOutDir("rel", "/tmp/opensky-parity")), true);
+  assert.equal(resolveOutDir("rel", "/tmp/opensky-parity"), "/tmp/opensky-parity/rel");
+  assert.equal(resolveOutDir("/tmp/out"), "/tmp/out");
+  assert.equal(judgeReferenceCase({
+    id: "list_apps",
+    exitCode: 0,
+    lastMessage: '{"id":"list_apps","ok":true}',
+    observed: false,
+  }).status, "pass");
+  assert.equal(judgeReferenceCase({
+    id: "click",
+    exitCode: 0,
+    stdout: '{"type":"function_call","name":"click"}\n{"ok":true}',
+    lastMessage: "",
+    observed: false,
+  }).status, "pass");
+  assert.equal(judgeReferenceCase({
+    id: "press_key",
+    exitCode: 0,
+    stdout: "",
+    lastMessage: "done",
+    observed: false,
+  }).status, "inconclusive");
+  assert.equal(judgeReferenceCase({
+    id: "type_text",
+    exitCode: 0,
+    lastMessage: '{"id":"type_text","ok":true}',
+    observed: false,
+  }).status, "inconclusive");
+  assert.equal(judgeReferenceCase({
+    id: "scroll",
+    exitCode: 1,
+    lastMessage: "",
+    observed: false,
+  }).status, "fail");
 });
 
 test("a failing step is recorded and later steps still run", async () => {

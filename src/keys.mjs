@@ -1,4 +1,5 @@
 /** xdotool-style names are the package's canonical key spelling. */
+import { SkyError } from "./errors.mjs";
 
 const ALIASES = new Map([
   ["ctrl", "ctrl"],
@@ -41,6 +42,30 @@ const ALIASES = new Map([
   ["insert", "Insert"],
   ["plus", "plus"],
   ["minus", "minus"],
+  ["equal", "equal"],
+  ["equals", "equal"],
+  ["comma", "comma"],
+  ["period", "period"],
+  ["dot", "period"],
+  ["slash", "slash"],
+  ["backslash", "backslash"],
+  ["semicolon", "semicolon"],
+  ["quote", "quote"],
+  ["grave", "grave"],
+  ["leftbracket", "leftbracket"],
+  ["rightbracket", "rightbracket"],
+  ["kp_enter", "KP_Enter"],
+  ["kp_plus", "plus"],
+  ["kp_minus", "minus"],
+]);
+
+/** Glyphs that are shift plus another key on a US keyboard. "+" is the keypad plus key. */
+const SHIFTED_CHARS = new Map([
+  ["!", "1"], ["@", "2"], ["#", "3"], ["$", "4"], ["%", "5"],
+  ["^", "6"], ["&", "7"], ["*", "8"], ["(", "9"], [")", "0"],
+  ["_", "minus"], ["{", "leftbracket"], ["}", "rightbracket"], ["|", "backslash"],
+  [":", "semicolon"], ["\"", "quote"], ["<", "comma"], [">", "period"], ["?", "slash"],
+  ["~", "grave"],
 ]);
 
 const PLAYWRIGHT = new Map([
@@ -64,6 +89,8 @@ const PLAYWRIGHT = new Map([
   ["Right", "ArrowRight"],
   ["Caps_Lock", "CapsLock"],
   ["Insert", "Insert"],
+  ["plus", "+"],
+  ["minus", "-"],
 ]);
 
 const MAC_CODES = new Map([
@@ -76,8 +103,24 @@ const MAC_CODES = new Map([
   ["Return", 36], ["Tab", 48], ["space", 49], ["BackSpace", 51], ["Escape", 53],
   ["Delete", 117], ["Home", 115], ["End", 119], ["Page_Up", 116], ["Page_Down", 121],
   ["Left", 123], ["Right", 124], ["Down", 125], ["Up", 126],
+  ["Caps_Lock", 57], ["Insert", 114],
   ["F1", 122], ["F2", 120], ["F3", 99], ["F4", 118], ["F5", 96], ["F6", 97],
   ["F7", 98], ["F8", 100], ["F9", 101], ["F10", 109], ["F11", 103], ["F12", 111],
+  ["minus", 27], ["-", 27],
+  ["equal", 24], ["=", 24],
+  ["plus", 69], ["+", 69],
+  ["leftbracket", 33], ["[", 33],
+  ["rightbracket", 30], ["]", 30],
+  ["quote", 39], ["'", 39],
+  ["semicolon", 41], [";", 41],
+  ["backslash", 42], ["\\", 42],
+  ["comma", 43], [",", 43],
+  ["slash", 44], ["/", 44],
+  ["period", 47], [".", 47],
+  ["grave", 50], ["`", 50],
+  ["KP_Enter", 76],
+  ["KP_0", 82], ["KP_1", 83], ["KP_2", 84], ["KP_3", 85], ["KP_4", 86],
+  ["KP_5", 87], ["KP_6", 88], ["KP_7", 89], ["KP_8", 91], ["KP_9", 92],
 ]);
 
 const WINDOWS_VK = new Map([
@@ -86,7 +129,10 @@ const WINDOWS_VK = new Map([
   ["Escape", 0x1b], ["Delete", 0x2e], ["Home", 0x24], ["End", 0x23],
   ["Page_Up", 0x21], ["Page_Down", 0x22], ["Left", 0x25], ["Up", 0x26],
   ["Right", 0x27], ["Down", 0x28], ["Insert", 0x2d], ["Caps_Lock", 0x14],
+  ["plus", 0x6b], ["minus", 0x6d],
 ]);
+
+const MODIFIERS = new Set(["ctrl", "alt", "shift", "super"]);
 
 export function canonicalKey(name) {
   const text = String(name ?? "").trim();
@@ -99,24 +145,65 @@ export function canonicalKey(name) {
   return text;
 }
 
+function rawParts(spec) {
+  const text = String(spec).trim();
+  if (text === "+") return ["+"];
+  const parts = [];
+  let current = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char !== "+") {
+      current += char;
+      continue;
+    }
+    if (current) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    parts.push("+");
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
 export function splitCombo(spec) {
-  return String(spec)
-    .split("+")
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map(canonicalKey);
+  const out = [];
+  const push = (key) => {
+    if (MODIFIERS.has(key) && out.includes(key)) return;
+    out.push(key);
+  };
+  for (const part of rawParts(spec)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const shifted = SHIFTED_CHARS.get(trimmed);
+    if (shifted) {
+      push("shift");
+      push(canonicalKey(shifted));
+      continue;
+    }
+    push(canonicalKey(trimmed));
+  }
+  return out;
 }
 
 export function toXdotoolCombo(spec) {
   return splitCombo(spec).join("+");
 }
 
+/** A lone uppercase letter is shift+letter. OpenAI key names such as "C" stay lowercase until this step. */
+export function normalizeKeySpec(spec) {
+  const text = String(spec ?? "").trim();
+  if (/^[A-Z]$/.test(text)) return `shift+${text.toLowerCase()}`;
+  return toXdotoolCombo(text);
+}
+
 export function toPlaywrightCombo(spec) {
-  return splitCombo(spec).map((key) => PLAYWRIGHT.get(key) ?? (key.length === 1 ? key : key)).join("+");
+  return splitCombo(normalizeKeySpec(spec)).map((key) => PLAYWRIGHT.get(key) ?? (key.length === 1 ? key : key)).join("+");
 }
 
 export function toMacCombo(spec) {
-  const parts = splitCombo(spec);
+  const parts = splitCombo(normalizeKeySpec(spec));
   const flags = [];
   const keys = [];
   for (const part of parts) {
@@ -124,7 +211,16 @@ export function toMacCombo(spec) {
     else if (part === "alt") flags.push("maskAlternate");
     else if (part === "shift") flags.push("maskShift");
     else if (part === "super") flags.push("maskCommand");
-    else keys.push({ name: part, code: MAC_CODES.get(part) ?? null });
+    else {
+      const code = MAC_CODES.get(part);
+      if (code == null) {
+        throw new SkyError("key_not_found", `keyNotFound(${JSON.stringify(part)})`);
+      }
+      keys.push({ name: part, code });
+    }
+  }
+  if (!keys.length && !flags.length) {
+    throw new SkyError("key_not_found", `keyNotFound(${JSON.stringify(String(spec))})`);
   }
   return { flags, keys };
 }
@@ -134,7 +230,7 @@ export function toWindowsCombo(spec) {
   const modifiers = [];
   const keys = [];
   for (const part of parts) {
-    if (["ctrl", "alt", "shift", "super"].includes(part)) {
+    if (MODIFIERS.has(part)) {
       modifiers.push({ name: part, vk: WINDOWS_VK.get(part) });
     } else {
       const letter = part.length === 1 ? part.toUpperCase().charCodeAt(0) : null;

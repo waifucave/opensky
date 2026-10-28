@@ -3,11 +3,20 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
-import { durationSeconds, toXdotoolCombo } from "./keys.mjs";
+import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
-import { diffTrees, findNode, formatTree } from "./tree.mjs";
+import { assignStableIds, diffTrees, findNode, formatTree, treeSignature } from "./tree.mjs";
 
 const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
+const HIDDEN_APPS = new Set([
+  "com.apple.loginwindow",
+  "com.apple.WindowManager",
+  "com.apple.dock",
+  "com.apple.controlcenter",
+  "com.apple.notificationcenterui",
+  "com.apple.SystemUIServer",
+]);
+const SETTLE_CAP_MS = 5000;
 const DIRECTIONS = new Map([
   ["up", "up"], ["u", "up"],
   ["down", "down"], ["d", "down"],
@@ -52,34 +61,46 @@ export class Sky {
 
   async list_apps() {
     const apps = await this.backend.listApps();
-    return apps.map((app) => {
-      const usage = this.usage.get(app.id) ?? {};
-      return {
-        id: app.id,
-        displayName: app.displayName,
-        path: app.path,
-        isRunning: Boolean(app.isRunning),
-        lastUsedDate: usage.lastUsedDate,
-        useCount: usage.useCount ?? 0,
-      };
-    });
+    return apps
+      .filter((app) => !HIDDEN_APPS.has(app.id))
+      .map((app) => {
+        const usage = this.usage.get(app.id) ?? {};
+        const driverCount = Number(app.useCount) || 0;
+        const sessionCount = usage.useCount ?? 0;
+        return {
+          id: app.id,
+          displayName: app.displayName,
+          path: app.path,
+          isRunning: Boolean(app.isRunning),
+          lastUsedDate: usage.lastUsedDate ?? app.lastUsedDate ?? null,
+          useCount: Math.max(driverCount, sessionCount),
+        };
+      })
+      .sort((a, b) => (
+        b.useCount - a.useCount
+        || String(b.lastUsedDate ?? "").localeCompare(String(a.lastUsedDate ?? ""))
+        || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""))
+      ));
   }
 
   async get_app_state(args) {
     const query = required(args?.app, "app");
     const app = await this.backend.ensureApp(query, { background: true });
     await this.#settle(app.id);
-    const snapshot = await this.backend.tree(app);
-    this.trees.set(app.id, snapshot);
-    const screenshot = await this.#screenshot(app, snapshot);
-    const full = formatTree(snapshot);
+    const raw = await this.backend.tree(app);
     const previous = this.previousTextRead.get(app.id);
     const forceFull = previous ? !previous.read : false;
-    const rendered = args?.disableDiff || forceFull || !previous
+    const renumber = Boolean(args?.disableDiff) || forceFull || !previous;
+    const snapshot = assignStableIds(raw, renumber ? null : previous.snapshot);
+    this.trees.set(app.id, snapshot);
+    const screenshot = await this.#screenshot(app, snapshot);
+    const treeOptions = { showBounds: Boolean(args?.showBounds) };
+    const full = formatTree(snapshot, treeOptions);
+    const rendered = renumber
       ? { kind: "full", text: full }
-      : diffTrees(previous.snapshot, snapshot);
+      : diffTrees(previous.snapshot, snapshot, treeOptions);
     const state = {
-      app: app.id,
+      app: app.path || app.id,
       screenshot,
     };
     let read = false;
@@ -110,12 +131,14 @@ export class Sky {
     if (!Number.isInteger(count) || count < 1 || count > 10) {
       throw new SkyError("invalid_argument", "click_count must be an integer from 1 to 10");
     }
+    const elementIndex = args.element_index == null ? undefined : driverIndex(this.#node(app, args.element_index));
     await this.backend.click({
       app,
       x: point.screenX,
       y: point.screenY,
       button,
       count,
+      elementIndex,
       key: args.key ? toXdotoolCombo(args.key) : undefined,
       duration: durationSeconds(args.duration),
     });
@@ -170,14 +193,15 @@ export class Sky {
         { actions: node.actions ?? [] },
       );
     }
-    await this.backend.secondary({ app, elementIndex: node.index, action });
+    await this.backend.secondary({ app, elementIndex: driverIndex(node), action });
     this.#markAction(app.id);
   }
 
   async press_key(args) {
     const app = await this.#app(args?.app);
     await this.#guard("press_key", args);
-    const key = toXdotoolCombo(required(args.key, "key"));
+    const key = normalizeKeySpec(required(args.key, "key"));
+    toMacCombo(key);
     const duration = durationSeconds(args.duration);
     this.heldKeys.push({ app: app.id, key });
     try {
@@ -223,7 +247,7 @@ export class Sky {
     }
     await this.backend.selectText({
       app,
-      elementIndex: node.index,
+      elementIndex: driverIndex(node),
       text,
       prefix: args.prefix,
       suffix: args.suffix,
@@ -237,7 +261,7 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
-    await this.backend.setValue({ app, elementIndex: node.index, value: String(args.value) });
+    await this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value) });
     this.#markAction(app.id);
   }
 
@@ -268,13 +292,16 @@ export class Sky {
   async #app(query) {
     const app = await this.backend.ensureApp(required(query, "app"), { background: true });
     if (!this.trees.has(app.id)) {
-      this.trees.set(app.id, await this.backend.tree(app));
+      this.trees.set(app.id, assignStableIds(await this.backend.tree(app), null));
     }
     app.window = this.trees.get(app.id).window;
     return app;
   }
 
   #node(app, index) {
+    if (typeof index !== "number" || !Number.isInteger(index)) {
+      throw new SkyError("invalid_argument", "element_index must be an integer");
+    }
     const snapshot = this.trees.get(app.id);
     const node = findNode(snapshot, index);
     if (!node) {
@@ -343,19 +370,32 @@ export class Sky {
   async #settle(appId) {
     const acted = this.lastActionAt.get(appId);
     if (acted == null) return;
-    const elapsed = this.now() - acted;
-    if (elapsed < 1000) await this.sleep(1000 - elapsed);
     const start = this.now();
-    while (this.now() - start < 5000) {
-      const loading = await this.backend.isLoading?.(appId);
-      if (!loading) return;
-      await this.sleep(200);
+    let lastSignature = null;
+    while (this.now() - start < SETTLE_CAP_MS) {
+      let loading = false;
+      let signature = null;
+      try {
+        loading = Boolean(await this.backend.isLoading?.(appId));
+      } catch {
+        loading = false;
+      }
+      try {
+        signature = treeSignature(await this.backend.tree({ id: appId }));
+      } catch {
+        signature = null;
+      }
+      if (!loading && lastSignature != null && signature != null && signature === lastSignature) return;
+      lastSignature = !loading && signature != null ? signature : null;
+      const elapsed = this.now() - start;
+      await this.sleep(elapsed < 200 ? 40 : 100);
     }
   }
 
   async #screenshot(app, snapshot) {
     await mkdir(this.shotDir, { recursive: true });
-    const file = path.join(this.shotDir, `${app.id.replace(/[^\w.-]+/g, "_")}-${this.now()}.png`);
+    const ext = this.target === "mac" ? "jpg" : "png";
+    const file = path.join(this.shotDir, `${app.id.replace(/[^\w.-]+/g, "_")}-${this.now()}.${ext}`);
     const image = await this.backend.screenshot({ app, snapshot, path: file });
     if (image?.bytes && !image.fileWritten) await writeFile(file, image.bytes);
     return {
@@ -364,6 +404,10 @@ export class Sky {
       height: image.height,
     };
   }
+}
+
+function driverIndex(node) {
+  return node.driverIndex ?? node.index;
 }
 
 export async function createSky(options = {}) {

@@ -301,7 +301,11 @@ export function manifestTargets({
     }
   }
   if (userDataDir) {
-    files.push(path.join(userDataDir, "NativeMessagingHosts", `${name}.json`));
+    return {
+      files: [path.join(userDataDir, "NativeMessagingHosts", `${name}.json`)],
+      skipped: [],
+      registry: [],
+    };
   }
   return { files, skipped, registry };
 }

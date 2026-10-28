@@ -63,9 +63,48 @@ export function taskPrompt(id, instruction, marker) {
   ].join(" ");
 }
 
+const MARKER_TASKS = new Set(["type_text", "paste", "set_value", "select_text"]);
+
+export function resolveOutDir(out, cwd = process.cwd()) {
+  if (out == null || out === true) return path.resolve(cwd);
+  return path.resolve(cwd, String(out));
+}
+
+export function lastClaimsOk(text, id) {
+  const source = String(text ?? "").trim();
+  if (!source) return false;
+  const candidates = [source];
+  const match = source.match(/\{[^{}]*"ok"\s*:\s*true[^{}]*\}/);
+  if (match) candidates.push(match[0]);
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed?.ok !== true) continue;
+      if (parsed.id != null && parsed.id !== id) continue;
+      return true;
+    } catch {
+      // Keep looking. Codex sometimes wraps the JSON in a sentence.
+    }
+  }
+  return false;
+}
+
+export function judgeReferenceCase({ id, exitCode, stdout = "", lastMessage = "", observed = false }) {
+  const claimed = lastClaimsOk(lastMessage, id);
+  const called = String(stdout).includes(id) && /"ok"\s*:\s*true/.test(stdout);
+  let status = "inconclusive";
+  if (exitCode == null) status = "timeout";
+  else if (MARKER_TASKS.has(id)) {
+    if (observed && (claimed || exitCode === 0)) status = "pass";
+    else if (exitCode !== 0) status = "fail";
+  } else if (claimed || (exitCode === 0 && called)) status = "pass";
+  else if (exitCode !== 0) status = "fail";
+  return { status, claimed, called };
+}
+
 export async function runMacParity(argv = []) {
   const flags = parseFlags(argv);
-  const outDir = flags.out ?? process.cwd();
+  const outDir = resolveOutDir(flags.out);
   await mkdir(outDir, { recursive: true });
   const report = {
     generatedAt: new Date().toISOString(),
@@ -168,12 +207,16 @@ export async function collectBackendSteps(sky) {
     await record(results, "list_apps", async () => {
       const apps = await sky.list_apps();
       if (!Array.isArray(apps)) throw new Error("list_apps did not return an array");
+      const hidden = apps.filter((app) => app?.id === "com.apple.loginwindow" || app?.id === "com.apple.WindowManager");
+      if (hidden.length) throw new Error(`list_apps included background processes: ${hidden.map((app) => app.id).join(", ")}`);
     });
     await record(results, "get_app_state", async () => {
       const state = await sky.get_app_state({ app: "TextEdit" });
       appId = state.app;
       if (!state.screenshot?.url?.startsWith("file:")) throw new Error(`screenshot url ${state.screenshot?.url}`);
-      if (!state.text) throw new Error("empty tree");
+      if (!state.text.includes("Window:")) throw new Error("tree is missing the window header");
+      if (!state.text.includes("The focused UI element")) throw new Error("tree is missing the focused element");
+      if (!state.text.includes("Selected text:")) throw new Error("tree is missing selected text");
     });
     await record(results, "type_text", async () => {
       await sky.type_text({ app: appId, text: marker });
@@ -258,7 +301,9 @@ async function runReference(codexPath, outDir) {
     return [{ id: "codex", status: "not_run", detail: `Bundled codex was not found at ${codexPath}` }];
   }
   const workdir = path.join(outDir, "parity-work");
+  const rawDir = path.join(outDir, "reference");
   await mkdir(workdir, { recursive: true });
+  await mkdir(rawDir, { recursive: true });
   await runCommand("git", ["init"], workdir).catch(() => {});
   const discovery = [];
   for (const args of [["--version"], ["plugin", "list"], ["exec", "--help"]]) {
@@ -288,15 +333,22 @@ async function runReference(codexPath, outDir) {
       last = "";
     }
     const observed = await observeTextEdit(marker);
-    let status = "inconclusive";
-    if (result.code == null) status = "timeout";
-    else if (observed) status = "pass";
-    else if (result.code !== 0) status = "fail";
+    const rawPath = path.join(rawDir, `${id}.jsonl`);
+    await writeFile(rawPath, result.stdout ?? "");
+    const judged = judgeReferenceCase({
+      id,
+      exitCode: result.code,
+      stdout: result.stdout,
+      lastMessage: last,
+      observed,
+    });
     cases.push({
       id,
-      status,
+      status: judged.status,
       exitCode: result.code,
       observed,
+      claimed: judged.claimed,
+      raw: rawPath,
       lastMessage: clip(last),
       stderr: clip(result.stderr),
     });

@@ -16,8 +16,17 @@ private enum AX {
     static let title = "AXTitle"
     static let description = "AXDescription"
     static let value = "AXValue"
+    static let selectedText = "AXSelectedText"
     static let selectedTextRange = "AXSelectedTextRange"
     static let trustedPrompt = "AXTrustedCheckOptionPrompt"
+    static let menuBar = "AXMenuBar"
+    static let focusedUIElement = "AXFocusedUIElement"
+    static let help = "AXHelp"
+    static let identifier = "AXIdentifier"
+    static let url = "AXURL"
+    static let enabled = "AXEnabled"
+    static let expanded = "AXExpanded"
+    static let selected = "AXSelected"
 }
 
 func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = nil) {
@@ -76,8 +85,19 @@ func axFrame(_ element: AXUIElement) -> CGRect? {
     return CGRect(origin: point, size: box)
 }
 
+let backgroundBundles: Set<String> = [
+    "com.apple.loginwindow",
+    "com.apple.WindowManager",
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.SystemUIServer",
+]
+
 func running() -> [NSRunningApplication] {
-    NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+    NSWorkspace.shared.runningApplications.filter { app in
+        app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
+    }
 }
 
 func publicApp(_ app: NSRunningApplication) -> [String: Any] {
@@ -208,11 +228,70 @@ func roleName(_ element: AXUIElement) -> String {
     axString(element, AX.role)
 }
 
-func actions(_ element: AXUIElement) -> [String] {
+func rawActions(_ element: AXUIElement) -> [String] {
     var names: CFArray?
     let error = AXUIElementCopyActionNames(element, &names)
     if error != .success { return [] }
     return names as? [String] ?? []
+}
+
+func cleanAction(_ name: String) -> String {
+    if let range = name.range(of: "Name:") {
+        let rest = name[range.upperBound...]
+        let line = rest.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first.map(String.init) ?? ""
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty { return trimmed }
+    }
+    let first = name.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first.map(String.init) ?? name
+    return first.trimmingCharacters(in: .whitespaces)
+}
+
+func actions(_ element: AXUIElement) -> [String] {
+    var seen = Set<String>()
+    var cleaned: [String] = []
+    for name in rawActions(element) {
+        let nice = cleanAction(name)
+        if nice.isEmpty || seen.contains(nice) { continue }
+        seen.insert(nice)
+        cleaned.append(nice)
+    }
+    return cleaned
+}
+
+func displayValue(_ element: AXUIElement) -> Any {
+    guard let raw = axCopy(element, AX.value) else { return NSNull() }
+    if let value = raw as? String { return value }
+    if let value = raw as? NSNumber { return value.stringValue }
+    return NSNull()
+}
+
+func urlString(_ element: AXUIElement) -> String {
+    if let value = axCopy(element, AX.url) as? String { return value }
+    if let value = axCopy(element, AX.url) as? URL { return value.absoluteString }
+    return ""
+}
+
+func boolAttr(_ element: AXUIElement, _ attribute: String) -> Bool? {
+    guard let raw = axCopy(element, attribute) else { return nil }
+    if let value = raw as? Bool { return value }
+    if let value = raw as? NSNumber { return value.boolValue }
+    return nil
+}
+
+func states(_ element: AXUIElement) -> [String] {
+    var list: [String] = []
+    if boolAttr(element, AX.enabled) == false { list.append("disabled") }
+    if boolAttr(element, AX.expanded) == true { list.append("expanded") }
+    if boolAttr(element, AX.selected) == true { list.append("selected") }
+    var settable = DarwinBoolean(false)
+    if AXUIElementIsAttributeSettable(element, AX.value as CFString, &settable) == .success && settable.boolValue {
+        list.append("settable")
+    }
+    let role = roleName(element)
+    if role == "AXRow" || role == "AXCell" || role == "AXRadioButton" || role == "AXCheckBox" {
+        list.append("selectable")
+    }
+    return list
 }
 
 struct BuiltTree {
@@ -234,14 +313,17 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
         let rect = axFrame(element) ?? frame
         let index = nodes.count
         elements.append(element)
-        let value = axCopy(element, AX.value) as? String
+        let title = axString(element, AX.title)
+        let description = axString(element, AX.description)
         nodes.append([
             "index": index,
             "role": roleName(element),
-            "name": axString(element, AX.title).isEmpty
-                ? axString(element, AX.description)
-                : axString(element, AX.title),
-            "value": value as Any,
+            "name": title.isEmpty ? description : title,
+            "description": description,
+            "help": axString(element, AX.help),
+            "identifier": axString(element, AX.identifier),
+            "url": urlString(element),
+            "value": displayValue(element),
             "bounds": [
                 "x": Int(rect.minX - frame.minX),
                 "y": Int(rect.minY - frame.minY),
@@ -249,7 +331,7 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
                 "height": Int(rect.height),
             ],
             "actions": actions(element),
-            "states": [] as [String],
+            "states": states(element),
             "depth": depth,
             "parentIndex": parent as Any,
         ])
@@ -258,9 +340,26 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
         }
     }
     walk(window, 0, nil)
+    if let menu = axCopy(root, AX.menuBar) {
+        walk(menu as! AXUIElement, 0, nil)
+    }
+    var focusedIndex: Any = NSNull()
+    var selected = ""
+    if let focused = axCopy(root, AX.focusedUIElement) {
+        let focusedElement = focused as! AXUIElement
+        selected = axString(focusedElement, AX.selectedText)
+        if let match = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) }) {
+            focusedIndex = match
+        }
+    }
+    if selected.isEmpty { selected = axString(window, AX.selectedText) }
     let snapshot: [String: Any] = [
         "app": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "appName": app.localizedName ?? "",
+        "windowTitle": axString(window, AX.title),
         "pid": Int(app.processIdentifier),
+        "focusedIndex": focusedIndex,
+        "selectedText": selected,
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),
@@ -310,25 +409,46 @@ func combo(from message: [String: Any]) -> (CGEventFlags, [(String, Int?)]) {
     return (flags(from: flagNames), keys)
 }
 
-func postKey(_ pid: pid_t, _ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) {
-    let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: down)
-    event?.flags = flags
-    event?.postToPid(pid)
+func post(_ event: CGEvent?) {
+    event?.post(tap: .cghidEventTap)
 }
 
-func postUnicode(_ pid: pid_t, _ text: String) {
+func postKey(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) {
+    let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: down)
+    event?.flags = flags
+    post(event)
+}
+
+func postUnicode(_ text: String) {
     let downs = CGEvent(keyboardEventSource: source(), virtualKey: 0, keyDown: true)
     var units = Array(text.utf16)
     downs?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-    downs?.postToPid(pid)
+    post(downs)
     let ups = CGEvent(keyboardEventSource: source(), virtualKey: 0, keyDown: false)
     ups?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-    ups?.postToPid(pid)
+    post(ups)
 }
 
-func mouse(_ pid: pid_t, _ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton) {
+func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton) {
     let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
-    event?.postToPid(pid)
+    post(event)
+}
+
+func ensureFront(_ app: NSRunningApplication) throws {
+    if app.isActive { return }
+    app.activate(options: [.activateIgnoringOtherApps])
+    let deadline = Date().addingTimeInterval(1.5)
+    while Date() < deadline {
+        if app.isActive { return }
+        if Thread.isMainThread {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        } else {
+            usleep(20_000)
+        }
+    }
+    if !app.isActive {
+        try fail("not_frontmost", "\(queryName(app)) is not frontmost, so the input was not delivered")
+    }
 }
 
 func buttonKind(_ name: String) -> (CGMouseButton, CGEventType, CGEventType) {
@@ -339,7 +459,33 @@ func buttonKind(_ name: String) -> (CGMouseButton, CGEventType, CGEventType) {
     }
 }
 
-func click(_ message: [String: Any], _ tree: BuiltTree) {
+func performedAccessibilityClick(_ message: [String: Any], _ tree: BuiltTree) throws -> Bool {
+    guard let rawIndex = number(message["elementIndex"]) else { return false }
+    let (eventFlags, keys) = combo(from: message)
+    if !eventFlags.isEmpty || !keys.isEmpty { return false }
+    let element = try elementAt(tree, Int(rawIndex))
+    let names = rawActions(element)
+    let button = text(message["button"]) ?? "left"
+    let count = max(Int(number(message["count"]) ?? 1), 1)
+    let action: String?
+    if button == "right" || button == "r" {
+        action = names.contains("AXShowMenu") ? "AXShowMenu" : nil
+    } else if button == "left" || button == "l" {
+        action = ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
+    } else {
+        action = nil
+    }
+    guard let action else { return false }
+    for _ in 0..<count {
+        let error = AXUIElementPerformAction(element, action as CFString)
+        if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
+    }
+    return true
+}
+
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
+    if try performedAccessibilityClick(message, tree) { return }
+    try ensureFront(app)
     let x = number(message["x"]) ?? 0
     let y = number(message["y"]) ?? 0
     let point = CGPoint(x: x, y: y)
@@ -348,41 +494,43 @@ func click(_ message: [String: Any], _ tree: BuiltTree) {
     let duration = number(message["duration"]) ?? 0
     let (eventFlags, keys) = combo(from: message)
     for key in keys {
-        if let code = key.1 { postKey(tree.pid, CGKeyCode(code), true, eventFlags) }
+        guard let code = key.1 else { try fail("key_not_found", "keyNotFound(\"\(key.0)\")") }
+        postKey(CGKeyCode(code), true, eventFlags)
     }
     let mapped = buttonKind(name)
     if duration > 0 {
-        mouse(tree.pid, mapped.1, point, mapped.0)
+        mouse(mapped.1, point, mapped.0)
         usleep(useconds_t(duration * 1_000_000))
-        mouse(tree.pid, mapped.2, point, mapped.0)
+        mouse(mapped.2, point, mapped.0)
         for _ in 1..<max(count, 1) {
-            mouse(tree.pid, mapped.1, point, mapped.0)
-            mouse(tree.pid, mapped.2, point, mapped.0)
+            mouse(mapped.1, point, mapped.0)
+            mouse(mapped.2, point, mapped.0)
         }
     } else {
         for _ in 0..<max(count, 1) {
-            mouse(tree.pid, mapped.1, point, mapped.0)
-            mouse(tree.pid, mapped.2, point, mapped.0)
+            mouse(mapped.1, point, mapped.0)
+            mouse(mapped.2, point, mapped.0)
         }
     }
     for key in keys.reversed() {
-        if let code = key.1 { postKey(tree.pid, CGKeyCode(code), false, eventFlags) }
+        if let code = key.1 { postKey(CGKeyCode(code), false, eventFlags) }
     }
 }
 
-func typeText(_ message: [String: Any], _ tree: BuiltTree) {
+func typeText(_ message: [String: Any], _ app: NSRunningApplication) throws {
+    try ensureFront(app)
     let value = text(message["text"]) ?? ""
     var buffer = ""
     func flush() {
         if buffer.isEmpty { return }
-        postUnicode(tree.pid, buffer)
+        postUnicode(buffer)
         buffer = ""
     }
     for character in value {
         if character == "\n" || character == "\r" {
             flush()
-            postKey(tree.pid, 36, true, [])
-            postKey(tree.pid, 36, false, [])
+            postKey(36, true, [])
+            postKey(36, false, [])
         } else {
             buffer.append(character)
         }
@@ -390,17 +538,22 @@ func typeText(_ message: [String: Any], _ tree: BuiltTree) {
     flush()
 }
 
-func pressKey(_ message: [String: Any], _ tree: BuiltTree) {
+func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let (eventFlags, keys) = combo(from: message)
+    if keys.isEmpty && eventFlags.isEmpty {
+        try fail("key_not_found", "keyNotFound(\"\")")
+    }
+    for key in keys where key.1 == nil {
+        try fail("key_not_found", "keyNotFound(\"\(key.0)\")")
+    }
+    try ensureFront(app)
     let duration = number(message["duration"]) ?? 0
     for key in keys {
-        guard let code = key.1 else { continue }
-        postKey(tree.pid, CGKeyCode(code), true, eventFlags)
+        postKey(CGKeyCode(key.1!), true, eventFlags)
     }
     if duration > 0 { usleep(useconds_t(min(duration, 10) * 1_000_000)) }
     for key in keys.reversed() {
-        guard let code = key.1 else { continue }
-        postKey(tree.pid, CGKeyCode(code), false, eventFlags)
+        postKey(CGKeyCode(key.1!), false, eventFlags)
     }
 }
 
@@ -448,10 +601,13 @@ func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: 
 func secondary(_ message: [String: Any], _ tree: BuiltTree) throws {
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let action = text(message["action"]) ?? ""
-    let names = actions(element)
-    if !names.contains(action) { try fail("unknown_action", "Element exposes \(names), not \(action)") }
-    let error = AXUIElementPerformAction(element, action as CFString)
-    if error != .success { try fail("action_failed", "Action \(action) failed (\(error.rawValue))") }
+    let wanted = cleanAction(action)
+    let raw = rawActions(element)
+    guard let actual = raw.first(where: { $0 == action || cleanAction($0) == wanted }) else {
+        try fail("unknown_action", "Element exposes \(actions(element)), not \(action)")
+    }
+    let error = AXUIElementPerformAction(element, actual as CFString)
+    if error != .success { try fail("action_failed", "Action \(wanted) failed (\(error.rawValue))") }
 }
 
 func clipboardGet() -> [String: Any] {
@@ -476,13 +632,14 @@ func clipboardSet(_ message: [String: Any]) {
 }
 
 func screenshot(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: Any] {
-    let path = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.png"
+    let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpg"
+    let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpg" : requested
     let width = max(Int(tree.window.width), 1)
     let height = max(Int(tree.window.height), 1)
     let region = "\(Int(tree.window.minX)),\(Int(tree.window.minY)),\(width),\(height)"
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    task.arguments = ["-x", "-R", region, path]
+    task.arguments = ["-x", "-t", "jpg", "-R", region, path]
     try task.run()
     task.waitUntilExit()
     if task.terminationStatus != 0 || !FileManager.default.fileExists(atPath: path) {
@@ -490,10 +647,10 @@ func screenshot(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: 
     }
     let resize = Process()
     resize.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
-    resize.arguments = ["-z", "\(height)", "\(width)", path]
+    resize.arguments = ["-s", "format", "jpeg", "-z", "\(height)", "\(width)", path]
     try? resize.run()
     resize.waitUntilExit()
-    return ["path": path, "width": width, "height": height, "fileWritten": true]
+    return ["path": path, "width": width, "height": height, "fileWritten": true, "mimeType": "image/jpeg"]
 }
 
 func isLoading(_ tree: BuiltTree) -> Bool {
@@ -503,6 +660,108 @@ func isLoading(_ tree: BuiltTree) -> Bool {
         if role.contains("progress") || name.contains("loading") || name.contains("spinner") { return true }
     }
     return false
+}
+
+func isoDate(_ date: Date) -> String {
+    ISO8601DateFormatter().string(from: date)
+}
+
+func spotlightApps() -> [[String: Any]] {
+    let query = NSMetadataQuery()
+    query.searchScopes = [NSMetadataQueryLocalComputerScope]
+    query.predicate = NSPredicate(format: "kMDItemContentTypeTree == %@", "com.apple.application-bundle")
+    query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
+    let box = LaunchBox()
+    let token = NotificationCenter.default.addObserver(
+        forName: .NSMetadataQueryDidFinishGathering,
+        object: query,
+        queue: .main
+    ) { _ in
+        query.disableUpdates()
+        box.done = true
+        box.semaphore.signal()
+    }
+    if !query.start() {
+        NotificationCenter.default.removeObserver(token)
+        return []
+    }
+    let deadline = Date().addingTimeInterval(1.5)
+    if Thread.isMainThread {
+        while !box.done && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+    } else {
+        _ = box.semaphore.wait(timeout: .now() + 1.5)
+    }
+    query.stop()
+    NotificationCenter.default.removeObserver(token)
+    if !box.done { return [] }
+    var items: [[String: Any]] = []
+    let limit = min(query.resultCount, 40)
+    for index in 0..<limit {
+        guard let item = query.result(at: index) as? NSMetadataItem else { continue }
+        let path = item.value(forAttribute: "kMDItemPath") as? String ?? ""
+        if !path.hasSuffix(".app") { continue }
+        let bundle = Bundle(url: URL(fileURLWithPath: path))
+        let id = bundle?.bundleIdentifier
+            ?? (item.value(forAttribute: "kMDItemCFBundleIdentifier") as? String)
+            ?? path
+        if backgroundBundles.contains(id) { continue }
+        let fallback = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        let name = (item.value(forAttribute: "kMDItemDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? fallback
+        let count = (item.value(forAttribute: "kMDItemUseCount") as? NSNumber)?.intValue ?? 0
+        var entry: [String: Any] = [
+            "id": id,
+            "displayName": name,
+            "path": path,
+            "isRunning": false,
+            "useCount": count,
+        ]
+        if let date = item.value(forAttribute: "kMDItemLastUsedDate") as? Date {
+            entry["lastUsedDate"] = isoDate(date)
+        }
+        items.append(entry)
+    }
+    return items
+}
+
+func listApps() -> [[String: Any]] {
+    let recent = spotlightApps()
+    var byPath: [String: [String: Any]] = [:]
+    for item in recent {
+        if let path = item["path"] as? String, !path.isEmpty { byPath[path] = item }
+    }
+    var seen = Set<String>()
+    var apps: [[String: Any]] = []
+    for app in running() {
+        let path = app.bundleURL?.path ?? ""
+        if !path.isEmpty { seen.insert(path) }
+        var entry = publicApp(app)
+        if let extra = byPath[path] {
+            entry["useCount"] = extra["useCount"] ?? 0
+            if let date = extra["lastUsedDate"] { entry["lastUsedDate"] = date }
+        } else {
+            entry["useCount"] = 0
+        }
+        apps.append(entry)
+    }
+    for item in recent {
+        let path = item["path"] as? String ?? ""
+        if path.isEmpty || seen.contains(path) { continue }
+        apps.append(item)
+    }
+    apps.sort { left, right in
+        let leftCount = left["useCount"] as? Int ?? 0
+        let rightCount = right["useCount"] as? Int ?? 0
+        if leftCount != rightCount { return leftCount > rightCount }
+        let leftDate = left["lastUsedDate"] as? String ?? ""
+        let rightDate = right["lastUsedDate"] as? String ?? ""
+        if leftDate != rightDate { return leftDate > rightDate }
+        return (left["displayName"] as? String ?? "") < (right["displayName"] as? String ?? "")
+    }
+    return apps
 }
 
 func handle(_ message: [String: Any]) throws -> [String: Any] {
@@ -525,7 +784,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         }
         return ["platform": "macos", "accessibility": trusted, "screenRecording": screen]
     case "list_apps":
-        return ["apps": running().map(publicApp)]
+        return ["apps": listApps()]
     case "ensure_app":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return ["app": publicApp(app)]
@@ -537,33 +796,45 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         return try screenshot(message, try buildTree(app))
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        click(message, try buildTree(app))
+        try click(message, app, try buildTree(app))
         return ["ok": true]
     case "drag":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        let tree = try buildTree(app)
+        try ensureFront(app)
         let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
         let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
-        mouse(tree.pid, .leftMouseDown, from, .left)
-        mouse(tree.pid, .leftMouseDragged, to, .left)
-        mouse(tree.pid, .leftMouseUp, to, .left)
+        mouse(.leftMouseDown, from, .left)
+        mouse(.leftMouseDragged, to, .left)
+        mouse(.leftMouseUp, to, .left)
         return ["ok": true]
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         let tree = try buildTree(app)
+        try ensureFront(app)
         let direction = text(message["direction"]) ?? "down"
         let clicks = Int(number(message["clicks"]) ?? 1)
-        let delta = (direction == "up" || direction == "left") ? clicks : -clicks
-        let event = CGEvent(scrollWheelEvent2Source: source(), units: .line, wheelCount: 1, wheel1: Int32(delta), wheel2: 0, wheel3: 0)
-        event?.postToPid(tree.pid)
+        var wheel1: Int32 = 0
+        var wheel2: Int32 = 0
+        switch direction {
+        case "up": wheel1 = Int32(clicks)
+        case "down": wheel1 = Int32(-clicks)
+        case "left": wheel2 = Int32(clicks)
+        case "right": wheel2 = Int32(-clicks)
+        default: wheel1 = Int32(-clicks)
+        }
+        let event = CGEvent(scrollWheelEvent2Source: source(), units: .line, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0)
+        let x = number(message["x"]) ?? Double(tree.window.midX)
+        let y = number(message["y"]) ?? Double(tree.window.midY)
+        event?.location = CGPoint(x: x, y: y)
+        post(event)
         return ["ok": true]
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        typeText(message, try buildTree(app))
+        try typeText(message, app)
         return ["ok": true]
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        pressKey(message, try buildTree(app))
+        try pressKey(message, app)
         return ["ok": true, "targeted": true]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
@@ -586,7 +857,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         return ["loading": isLoading(try buildTree(app))]
     case "release_keys":
         for code: CGKeyCode in [55, 56, 58, 59] {
-            postKey(ProcessInfo.processInfo.processIdentifier, code, false, [])
+            postKey(code, false, [])
         }
         return ["ok": true]
     case "cursor":

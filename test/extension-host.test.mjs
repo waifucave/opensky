@@ -139,7 +139,8 @@ test("manifest install writes only existing browsers and never deletes", async (
     userDataDir: profile,
   });
   const profileManifest = path.join(profile, "NativeMessagingHosts", "com.opensky.browser.json");
-  assert.ok(withProfile.wrote.includes(profileManifest));
+  assert.deepEqual(withProfile.wrote, [profileManifest]);
+  assert.deepEqual(withProfile.registry, []);
   assert.equal(JSON.parse(await readFile(profileManifest, "utf8")).path, withProfile.launcherPath);
 
   const winProfile = path.join(winHome, "cft-profile");
@@ -153,7 +154,8 @@ test("manifest install writes only existing browsers and never deletes", async (
     registryExists: (key) => key === "Software\\Google\\Chrome",
     registryWrite: () => {},
   });
-  assert.ok(winWithProfile.wrote.includes(path.join(winProfile, "NativeMessagingHosts", "com.opensky.browser.json")));
+  assert.deepEqual(winWithProfile.wrote, [path.join(winProfile, "NativeMessagingHosts", "com.opensky.browser.json")]);
+  assert.deepEqual(winWithProfile.registry, []);
   assert.equal(WINDOWS_BROWSER_KEYS.includes("Software\\Google\\Chrome for Testing"), false);
   assert.equal(WINDOWS_BROWSER_KEYS.includes("Software\\Google\\Chrome"), true);
 });
@@ -321,7 +323,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
         ],
       });
     }
-    if (message.method === "debugger.attach") return reply({ viewport: [1280, 720], dpr: 1 });
+    if (message.method === "debugger.attach") return reply({ viewport: [1200, 740], dpr: 1 });
     if (message.method === "cdp.subscribe" || message.method === "overlay" || message.method === "ping" || message.method === "tabs.close") {
       return reply({});
     }
@@ -349,6 +351,9 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       });
       return;
     }
+    if (method === "Page.getLayoutMetrics") {
+      return reply({ result: { cssVisualViewport: { pageX: 12, pageY: 480, clientWidth: 1200, clientHeight: 740 } } });
+    }
     if (method === "Page.captureScreenshot") {
       const width = badShot ? 1 : params.clip.width;
       const height = badShot ? 1 : params.clip.height;
@@ -359,6 +364,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       const expression = params.expression;
       let value = null;
       if (expression.includes("outerHTML")) value = "<html><body>ok</body></html>";
+      else if (expression.includes("document.readyState")) value = "complete";
       else if (expression.includes("document.title")) value = "Example";
       else if (expression.includes("location.href")) value = "https://example.com/";
       else if (expression.includes("querySelector")) {
@@ -476,8 +482,20 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     const captured = shotMessages.findIndex((message) => message.method === "cdp.send" && message.params.method === "Page.captureScreenshot");
     const restored = shotMessages.findIndex((message) => message.method === "overlay" && message.params.active === true);
     assert.ok(hidden !== -1 && hidden < captured && restored > captured);
-    assert.equal(shot.width, 1280);
-    assert.equal(shot.height, 720);
+    assert.equal(browser.viewport.width, 1280);
+    assert.equal(browser.viewport.height, 720);
+    assert.equal(shot.width, 1200);
+    assert.equal(shot.height, 740);
+    const capture = shotMessages.find((message) => message.method === "cdp.send" && message.params.method === "Page.captureScreenshot");
+    assert.equal(capture.params.params.clip.x, 12);
+    assert.equal(capture.params.params.clip.y, 480);
+    assert.equal(capture.params.params.clip.scale, 1);
+    assert.ok(seen.some((message) => (
+      message.method === "cdp.send"
+      && message.params.method === "Runtime.evaluate"
+      && String(message.params.params.expression).includes("visit")
+      && String(message.params.params.expression).includes("shadowRoot")
+    )));
     badShot = true;
     await assert.rejects(() => tab.screenshot(), (error) => error.code === "screenshot_size");
     badShot = false;

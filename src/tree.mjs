@@ -62,6 +62,12 @@ const FRIENDLY_ACTIONS = new Map([
   ["AXShowAlternateUI", "show alternate ui"],
   ["AXShowDefaultUI", "show default ui"],
   ["AXPick", "pick"],
+  ["AXScrollToVisible", "scroll to visible"],
+  ["AXZoomWindow", "zoom"],
+  ["AXOpen", "open"],
+  ["AXDelete", "delete"],
+  ["AXMinimize", "minimize"],
+  ["AXClose", "close"],
 ]);
 
 export function cleanActionName(name) {
@@ -169,6 +175,23 @@ function childrenOf(nodes, parent) {
   return nodes.filter((node) => node.parentIndex === id);
 }
 
+function contentRank(node) {
+  const role = humanRole(node.role);
+  const name = String(node.name ?? "").toLowerCase();
+  if (role.includes("toolbar") || role.includes("heading")) return 0;
+  if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") return 1;
+  if (role.includes("navigation") || role === "menu bar" || name.includes("table of contents") || name === "navigation") return 4;
+  if (role === "link") return 3;
+  return 2;
+}
+
+function orderedChildren(nodes, parent) {
+  return childrenOf(nodes, parent)
+    .sort((a, b) => contentRank(a) - contentRank(b) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
+}
+
+const QUIET_ACTIONS = new Set(["press", "show menu", "scroll to visible"]);
+
 function roots(nodes) {
   return nodes.filter((node) => node.parentIndex == null);
 }
@@ -189,7 +212,7 @@ function formatLine(node, depth, showBounds) {
   if (!blank(node.help)) extras.push(`Help: ${node.help}`);
   if (!blank(node.url)) extras.push(`URL: ${node.url}`);
   if (!blank(node.value)) extras.push(`Value: ${JSON.stringify(node.value)}`);
-  const actions = (node.actions ?? []).map(cleanActionName).filter(Boolean);
+  const actions = (node.actions ?? []).map(cleanActionName).filter((name) => name && !QUIET_ACTIONS.has(name));
   if (actions.length) extras.push(`Secondary Actions: ${actions.join(", ")}`);
   const bounds = showBounds && node.bounds
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`
@@ -206,11 +229,13 @@ export function formatTree(snapshot, options = {}) {
   const header = `Window: ${JSON.stringify(windowTitle(snapshot))}, App: ${appLabel(snapshot)}.`;
   const collect = (node, depth, into) => {
     if (isEmptyGroup(node)) {
-      for (const child of childrenOf(nodes, node)) collect(child, depth, into);
+      for (const child of orderedChildren(nodes, node)) collect(child, depth, into);
       return;
     }
-    into.push(formatLine(node, depth, showBounds));
-    for (const child of childrenOf(nodes, node)) collect(child, depth + 1, into);
+    const parent = nodes.find((item) => (item.driverIndex ?? item.index) === node.parentIndex);
+    const duplicateText = parent && node.name && node.name === parent.name && humanRole(node.role) === "text";
+    if (!duplicateText) into.push(formatLine(node, depth, showBounds));
+    for (const child of orderedChildren(nodes, node)) collect(child, depth + 1, into);
   };
   const windowLines = [];
   const menuLines = [];

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
-import { collectBackendSteps, codexExecArgs, judgeReferenceCase, referenceEnv, resolveOutDir, taskPrompt, DEFAULT_CODEX } from "../scripts/macos-parity.mjs";
+import { collectBackendSteps, codexExecArgs, judgeReferenceCase, referenceEnv, resolveOutDir, scrollMoved, taskPrompt, DEFAULT_CODEX } from "../scripts/macos-parity.mjs";
 
 test("codex exec args stay on the public CLI", () => {
   const args = codexExecArgs({
@@ -73,6 +73,13 @@ test("reference output paths are absolute and non-marker tasks are judged from t
     lastMessage: "",
     observed: false,
   }).status, "fail");
+});
+
+test("scroll and key checks require an accessibility change", () => {
+  assert.equal(scrollMoved(0.1, 0.4), "moved");
+  assert.equal(scrollMoved(0, 0), "limit");
+  assert.equal(scrollMoved(0.2, 0.2), "unchanged");
+  assert.equal(scrollMoved(null, 0.2), "missing");
 });
 
 test("a failing step is recorded and later steps still run", async () => {

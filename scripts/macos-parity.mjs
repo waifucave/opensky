@@ -70,6 +70,33 @@ export function resolveOutDir(out, cwd = process.cwd()) {
   return path.resolve(cwd, String(out));
 }
 
+export function valuesOf(snapshot) {
+  return (snapshot?.nodes ?? []).map((node) => String(node.value ?? "")).join("\n");
+}
+
+export function scrollBarValue(snapshot) {
+  const bar = (snapshot?.nodes ?? []).find((node) => /scroll/i.test(String(node.role ?? "")) && node.value != null && node.value !== "");
+  if (!bar) return null;
+  const value = Number(bar.value);
+  return Number.isFinite(value) ? value : null;
+}
+
+export function scrollMoved(before, after) {
+  if (before == null || after == null) return "missing";
+  if (before !== after) return "moved";
+  if (before === 0 || before === 1) return "limit";
+  return "unchanged";
+}
+
+async function readTree(sky, appId) {
+  if (!sky.backend?.tree) return null;
+  try {
+    return await sky.backend.tree({ id: appId });
+  } catch {
+    return null;
+  }
+}
+
 export function lastClaimsOk(text, id) {
   const source = String(text ?? "").trim();
   if (!source) return false;
@@ -222,15 +249,39 @@ export async function collectBackendSteps(sky) {
       await sky.type_text({ app: appId, text: marker });
       const state = await sky.get_app_state({ app: appId, disableDiff: true });
       if (!state.text.includes(marker)) throw new Error("marker was not visible in the tree");
+      const snapshot = await readTree(sky, appId);
+      if (snapshot && !valuesOf(snapshot).includes(marker)) {
+        throw new Error("marker was not in an accessibility value");
+      }
     });
     await record(results, "press_key", async () => {
-      await sky.press_key({ app: appId, key: "Left" });
+      const beforeTree = await readTree(sky, appId);
+      await sky.press_key({ app: appId, key: "x" });
+      const afterTree = await readTree(sky, appId);
+      if (beforeTree && afterTree && valuesOf(afterTree) === valuesOf(beforeTree)) {
+        throw new Error("press_key did not change an accessibility value");
+      }
     });
     await record(results, "click", async () => {
+      const beforeTree = await readTree(sky, appId);
+      const before = beforeTree ? `${beforeTree.focusedIndex ?? ""}:${beforeTree.selectedText ?? ""}:${valuesOf(beforeTree)}` : "";
       await sky.click({ app: appId, x: 40, y: 40, mouse_button: "left", click_count: 1 });
+      const afterTree = await readTree(sky, appId);
+      if (!beforeTree || !afterTree) return;
+      const after = `${afterTree.focusedIndex ?? ""}:${afterTree.selectedText ?? ""}:${valuesOf(afterTree)}`;
+      const focused = (afterTree.nodes ?? []).find((node) => node.index === afterTree.focusedIndex);
+      const focusedText = focused && /text|area|field/i.test(String(focused.role ?? ""));
+      if (after === before && !focusedText) {
+        throw new Error("click did not change focus, selection, or an accessibility value");
+      }
     });
     await record(results, "scroll", async () => {
+      const before = scrollBarValue(await readTree(sky, appId));
       await sky.scroll({ app: appId, x: 40, y: 40, direction: "down", pages: 0.25 });
+      const after = scrollBarValue(await readTree(sky, appId));
+      if (scrollMoved(before, after) === "unchanged") {
+        throw new Error("scroll did not move the scroll bar");
+      }
     });
     await record(results, "drag", async () => {
       await sky.drag({ app: appId, from_x: 30, from_y: 30, to_x: 80, to_y: 50 });
@@ -240,18 +291,30 @@ export async function collectBackendSteps(sky) {
       await sky.paste({ app: appId, text: `${marker}-paste`, format: "text" });
       const after = await sky.backend.clipboardGet();
       if (after.text !== before.text) throw new Error("clipboard was not restored");
+      const snapshot = await readTree(sky, appId);
+      if (snapshot && !valuesOf(snapshot).includes(`${marker}-paste`)) {
+        throw new Error("paste did not appear in an accessibility value");
+      }
     });
     await record(results, "set_value", async () => {
       const snapshot = await sky.backend.tree({ id: appId });
       const node = snapshot.nodes.find((item) => item.value != null && item.role !== "window");
       if (!node) throw new Error("no value element");
       await sky.set_value({ app: appId, element_index: node.index, value: marker });
+      const again = await sky.backend.tree({ id: appId });
+      const updated = (again.nodes ?? []).find((item) => item.index === node.index);
+      if (String(updated?.value ?? "") !== marker) throw new Error("set_value did not change the accessibility value");
     });
     await record(results, "select_text", async () => {
       const snapshot = await sky.backend.tree({ id: appId });
       const node = snapshot.nodes.find((item) => String(item.value ?? "").includes(marker));
       if (!node) throw new Error("marker was not in a value");
-      await sky.select_text({ app: appId, element_index: node.index, text: marker });
+      const selected = await sky.select_text({ app: appId, element_index: node.index, text: marker });
+      if (selected?.start == null || selected?.end == null) throw new Error("select_text did not return a range");
+      const again = await sky.backend.tree({ id: appId });
+      if (!String(again.selectedText ?? "").includes(marker)) {
+        throw new Error("select_text did not change the accessibility selection");
+      }
     });
     try {
       const secondarySnapshot = await sky.backend.tree({ id: appId });

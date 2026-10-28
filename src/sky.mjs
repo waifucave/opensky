@@ -30,6 +30,10 @@ function required(value, name) {
   return value;
 }
 
+function menuRole(role) {
+  return /menu/i.test(String(role ?? ""));
+}
+
 export class Sky {
   constructor(backend, options = {}) {
     this.backend = backend;
@@ -125,21 +129,23 @@ export class Sky {
   async click(args) {
     const app = await this.#app(args?.app);
     await this.#guard("click", args);
-    const point = this.#point(app, args, true);
     const button = args.mouse_button ?? "left";
     if (!BUTTONS.has(button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${button}`);
     const count = args.click_count ?? 1;
     if (!Number.isInteger(count) || count < 1 || count > 10) {
       throw new SkyError("invalid_argument", "click_count must be an integer from 1 to 10");
     }
-    const elementIndex = args.element_index == null ? undefined : driverIndex(this.#node(app, args.element_index));
+    const node = args.element_index == null ? null : this.#node(app, args.element_index);
+    const accessibilityOnly = node != null && (menuRole(node.role) || !this.#insideWindow(app, node));
+    const point = accessibilityOnly ? { screenX: 0, screenY: 0 } : this.#point(app, args, true);
     await this.backend.click({
       app,
       x: point.screenX,
       y: point.screenY,
       button,
       count,
-      elementIndex,
+      elementIndex: node == null ? undefined : driverIndex(node),
+      accessibilityOnly,
       key: args.key ? toXdotoolCombo(args.key) : undefined,
       duration: durationSeconds(args.duration),
     });
@@ -311,6 +317,15 @@ export class Sky {
       throw new SkyError("element_not_found", `No element_index ${index} in the latest tree for ${app.id}`);
     }
     return node;
+  }
+
+  #insideWindow(app, node) {
+    if (!node?.bounds) return false;
+    const x = node.bounds.x + Math.floor((node.bounds.width ?? 0) / 2);
+    const y = node.bounds.y + Math.floor((node.bounds.height ?? 0) / 2);
+    const window = this.trees.get(app.id)?.window;
+    if (!window) return false;
+    return x >= 0 && y >= 0 && x < window.width && y < window.height;
   }
 
   #point(app, args, preferElement) {

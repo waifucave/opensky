@@ -49,7 +49,7 @@ export function createMacosBackend(options = {}) {
     async screenshot({ app, path: file }) {
       return client.request("screenshot", { query: app.id, path: file }, 20000);
     },
-    async click({ app, x, y, button, count, key, duration, elementIndex }) {
+    async click({ app, x, y, button, count, key, duration, elementIndex, accessibilityOnly }) {
       return client.request("click", {
         query: app.id,
         x,
@@ -57,6 +57,7 @@ export function createMacosBackend(options = {}) {
         button,
         count,
         elementIndex,
+        accessibilityOnly: accessibilityOnly === true,
         combo: key ? toMacCombo(key) : undefined,
         duration,
       });

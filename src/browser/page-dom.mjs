@@ -39,6 +39,15 @@ export function collectNodes() {
     }
     return 1;
   };
+  const contentRank = (element) => {
+    const tag = element.tagName;
+    const role = element.getAttribute("role") || "";
+    if (/^H[1-6]$/.test(tag) || role === "heading") return 0;
+    if (tag === "P" || tag === "BLOCKQUOTE" || tag === "FIGCAPTION" || role === "paragraph") return 1;
+    if (tag === "LI" || tag === "TD" || tag === "TH" || tag === "DD") return 2;
+    if (interactive(element)) return 4;
+    return 3;
+  };
   const visit = (element, depth) => {
     if (!element || element.nodeType !== 1 || skipTag(element) || hidden(element)) return;
     const kids = [];
@@ -50,18 +59,22 @@ export function collectNodes() {
     const label = (element.getAttribute("aria-label") || element.getAttribute("alt") || "").trim();
     const wrapperTag = element.tagName === "DIV" || element.tagName === "SPAN" || element.tagName === "SECTION" || element.tagName === "MAIN" || element.tagName === "ARTICLE" || element.tagName === "NAV" || element.tagName === "HEADER" || element.tagName === "FOOTER" || element.tagName === "ASIDE";
     const isInteractive = interactive(element);
-    const wrapper = wrapperTag && !label && !role && !isInteractive;
+    const textTag = element.tagName === "P" || /^H[1-6]$/.test(element.tagName) || element.tagName === "LI" || element.tagName === "BLOCKQUOTE" || element.tagName === "FIGCAPTION" || element.tagName === "TD" || element.tagName === "TH" || role === "heading" || role === "paragraph";
+    const wrapper = wrapperTag && !label && !role && !isInteractive && !textTag;
     if (!wrapper) {
       const rect = element.getBoundingClientRect();
-      const leaf = element.childElementCount ? "" : String(element.innerText || element.textContent || "").trim().slice(0, 80);
+      const raw = textTag || !element.childElementCount
+        ? String(element.innerText || element.textContent || "")
+        : "";
       found.push({
         element,
         depth,
         order: order++,
         rect,
         role: role || element.tagName.toLowerCase(),
-        name: label || leaf,
+        name: (label || raw).trim().replace(/\s+/g, " ").slice(0, 160),
         interactive: isInteractive,
+        contentRank: contentRank(element),
       });
     }
     for (const child of kids) visit(child, wrapper ? depth : depth + 1);
@@ -73,8 +86,8 @@ export function collectNodes() {
   found.sort((a, b) => {
     const zones = zone(a.element) - zone(b.element);
     if (zones) return zones;
-    const actions = (a.interactive ? 0 : 1) - (b.interactive ? 0 : 1);
-    if (actions) return actions;
+    const ranks = (a.contentRank ?? 3) - (b.contentRank ?? 3);
+    if (ranks) return ranks;
     const shown = (visible(a.rect) ? 0 : 1) - (visible(b.rect) ? 0 : 1);
     if (shown) return shown;
     return a.order - b.order;
@@ -91,6 +104,16 @@ export function collectNodes() {
       height: Math.round(item.rect.height),
     },
   }));
+}
+
+export function paragraphMentions(nodes, subject) {
+  const needle = String(subject ?? "").trim().toLowerCase();
+  if (!needle) return false;
+  return (nodes ?? []).some((node) => {
+    const role = String(node.role ?? "").toLowerCase();
+    if (role !== "p" && role !== "paragraph") return false;
+    return String(node.name ?? "").toLowerCase().includes(needle);
+  });
 }
 
 export function selectorPoint(selector) {

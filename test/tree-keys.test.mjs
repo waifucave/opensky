@@ -27,7 +27,12 @@ test("action names keep only the Name field", () => {
   assert.equal(cleanActionName("Name:Copy\nTarget:0x0\nSelector:(null)"), "Copy");
   assert.equal(cleanActionName("AXPress"), "press");
   assert.equal(cleanActionName("AXShowMenu"), "show menu");
+  assert.equal(cleanActionName("AXScrollToVisible"), "scroll to visible");
+  assert.equal(cleanActionName("AXZoomWindow"), "zoom");
+  assert.equal(cleanActionName("AXOpen"), "open");
+  assert.equal(cleanActionName("AXDelete"), "delete");
   assert.equal(cleanActionName("press"), "press");
+  assert.equal(cleanActionName("scroll to visible"), "scroll to visible");
 });
 
 test("empty groups collapse and bounds stay hidden", () => {
@@ -39,14 +44,15 @@ test("empty groups collapse and bounds stay hidden", () => {
     nodes: [
       { index: 0, role: "AXWindow", name: "Finder", value: "", parentIndex: null, depth: 0, actions: [], states: [] },
       { index: 1, role: "AXGroup", name: "", value: "", description: "", parentIndex: 0, depth: 1, actions: [], states: [] },
-      { index: 2, role: "AXButton", name: "Desktop", value: "", parentIndex: 1, depth: 2, actions: ["AXPress"], states: [], bounds: { x: 1, y: 2, width: 3, height: 4 } },
+      { index: 2, role: "AXButton", name: "Desktop", value: "", parentIndex: 1, depth: 2, actions: ["AXPress", "AXZoomWindow"], states: [], bounds: { x: 1, y: 2, width: 3, height: 4 } },
     ],
   }, null);
   const text = formatTree(snapshot);
   assert.match(text, /^Window: "Finder", App: Finder\./);
   assert.equal(text.includes("group"), false);
   assert.match(text, /button "Desktop"/);
-  assert.match(text, /Secondary Actions: press/);
+  assert.equal(text.includes("Secondary Actions: press"), false);
+  assert.match(text, /Secondary Actions: zoom/);
   assert.equal(text.includes("bounds="), false);
   assert.match(text, /The focused UI element is 2 button/);
   assert.match(text, /Selected text:/);
@@ -154,4 +160,73 @@ test("stable ids still address the same element after the walk shifts", async ()
   assert.equal(written, 2);
   assert.equal(nodes[2].value, "zeta");
   assert.equal(nodes[1].value, "");
+});
+
+test("toolbar and article text come before navigation in a short budget", () => {
+  const links = Array.from({ length: 40 }, (_, index) => ({
+    index: index + 3,
+    role: "AXLink",
+    name: `Nav ${index}`,
+    value: "",
+    parentIndex: 2,
+    depth: 2,
+    actions: ["AXPress", "AXShowMenu"],
+    states: [],
+  }));
+  const snapshot = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Ada Lovelace — Wikipedia",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Ada Lovelace — Wikipedia", value: "", parentIndex: null, depth: 0, actions: [], states: [] },
+      { index: 1, role: "AXToolbar", name: "Toolbar", value: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+      { index: 2, role: "AXLandmarkNavigation", name: "Navigation", value: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+      ...links,
+      { index: 43, role: "AXLandmarkMain", name: "article", value: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+      { index: 44, role: "AXHeading", name: "Ada Lovelace", value: "", parentIndex: 43, depth: 2, actions: ["AXPress"], states: [] },
+      { index: 45, role: "AXStaticText", name: "Ada Lovelace", value: "", parentIndex: 44, depth: 3, actions: [], states: [] },
+      { index: 46, role: "AXStaticText", name: "Ada Lovelace was a mathematician", value: "", parentIndex: 43, depth: 2, actions: ["AXScrollToVisible"], states: [] },
+    ],
+  }, null);
+  const text = formatTree(snapshot, { budget: 700 });
+  const toolbar = text.indexOf("Toolbar");
+  const article = text.indexOf("mathematician");
+  const nav = text.indexOf("Nav 0");
+  assert.ok(toolbar >= 0);
+  assert.ok(article >= 0);
+  assert.ok(toolbar < article);
+  assert.equal(text.includes("Secondary Actions: press"), false);
+  assert.equal(text.includes("scroll to visible"), false);
+  assert.equal((text.match(/text "Ada Lovelace"$/gm) ?? []).length, 0);
+  if (nav >= 0) assert.ok(article < nav);
+});
+
+test("a background menu bar item is pressed without a window coordinate", async () => {
+  const clicks = [];
+  const backend = {
+    platform: "macos",
+    async ensureApp() {
+      return { id: "com.apple.Safari", displayName: "Safari", path: "/Safari", pid: 1, isRunning: true };
+    },
+    async tree() {
+      return {
+        app: "com.apple.Safari",
+        appName: "Safari",
+        windowTitle: "Wikipedia",
+        window: { screenX: 100, screenY: 80, width: 800, height: 600 },
+        focusedIndex: 0,
+        selectedText: "",
+        nodes: [
+          { role: "AXWindow", name: "Wikipedia", value: "", bounds: { x: 0, y: 0, width: 800, height: 600 }, actions: [], states: [], depth: 0, parentIndex: null },
+          { role: "AXMenuBarItem", name: "History", value: "", bounds: { x: -234, y: 0, width: 60, height: 22 }, actions: ["press"], states: [], depth: 0, parentIndex: null },
+        ],
+      };
+    },
+    async click(event) {
+      clicks.push(event);
+    },
+  };
+  const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
+  await sky.click({ app: "Safari", element_index: 1 });
+  assert.equal(clicks[0].accessibilityOnly, true);
+  assert.equal(clicks[0].elementIndex, 1);
 });

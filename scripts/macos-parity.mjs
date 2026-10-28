@@ -452,12 +452,21 @@ async function runReference(codexPath, outDir) {
 }
 
 async function observeTextEdit(marker) {
-  const script = `tell application "TextEdit"
-    if (count of documents) is 0 then return ""
-    return text of document 1
-  end tell`;
-  const result = await runCommand("osascript", ["-e", script], root, { allowFail: true, timeoutMs: 10000 });
-  return result.stdout.includes(marker);
+  let sky;
+  try {
+    const { createSky } = await import("../src/sky.mjs");
+    sky = await createSky({ backendName: "macos" });
+    const state = await sky.get_app_state({ app: "TextEdit" });
+    return String(state.text ?? "").includes(marker);
+  } catch {
+    return false;
+  } finally {
+    try {
+      await sky?.backend?.close?.();
+    } catch {
+      // The helper may already be gone.
+    }
+  }
 }
 
 function errorMessage(error) {

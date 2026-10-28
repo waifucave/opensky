@@ -77,6 +77,10 @@ export function cleanActionName(name) {
   return FRIENDLY_ACTIONS.get(picked) ?? picked;
 }
 
+function identityOf(node) {
+  return [node.role ?? "", node.subrole ?? "", node.identifier ?? "", node.name ?? "", node.description ?? ""].join("\0");
+}
+
 function annotate(nodes) {
   const annotated = [];
   const counts = new Map();
@@ -87,7 +91,7 @@ function annotate(nodes) {
       : annotated.find((item) => (item.driverIndex ?? item.index) === node.parentIndex) ?? annotated[node.parentIndex];
     const parentKey = parent?.key ?? "";
     const windowRoot = parent == null && humanRole(node.role) === "standard window";
-    const identity = [node.role ?? "", node.identifier ?? "", node.name ?? "", node.description ?? "", node.subrole ?? ""].join("\0");
+    const identity = identityOf(node);
     let siblingOrdinal;
     let key;
     if (windowRoot) {
@@ -110,8 +114,19 @@ function annotate(nodes) {
   return annotated;
 }
 
-function contentSignature(node) {
-  return [node.role ?? "", node.name ?? "", node.description ?? "", node.identifier ?? "", node.subrole ?? ""].join("\0");
+export function createIdTable() {
+  return { byKey: new Map(), nextId: 0 };
+}
+
+function idTable(previous) {
+  if (previous?.byKey instanceof Map && Number.isInteger(previous.nextId)) return previous;
+  const table = createIdTable();
+  for (const node of previous?.nodes ?? []) {
+    if (!node.key || !Number.isInteger(node.index)) continue;
+    if (!table.byKey.has(node.key)) table.byKey.set(node.key, node.index);
+    table.nextId = Math.max(table.nextId, node.index + 1);
+  }
+  return table;
 }
 
 function blank(value) {
@@ -125,48 +140,20 @@ export function isEmptyGroup(node) {
 }
 
 export function assignStableIds(snapshot, previous) {
+  const table = idTable(previous);
   const annotated = annotate((snapshot.nodes ?? []).map((node) => ({
     ...node,
     driverIndex: node.driverIndex ?? node.index,
   })));
-  let nextId = 0;
-  const priorByKey = new Map();
-  const priorByIdentifier = new Map();
-  const priorBySignature = new Map();
-  if (previous?.nodes) {
-    for (const node of previous.nodes) {
-      if (node.key) priorByKey.set(node.key, node.index);
-      if (node.identifier) {
-        const idKey = `${node.role}\0${node.identifier}`;
-        if (priorByIdentifier.has(idKey)) priorByIdentifier.set(idKey, null);
-        else priorByIdentifier.set(idKey, node.index);
-      }
-      const signature = contentSignature(node);
-      if (priorBySignature.has(signature)) priorBySignature.set(signature, null);
-      else priorBySignature.set(signature, node.index);
-      if (Number.isInteger(node.index)) nextId = Math.max(nextId, node.index + 1);
-    }
-  }
-  const signatureCount = new Map();
-  for (const node of annotated) {
-    const signature = contentSignature(node);
-    signatureCount.set(signature, (signatureCount.get(signature) ?? 0) + 1);
-  }
-  const used = new Set();
+  const fresh = table.byKey.size === 0;
+  const used = new Set(table.byKey.values());
   const nodes = annotated.map((node, ordinal) => {
-    let index = ordinal;
-    if (previous) {
-      const signature = contentSignature(node);
-      const keyed = priorByKey.get(node.key);
-      const identified = node.identifier ? priorByIdentifier.get(`${node.role}\0${node.identifier}`) : undefined;
-      const signed = signatureCount.get(signature) === 1 ? priorBySignature.get(signature) : undefined;
-      if (Number.isInteger(identified) && !used.has(identified)) index = identified;
-      else if (Number.isInteger(keyed) && !used.has(keyed)) index = keyed;
-      else if (Number.isInteger(signed) && !used.has(signed)) index = signed;
-      else {
-        index = nextId;
-        nextId += 1;
-      }
+    let index = table.byKey.get(node.key);
+    if (!Number.isInteger(index)) {
+      index = fresh ? ordinal : table.nextId;
+      while (used.has(index)) index += 1;
+      table.byKey.set(node.key, index);
+      table.nextId = Math.max(table.nextId, index + 1);
     }
     used.add(index);
     return { ...node, index };

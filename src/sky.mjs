@@ -45,7 +45,10 @@ export class Sky {
     this.shotDir = options.shotDir ?? path.join(tmpdir(), "opensky-shots");
     this.usage = new Map();
     this.trees = new Map();
+    this.idTables = new Map();
     this.previousTextRead = new Map();
+    this.captureFailures = 0;
+    this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
     this.clipboardDirty = null;
     this.heldKeys = [];
@@ -58,6 +61,7 @@ export class Sky {
 
   resetSession() {
     this.trees.clear();
+    this.idTables.clear();
     this.previousTextRead.clear();
     this.lastActionAt.clear();
     this.clipboardDirty = null;
@@ -96,7 +100,7 @@ export class Sky {
     const previous = this.previousTextRead.get(app.id);
     const forceFull = previous ? !previous.read : false;
     const renumber = Boolean(args?.disableDiff) || forceFull || !previous;
-    const snapshot = assignStableIds(raw, renumber ? null : previous.snapshot);
+    const snapshot = assignStableIds(raw, this.#idTable(app.id));
     this.trees.set(app.id, snapshot);
     const screenshot = await this.#screenshot(app, snapshot);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
@@ -302,7 +306,7 @@ export class Sky {
   async #app(query) {
     const app = await this.backend.ensureApp(required(query, "app"), { background: true });
     if (!this.trees.has(app.id)) {
-      this.trees.set(app.id, assignStableIds(await this.backend.tree(app), null));
+      this.trees.set(app.id, assignStableIds(await this.backend.tree(app), this.#idTable(app.id)));
     }
     app.window = this.trees.get(app.id).window;
     return app;
@@ -404,7 +408,26 @@ export class Sky {
     }
   }
 
+  #idTable(appId) {
+    let table = this.idTables.get(appId);
+    if (!table) {
+      table = { byKey: new Map(), nextId: 0 };
+      this.idTables.set(appId, table);
+    }
+    return table;
+  }
+
   async #screenshot(app, snapshot) {
+    if (this.forceScreenshotError) {
+      this.captureFailures += 1;
+      const raw = String(this.forceScreenshotError).repeat(this.captureFailures);
+      return {
+        url: null,
+        width: snapshot.window?.width ?? 0,
+        height: snapshot.window?.height ?? 0,
+        error: freshScreenshotError(raw),
+      };
+    }
     await mkdir(this.shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpg" : "png";
     const file = path.join(this.shotDir, `${app.id.replace(/[^\w.-]+/g, "_")}-${this.now()}.${ext}`);

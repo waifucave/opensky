@@ -77,6 +77,11 @@ func axCopy(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
     return value
 }
 
+func axElementValue(_ raw: CFTypeRef) -> AXUIElement? {
+    guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(raw, to: AXUIElement.self)
+}
+
 func axString(_ element: AXUIElement, _ attribute: String) -> String {
     axCopy(element, attribute) as? String ?? ""
 }
@@ -246,18 +251,17 @@ func isDesktopWindow(_ window: AXUIElement) -> Bool {
 }
 
 func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
-    let windows = (axCopy(app, AX.windows) as? [AXUIElement]) ?? []
-    if let raw = axCopy(app, AX.focusedWindow) {
-        let window = raw as! AXUIElement
-        if !isDesktopWindow(window) { return window }
+    let windows = cfChildren(axCopy(app, AX.windows))
+    if let raw = axCopy(app, AX.focusedWindow), let window = axElementValue(raw), !isDesktopWindow(window) {
+        return window
     }
     if let browser = windows.first(where: { !isDesktopWindow($0) }) { return browser }
-    if let raw = axCopy(app, AX.focusedWindow) { return raw as! AXUIElement }
+    if let raw = axCopy(app, AX.focusedWindow), let window = axElementValue(raw) { return window }
     return windows.first
 }
 
 func children(_ element: AXUIElement) -> [AXUIElement] {
-    axCopy(element, AX.children) as? [AXUIElement] ?? []
+    cfChildren(axCopy(element, AX.children))
 }
 
 func roleName(_ element: AXUIElement) -> String {
@@ -710,8 +714,7 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
         }
     }
     let menuCap = min(64, maxNodes)
-    if let menu = axCopy(root, AX.menuBar) {
-        let bar = menu as! AXUIElement
+    if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu) {
         if nodes.count < menuCap {
             let barIndex = add(bar, readSnapshot(bar), 0, nil)
             func walkOpen(_ element: AXUIElement, _ depth: Int, _ parent: Int, _ cap: Int) {
@@ -738,8 +741,7 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
     walk(window, 0, nil)
     var focusedIndex: Any = NSNull()
     var selected = ""
-    if let focused = axCopy(root, AX.focusedUIElement) {
-        let focusedElement = focused as! AXUIElement
+    if let rawFocused = axCopy(root, AX.focusedUIElement), let focusedElement = axElementValue(rawFocused) {
         selected = selectionText(focusedElement)
         if let match = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) }) {
             focusedIndex = match
@@ -843,7 +845,7 @@ func pump(_ seconds: Double) {
 
 func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
     guard let raw = axCopy(element, attribute) else { return nil }
-    return (raw as! AXUIElement)
+    return axElementValue(raw)
 }
 
 func waitForFocused(_ root: AXUIElement, _ seconds: Double) -> AXUIElement? {
@@ -914,20 +916,28 @@ func elementAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String) -> (A
     return nil
 }
 
+func isTypingName(_ name: String) -> Bool {
+    if keyGlyph(name) != nil { return true }
+    return name.unicodeScalars.count == 1
+}
+
 func resolvedKeys(_ message: [String: Any]) throws -> (CGEventFlags, [CGKeyCode]) {
     var (eventFlags, keys) = combo(from: message)
-    let explicitShift = !eventFlags.intersection([.maskShift, .maskAlternate]).isEmpty
+    let chord = !eventFlags.intersection([.maskCommand, .maskControl]).isEmpty
+    let explicitModifiers = !eventFlags.intersection([.maskShift, .maskAlternate]).isEmpty
     var codes: [CGKeyCode] = []
     for key in keys {
-        if explicitShift, let fallback = key.1 {
+        if chord && explicitModifiers, let fallback = key.1 {
             codes.append(CGKeyCode(fallback))
             continue
         }
-        guard let mapped = resolveKey(key.0, key.1) else {
-            try fail("key_not_found", "keyNotFound(\"\(key.0)\")")
+        if let mapped = resolveKey(key.0, key.1) {
+            if mapped.shift { eventFlags.insert(.maskShift) }
+            codes.append(CGKeyCode(mapped.code))
+            continue
         }
-        if mapped.shift { eventFlags.insert(.maskShift) }
-        codes.append(CGKeyCode(mapped.code))
+        if isTypingName(key.0) { continue }
+        try fail("key_not_found", "keyNotFound(\"\(key.0)\")")
     }
     return (eventFlags, codes)
 }
@@ -1176,6 +1186,48 @@ func modifierState(_ flags: CGEventFlags) -> UInt32 {
     return state
 }
 
+func shiftedForm(_ glyph: String) -> String? {
+    switch glyph {
+    case "1": return "!"
+    case "2": return "@"
+    case "3": return "#"
+    case "4": return "$"
+    case "5": return "%"
+    case "6": return "^"
+    case "7": return "&"
+    case "8": return "*"
+    case "9": return "("
+    case "0": return ")"
+    case "-": return "_"
+    case "=": return "+"
+    case "[": return "{"
+    case "]": return "}"
+    case "\\": return "|"
+    case ";": return ":"
+    case "'": return "\""
+    case ",": return "<"
+    case ".": return ">"
+    case "/": return "?"
+    case "`": return "~"
+    default:
+        guard glyph.unicodeScalars.count == 1, let scalar = glyph.unicodeScalars.first else { return nil }
+        let character = Character(scalar)
+        if character.isLetter { return String(character).uppercased() }
+        return nil
+    }
+}
+
+func characterFor(_ glyph: String, _ flags: CGEventFlags) -> String {
+    if flags.contains(.maskShift), let shifted = shiftedForm(glyph) { return shifted }
+    if flags.contains(.maskAlternate) || flags.contains(.maskShift),
+       let mapped = layoutCode(for: glyph),
+       let produced = translateKey(CGKeyCode(mapped.code), modifierState(flags)),
+       !produced.isEmpty {
+        return produced
+    }
+    return glyph
+}
+
 func layoutCode(for glyph: String) -> (code: Int, shift: Bool)? {
     let unmanaged = TISCopyCurrentKeyboardLayoutInputSource()
         ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
@@ -1315,8 +1367,7 @@ func closeOpenMenu(_ app: NSRunningApplication) -> Bool {
             depth += 1
         }
     }
-    if let menu = axCopy(root, AX.menuBar) {
-        let bar = menu as! AXUIElement
+    if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu) {
         for item in children(bar) where roleName(item) == "AXMenuBarItem" {
             let showing = menuOpen(item) || menuRemembered(item, app.processIdentifier)
             if !showing { continue }
@@ -1330,19 +1381,24 @@ func closeOpenMenu(_ app: NSRunningApplication) -> Bool {
     return closed
 }
 
-func deliverCharacter(_ app: NSRunningApplication, _ names: [String], _ codes: [CGKeyCode], _ flags: CGEventFlags) -> Bool {
-    if names.count != 1 || codes.count != 1 { return false }
+func deliverCharacter(_ app: NSRunningApplication, _ names: [String], _: [CGKeyCode], _ flags: CGEventFlags) -> Bool {
+    if names.count != 1 { return false }
     if !flags.intersection([.maskCommand, .maskControl]).isEmpty { return false }
-    let glyph: String
-    if flags.contains(.maskShift) || flags.contains(.maskAlternate) {
-        guard let produced = translateKey(codes[0], modifierState(flags)), !produced.isEmpty else { return false }
-        glyph = produced
-    } else {
-        guard let plain = keyGlyph(names[0]), !plain.isEmpty else { return false }
-        glyph = plain
+    let base = keyGlyph(names[0]) ?? (names[0].unicodeScalars.count == 1 ? names[0] : nil)
+    guard let base else { return false }
+    let wanted = characterFor(base, flags)
+    if let focused = textEntry(app), (try? insertText(focused, wanted)) == true { return true }
+    if let mapped = layoutCode(for: wanted) {
+        var postFlags = CGEventFlags()
+        if mapped.shift { postFlags.insert(.maskShift) }
+        if flags.contains(.maskAlternate) { postFlags.insert(.maskAlternate) }
+        let code = CGKeyCode(mapped.code)
+        postKey(code, true, postFlags, app.processIdentifier)
+        postKey(code, false, postFlags, app.processIdentifier)
+        return true
     }
-    guard let focused = textEntry(app) else { return false }
-    return (try? insertText(focused, glyph)) == true
+    postUnicode(wanted, app.processIdentifier)
+    return true
 }
 
 func deliverPaste(_ app: NSRunningApplication) -> Bool {
@@ -1355,7 +1411,7 @@ func deliverPaste(_ app: NSRunningApplication) -> Bool {
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let (_, keys) = combo(from: message)
     let (resolvedFlags, codes) = try resolvedKeys(message)
-    if codes.isEmpty && resolvedFlags.isEmpty {
+    if codes.isEmpty && resolvedFlags.isEmpty && !names.contains(where: isTypingName) {
         try fail("key_not_found", "keyNotFound(\"\")")
     }
     let names = keys.map { $0.0 }
@@ -1498,31 +1554,43 @@ func axWindowID(_ element: AXUIElement) -> CGWindowID? {
     return wid
 }
 
-func windowNumber(_ pid: pid_t, _ title: String, _ frame: CGRect) -> CGWindowID? {
+func cgWindowRecord(_ wid: CGWindowID) -> [String: Any]? {
     guard let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
         return nil
     }
-    var best: (id: CGWindowID, score: CGFloat)?
-    for item in info {
-        let owner = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1
-        if owner != pid { continue }
-        let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-        if layer != 0 { continue }
-        guard let wid = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
-        var score: CGFloat = 0
-        let name = item[kCGWindowName as String] as? String ?? ""
-        if !title.isEmpty && name != title { score += 50 }
-        if let bounds = item[kCGWindowBounds as String] as? [String: Any] {
-            let x = (bounds["X"] as? NSNumber)?.doubleValue ?? 0
-            let y = (bounds["Y"] as? NSNumber)?.doubleValue ?? 0
-            let width = (bounds["Width"] as? NSNumber)?.doubleValue ?? 0
-            let height = (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
-            score += abs(CGFloat(x) - frame.minX) + abs(CGFloat(y) - frame.minY)
-            score += abs(CGFloat(width) - frame.width) + abs(CGFloat(height) - frame.height)
+    return info.first { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == wid }
+}
+
+func imageIsBlank(_ image: CGImage) -> Bool {
+    let sampleW = min(max(image.width, 1), 24)
+    let sampleH = min(max(image.height, 1), 24)
+    var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+    let blank = pixels.withUnsafeMutableBytes { raw -> Bool in
+        guard let context = CGContext(
+            data: raw.baseAddress,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+        var low = 255
+        var high = 0
+        var index = 0
+        while index + 2 < raw.count {
+            let red = Int(raw[index])
+            let green = Int(raw[index + 1])
+            let blue = Int(raw[index + 2])
+            low = min(low, min(red, min(green, blue)))
+            high = max(high, max(red, max(green, blue)))
+            index += 4
         }
-        if best == nil || score < best!.score { best = (wid, score) }
+        return high - low <= 14
     }
-    return best?.id
+    return blank
 }
 
 func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
@@ -1551,6 +1619,8 @@ func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
 final class CapturedShot: @unchecked Sendable {
     var data: Data?
     var message: String?
+    var width = 0
+    var height = 0
     var done = false
 }
 
@@ -1570,27 +1640,6 @@ func backingScale(_ frame: CGRect) -> CGFloat {
     return scale > 0 ? scale : 2
 }
 
-func frameDistance(_ left: CGRect, _ right: CGRect) -> CGFloat {
-    abs(left.width - right.width) + abs(left.height - right.height)
-        + abs(left.minX - right.minX) + abs(left.minY - right.minY)
-}
-
-func pickShareableWindow(_ windows: [SCWindow], _ wid: CGWindowID, _ pid: pid_t, _ axFrame: CGRect) -> SCWindow? {
-    let owned = windows.filter { $0.owningApplication?.processID == pid }
-    let pool = owned.isEmpty ? windows.filter { $0.windowID == wid } : owned
-    let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
-    return pool.min { left, right in
-        func penalty(_ window: SCWindow) -> CGFloat {
-            let area = max(window.frame.width, 1) * max(window.frame.height, 1)
-            var score = frameDistance(window.frame, axFrame)
-            if axArea > 10_000 && area < axArea * 0.75 { score += 100_000 }
-            if window.windowID == wid { score -= 1 }
-            return score
-        }
-        return penalty(left) < penalty(right)
-    }
-}
-
 func singleFault(_ message: String) -> String {
     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return "Could not capture the window." }
@@ -1602,45 +1651,108 @@ func singleFault(_ message: String) -> String {
     return line
 }
 
-func captureIndependentWindow(_ wid: CGWindowID, _ pid: pid_t, _ axFrame: CGRect) -> (Data?, String?) {
+@MainActor
+func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false) async throws -> CGImage {
+    let filter: SCContentFilter
+    let config = SCStreamConfiguration()
+    config.width = max(pixelW, 1)
+    config.height = max(pixelH, 1)
+    config.preservesAspectRatio = true
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.scalesToFit = true
+    if thumbnail, let display {
+        filter = SCContentFilter(display: display, includingWindows: [window])
+        let width = max(window.frame.width, 1)
+        let height = max(window.frame.height, 1)
+        let x = window.frame.minX - display.frame.minX
+        let y = flipY ? display.frame.maxY - window.frame.maxY : window.frame.minY - display.frame.minY
+        config.sourceRect = CGRect(x: x, y: y, width: width, height: height)
+    } else {
+        filter = SCContentFilter(desktopIndependentWindow: window)
+        config.ignoreShadowsSingleWindow = true
+    }
+    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
+func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
     connectWindowServer()
     let box = CapturedShot()
-    let scale = backingScale(axFrame)
-    let pixelW = max(Int((axFrame.width * scale).rounded()), 1)
-    let pixelH = max(Int((axFrame.height * scale).rounded()), 1)
+    let axW = max(Int(axFrame.width), 1)
+    let axH = max(Int(axFrame.height), 1)
+    box.width = axW
+    box.height = axH
     Task { @MainActor in
         defer { box.done = true }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let window = pickShareableWindow(content.windows, wid, pid, axFrame) else {
+            guard let window = content.windows.first(where: { $0.windowID == wid }) else {
                 box.message = "Window \(wid) is not in the shareable window list."
                 return
             }
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            let config = SCStreamConfiguration()
-            config.width = pixelW
-            config.height = pixelH
+            let record = cgWindowRecord(wid)
+            let layer = (record?[kCGWindowLayer as String] as? NSNumber)?.intValue ?? window.windowLayer
+            if layer != 0 || window.windowLayer != 0 {
+                box.message = "Window \(wid) is not a document window."
+                return
+            }
+            let title = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if title == "menu bar" || title == "menubar" {
+                box.message = "Window \(wid) is not a document window."
+                return
+            }
+            let scale = backingScale(axFrame)
+            let fullW = max(Int((axFrame.width * scale).rounded()), 1)
+            let fullH = max(Int((axFrame.height * scale).rounded()), 1)
             let shareArea = max(window.frame.width, 1) * max(window.frame.height, 1)
             let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
-            config.scalesToFit = shareArea >= axArea * 0.75
-            config.preservesAspectRatio = true
-            config.ignoreShadowsSingleWindow = true
-            config.showsCursor = false
-            config.capturesAudio = false
-            config.pixelFormat = kCVPixelFormatType_32BGRA
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            box.data = jpegData(image, max(Int(axFrame.width), 1), max(Int(axFrame.height), 1))
-            if box.data == nil { box.message = "The window image could not be encoded." }
+            let sidebar = axArea > 10_000 && shareArea < axArea * 0.75
+            let screen = content.displays.first { $0.frame.intersects(window.frame) } ?? content.displays.first
+            let thumbScale = backingScale(window.frame)
+            let thumbW = max(Int((window.frame.width * thumbScale).rounded()), 1)
+            let thumbH = max(Int((window.frame.height * thumbScale).rounded()), 1)
+            let thumbPointW = max(Int(window.frame.width.rounded()), 1)
+            let thumbPointH = max(Int(window.frame.height.rounded()), 1)
+            func keep(_ image: CGImage, _ pointW: Int, _ pointH: Int) -> Bool {
+                if imageIsBlank(image) { return false }
+                box.data = jpegData(image, pointW, pointH)
+                if box.data == nil {
+                    box.message = "The window image could not be encoded."
+                } else {
+                    box.width = pointW
+                    box.height = pointH
+                    box.message = nil
+                }
+                return true
+            }
+            if sidebar {
+                let thumb = try await captureConfigured(window, thumbW, thumbH, screen, true)
+                if keep(thumb, thumbPointW, thumbPointH) { return }
+                let flipped = try await captureConfigured(window, thumbW, thumbH, screen, true, true)
+                if keep(flipped, thumbPointW, thumbPointH) { return }
+                let full = try await captureConfigured(window, fullW, fullH, nil, false)
+                if keep(full, axW, axH) { return }
+            } else {
+                let full = try await captureConfigured(window, fullW, fullH, nil, false)
+                if keep(full, axW, axH) { return }
+                let thumb = try await captureConfigured(window, thumbW, thumbH, screen, true)
+                if keep(thumb, thumbPointW, thumbPointH) { return }
+                let flipped = try await captureConfigured(window, thumbW, thumbH, screen, true, true)
+                if keep(flipped, thumbPointW, thumbPointH) { return }
+            }
+            box.data = nil
+            box.message = "The window image is blank."
         } catch {
             box.message = singleFault(error.localizedDescription)
         }
     }
-    let deadline = Date().addingTimeInterval(8)
+    let deadline = Date().addingTimeInterval(12)
     while !box.done && Date() < deadline {
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
     }
-    if !box.done { return (nil, "Screen capture timed out.") }
-    return (box.data, box.message)
+    if !box.done { return (nil, "Screen capture timed out.", axW, axH) }
+    return (box.data, box.message, box.width, box.height)
 }
 
 func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String: Any] {
@@ -1653,21 +1765,23 @@ func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String:
     ]
 }
 
-func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
+func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
     connectWindowServer()
     let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpg"
     let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpg" : requested
     let width = max(Int(tree.window.width), 1)
     let height = max(Int(tree.window.height), 1)
     let title = (tree.snapshot["windowTitle"] as? String) ?? ""
-    let wid = axWindowID(tree.windowElement) ?? windowNumber(app.processIdentifier, title, tree.window)
-    guard let wid else {
+    if message["forceError"] as? Bool == true {
+        return screenshotError(singleFault(text(message["forceMessage"]) ?? "Could not capture the window."), width, height)
+    }
+    guard let wid = axWindowID(tree.windowElement) else {
         return screenshotError("Could not find window id \(title). The window is not in the window list.", width, height)
     }
     if !CGPreflightScreenCaptureAccess() {
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
-    let (data, captureMessage) = captureIndependentWindow(wid, app.processIdentifier, tree.window)
+    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window)
     guard let data else {
         return screenshotError(singleFault(captureMessage ?? "Could not capture window \(wid)."), width, height)
     }
@@ -1676,7 +1790,7 @@ func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: B
     } catch {
         return screenshotError("Could not write the screenshot.", width, height)
     }
-    return ["path": path, "width": width, "height": height, "fileWritten": true, "mimeType": "image/jpeg"]
+    return ["path": path, "width": shotW, "height": shotH, "fileWritten": true, "mimeType": "image/jpeg"]
 }
 
 func framesDiffer(_ before: CGRect?, _ after: CGRect?) -> Bool {
@@ -1825,8 +1939,13 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
     let viewport = Double(max(vertical ? areaFrame.height : areaFrame.width, 1))
     let fractional = current >= 0 && current <= 1
     let page: Double
+    if boolAttr(bar, AX.enabled) == false {
+        try fail("scroll_failed", "The scroll bar did not move")
+    }
     if fractional {
-        guard let fraction = pageFraction(area, bar, vertical, viewport) else { return false }
+        guard let fraction = pageFraction(area, bar, vertical, viewport) else {
+            try fail("scroll_failed", "The scroll bar did not move")
+        }
         page = fraction
     } else {
         page = viewport
@@ -1835,7 +1954,9 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
     if fractional { target = min(1, max(0, target)) }
     if abs(target - current) >= 0.0001 {
         let boxed = NSNumber(value: target)
-        if AXUIElementSetAttributeValue(bar, AX.value as CFString, boxed) != .success { return false }
+        if AXUIElementSetAttributeValue(bar, AX.value as CFString, boxed) != .success {
+            try fail("scroll_failed", "The scroll bar did not move")
+        }
     }
     let deadline = Date().addingTimeInterval(0.5)
     var after = scrollValue(bar) ?? current

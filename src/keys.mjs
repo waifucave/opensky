@@ -216,6 +216,10 @@ export function toMacCombo(spec) {
     else {
       const code = MAC_CODES.get(part);
       if (code == null) {
+        if ([...part].length === 1) {
+          keys.push({ name: part });
+          continue;
+        }
         throw new SkyError("key_not_found", `keyNotFound(${JSON.stringify(part)})`);
       }
       keys.push({ name: part, code });

@@ -64,7 +64,7 @@ node scripts/macos-parity.mjs
 | `drag({ app, from_x, from_y, to_x, to_y })` | Window-relative points. |
 | `paste({ app, text, format })` | `format` is `text`, `md`, or `html`. The previous clipboard is restored. |
 | `perform_secondary_action({ app, element_index, action })` | The action must already be listed on that element. |
-| `press_key({ app, key, duration })` | xdotool-style keys, sent to that app. A single uppercase letter is shift plus that letter. Return and Enter insert a newline in a text field, and press Equals in Calculator. Unknown names fail with `key_not_found`. |
+| `press_key({ app, key, duration })` | xdotool-style keys, sent to that app. A single uppercase letter is shift plus that letter. Named keys such as `slash` resolve to the character, then to the current layout's key. Any single character, including `é`, is accepted. Return and Enter insert a newline in a text field, and press Equals in Calculator. Unknown names fail with `key_not_found`. |
 | `scroll({ app, element_index, x, y, direction, pages })` | Direction is `up`, `down`, `left`, `right`, or `u`, `d`, `l`, `r`. One page is the visible fraction of that scroll bar. |
 | `select_text({ app, element_index, text, prefix, suffix, selection_type })` | `selection_type` is `text`, `cursor_before`, or `cursor_after`. |
 | `set_value({ app, element_index, value })` | Sets an editable value. |
@@ -167,7 +167,7 @@ npx playwright install chromium-headless-shell
 - Windows implements launch, tree, click, drag, scroll, type, and clipboard. `set_value`, `select_text`, `perform_secondary_action`, and screenshot return `not_wired`. `press_key` uses SendKeys, which is not per-window.
 - Anthropic `zoom`, cursor position, and mouse down or up are refused.
 - OpenRouter's public Messages schema used for this work did not list a native computer tool. Claude is given function tools, not a claim of native computer-tool passthrough.
-- macOS screenshots initialize CoreGraphics before ScreenCaptureKit. Capture uses `SCContentFilter(desktopIndependentWindow:)` sized to the accessibility frame times the screen scale, with `ignoreShadowsSingleWindow`, and prefers a shareable window whose frame matches that accessibility frame over a Stage Manager thumbnail. A capture failure is one fresh `screenshot.error` and does not drop the tree. `CGWindowListCreateImage` is not called. That path is not executed here.
+- macOS screenshots initialize CoreGraphics before ScreenCaptureKit. Capture uses the accessibility window's `CGWindowID` and that `SCWindow` only. A Stage Manager thumbnail of that same window is used when the full backing is blank. A blank image sets `screenshot.error` instead of returning white, and the error text is replaced on each call. `CGWindowListCreateImage` is not called. That path is not executed here.
 - The browser host is tested with a fake extension that speaks the native-messaging protocol. A real Winter for Chrome install, the popup consent switch, the extension's CDP allowlist, macOS `LOCAL_PEERPID`, and the Windows named-pipe ACL were not run here. Screenshot device pixels on a real Chrome tab are therefore unverified. The clip asks for CSS pixels at scale 1.
 
 ## Sources

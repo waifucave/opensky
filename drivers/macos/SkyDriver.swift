@@ -1410,11 +1410,11 @@ func deliverPaste(_ app: NSRunningApplication) -> Bool {
 
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let (_, keys) = combo(from: message)
+    let names = keys.map { $0.0 }
     let (resolvedFlags, codes) = try resolvedKeys(message)
     if codes.isEmpty && resolvedFlags.isEmpty && !names.contains(where: isTypingName) {
         try fail("key_not_found", "keyNotFound(\"\")")
     }
-    let names = keys.map { $0.0 }
     let returning = !names.isEmpty && zip(names, codes).allSatisfy { isReturnKey($0.0, $0.1) } && resolvedFlags.isEmpty
     if returning && deliverReturn(app) { return }
     let escaping = !names.isEmpty && zip(names, codes).allSatisfy { isEscapeKey($0.0, $0.1) } && resolvedFlags.isEmpty
@@ -1663,7 +1663,7 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
     config.pixelFormat = kCVPixelFormatType_32BGRA
     config.scalesToFit = true
     if thumbnail, let display {
-        filter = SCContentFilter(display: display, includingWindows: [window])
+        filter = SCContentFilter(display: display, including: [window])
         let width = max(window.frame.width, 1)
         let height = max(window.frame.height, 1)
         let x = window.frame.minX - display.frame.minX

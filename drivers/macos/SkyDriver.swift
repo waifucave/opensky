@@ -2078,6 +2078,44 @@ func displayCropRect(_ window: SCWindow, _ axFrame: CGRect, _ display: SCDisplay
     return rect
 }
 
+func cgWindowList() -> [[String: Any]] {
+    CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+}
+
+func cgBounds(_ value: Any?) -> CGRect? {
+    guard let dict = value as? [String: Any] else { return nil }
+    func number(_ key: String) -> Double? {
+        (dict[key] as? NSNumber)?.doubleValue
+    }
+    guard let x = number("X"), let y = number("Y"), let width = number("Width"), let height = number("Height") else {
+        return nil
+    }
+    return CGRect(x: x, y: y, width: width, height: height)
+}
+
+func cgOnScreen(_ record: [String: Any]) -> Bool {
+    let value = record[kCGWindowIsOnscreen as String]
+    if let number = value as? NSNumber { return number.boolValue }
+    if let flag = value as? Bool { return flag }
+    return false
+}
+
+func windowIsCovered(_ wid: CGWindowID, _ frame: CGRect, _ windows: [[String: Any]]) -> Bool {
+    var above = true
+    for record in windows {
+        let id = (record[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+        if id == wid {
+            above = false
+            continue
+        }
+        if !above || !cgOnScreen(record) { continue }
+        guard let bounds = cgBounds(record[kCGWindowBounds as String]) else { return true }
+        if bounds.isEmpty || frame.isEmpty { continue }
+        if frame.intersects(bounds) { return true }
+    }
+    return above
+}
+
 @MainActor
 func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true) async throws -> CGImage {
     let filter: SCContentFilter
@@ -2113,8 +2151,13 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
 }
 
 @MainActor
-func captureDisplayCrop(_ display: SCDisplay, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool) async throws -> CGImage {
-    let filter = SCContentFilter(display: display, excludingWindows: [])
+func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ windowOnly: Bool) async throws -> CGImage {
+    let filter: SCContentFilter
+    if windowOnly {
+        filter = SCContentFilter(display: display, including: [window])
+    } else {
+        filter = SCContentFilter(display: display, excludingWindows: [])
+    }
     let config = SCStreamConfiguration()
     config.preservesAspectRatio = true
     config.showsCursor = false
@@ -2148,9 +2191,9 @@ func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCD
 }
 
 @MainActor
-func captureCrop(_ display: SCDisplay, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ facts: String) async -> (CGImage?, String?) {
+func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ facts: String, _ windowOnly: Bool) async -> (CGImage?, String?) {
     do {
-        return (try await captureDisplayCrop(display, rect, pixelW, pixelH, flipY), nil)
+        return (try await captureDisplayCrop(display, window, rect, pixelW, pixelH, flipY, windowOnly), nil)
     } catch {
         return (nil, withWindowFacts(captureFailure(error), facts))
     }
@@ -2226,8 +2269,12 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 let cropH = max(Int((rect.height * cropScale).rounded()), 1)
                 let cropPointW = max(Int(rect.width.rounded()), 1)
                 let cropPointH = max(Int(rect.height.rounded()), 1)
-                if kept(await captureCrop(screen, rect, cropW, cropH, false, facts), cropPointW, cropPointH) { return }
-                if kept(await captureCrop(screen, rect, cropW, cropH, true, facts), cropPointW, cropPointH) { return }
+                if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
+                if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, true), cropPointW, cropPointH) { return }
+                if !windowIsCovered(wid, rect, cgWindowList()) {
+                    if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, false), cropPointW, cropPointH) { return }
+                    if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, false), cropPointW, cropPointH) { return }
+                }
             }
             if !sidebar {
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }

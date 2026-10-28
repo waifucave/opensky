@@ -24,6 +24,24 @@ export function planKeyDelivery(state) {
   return { ok: false, error: "no_focused_element", events: [] };
 }
 
+/**
+ * Empty text and a selection that covers the whole value replace AXValue.
+ * Any other selection is an AXSelectedText replacement at the cursor.
+ */
+export function textEditPlan({ value = "", selectionLocation = null, selectionLength = 0 } = {}) {
+  const current = String(value);
+  const location = selectionLocation == null ? current.length : selectionLocation;
+  const replacesAll = current.length === 0 || (location === 0 && selectionLength >= current.length);
+  return replacesAll ? { method: "ax-value", replacesAll: true } : { method: "ax-selected-text", replacesAll: false };
+}
+
+/** Escape on a keypad presses All Clear. Entry Clear is only the first press when AC is not showing. */
+export function escapeClearPlan({ hasAllClear, hasEntryClear }) {
+  if (hasAllClear) return { ok: true, presses: ["all-clear"], error: null };
+  if (hasEntryClear) return { ok: true, presses: ["entry-clear", "all-clear"], error: null };
+  return { ok: false, presses: [], error: "no_focused_element" };
+}
+
 export function postedTextResult(changed) {
   if (!changed) return { ok: false, error: "type_failed" };
   return { ok: true, error: null };

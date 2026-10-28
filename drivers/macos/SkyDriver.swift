@@ -905,6 +905,15 @@ func performedAccessibilityClick(_ message: [String: Any], _ tree: BuiltTree) th
     let names = rawActions(element)
     let button = text(message["button"]) ?? "left"
     let count = max(Int(number(message["count"]) ?? 1), 1)
+    if (button == "left" || button == "l") && isTextEntry(element) {
+        let focused = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue) == .success
+        var pressed = false
+        if names.contains("AXPress") {
+            pressed = AXUIElementPerformAction(element, "AXPress" as CFString) == .success
+        }
+        if focused || pressed { return true }
+        return false
+    }
     let action: String?
     if button == "right" || button == "r" {
         action = names.contains("AXShowMenu") ? "AXShowMenu" : nil
@@ -1048,31 +1057,57 @@ func containsTyped(_ haystack: String, _ needle: String) -> Bool {
     return right.isEmpty || left.contains(right)
 }
 
+func selectedRange(_ element: AXUIElement, _ utf16Length: Int) -> (location: Int, length: Int) {
+    var location = utf16Length
+    var length = 0
+    if let raw = axCopy(element, AX.selectedTextRange) {
+        var range = CFRange(location: utf16Length, length: 0)
+        if AXValueGetValue(raw as! AXValue, .cfRange, &range) {
+            location = range.location
+            length = range.length
+        }
+    }
+    if location < 0 || location > utf16Length { location = utf16Length }
+    if length < 0 { length = 0 }
+    if location + length > utf16Length { length = utf16Length - location }
+    return (location, length)
+}
+
+func attributeSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
+    var settable = DarwinBoolean(false)
+    return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
+}
+
+func valueLanded(_ element: AXUIElement, _ wanted: String, _ typed: String, _ allowContains: Bool) -> Bool {
+    guard let after = axCopy(element, AX.value) as? String else { return false }
+    let text = normalizedText(after)
+    if text == normalizedText(wanted) { return true }
+    let needle = normalizedText(typed).lowercased()
+    return allowContains && !needle.isEmpty && text.lowercased().contains(needle)
+}
+
 func insertText(_ element: AXUIElement, _ value: String) throws -> Bool {
     guard valueIsSettable(element) else { return false }
     let rawValue = axCopy(element, AX.value)
     if !(rawValue is String || (rawValue == nil && isTextEntry(element))) { return false }
     let current = (rawValue as? String) ?? ""
     let ns = current as NSString
-    var location = ns.length
-    var length = 0
-    if let raw = axCopy(element, AX.selectedTextRange) {
-        var range = CFRange(location: ns.length, length: 0)
-        if AXValueGetValue(raw as! AXValue, .cfRange, &range) {
-            location = range.location
-            length = range.length
+    let range = selectedRange(element, ns.length)
+    let replacesAll = ns.length == 0 || (range.location == 0 && range.length >= ns.length)
+    let updated = replacesAll ? value : ns.replacingCharacters(in: NSRange(location: range.location, length: range.length), with: value)
+    if replacesAll {
+        if AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString) != .success { return false }
+    } else if attributeSettable(element, AX.selectedText) {
+        if AXUIElementSetAttributeValue(element, AX.selectedText as CFString, value as CFString) != .success {
+            if AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString) != .success { return false }
         }
+    } else if AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString) != .success {
+        return false
     }
-    if location < 0 || location > ns.length { location = ns.length }
-    if length < 0 { length = 0 }
-    if location + length > ns.length { length = ns.length - location }
-    let updated = ns.replacingCharacters(in: NSRange(location: location, length: length), with: value)
-    let error = AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString)
-    if error != .success { return false }
-    let wanted = normalizedText(updated)
+    let allowContains = replacesAll && isAddressField(element)
     let deadline = Date().addingTimeInterval(0.6)
     while true {
-        if let after = axCopy(element, AX.value) as? String, normalizedText(after) == wanted { return true }
+        if valueLanded(element, updated, value, allowContains) { return true }
         if Date() >= deadline { break }
         pump(0.05)
     }
@@ -1267,24 +1302,6 @@ func waitForNavigation(_ app: NSRunningApplication, _ before: String, _ expected
     }
 }
 
-func replaceText(_ element: AXUIElement, _ value: String) throws {
-    guard valueIsSettable(element) else {
-        try fail("type_failed", "The text element is not settable")
-    }
-    if AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString) != .success {
-        try fail("type_failed", "The text element did not accept a value")
-    }
-    let needle = normalizedText(value).lowercased()
-    let deadline = Date().addingTimeInterval(0.6)
-    while true {
-        let after = normalizedText((axCopy(element, AX.value) as? String) ?? "").lowercased()
-        if after == needle || (!needle.isEmpty && after.contains(needle)) { return }
-        if Date() >= deadline { break }
-        pump(0.05)
-    }
-    try fail("type_failed", "The text element value did not change")
-}
-
 func confirmAddress(_ element: AXUIElement, _ app: NSRunningApplication, _ expected: String) throws {
     let before = navigationToken(app)
     if AXUIElementPerformAction(element, "AXConfirm" as CFString) == .success && waitForNavigation(app, before, expected) {
@@ -1303,8 +1320,11 @@ func typeAddress(_ element: AXUIElement, _ app: NSRunningApplication, _ value: S
     focusElement(element, app)
     let confirm = value.contains("\n") || value.contains("\r")
     let body = confirm ? stripTrailingBreaks(value) : value
-    try replaceText(element, body)
-    if confirm { try confirmAddress(element, app, body) }
+    if try insertText(element, body) {
+        if confirm { try confirmAddress(element, app, body) }
+        return
+    }
+    try fail("type_failed", "Typed text did not appear in the focused element")
 }
 
 func endsWithBreak(_ value: String) -> Bool {
@@ -1548,10 +1568,48 @@ func labelMatches(_ labels: [String], _ tokens: [String]) -> Bool {
     }
 }
 
+func isAllClearLabel(_ label: String) -> Bool {
+    label == "ac" || label == "allclear" || label == "all clear" || label.contains("all clear") || label.contains("allclear")
+}
+
+func isEntryClearLabel(_ label: String) -> Bool {
+    label == "c" || label == "clear"
+}
+
+func clearButton(_ buttons: [AXUIElement], _ allClear: Bool) -> AXUIElement? {
+    buttons.first { element in
+        rawActions(element).contains("AXPress") && buttonLabels(element).contains { label in
+            allClear ? isAllClearLabel(label) : isEntryClearLabel(label)
+        }
+    }
+}
+
+func pressOne(_ element: AXUIElement) throws {
+    if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
+        try fail("action_failed", "Button press failed")
+    }
+    pump(0.05)
+}
+
+func pressAllClear(_ app: NSRunningApplication) throws -> Bool {
+    guard let window = focusedWindow(elementApp(app)) else { return false }
+    let buttons = windowButtons(window, 400)
+    if !looksLikeKeypad(buttons) { return false }
+    if let all = clearButton(buttons, true) {
+        try pressOne(all)
+        return true
+    }
+    guard let entry = clearButton(buttons, false) else { return false }
+    try pressOne(entry)
+    let again = windowButtons(window, 400)
+    if let next = clearButton(again, true) ?? clearButton(again, false) {
+        try pressOne(next)
+    }
+    return true
+}
+
 func keypadTokens(_ name: String) -> [String]? {
     switch name.lowercased() {
-    case "escape", "esc":
-        return ["clear", "c", "ac", "all clear", "escape"]
     case "delete", "del", "backspace", "bksp":
         return ["delete", "backspace", "del"]
     default:
@@ -1575,6 +1633,8 @@ func windowButtons(_ root: AXUIElement, _ limit: Int) -> [AXUIElement] {
 }
 
 func pressKeypadKey(_ app: NSRunningApplication, _ name: String) throws -> Bool {
+    let folded = name.lowercased()
+    if folded == "escape" || folded == "esc" { return try pressAllClear(app) }
     guard let tokens = keypadTokens(name), let window = focusedWindow(elementApp(app)) else { return false }
     let buttons = windowButtons(window, 400)
     if !looksLikeKeypad(buttons) { return false }
@@ -1962,6 +2022,15 @@ func singleFault(_ message: String) -> String {
     return line
 }
 
+func captureFailure(_ error: Error) -> String {
+    let text = error.localizedDescription
+    let folded = text.lowercased()
+    if folded.contains("invalid parameter") || folded.contains("invalid argument") {
+        return "Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter)."
+    }
+    return singleFault(text)
+}
+
 @MainActor
 func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false) async throws -> CGImage {
     let filter: SCContentFilter
@@ -1979,12 +2048,30 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
         let height = max(window.frame.height, 1)
         let x = window.frame.minX - display.frame.minX
         let y = flipY ? display.frame.maxY - window.frame.maxY : window.frame.minY - display.frame.minY
-        config.sourceRect = CGRect(x: x, y: y, width: width, height: height)
+        let bounds = CGRect(x: 0, y: 0, width: max(display.frame.width, 1), height: max(display.frame.height, 1))
+        let clipped = CGRect(x: x, y: y, width: width, height: height).intersection(bounds)
+        if clipped.width < 1 || clipped.height < 1 {
+            throw NSError(domain: "opensky.capture", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter).",
+            ])
+        }
+        config.sourceRect = clipped
+        config.width = max(Int((CGFloat(pixelW) * clipped.width / width).rounded()), 1)
+        config.height = max(Int((CGFloat(pixelH) * clipped.height / height).rounded()), 1)
     } else {
         filter = SCContentFilter(desktopIndependentWindow: window)
         config.ignoreShadowsSingleWindow = true
     }
     return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
+@MainActor
+func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool) async -> (CGImage?, String?) {
+    do {
+        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY), nil)
+    } catch {
+        return (nil, captureFailure(error))
+    }
 }
 
 func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
@@ -2037,25 +2124,24 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 }
                 return true
             }
+            func kept(_ shot: (CGImage?, String?), _ pointW: Int, _ pointH: Int) -> Bool {
+                if let failure = shot.1 { box.message = failure }
+                guard let image = shot.0 else { return false }
+                return keep(image, pointW, pointH)
+            }
             if sidebar {
-                let thumb = try await captureConfigured(window, thumbW, thumbH, screen, true)
-                if keep(thumb, thumbPointW, thumbPointH) { return }
-                let flipped = try await captureConfigured(window, thumbW, thumbH, screen, true, true)
-                if keep(flipped, thumbPointW, thumbPointH) { return }
-                let full = try await captureConfigured(window, fullW, fullH, nil, false)
-                if keep(full, axW, axH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, false), thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, true), thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, fullW, fullH, nil, false, false), axW, axH) { return }
             } else {
-                let full = try await captureConfigured(window, fullW, fullH, nil, false)
-                if keep(full, axW, axH) { return }
-                let thumb = try await captureConfigured(window, thumbW, thumbH, screen, true)
-                if keep(thumb, thumbPointW, thumbPointH) { return }
-                let flipped = try await captureConfigured(window, thumbW, thumbH, screen, true, true)
-                if keep(flipped, thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, fullW, fullH, nil, false, false), axW, axH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, false), thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, true), thumbPointW, thumbPointH) { return }
             }
             box.data = nil
-            box.message = "The window image is blank."
+            if box.message == nil { box.message = "The window image is blank." }
         } catch {
-            box.message = singleFault(error.localizedDescription)
+            box.message = captureFailure(error)
         }
     }
     let deadline = Date().addingTimeInterval(12)

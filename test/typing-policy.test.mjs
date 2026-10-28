@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { toMacCombo } from "../src/keys.mjs";
 import { producedCharacter } from "../src/layout-keys.mjs";
 import { Sky } from "../src/sky.mjs";
-import { addressTypePlan, calculatorKeyPlan, looksLikeUrl, nonTextKeyPlan, planKeyDelivery, postedTextResult } from "../src/typing-policy.mjs";
+import { addressTypePlan, calculatorKeyPlan, escapeClearPlan, looksLikeUrl, nonTextKeyPlan, planKeyDelivery, postedTextResult, textEditPlan } from "../src/typing-policy.mjs";
 
 const PT = {
   18: { 0: "1", 2: "!" },
@@ -75,6 +75,32 @@ test("address typing edits the field through accessibility", () => {
   assert.equal(newline.method, "ax");
   assert.equal(newline.confirm, true);
   assert.equal(newline.value, "zz");
+});
+
+test("text is inserted at the selection unless the field is empty or fully selected", () => {
+  assert.deepEqual(textEditPlan({ value: "", selectionLocation: 0, selectionLength: 0 }), { method: "ax-value", replacesAll: true });
+  assert.deepEqual(textEditPlan({ value: "https://example.com", selectionLocation: 0, selectionLength: "https://example.com".length }), {
+    method: "ax-value",
+    replacesAll: true,
+  });
+  assert.deepEqual(textEditPlan({ value: "https://example.com", selectionLocation: 8, selectionLength: 0 }), {
+    method: "ax-selected-text",
+    replacesAll: false,
+  });
+  assert.equal(textEditPlan({ value: "abc", selectionLocation: 1, selectionLength: 1 }).method, "ax-selected-text");
+});
+
+test("escape on a keypad presses all clear", () => {
+  assert.deepEqual(escapeClearPlan({ hasAllClear: true, hasEntryClear: true }), { ok: true, presses: ["all-clear"], error: null });
+  assert.deepEqual(escapeClearPlan({ hasAllClear: false, hasEntryClear: true }), {
+    ok: true,
+    presses: ["entry-clear", "all-clear"],
+    error: null,
+  });
+  const missing = escapeClearPlan({ hasAllClear: false, hasEntryClear: false });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, "no_focused_element");
+  assert.deepEqual(missing.presses, []);
 });
 
 test("background calculator keys press a button and post nothing", () => {
@@ -175,4 +201,8 @@ test("the mac driver posts key events only to the target pid", () => {
   assert.match(source, /func pressKeypadKey/);
   assert.match(source, /func looksLikeUrl/);
   assert.match(source, /isTextEntry\(focused\)/);
+  assert.match(source, /func pressAllClear/);
+  assert.match(source, /AX\.selectedText as CFString/);
+  assert.match(source, /isTextEntry\(element\)/);
+  assert.match(source, /ScreenCaptureKit rejected the capture \(invalid parameter\)/);
 });

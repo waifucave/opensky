@@ -23,9 +23,11 @@ export const BEHAVIORS = [
   "sky.get_app_state.diff",
   "sky.get_app_state.unread_text",
   "sky.get_app_state.background_launch",
+  "sky.get_app_state.app_path",
   "sky.get_app_state.settle_1s",
   "sky.get_app_state.settle_loading",
   "sky.click.element_index",
+  "sky.click.string_index",
   "sky.click.coordinates",
   "sky.click.element_index_wins",
   "sky.click.out_of_bounds",
@@ -36,6 +38,7 @@ export const BEHAVIORS = [
   "sky.perform_secondary_action",
   "sky.perform_secondary_action.unknown",
   "sky.press_key",
+  "sky.press_key.unknown",
   "sky.scroll",
   "sky.select_text",
   "sky.select_text.ambiguous",
@@ -114,8 +117,11 @@ export async function runContract() {
 
   await check(results, "sky.get_app_state", async () => {
     const state = await sky.get_app_state({ app: "com.opensky.Notes" });
-    assert.match(state.text, /accessibility-tree/);
+    assert.match(state.text, /^Window:/);
     assert.match(state.text, /Body/);
+    assert.match(state.text, /The focused UI element is/);
+    assert.match(state.text, /Selected text:/);
+    assert.equal(state.text.includes("bounds="), false);
     assert.match(state.screenshot.url, /^file:/);
   });
 
@@ -130,7 +136,7 @@ export async function runContract() {
   await check(results, "sky.get_app_state.disableDiff", async () => {
     await sky.set_value({ app: "Notes", element_index: 1, value: "alpha beta alpha" });
     const state = await sky.get_app_state({ app: "Notes", disableDiff: true });
-    assert.match(state.text, /^accessibility-tree/);
+    assert.match(state.text, /^Window:/);
   });
 
   await check(results, "sky.get_app_state.diff", async () => {
@@ -138,8 +144,10 @@ export async function runContract() {
     void first.text;
     await sky.set_value({ app: "Notes", element_index: 1, value: "changed" });
     const second = await sky.get_app_state({ app: "Notes" });
-    assert.match(second.text, /accessibility-diff/);
-    assert.match(second.text, /changed/);
+    assert.match(second.text, /diff of the accessibility tree/);
+    assert.match(second.text, /Body/);
+    assert.match(second.text, /->/);
+    assert.equal(second.text.includes("bounds="), false);
   });
 
   await check(results, "sky.get_app_state.unread_text", async () => {
@@ -148,7 +156,7 @@ export async function runContract() {
     void first.screenshot;
     await quiet.set_value({ app: "Notes", element_index: 1, value: "changed" });
     const second = await quiet.get_app_state({ app: "Notes" });
-    assert.match(second.text, /^accessibility-tree/);
+    assert.match(second.text, /^Window:/);
   });
 
   await check(results, "sky.get_app_state.settle_1s", async () => {
@@ -165,7 +173,7 @@ export async function runContract() {
     await timed.get_app_state({ app: "Notes" });
     await timed.click({ app: "Notes", x: 30, y: 50 });
     await timed.get_app_state({ app: "Notes" });
-    assert.equal(sleeps[0], 1000);
+    assert.equal(sleeps.length, 0);
   });
 
   await check(results, "sky.get_app_state.settle_loading", async () => {
@@ -178,13 +186,14 @@ export async function runContract() {
       sleep: async (ms) => {
         sleeps.push(ms);
         clock += ms;
-        if (clock >= 1400) local.setLoading(false);
+        if (clock >= 120) local.setLoading(false);
       },
     });
     await timed.click({ app: "Notes", x: 30, y: 50 });
     await timed.get_app_state({ app: "Notes" });
-    assert.ok(sleeps[0] === 1000);
-    assert.ok(sleeps.includes(200));
+    assert.equal(sleeps[0], 50);
+    assert.ok(clock >= 120);
+    assert.ok(clock < 400);
   });
 
   await check(results, "sky.click.element_index_wins", async () => {
@@ -198,6 +207,7 @@ export async function runContract() {
   await check(results, "sky.click.element_index", async () => {
     const click = backend.events.filter((event) => event.type === "click").at(-1);
     assert.equal(click.targeted, true);
+    assert.equal(click.elementIndex, 2);
   });
 
   await check(results, "sky.click.coordinates", async () => {
@@ -211,6 +221,18 @@ export async function runContract() {
     await assert.rejects(
       () => sky.click({ app: "Notes", x: 500, y: 10 }),
       (error) => error instanceof SkyError && error.code === "out_of_bounds",
+    );
+  });
+
+  await check(results, "sky.get_app_state.app_path", async () => {
+    const state = await sky.get_app_state({ app: "Notes", disableDiff: true });
+    assert.equal(state.app, "/Applications/Notes.app");
+  });
+
+  await check(results, "sky.click.string_index", async () => {
+    await assert.rejects(
+      () => sky.click({ app: "Notes", element_index: "11" }),
+      (error) => error instanceof SkyError && error.code === "invalid_argument" && /integer/.test(error.message),
     );
   });
 
@@ -266,6 +288,13 @@ export async function runContract() {
     await assert.rejects(
       () => sky.perform_secondary_action({ app: "Notes", element_index: 2, action: "invented" }),
       (error) => error.code === "unknown_action",
+    );
+  });
+
+  await check(results, "sky.press_key.unknown", async () => {
+    await assert.rejects(
+      () => sky.press_key({ app: "Notes", key: "notakey" }),
+      (error) => error instanceof SkyError && error.code === "key_not_found" && error.message.includes("keyNotFound(\"notakey\")"),
     );
   });
 
@@ -384,7 +413,7 @@ export async function runContract() {
       ],
     };
     const diff = diffTrees(previous, next);
-    assert.match(diff.text, /\[4\]/);
+    assert.match(diff.text, /~4 /);
   });
 
   await check(results, "policy.modes", async () => {

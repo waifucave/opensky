@@ -8,14 +8,17 @@ Node 22 or newer.
 
 ```bash
 npm install
+npx playwright install chromium-headless-shell
 ```
+
+Playwright's headless Chromium is a separate download from the `chromium` browser package. `browsers.get("chromium")` and the browser tests need that shell.
 
 Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `xdotool`, `xclip`, and `ffmpeg` on X11. A Wayland-only session returns `wayland_input_unavailable` unless `ydotool` is installed, and pointer routing through ydotool is not implemented.
 
 macOS builds the helper with:
 
 ```bash
-swiftc -O -o drivers/macos/opensky-sky-driver drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices
+swiftc -O -o drivers/macos/opensky-sky-driver drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon -framework CoreVideo -framework ScreenCaptureKit
 ```
 
 `node scripts/macos-parity.mjs` compiles that helper for you.
@@ -55,21 +58,25 @@ node scripts/macos-parity.mjs
 
 | Method | What it does |
 | --- | --- |
-| `list_apps()` | Id, display name, path, running flag, last use, use count. |
-| `get_app_state({ app, disableDiff })` | Launches the app in the background if needed. Returns a file URL PNG of the key window and accessibility text. |
-| `click({ app, element_index, x, y, mouse_button, click_count, key, duration })` | `element_index` wins when both an index and a point are present. |
+| `list_apps()` | Running regular apps and recent apps, sorted by use. Background processes such as loginwindow are left out. |
+| `get_app_state({ app, disableDiff, showBounds })` | Launches the app in the background if needed. Returns a file URL of the key window itself (JPEG on macOS, PNG elsewhere) plus width and height, and accessibility text. `state.app` is the bundle path. |
+| `click({ app, element_index, x, y, mouse_button, click_count, key, duration })` | `element_index` wins when both an index and a point are present. A left click on a text field sets `AXFocused` and presses the field when that action exists. |
 | `drag({ app, from_x, from_y, to_x, to_y })` | Window-relative points. |
 | `paste({ app, text, format })` | `format` is `text`, `md`, or `html`. The previous clipboard is restored. |
 | `perform_secondary_action({ app, element_index, action })` | The action must already be listed on that element. |
-| `press_key({ app, key, duration })` | xdotool-style keys, sent to that app. |
-| `scroll({ app, element_index, x, y, direction, pages })` | Direction is `up`, `down`, `left`, `right`, or `u`, `d`, `l`, `r`. |
+| `press_key({ app, key, duration })` | xdotool-style keys, sent to that app. A single uppercase letter is shift plus that letter. A bare named key or a single character is that character on the current layout: `equal` and `=` insert `=`, `slash` and `/` insert `/`, and `?` inserts `?`, including `é`. `question`, `exclam`, `colon`, and `at` insert `?`, `!`, `:`, and `@`. An explicit `shift+` named key is the US physical key, and the current layout says which character comes out: `shift+7` is `/` on Portuguese, and `shift+slash` is `_` on Portuguese and `?` on US. Return and Enter insert a newline through the accessibility value when the focused element is a settable text area, and press Equals in Calculator. On a keypad with no focused text, digits, operators, and Delete press the matching button. Escape presses All Clear (AC), the same result as Escape when Calculator is frontmost. If that button is currently Clear, it is pressed and then All Clear is pressed, so an expression such as `7+2` is cleared completely rather than leaving `7+`. Unknown names fail with `key_not_found`. |
+| `scroll({ app, element_index, x, y, direction, pages })` | Direction is `up`, `down`, `left`, `right`, or `u`, `d`, `l`, `r`. One page is the visible fraction of that scroll bar. |
 | `select_text({ app, element_index, text, prefix, suffix, selection_type })` | `selection_type` is `text`, `cursor_before`, or `cursor_after`. |
 | `set_value({ app, element_index, value })` | Sets an editable value. |
-| `type_text({ app, text })` | Newlines become Return. |
+| `type_text({ app, text })` | Types into the target app without activating it. A settable focused text value is edited at the selection, including newlines. `AXSelectedText` replaces the selection when the field is not empty and not fully selected. An empty field or a full selection is replaced through `AXValue`. Calculator and other keypads are pressed by button name (`Add`, `Equals`, and the digits). A browser address field is used only when that field is focused, or the text looks like a URL, or it ends with a newline. Page focus with other text, such as `zz`, fails with `no_focused_element` and does not fill the address field. If the target is not frontmost and has no settable focused element and no keypad button, the call fails with `no_focused_element` and posts no key events. |
 
 `app` is a display name, a path, or a bundle id. Coordinates are pixels of that window's screenshot, origin at the top left. A point outside the window throws `out_of_bounds`.
 
-After an action, the next `get_app_state` waits until one second has passed, then up to five more seconds while the tree reports a loading control. The default text is a diff against the previous tree. `disableDiff: true` returns the full tree. If the previous `text` property was never read, the next call also returns the full tree.
+On macOS, a bare named key or a single character is the character on the current layout, not a US key position. `equal` inserts `=`, `slash` inserts `/`, and `?`, `!`, and `é` insert those characters. An explicit `shift+` named key is the physical US key. `shift+slash` produces `_` on a Portuguese keyboard, which is what the reference helper returns, and `?` on a US keyboard. `shift+equal` is the physical equal key, not the `=` character. The reference helper uses US positions for every name and rejects `é`, `=`, `/`, `?`, and `!`. This driver accepts those characters when they are bare names.
+
+Clicks, scrolling, dragging, and accessibility edits are delivered to the target app in the background. They do not activate that app. Key and Unicode events are posted with `CGEvent.postToPid` only, and only when that app is frontmost and its focused element belongs to it. There is no HID tap and no session tap. A background app with no settable focused text and no matching keypad button fails with `no_focused_element` and posts nothing. A posted character that does not change the target's value or selection fails with `type_failed`. Return, Enter, Escape, Tab, arrows, and function keys sent to a non-text focused element do not need a value change. A browser address field is filled through accessibility only when it is focused, or the text looks like a URL, or the text ends with a newline.
+
+After an action, the next `get_app_state` returns immediately when the app is not showing a loading control. While one is visible, it polls a cheap check every 50ms for at most 400ms. The default text is a diff against the previous tree. Element ids stay stable across those diffs, including when a window title changes, and are renumbered from 0 only on a full read. `disableDiff: true` returns the full tree. If the previous `text` property was never read, the next call also returns the full tree. The focused window is written first, with the toolbar and main content ahead of navigation. The menu bar is top-level titles only, unless that menu is open. Clicking a menu bar item presses it by accessibility, including when its coordinates sit outside the window, and the next read includes that open menu. Large outlines keep the on-screen rows and stop after a few seconds. The text drops repeated `press` and `show menu` actions, and it is cut before the menu bar if it would pass 15,000 characters. Pass `showBounds: true` to include element bounds; they are hidden by default. An `element_index` that is not an integer throws `invalid_argument`. Secondary actions use friendly names such as `press`, `raise`, `show menu`, `scroll to visible`, `zoom`, `open`, and `delete`.
 
 `duration` is seconds. A number above 30 is treated as milliseconds. Holds are capped at 10 seconds.
 
@@ -90,7 +97,7 @@ const tab = await browser.tabs.new();
 
 Names are `dot`, `iab`, `chrome`, `edge`, `extension`, `firefox`, `webkit`, and `chromium`. An explicit name never falls back to another browser. `dot` and `iab` are local Chromium stand-ins, not the ChatGPT in-app browser. `getDefault()` opens `iab`. Playwright screenshots use CSS pixels, so a `deviceScaleFactor` of 2 does not change the PNG size.
 
-`extension` does not ship a Chrome extension. It reuses Winter for Chrome. The extension connects only while its popup switch “Let opensky use this browser too” is on. That switch is off by default. opensky drives only tabs it opened, in a group named “opensky · …”, and it never calls the view-moving `tabs.present` method. Page reads run in an isolated world named `winter`. Clicks, typing, scrolling, and screenshots go through the extension's allowlisted CDP methods. There is no main-world JavaScript.
+`extension` does not ship a Chrome extension. It reuses Winter for Chrome. The extension connects only while its popup switch “Let opensky use this browser too” is on. That switch is off by default. opensky drives only tabs it opened, in a group named “opensky · …”, and it never calls the view-moving `tabs.present` method. Page reads run in an isolated world named `winter`. Clicks, typing, scrolling, and screenshots go through the extension's allowlisted CDP methods. There is no main-world JavaScript. A screenshot asks Winter to hide its overlay first, then shows the border, cursor, and working pill again after the PNG is taken. The capture is the visual viewport, so a scrolled page is not cropped from the document origin. Each tab keeps the viewport size from its own attach. `snapshot`, selectors, and `content` walk open shadow roots. A selector can cross those boundaries, including `>` into a shadow child. `snapshot` keeps at most 2000 nodes. Headings and paragraphs in the main article come first, with their text, ahead of link lists and ahead of navigation, headers, and footers. Hidden, script, style, and svg nodes are skipped, and nameless layout wrappers are not recorded. A Wikipedia check should fail when no paragraph names the subject. `tabs.new` waits for the document to settle so the title is filled in.
 
 If the host is never contacted, `browsers.get("extension")` throws `browser_extension_missing` and tells you to install the host and turn the switch on.
 
@@ -100,13 +107,16 @@ If the host is never contacted, `browsers.get("extension")` throws `browser_exte
 node src/cli.mjs browser-host install
 node src/cli.mjs browser-host install --dev
 node src/cli.mjs browser-host install --dry-run
+node src/cli.mjs browser-host install --user-data-dir /path/to/chrome-profile
 ```
 
-`--dev` installs `com.opensky.browser.dev` and also allows the unpacked extension id `jikdcokcpbacalfeipkognejnlnobbbf`. The default host is `com.opensky.browser` and allows the Chrome Web Store id `flfkppajaamjgfmdljlklfdffkdcmicc` and the Edge id `bapmmpefcbjabfdfeehimdhldpjaoemd`. The command writes a launcher that runs this repo's `src/browser/native-host.mjs` with the absolute path of the current Node binary, because Chrome's PATH is too small to find `node`. It writes a manifest only where a browser support directory already exists, and it never deletes a manifest.
+`--dev` installs `com.opensky.browser.dev` and also allows the unpacked extension id `jikdcokcpbacalfeipkognejnlnobbbf`. The default host is `com.opensky.browser` and allows the Chrome Web Store id `flfkppajaamjgfmdljlklfdffkdcmicc` and the Edge id `bapmmpefcbjabfdfeehimdhldpjaoemd`. The command writes a launcher that runs this repo's `src/browser/native-host.mjs` with an absolute Node path, because Chrome's PATH is too small to find `node`. A Homebrew Cellar path such as `/opt/homebrew/Cellar/node/25.4.0/bin/node` is rewritten to the stable prefix `/opt/homebrew/bin/node` when that file exists, so `brew upgrade node` does not break the host. Other versioned installs use `node` as resolved on PATH at install time when that resolved path is not itself versioned. It writes a manifest only where a browser support directory already exists, and it never deletes a manifest.
+
+`--user-data-dir <dir>` installs the host only into `<dir>/NativeMessagingHosts/<name>.json`. It does not also write the default browser manifests. On macOS and Linux, Chrome reads user-level native-messaging hosts from the active user-data directory. The host retries that socket about every 2.5 seconds while nothing is listening. Quit the browser and open it again after installing so it starts this host.
 
 - macOS: `~/Library/Application Support/<browser>/NativeMessagingHosts/com.opensky.browser.json` for Chrome, Chrome Beta, Dev, Canary, Chrome for Testing, Chromium, Edge and its channels, Brave and its channels, Vivaldi, Opera and its channels, and Arc, when that browser's support directory exists. The launcher is `~/.opensky/host/opensky-browser-host`. Dev uses `~/.opensky-dev`.
 - Linux: `~/.config/<browser>/NativeMessagingHosts/com.opensky.browser.json` for `google-chrome` and its channels, `chromium`, `microsoft-edge` and its channels, Brave, Opera, and Vivaldi, when that directory exists.
-- Windows: one manifest at `%LOCALAPPDATA%\opensky\com.opensky.browser.json`, plus an HKCU value under `Software\<browser>\NativeMessagingHosts\com.opensky.browser` for Chrome, Chromium, Edge, Brave, Vivaldi, and Opera when that browser's key already exists. The launcher is a `.cmd` that calls `node`. Dev uses the pipe `\\.\pipe\opensky-browser-dev` and the host name `com.opensky.browser.dev`.
+- Windows: one manifest at `%LOCALAPPDATA%\opensky\com.opensky.browser.json`, plus an HKCU value under `Software\<browser>\NativeMessagingHosts\com.opensky.browser` for Chrome, Chromium, Edge, Brave, Vivaldi, and Opera when that browser's key already exists. The launcher is a `.cmd` that calls `node`. Dev uses the pipe `\\.\pipe\opensky-browser-dev` and the host name `com.opensky.browser.dev`. Chrome for Testing does not need a separate registry entry. Since Chrome 146 its own host directories are macOS and Linux only; on Windows it still reads `Software\Google\Chrome\NativeMessagingHosts`, and `--user-data-dir` does not change that lookup. Passing `--user-data-dir` on Windows writes only that profile file and skips the registry, so Windows Chrome will not see the host. Use the default install there. The installer does not create a missing `Software\Google\Chrome` key.
 
 The browser starts the host. The host connects to the opensky process on `~/.opensky/run/browser.sock` (mode `0600`; dev is `~/.opensky-dev/run/browser.sock`; Windows uses `\\.\pipe\opensky-browser`). On Linux the host checks `SO_PEERCRED`, and on macOS `LOCAL_PEERPID`, and it requires the runtime's pid and token. Installing the manifest does not let the extension in. Quit the browser and open it again after installing so it reloads the host list. Then turn on the Winter popup switch.
 
@@ -148,6 +158,7 @@ Install browsers before the browser test:
 
 ```bash
 npx playwright install chromium firefox webkit
+npx playwright install chromium-headless-shell
 ```
 
 ## Gaps
@@ -158,7 +169,7 @@ npx playwright install chromium firefox webkit
 - Windows implements launch, tree, click, drag, scroll, type, and clipboard. `set_value`, `select_text`, `perform_secondary_action`, and screenshot return `not_wired`. `press_key` uses SendKeys, which is not per-window.
 - Anthropic `zoom`, cursor position, and mouse down or up are refused.
 - OpenRouter's public Messages schema used for this work did not list a native computer tool. Claude is given function tools, not a claim of native computer-tool passthrough.
-- HiDPI on macOS is handled by resizing the screencapture to the window's point size. That path is not executed here.
+- macOS screenshots initialize CoreGraphics before ScreenCaptureKit. Capture uses the accessibility window's `CGWindowID` and that `SCWindow` only. A Stage Manager thumbnail of that same window is used when the full backing is blank or ScreenCaptureKit rejects the independent capture. A blank image sets `screenshot.error` instead of returning white, and the error text is replaced on each call. A rejected capture says `ScreenCaptureKit rejected the capture (invalid parameter)`. `CGWindowListCreateImage` is not called. That path is not executed here.
 - The browser host is tested with a fake extension that speaks the native-messaging protocol. A real Winter for Chrome install, the popup consent switch, the extension's CDP allowlist, macOS `LOCAL_PEERPID`, and the Windows named-pipe ACL were not run here. Screenshot device pixels on a real Chrome tab are therefore unverified. The clip asks for CSS pixels at scale 1.
 
 ## Sources

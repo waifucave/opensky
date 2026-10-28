@@ -14,7 +14,8 @@
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "parity": "node parity/run.mjs",
-    "macos-parity": "node scripts/macos-parity.mjs"
+    "macos-parity": "node scripts/macos-parity.mjs",
+    "check:swift": "node scripts/check-swift.mjs"
   },
   "dependencies": {
     "playwright": "^1.56.1"

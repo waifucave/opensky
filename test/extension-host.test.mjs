@@ -12,7 +12,12 @@ import {
   EDGE_STORE_ORIGIN,
   installBrowserHost,
   launcherSource,
+  stableNodePath,
+  WINDOWS_BROWSER_KEYS,
 } from "../src/browser/host-manifest.mjs";
+import { keyInfo } from "../src/browser/extension-session.mjs";
+import { LISTENER_RETRY_CAP_MS, retryDelay } from "../src/browser/native-host.mjs";
+import { EXTENSION_CONNECT_TIMEOUT_MS } from "../src/browser/runtime.mjs";
 import { ExtensionClient } from "../src/browser/extension-client.mjs";
 import {
   createFrameParser,
@@ -124,6 +129,94 @@ test("manifest install writes only existing browsers and never deletes", async (
   assert.match(winLauncher, /node\.exe/);
   assert.equal(winLauncher.includes("OPENSKY_BROWSER_HOST_TEST"), false);
   assert.equal(launcherSource({ execPath, scriptPath, dev: false, platform: "linux" }).includes("OPENSKY_BROWSER_HOST_TEST"), false);
+
+  const profile = path.join(home, "cft-profile");
+  const withProfile = await installBrowserHost({
+    home,
+    platform: "linux",
+    execPath,
+    scriptPath,
+    userDataDir: profile,
+  });
+  const profileManifest = path.join(profile, "NativeMessagingHosts", "com.opensky.browser.json");
+  assert.deepEqual(withProfile.wrote, [profileManifest]);
+  assert.deepEqual(withProfile.registry, []);
+  assert.equal(JSON.parse(await readFile(profileManifest, "utf8")).path, withProfile.launcherPath);
+
+  const winProfile = path.join(winHome, "cft-profile");
+  const winWithProfile = await installBrowserHost({
+    home: winHome,
+    platform: "win32",
+    localAppData,
+    execPath: "C:\\Program Files\\nodejs\\node.exe",
+    scriptPath: "C:\\opensky\\native-host.mjs",
+    userDataDir: winProfile,
+    registryExists: (key) => key === "Software\\Google\\Chrome",
+    registryWrite: () => {},
+  });
+  assert.deepEqual(winWithProfile.wrote, [path.join(winProfile, "NativeMessagingHosts", "com.opensky.browser.json")]);
+  assert.deepEqual(winWithProfile.registry, []);
+  assert.equal(WINDOWS_BROWSER_KEYS.includes("Software\\Google\\Chrome for Testing"), false);
+  assert.equal(WINDOWS_BROWSER_KEYS.includes("Software\\Google\\Chrome"), true);
+});
+
+test("launcher node path survives a Homebrew upgrade", () => {
+  const cellar = "/opt/homebrew/Cellar/node/25.4.0/bin/node";
+  assert.equal(stableNodePath({
+    execPath: cellar,
+    exists: (file) => file === "/opt/homebrew/bin/node",
+    pathNode: cellar,
+  }), "/opt/homebrew/bin/node");
+  assert.equal(stableNodePath({
+    execPath: "/usr/local/Cellar/node/22.0.0/bin/node",
+    exists: (file) => file === "/usr/local/bin/node",
+  }), "/usr/local/bin/node");
+  assert.equal(stableNodePath({
+    execPath: "/usr/bin/node",
+    exists: () => false,
+    pathNode: null,
+  }), "/usr/bin/node");
+  const nvm = "/home/user/.nvm/versions/node/v22.14.0/bin/node";
+  assert.equal(stableNodePath({
+    execPath: nvm,
+    exists: (file) => file === "/usr/local/bin/node",
+    pathNode: "/usr/local/bin/node",
+  }), "/usr/local/bin/node");
+  assert.equal(stableNodePath({
+    execPath: nvm,
+    exists: () => true,
+    pathNode: nvm,
+  }), nvm);
+});
+
+test("host retry gap stays under a few seconds while nothing is listening", () => {
+  const previous = process.env.OPENSKY_BROWSER_RETRY_MS;
+  delete process.env.OPENSKY_BROWSER_RETRY_MS;
+  try {
+    assert.ok(LISTENER_RETRY_CAP_MS >= 2000 && LISTENER_RETRY_CAP_MS <= 3000);
+    assert.equal(retryDelay(1_000, "unavailable"), LISTENER_RETRY_CAP_MS);
+    assert.equal(retryDelay(60_000, "unavailable"), LISTENER_RETRY_CAP_MS);
+    assert.equal(retryDelay(2_000, "unverified"), 30_000);
+    assert.equal(retryDelay(2_000, "refused"), 30_000);
+    assert.ok(EXTENSION_CONNECT_TIMEOUT_MS > LISTENER_RETRY_CAP_MS);
+  } finally {
+    if (previous === undefined) delete process.env.OPENSKY_BROWSER_RETRY_MS;
+    else process.env.OPENSKY_BROWSER_RETRY_MS = previous;
+  }
+});
+
+test("shifted keys send the shifted character", () => {
+  const shifted = keyInfo("b", { shift: true });
+  assert.equal(shifted.key, "B");
+  assert.equal(shifted.text, "B");
+  assert.equal(shifted.code, "KeyB");
+  const plain = keyInfo("b");
+  assert.equal(plain.key, "b");
+  assert.equal(plain.text, "b");
+  const bang = keyInfo("1", { shift: true });
+  assert.equal(bang.key, "!");
+  assert.equal(bang.text, "!");
+  assert.equal(bang.code, "Digit1");
 });
 
 test("linux peer credentials name this process", async () => {
@@ -213,8 +306,8 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       return reply({
         tab: {
           tabKey: "41",
-          url: message.params.url,
-          title: "New Tab",
+          url: "",
+          title: "",
           active: false,
           agent: true,
           group: "opensky · work",
@@ -230,7 +323,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
         ],
       });
     }
-    if (message.method === "debugger.attach") return reply({ viewport: [1280, 720], dpr: 1 });
+    if (message.method === "debugger.attach") return reply({ viewport: [1200, 740], dpr: 1 });
     if (message.method === "cdp.subscribe" || message.method === "overlay" || message.method === "ping" || message.method === "tabs.close") {
       return reply({});
     }
@@ -258,6 +351,9 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       });
       return;
     }
+    if (method === "Page.getLayoutMetrics") {
+      return reply({ result: { cssVisualViewport: { pageX: 12, pageY: 480, clientWidth: 1200, clientHeight: 740 } } });
+    }
     if (method === "Page.captureScreenshot") {
       const width = badShot ? 1 : params.clip.width;
       const height = badShot ? 1 : params.clip.height;
@@ -268,6 +364,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       const expression = params.expression;
       let value = null;
       if (expression.includes("outerHTML")) value = "<html><body>ok</body></html>";
+      else if (expression.includes("document.readyState")) value = "complete";
       else if (expression.includes("document.title")) value = "Example";
       else if (expression.includes("location.href")) value = "https://example.com/";
       else if (expression.includes("querySelector")) {
@@ -356,6 +453,9 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     const browser = await runtime.agent.browsers.get("extension");
     assert.equal(await runtime.agent.browsers.get("extension"), browser);
     const tab = await browser.tabs.new();
+    assert.match(seen.find((message) => message.method === "tabs.create").params.sessionId, /^osky_/);
+    assert.equal(tab.info().url, "https://example.com/");
+    assert.equal(tab.info().title, "Example");
     assert.equal(await tab.goto("https://example.com/"), "https://example.com/");
     assert.equal(await tab.title(), "Example");
     assert.match(await tab.content(), /ok/);
@@ -364,10 +464,38 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     await tab.click({ element_index: 0 });
     await tab.type("hi");
     await tab.press("ctrl+a");
+    await tab.press("shift+b");
+    const shifted = seen.find((message) => (
+      message.method === "cdp.send"
+      && message.params.method === "Input.dispatchKeyEvent"
+      && message.params.params.type === "keyDown"
+      && message.params.params.code === "KeyB"
+    ));
+    assert.equal(shifted.params.params.key, "B");
+    assert.equal(shifted.params.params.text, "B");
+    assert.equal(shifted.params.params.modifiers, 8);
     await tab.scroll({ deltaY: 120 });
+    const shotAt = seen.length;
     const shot = await tab.screenshot();
-    assert.equal(shot.width, 1280);
-    assert.equal(shot.height, 720);
+    const shotMessages = seen.slice(shotAt);
+    const hidden = shotMessages.findIndex((message) => message.method === "overlay" && message.params.active === false);
+    const captured = shotMessages.findIndex((message) => message.method === "cdp.send" && message.params.method === "Page.captureScreenshot");
+    const restored = shotMessages.findIndex((message) => message.method === "overlay" && message.params.active === true);
+    assert.ok(hidden !== -1 && hidden < captured && restored > captured);
+    assert.equal(browser.viewport.width, 1280);
+    assert.equal(browser.viewport.height, 720);
+    assert.equal(shot.width, 1200);
+    assert.equal(shot.height, 740);
+    const capture = shotMessages.find((message) => message.method === "cdp.send" && message.params.method === "Page.captureScreenshot");
+    assert.equal(capture.params.params.clip.x, 12);
+    assert.equal(capture.params.params.clip.y, 480);
+    assert.equal(capture.params.params.clip.scale, 1);
+    assert.ok(seen.some((message) => (
+      message.method === "cdp.send"
+      && message.params.method === "Runtime.evaluate"
+      && String(message.params.params.expression).includes("visit")
+      && String(message.params.params.expression).includes("shadowRoot")
+    )));
     badShot = true;
     await assert.rejects(() => tab.screenshot(), (error) => error.code === "screenshot_size");
     badShot = false;

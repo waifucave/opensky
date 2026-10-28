@@ -1,0 +1,652 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { SkyError } from "../src/errors.mjs";
+import { normalizeKeySpec, splitCombo, toMacCombo, toXdotoolCombo } from "../src/keys.mjs";
+import { producedCharacter } from "../src/layout-keys.mjs";
+import { Sky } from "../src/sky.mjs";
+import { assignStableIds, cleanActionName, createIdTable, diffTrees, formatTree } from "../src/tree.mjs";
+
+test("uppercase letters and punctuation keys", () => {
+  assert.equal(normalizeKeySpec("A"), "shift+a");
+  assert.equal(toXdotoolCombo("C"), "c");
+  assert.equal(toXdotoolCombo("Shift+B"), "shift+b");
+  assert.equal(toXdotoolCombo("control+option+PageDown"), "ctrl+alt+Page_Down");
+  assert.equal(toXdotoolCombo("esc"), "Escape");
+  assert.deepEqual(splitCombo("!"), ["shift", "1"]);
+  assert.equal(toMacCombo("!").flags.includes("maskShift"), false);
+  assert.equal(toMacCombo("!").keys[0].name, "!");
+  assert.equal(toMacCombo("!").keys[0].code, undefined);
+  assert.equal(toMacCombo("?").keys[0].name, "?");
+  assert.equal(toMacCombo("?").flags.includes("maskShift"), false);
+  assert.equal(toMacCombo("A").flags.includes("maskShift"), true);
+  assert.equal(toMacCombo("A").keys[0].name, "a");
+  assert.equal(toMacCombo("shift+7").keys[0].code, 26);
+  assert.equal(toMacCombo("shift+0").keys[0].code, 29);
+  assert.equal(toMacCombo("plus").keys[0].code, 69);
+  assert.equal(toMacCombo("minus").keys[0].code, 27);
+  assert.equal(toMacCombo("+").keys[0].code, 69);
+  assert.equal(toMacCombo("-").keys[0].code, 27);
+  assert.equal(toMacCombo("shift").flags.includes("maskShift"), true);
+  assert.equal(toMacCombo("é").keys[0].name, "é");
+  assert.equal(toMacCombo("é").keys[0].code, undefined);
+  assert.deepEqual(splitCombo("shift+slash"), ["shift", "slash"]);
+  assert.equal(toMacCombo("shift+slash").flags.includes("maskShift"), true);
+  assert.equal(toMacCombo("shift+slash").keys[0].name, "slash");
+  assert.equal(toMacCombo("keypad_enter").keys[0].name, "KP_Enter");
+  assert.equal(toMacCombo("keypad_enter").keys[0].code, 76);
+  assert.equal(toMacCombo("kp_enter").keys[0].code, 76);
+  assert.throws(
+    () => toMacCombo("notakey"),
+    (error) => error instanceof SkyError && error.code === "key_not_found" && error.message.includes("keyNotFound(\"notakey\")"),
+  );
+});
+
+test("action names keep only the Name field", () => {
+  assert.equal(cleanActionName("Name:Copy\nTarget:0x0\nSelector:(null)"), "Copy");
+  assert.equal(cleanActionName("AXPress"), "press");
+  assert.equal(cleanActionName("AXShowMenu"), "show menu");
+  assert.equal(cleanActionName("AXScrollToVisible"), "scroll to visible");
+  assert.equal(cleanActionName("AXZoomWindow"), "zoom");
+  assert.equal(cleanActionName("AXOpen"), "open");
+  assert.equal(cleanActionName("AXDelete"), "delete");
+  assert.equal(cleanActionName("press"), "press");
+  assert.equal(cleanActionName("scroll to visible"), "scroll to visible");
+});
+
+test("empty groups collapse and bounds stay hidden", () => {
+  const snapshot = assignStableIds({
+    appName: "Finder",
+    windowTitle: "Finder",
+    focusedIndex: 2,
+    selectedText: "",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Finder", value: "", parentIndex: null, depth: 0, actions: [], states: [] },
+      { index: 1, role: "AXGroup", name: "", value: "", description: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+      { index: 2, role: "AXButton", name: "Desktop", value: "", parentIndex: 1, depth: 2, actions: ["AXPress", "AXZoomWindow"], states: [], bounds: { x: 1, y: 2, width: 3, height: 4 } },
+    ],
+  }, null);
+  const text = formatTree(snapshot);
+  assert.match(text, /^Window: "Finder", App: Finder\./);
+  assert.equal(text.includes("group"), false);
+  assert.match(text, /button "Desktop"/);
+  assert.equal(text.includes("Secondary Actions: press"), false);
+  assert.match(text, /Secondary Actions: zoom/);
+  assert.equal(text.includes("bounds="), false);
+  assert.match(text, /The focused UI element is 2 button/);
+  assert.match(text, /Selected text:/);
+  const shown = formatTree(snapshot, { showBounds: true });
+  assert.match(shown, /bounds=/);
+});
+
+test("bounds-only diffs stay quiet and ids stay put", () => {
+  const first = assignStableIds({
+    appName: "Notes",
+    windowTitle: "Notes",
+    nodes: [
+      { index: 0, role: "window", name: "Notes", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "text", name: "Body", value: "alpha", parentIndex: 0, depth: 1 },
+    ],
+  }, null);
+  const moved = structuredClone(first);
+  moved.nodes[1].bounds = { x: 9, y: 9, width: 10, height: 10 };
+  assert.match(diffTrees(first, moved).text, /no change/i);
+
+  const grown = {
+    appName: "Notes",
+    windowTitle: "Notes",
+    nodes: [
+      { index: 0, role: "window", name: "Notes", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "button", name: "New", value: "", parentIndex: 0, depth: 1 },
+      { index: 2, role: "text", name: "Body", value: "alpha", parentIndex: 0, depth: 1 },
+    ],
+  };
+  const second = assignStableIds(grown, first);
+  assert.equal(second.nodes.find((node) => node.name === "Body").index, 1);
+  assert.equal(second.nodes.find((node) => node.name === "New").index, 2);
+  assert.equal(second.nodes.find((node) => node.name === "Body").driverIndex, 2);
+});
+
+test("window ids stay put when only the title changes", () => {
+  const first = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Start",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Start", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "AXWebArea", name: "content", value: "hello", parentIndex: 0, depth: 1 },
+      { index: 2, role: "AXButton", name: "Reload", value: "", parentIndex: 1, depth: 2 },
+    ],
+  }, null);
+  assert.equal(first.nodes[0].index, 0);
+  assert.equal(first.nodes[0].key, "window-root#0");
+  const renamed = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Start — Wikipedia",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Start — Wikipedia", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "AXWebArea", name: "content", value: "hello", parentIndex: 0, depth: 1 },
+      { index: 2, role: "AXButton", name: "Reload", value: "", parentIndex: 1, depth: 2 },
+    ],
+  }, first);
+  assert.equal(renamed.nodes.find((node) => node.role === "AXWindow").index, 0);
+  assert.equal(renamed.nodes.find((node) => node.name === "content").index, 1);
+  assert.equal(renamed.nodes.find((node) => node.name === "Reload").index, 2);
+});
+
+test("stable ids still address the same element after the walk shifts", async () => {
+  let nodes = [
+    { role: "window", name: "Notes", value: "", bounds: { x: 0, y: 0, width: 100, height: 100 }, actions: [], states: [], depth: 0, parentIndex: null },
+    { role: "text", name: "Body", value: "alpha", bounds: { x: 0, y: 0, width: 80, height: 40 }, actions: [], states: ["editable"], depth: 1, parentIndex: 0, editable: true },
+  ];
+  let written = null;
+  const backend = {
+    platform: "linux",
+    async ensureApp() {
+      return { id: "notes", displayName: "Notes", path: "/Applications/Notes.app", isRunning: true };
+    },
+    async tree() {
+      return {
+        app: "notes",
+        appName: "Notes",
+        windowTitle: "Notes",
+        window: { screenX: 0, screenY: 0, width: 100, height: 100 },
+        focusedIndex: 1,
+        nodes: nodes.map((node, index) => ({ ...node, index })),
+      };
+    },
+    async screenshot() {
+      return { width: 100, height: 100, fileWritten: true, path: "/tmp/opensky-test.png" };
+    },
+    async isLoading() {
+      return false;
+    },
+    async setValue({ elementIndex, value }) {
+      written = elementIndex;
+      nodes[elementIndex].value = value;
+    },
+  };
+  const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
+  const first = await sky.get_app_state({ app: "Notes" });
+  void first.text;
+  nodes = [
+    nodes[0],
+    { role: "button", name: "New", value: "", bounds: { x: 0, y: 0, width: 10, height: 10 }, actions: [], states: [], depth: 1, parentIndex: 0 },
+    { ...nodes[1], parentIndex: 0, depth: 1 },
+  ];
+  const second = await sky.get_app_state({ app: "Notes" });
+  assert.match(second.text, /button "New"/);
+  await sky.set_value({ app: "Notes", element_index: 1, value: "zeta" });
+  assert.equal(written, 2);
+  assert.equal(nodes[2].value, "zeta");
+  assert.equal(nodes[1].value, "");
+});
+
+test("element ids stay put when the text was not read", async () => {
+  let nodes = [
+    { role: "AXWindow", name: "Safari", value: "", bounds: { x: 0, y: 0, width: 100, height: 100 }, actions: [], states: [], depth: 0, parentIndex: null },
+    { role: "AXButton", name: "Translation", description: "Translation", value: "", bounds: { x: 0, y: 0, width: 10, height: 10 }, actions: [], states: [], depth: 1, parentIndex: 0 },
+    { role: "AXButton", name: "Reload", description: "Reload", value: "", bounds: { x: 0, y: 0, width: 10, height: 10 }, actions: [], states: [], depth: 1, parentIndex: 0 },
+  ];
+  const backend = {
+    platform: "macos",
+    async ensureApp() {
+      return { id: "com.apple.Safari", displayName: "Safari", path: "/Safari", isRunning: true };
+    },
+    async tree() {
+      return {
+        app: "com.apple.Safari",
+        appName: "Safari",
+        windowTitle: "Safari",
+        window: { screenX: 0, screenY: 0, width: 100, height: 100 },
+        focusedIndex: 0,
+        nodes: nodes.map((node, index) => ({ ...node, index })),
+      };
+    },
+    async screenshot() {
+      return { width: 100, height: 100, fileWritten: true, path: "/tmp/opensky-test.jpg" };
+    },
+    async isLoading() {
+      return false;
+    },
+  };
+  const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
+  await sky.get_app_state({ app: "Safari" });
+  const reload = sky.trees.get("com.apple.Safari").nodes.find((node) => node.name === "Reload").index;
+  nodes = [nodes[0], nodes[2]];
+  const second = await sky.get_app_state({ app: "Safari", disableDiff: true });
+  const again = sky.trees.get("com.apple.Safari").nodes.find((node) => node.name === "Reload").index;
+  assert.equal(again, reload);
+  assert.match(second.text, new RegExp(`^\\t*${reload} button "Reload"`, "m"));
+});
+
+test("a forced capture failure does not grow screenshot.error", async () => {
+  const backend = {
+    platform: "macos",
+    async ensureApp() {
+      return { id: "notes", displayName: "Notes", path: "/Notes", isRunning: true };
+    },
+    async tree() {
+      return {
+        app: "notes",
+        appName: "Notes",
+        windowTitle: "Notes",
+        window: { screenX: 0, screenY: 0, width: 80, height: 40 },
+        focusedIndex: 0,
+        nodes: [
+          { index: 0, role: "AXWindow", name: "Notes", value: "", bounds: { x: 0, y: 0, width: 80, height: 40 }, actions: [], states: [], depth: 0, parentIndex: null },
+        ],
+      };
+    },
+    async screenshot() {
+      throw new Error("screenshot should not be called");
+    },
+    async isLoading() {
+      return false;
+    },
+  };
+  const sky = new Sky(backend, {
+    sleep: async () => {},
+    now: () => 0,
+    forceScreenshotError: "CGS_REQUIRE_INIT ",
+  });
+  const first = await sky.get_app_state({ app: "Notes" });
+  const second = await sky.get_app_state({ app: "Notes" });
+  assert.equal(first.screenshot.error, "CoreGraphics was not initialized (CGS_REQUIRE_INIT).");
+  assert.equal(second.screenshot.error, first.screenshot.error);
+  assert.equal(first.screenshot.url, null);
+});
+
+test("a changed parent path is a new key", () => {
+  const first = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Safari", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "AXButton", name: "Reload", identifier: "reload-button", value: "", parentIndex: 0, depth: 1 },
+      { index: 2, role: "AXButton", name: "Share", value: "", parentIndex: 0, depth: 1 },
+    ],
+  }, null);
+  const reload = first.nodes.find((node) => node.identifier === "reload-button").index;
+  const second = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Safari", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "AXGroup", name: "", value: "", parentIndex: 0, depth: 1 },
+      { index: 2, role: "AXButton", name: "Reload", identifier: "reload-button", value: "", parentIndex: 1, depth: 2 },
+      { index: 3, role: "AXButton", name: "Share", value: "", parentIndex: 1, depth: 2 },
+    ],
+  }, first);
+  assert.equal(second.nodes.find((node) => node.role === "AXWindow").index, 0);
+  assert.notEqual(second.nodes.find((node) => node.identifier === "reload-button").index, reload);
+});
+
+test("toolbar ids stay in the per-app table when a sibling disappears", () => {
+  const table = createIdTable();
+  const window = { role: "AXWindow", name: "Safari", value: "", parentIndex: null, depth: 0 };
+  const toolbar = { role: "AXToolbar", name: "toolbar", value: "", parentIndex: 0, depth: 1 };
+  const button = (index, name, parentIndex) => ({
+    index,
+    role: "AXButton",
+    name,
+    description: name,
+    value: "",
+    parentIndex,
+    depth: 2,
+  });
+  const first = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      { ...window, index: 0 },
+      { ...toolbar, index: 1 },
+      button(2, "Translation", 1),
+      button(3, "Reload", 1),
+      button(4, "Share", 1),
+      button(5, "New Tab", 1),
+      { index: 6, role: "AXButton", name: "", description: "", subrole: "AXZoomButton", value: "", parentIndex: 0, depth: 1 },
+    ],
+  }, table);
+  const id = (snapshot, name) => snapshot.nodes.find((node) => node.name === name).index;
+  const zoom = first.nodes.find((node) => node.subrole === "AXZoomButton").index;
+  const second = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      { ...window, index: 0 },
+      { ...toolbar, index: 1 },
+      button(2, "Reload", 1),
+      button(3, "Share", 1),
+      button(4, "New Tab", 1),
+      { index: 5, role: "AXButton", name: "", description: "", subrole: "AXZoomButton", value: "", parentIndex: 0, depth: 1 },
+    ],
+  }, table);
+  assert.equal(id(second, "Reload"), id(first, "Reload"));
+  assert.equal(id(second, "Share"), id(first, "Share"));
+  assert.equal(id(second, "New Tab"), id(first, "New Tab"));
+  assert.equal(second.nodes.find((node) => node.subrole === "AXZoomButton").index, zoom);
+  assert.notEqual(id(second, "Reload"), id(second, "Share"));
+});
+
+test("toolbar ids follow the control when a sibling appears or disappears", () => {
+  const window = { index: 0, role: "AXWindow", name: "Safari", value: "", parentIndex: null, depth: 0 };
+  const toolbar = { index: 1, role: "AXToolbar", name: "Toolbar", value: "", parentIndex: 0, depth: 1 };
+  const first = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      window,
+      toolbar,
+      { index: 2, role: "AXButton", name: "Translation", description: "Translation", parentIndex: 1, depth: 2 },
+      { index: 3, role: "AXButton", name: "Reload", description: "Reload this page", parentIndex: 1, depth: 2 },
+      { index: 4, role: "AXButton", name: "", description: "", subrole: "AXZoomButton", parentIndex: 0, depth: 1 },
+    ],
+  }, null);
+  const reload = first.nodes.find((node) => node.name === "Reload").index;
+  const zoom = first.nodes.find((node) => node.subrole === "AXZoomButton").index;
+  const second = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      { ...window, index: 0 },
+      { ...toolbar, index: 1 },
+      { index: 2, role: "AXButton", name: "Reload", description: "Reload this page", parentIndex: 1, depth: 2 },
+      { index: 3, role: "AXButton", name: "Sidebar", description: "Sidebar", parentIndex: 1, depth: 2 },
+      { index: 4, role: "AXButton", name: "", description: "", subrole: "AXFullScreenButton", parentIndex: 0, depth: 1 },
+      { index: 5, role: "AXButton", name: "", description: "", subrole: "AXZoomButton", parentIndex: 0, depth: 1 },
+    ],
+  }, first);
+  assert.equal(second.nodes.find((node) => node.name === "Reload").index, reload);
+  assert.equal(second.nodes.find((node) => node.subrole === "AXZoomButton").index, zoom);
+  assert.notEqual(second.nodes.find((node) => node.subrole === "AXFullScreenButton").index, zoom);
+});
+
+test("the menu bar and lead paragraph survive an infobox link flood", () => {
+  const links = Array.from({ length: 80 }, (_, index) => ({
+    index: index + 2,
+    role: "AXLink",
+    name: `Infobox link ${index} ${"reference ".repeat(6)}`.trim(),
+    value: "",
+    parentIndex: 1,
+    depth: 2,
+    actions: ["AXPress"],
+    states: [],
+    bounds: { x: 420, y: 80 + (index % 20) * 16, width: 280, height: 16 },
+  }));
+  const leadIndex = 82;
+  const snapshot = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Ada Lovelace — Wikipedia",
+    window: { screenX: 0, screenY: 0, width: 900, height: 700 },
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Ada Lovelace — Wikipedia", value: "", parentIndex: null, depth: 0, actions: [], states: [], bounds: { x: 0, y: 0, width: 900, height: 700 } },
+      { index: 1, role: "AXTable", name: "Infobox", value: "", parentIndex: 0, depth: 1, actions: [], states: [], bounds: { x: 400, y: 70, width: 360, height: 500 } },
+      ...links,
+      { index: leadIndex, role: "AXStaticText", name: "Ada Lovelace was a mathematician and writer.", value: "", parentIndex: 0, depth: 1, actions: [], states: [], bounds: { x: 16, y: 140, width: 360, height: 72 } },
+      { index: leadIndex + 1, role: "AXMenuBar", name: "Menu bar", value: "", parentIndex: null, depth: 0, actions: [], states: [] },
+      { index: leadIndex + 2, role: "AXMenuBarItem", name: "History", value: "", parentIndex: leadIndex + 1, depth: 1, actions: ["AXPress"], states: [] },
+      { index: leadIndex + 3, role: "AXMenuBarItem", name: "File", value: "", parentIndex: leadIndex + 1, depth: 1, actions: [], states: [] },
+    ],
+  }, null);
+  const text = formatTree(snapshot, { budget: 3500 });
+  assert.match(text, /mathematician/);
+  assert.match(text, /menu bar/);
+  assert.match(text, /History/);
+  const lead = text.indexOf("mathematician");
+  const link = text.indexOf("Infobox link 0");
+  assert.ok(lead >= 0);
+  if (link >= 0) assert.ok(lead < link);
+});
+
+test("toolbar and article text come before navigation in a short budget", () => {
+  const links = Array.from({ length: 40 }, (_, index) => ({
+    index: index + 3,
+    role: "AXLink",
+    name: `Nav ${index}`,
+    value: "",
+    parentIndex: 2,
+    depth: 2,
+    actions: ["AXPress", "AXShowMenu"],
+    states: [],
+  }));
+  const snapshot = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Ada Lovelace — Wikipedia",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Ada Lovelace — Wikipedia", value: "", parentIndex: null, depth: 0, actions: [], states: [] },
+      { index: 1, role: "AXToolbar", name: "Toolbar", value: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+      { index: 2, role: "AXLandmarkNavigation", name: "Navigation", value: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+      ...links,
+      { index: 43, role: "AXLandmarkMain", name: "article", value: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+      { index: 44, role: "AXHeading", name: "Ada Lovelace", value: "", parentIndex: 43, depth: 2, actions: ["AXPress"], states: [] },
+      { index: 45, role: "AXStaticText", name: "Ada Lovelace", value: "", parentIndex: 44, depth: 3, actions: [], states: [] },
+      { index: 46, role: "AXStaticText", name: "Ada Lovelace was a mathematician", value: "", parentIndex: 43, depth: 2, actions: ["AXScrollToVisible"], states: [] },
+    ],
+  }, null);
+  const text = formatTree(snapshot, { budget: 700 });
+  const toolbar = text.indexOf("Toolbar");
+  const article = text.indexOf("mathematician");
+  const nav = text.indexOf("Nav 0");
+  assert.ok(toolbar >= 0);
+  assert.ok(article >= 0);
+  assert.ok(toolbar < article);
+  assert.equal(text.includes("Secondary Actions: press"), false);
+  assert.equal(text.includes("scroll to visible"), false);
+  assert.equal((text.match(/text "Ada Lovelace"$/gm) ?? []).length, 0);
+  if (nav >= 0) assert.ok(article < nav);
+});
+
+test("a background menu bar item is pressed without a window coordinate", async () => {
+  const clicks = [];
+  const backend = {
+    platform: "macos",
+    async ensureApp() {
+      return { id: "com.apple.Safari", displayName: "Safari", path: "/Safari", pid: 1, isRunning: true };
+    },
+    async tree() {
+      return {
+        app: "com.apple.Safari",
+        appName: "Safari",
+        windowTitle: "Wikipedia",
+        window: { screenX: 100, screenY: 80, width: 800, height: 600 },
+        focusedIndex: 0,
+        selectedText: "",
+        nodes: [
+          { role: "AXWindow", name: "Wikipedia", value: "", bounds: { x: 0, y: 0, width: 800, height: 600 }, actions: [], states: [], depth: 0, parentIndex: null },
+          { role: "AXMenuBarItem", name: "History", value: "", bounds: { x: -234, y: 0, width: 60, height: 22 }, actions: ["press"], states: [], depth: 0, parentIndex: null },
+        ],
+      };
+    },
+    async click(event) {
+      clicks.push(event);
+    },
+  };
+  const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
+  await sky.click({ app: "Safari", element_index: 1 });
+  assert.equal(clicks[0].accessibilityOnly, true);
+  assert.equal(clicks[0].elementIndex, 1);
+});
+
+const US_LAYOUT = {
+  0: { 0: "a", 2: "A" },
+  18: { 0: "1", 2: "!" },
+  24: { 0: "=", 2: "+" },
+  26: { 0: "7", 2: "&" },
+  27: { 0: "-", 2: "_" },
+  29: { 0: "0", 2: ")" },
+  44: { 0: "/", 2: "?" },
+};
+
+const PT_LAYOUT = {
+  0: { 0: "a", 2: "A" },
+  18: { 0: "1", 2: "!" },
+  24: { 0: "+", 2: "*" },
+  26: { 0: "7", 2: "/" },
+  27: { 0: "-", 2: "_" },
+  29: { 0: "0", 2: "=" },
+  39: { 0: "'", 2: "?" },
+  41: { 0: "ç", 2: "Ç" },
+  44: { 0: "-", 2: "_" },
+};
+
+test("characters follow the current layout instead of a US shift table", () => {
+  const specs = ["=", "equal", "/", "slash", "?", "!", "-", "_", "é", "ç", "shift+7", "shift+0", "shift+slash", "shift+equal"];
+  const expected = {
+    "=": { us: "=", pt: "=" },
+    equal: { us: "=", pt: "=" },
+    "/": { us: "/", pt: "/" },
+    slash: { us: "/", pt: "/" },
+    "?": { us: "?", pt: "?" },
+    "!": { us: "!", pt: "!" },
+    "-": { us: "-", pt: "-" },
+    _: { us: "_", pt: "_" },
+    é: { us: "é", pt: "é" },
+    ç: { us: "ç", pt: "ç" },
+    "shift+7": { us: "&", pt: "/" },
+    "shift+0": { us: ")", pt: "=" },
+    "shift+slash": { us: "?", pt: "_" },
+    "shift+equal": { us: "+", pt: "*" },
+  };
+  for (const spec of specs) {
+    const us = producedCharacter(spec, US_LAYOUT);
+    const pt = producedCharacter(spec, PT_LAYOUT);
+    assert.equal(us.text, expected[spec].us, `US ${spec}`);
+    assert.equal(pt.text, expected[spec].pt, `PT ${spec}`);
+  }
+  assert.equal(producedCharacter("é", US_LAYOUT).unicode, true);
+  assert.equal(producedCharacter("é", PT_LAYOUT).unicode, true);
+  assert.equal(producedCharacter("é", US_LAYOUT).code, undefined);
+  assert.equal(producedCharacter("ç", US_LAYOUT).unicode, true);
+  assert.equal(producedCharacter("ç", PT_LAYOUT).unicode, false);
+  assert.equal(producedCharacter("ç", PT_LAYOUT).code, 41);
+  assert.equal(producedCharacter("=", US_LAYOUT).code, 24);
+  assert.equal(producedCharacter("=", US_LAYOUT).modifier, 0);
+  assert.equal(producedCharacter("=", PT_LAYOUT).code, 29);
+  assert.equal(producedCharacter("=", PT_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("/", US_LAYOUT).code, 44);
+  assert.equal(producedCharacter("/", PT_LAYOUT).code, 26);
+  assert.equal(producedCharacter("/", PT_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("?", US_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("?", PT_LAYOUT).code, 39);
+  assert.equal(producedCharacter("!", PT_LAYOUT).code, 18);
+  assert.equal(producedCharacter("!", PT_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("-", PT_LAYOUT).modifier, 0);
+  assert.equal(producedCharacter("_", US_LAYOUT).code, 27);
+  assert.equal(producedCharacter("_", US_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("_", PT_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("shift+7", US_LAYOUT).code, 26);
+  assert.equal(producedCharacter("shift+7", US_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("shift+7", PT_LAYOUT).code, 26);
+  assert.equal(producedCharacter("shift+0", US_LAYOUT).code, 29);
+  assert.equal(producedCharacter("shift+0", PT_LAYOUT).code, 29);
+  assert.equal(producedCharacter("shift+0", PT_LAYOUT).text, "=");
+  assert.equal(producedCharacter("shift+slash", US_LAYOUT).code, 44);
+  assert.equal(producedCharacter("shift+slash", US_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("shift+slash", PT_LAYOUT).code, 44);
+  assert.equal(producedCharacter("shift+slash", PT_LAYOUT).text, "_");
+  assert.notEqual(producedCharacter("shift+slash", PT_LAYOUT).text, "/");
+  assert.equal(producedCharacter("shift+equal", PT_LAYOUT).code, 24);
+  assert.equal(producedCharacter("shift+equal", PT_LAYOUT).text, "*");
+  assert.notEqual(producedCharacter("shift+equal", PT_LAYOUT).text, "=");
+  assert.equal(producedCharacter("equal", PT_LAYOUT).text, "=");
+  assert.notEqual(producedCharacter("equal", PT_LAYOUT).text, "+");
+  assert.notEqual(producedCharacter("slash", PT_LAYOUT).text, "?");
+  assert.equal(toMacCombo("question").keys[0].name, "?");
+  assert.equal(toMacCombo("exclam").keys[0].name, "!");
+  assert.equal(toMacCombo("colon").keys[0].name, ":");
+  assert.equal(toMacCombo("at").keys[0].name, "@");
+  assert.equal(toMacCombo("question").flags.includes("maskShift"), false);
+  assert.equal(splitCombo("question").join("+"), "question");
+});
+
+test("a non-CGS capture failure does not grow screenshot.error", async () => {
+  const backend = {
+    platform: "macos",
+    async ensureApp() {
+      return { id: "notes", displayName: "Notes", path: "/Notes", isRunning: true };
+    },
+    async tree() {
+      return {
+        app: "notes",
+        appName: "Notes",
+        windowTitle: "Notes",
+        window: { screenX: 0, screenY: 0, width: 80, height: 40 },
+        focusedIndex: 0,
+        nodes: [
+          { index: 0, role: "AXWindow", name: "Notes", value: "", bounds: { x: 0, y: 0, width: 80, height: 40 }, actions: [], states: [], depth: 0, parentIndex: null },
+        ],
+      };
+    },
+    async screenshot() {
+      throw new Error("screenshot should not be called");
+    },
+    async isLoading() {
+      return false;
+    },
+  };
+  const sky = new Sky(backend, {
+    sleep: async () => {},
+    now: () => 0,
+    forceScreenshotError: "capture miss",
+  });
+  const first = await sky.get_app_state({ app: "Notes" });
+  const second = await sky.get_app_state({ app: "Notes" });
+  const third = await sky.get_app_state({ app: "Notes" });
+  assert.equal(first.screenshot.error, "capture miss");
+  assert.equal(first.screenshot.error.length, 12);
+  assert.equal(second.screenshot.error, first.screenshot.error);
+  assert.equal(third.screenshot.error, first.screenshot.error);
+  assert.equal(second.screenshot.error.length, 12);
+  assert.equal(third.screenshot.error.length, 12);
+});
+
+test("a toolbar identifier ignores a transient title", () => {
+  const table = createIdTable();
+  const window = { role: "AXWindow", name: "Wikipedia", value: "", parentIndex: null, depth: 0 };
+  const toolbar = { role: "AXToolbar", name: "toolbar", value: "", parentIndex: 0, depth: 1 };
+  const button = (index, name, identifier) => ({
+    index,
+    role: "AXButton",
+    subrole: "AXToolbarButton",
+    name,
+    description: `${name} description`,
+    identifier,
+    value: "",
+    parentIndex: 1,
+    depth: 2,
+  });
+  const fillers = Array.from({ length: 20 }, (_, index) => button(index + 2, `Filler ${index}`, `filler-${index}`));
+  const nodes = (title) => [
+    { ...window, index: 0 },
+    { ...toolbar, index: 1 },
+    ...fillers,
+    button(22, title, "ReloadButton"),
+  ];
+  const first = assignStableIds({ appName: "Safari", windowTitle: "Wikipedia", nodes: nodes("Reload") }, table);
+  const reload = first.nodes.find((node) => node.identifier === "ReloadButton").index;
+  const stopping = assignStableIds({ appName: "Safari", windowTitle: "Wikipedia", nodes: nodes("Stop") }, table);
+  assert.equal(stopping.nodes.find((node) => node.identifier === "ReloadButton").index, reload);
+  assert.equal(stopping.nodes.find((node) => node.identifier === "ReloadButton").name, "Stop");
+  const restored = assignStableIds({ appName: "Safari", windowTitle: "Wikipedia", nodes: nodes("Reload") }, table);
+  assert.equal(restored.nodes.find((node) => node.identifier === "ReloadButton").index, reload);
+  const unnamed = { role: "AXButton", name: "Share", description: "Share", value: "", parentIndex: 1, depth: 2 };
+  const named = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Wikipedia",
+    nodes: [
+      { ...window, index: 0 },
+      { ...toolbar, index: 1 },
+      { ...unnamed, index: 2 },
+    ],
+  }, null);
+  const share = named.nodes.find((node) => node.name === "Share").index;
+  const renamed = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Wikipedia",
+    nodes: [
+      { ...window, index: 0 },
+      { ...toolbar, index: 1 },
+      { ...unnamed, index: 2, name: "Share This", description: "Share This" },
+    ],
+  }, named);
+  assert.notEqual(renamed.nodes.find((node) => node.name === "Share This").index, share);
+});

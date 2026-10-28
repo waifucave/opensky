@@ -1,0 +1,14 @@
+name: macOS driver
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  swiftc:
+    name: macOS driver
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile SkyDriver
+        run: swiftc -o "$RUNNER_TEMP/opensky-sky-driver" drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon -framework CoreVideo -framework ScreenCaptureKit

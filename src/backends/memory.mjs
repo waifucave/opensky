@@ -7,10 +7,17 @@ function clone(value) {
 
 function buildSnapshot(app) {
   const nodes = app.nodes.map((node, index) => ({ ...node, index }));
+  const selected = app.selection && app.nodes[app.focusedIndex]
+    ? String(app.nodes[app.focusedIndex].value ?? "").slice(app.selection.start, app.selection.end)
+    : "";
   return {
     app: app.id,
+    appName: app.displayName,
     pid: app.pid,
     window: { ...app.window },
+    windowTitle: app.nodes[0]?.name ?? app.displayName,
+    focusedIndex: app.focusedIndex,
+    selectedText: selected,
     nodes,
   };
 }
@@ -114,10 +121,10 @@ export function createMemoryBackend() {
       const { width, height } = snapshot.window;
       return { bytes: solidPng(width, height), width, height, fileWritten: false };
     },
-    async click({ app, x, y, button, count, key, duration }) {
+    async click({ app, x, y, button, count, key, duration, elementIndex }) {
       const found = requireApp(app);
       found.focused = true;
-      record("click", { app: found.id, x, y, button, count, key, duration, targeted: true });
+      record("click", { app: found.id, x, y, button, count, key, duration, elementIndex, targeted: true });
       const localX = x - found.window.screenX;
       const localY = y - found.window.screenY;
       const hit = found.nodes.find((node, index) => {
@@ -195,7 +202,9 @@ export function createMemoryBackend() {
         found.selection = { start, end };
         found.caret = end;
       }
-      record("select_text", { app: found.id, elementIndex, start, end, caret: found.caret, selectionType });
+      const result = { start, end, caret: found.caret };
+      record("select_text", { app: found.id, elementIndex, ...result, selectionType });
+      return result;
     },
     async secondary({ app, elementIndex, action }) {
       const found = requireApp(app);

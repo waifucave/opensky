@@ -1,8 +1,13 @@
 import { SkyError } from "../errors.mjs";
+import { collectNodes, serializeDocument } from "./page-dom.mjs";
 import { pngSize } from "../png.mjs";
 import { toPlaywrightCombo } from "../keys.mjs";
 import { ExtensionClient } from "./extension-client.mjs";
 import { ExtensionBrowser } from "./extension-session.mjs";
+import { LISTENER_RETRY_CAP_MS } from "./native-host.mjs";
+
+/** Covers one full host retry gap, then the extension hello. */
+export const EXTENSION_CONNECT_TIMEOUT_MS = LISTENER_RETRY_CAP_MS + 8_000;
 
 const NAMES = ["dot", "iab", "chrome", "edge", "extension", "firefox", "webkit", "chromium"];
 
@@ -101,7 +106,7 @@ class Agent {
   }
 
   async #startExtension() {
-    const timeoutMs = this.extensionTimeoutMs ?? 8000;
+    const timeoutMs = this.extensionTimeoutMs ?? EXTENSION_CONNECT_TIMEOUT_MS;
     if (!this.extensionInjected && (!this.extensionClient || this.extensionClient.closing)) {
       this.extensionClient = new ExtensionClient({
         socketPath: this.extensionSocketPath,
@@ -209,7 +214,7 @@ class Tab {
 
   async content() {
     this.#alive();
-    return this.playwright.content();
+    return this.playwright.evaluate(serializeDocument);
   }
 
   async click(target) {
@@ -292,29 +297,7 @@ class Tab {
   }
 
   async #nodes() {
-    return this.playwright.evaluate(() => {
-      const root = document.body;
-      const nodes = [];
-      const visit = (element, depth) => {
-        if (!element || element.nodeType !== 1 || nodes.length >= 500) return;
-        const rect = element.getBoundingClientRect();
-        nodes.push({
-          index: nodes.length,
-          role: element.getAttribute("role") || element.tagName.toLowerCase(),
-          name: element.getAttribute("aria-label") || (element.innerText || "").trim().slice(0, 80),
-          depth,
-          bounds: {
-            x: Math.round(rect.x),
-            y: Math.round(rect.y),
-            width: Math.round(rect.width),
-            height: Math.round(rect.height),
-          },
-        });
-        for (const child of element.children) visit(child, depth + 1);
-      };
-      if (root) visit(root, 0);
-      return nodes;
-    });
+    return this.playwright.evaluate(collectNodes);
   }
 }
 

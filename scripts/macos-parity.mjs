@@ -63,9 +63,102 @@ export function taskPrompt(id, instruction, marker) {
   ].join(" ");
 }
 
+const MARKER_TASKS = new Set(["type_text", "paste", "set_value", "select_text"]);
+
+export function resolveOutDir(out, cwd = process.cwd()) {
+  if (out == null || out === true) return path.resolve(cwd);
+  return path.resolve(cwd, String(out));
+}
+
+export function valuesOf(snapshot) {
+  return (snapshot?.nodes ?? []).map((node) => String(node.value ?? "")).join("\n");
+}
+
+function isVerticalBar(node) {
+  const orientation = String(node.orientation ?? "");
+  if (/horizontal/i.test(orientation)) return false;
+  if (/vertical/i.test(orientation)) return true;
+  const bounds = node.bounds;
+  if (bounds && Number(bounds.height) > 0 && Number(bounds.width) > 0) {
+    return Number(bounds.height) >= Number(bounds.width);
+  }
+  return false;
+}
+
+export function scrollBarValue(snapshot) {
+  const bars = (snapshot?.nodes ?? []).filter((node) => {
+    const role = String(node.role ?? "");
+    if (!/scroll bar|AXScrollBar/i.test(role)) return false;
+    if (node.value == null || node.value === "") return false;
+    return Number.isFinite(Number(node.value));
+  });
+  const enabled = (node) => !(node.states ?? []).includes("disabled");
+  const bar = bars.find((node) => isVerticalBar(node) && enabled(node))
+    ?? bars.find((node) => isVerticalBar(node));
+  if (!bar) return null;
+  return Number(bar.value);
+}
+
+export function valueTarget(nodes) {
+  return (nodes ?? []).find((node) => {
+    const role = String(node.role ?? "");
+    const states = node.states ?? [];
+    const textRole = /AXTextArea|AXTextField|AXSearchField|text entry area|text field/i.test(role);
+    return textRole && (states.includes("settable") || states.includes("editable"));
+  }) ?? null;
+}
+
+export function scrollMoved(before, after) {
+  if (before == null || after == null) return "missing";
+  if (before !== after) return "moved";
+  if (before === 0 || before === 1) return "limit";
+  return "unchanged";
+}
+
+async function readTree(sky, appId) {
+  if (!sky.backend?.tree) return null;
+  try {
+    return await sky.backend.tree({ id: appId });
+  } catch {
+    return null;
+  }
+}
+
+export function lastClaimsOk(text, id) {
+  const source = String(text ?? "").trim();
+  if (!source) return false;
+  const candidates = [source];
+  const match = source.match(/\{[^{}]*"ok"\s*:\s*true[^{}]*\}/);
+  if (match) candidates.push(match[0]);
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed?.ok !== true) continue;
+      if (parsed.id != null && parsed.id !== id) continue;
+      return true;
+    } catch {
+      // Keep looking. Codex sometimes wraps the JSON in a sentence.
+    }
+  }
+  return false;
+}
+
+export function judgeReferenceCase({ id, exitCode, stdout = "", lastMessage = "", observed = false }) {
+  const claimed = lastClaimsOk(lastMessage, id);
+  const called = String(stdout).includes(id) && /"ok"\s*:\s*true/.test(stdout);
+  let status = "inconclusive";
+  if (exitCode == null) status = "timeout";
+  else if (MARKER_TASKS.has(id)) {
+    if (observed && (claimed || exitCode === 0)) status = "pass";
+    else if (exitCode !== 0) status = "fail";
+  } else if (claimed || (exitCode === 0 && called)) status = "pass";
+  else if (exitCode !== 0) status = "fail";
+  return { status, claimed, called };
+}
+
 export async function runMacParity(argv = []) {
   const flags = parseFlags(argv);
-  const outDir = flags.out ?? process.cwd();
+  const outDir = resolveOutDir(flags.out);
   await mkdir(outDir, { recursive: true });
   const report = {
     generatedAt: new Date().toISOString(),
@@ -126,7 +219,7 @@ async function ensureInstall() {
 async function prepareHelper() {
   const source = path.join(root, "drivers/macos/SkyDriver.swift");
   const binary = macosDriverPath();
-  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices"], root);
+  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "Carbon", "-framework", "CoreVideo", "-framework", "ScreenCaptureKit"], root);
   const { createMacosBackend } = await import("../src/backends/macos.mjs");
   const backend = createMacosBackend({ binary });
   try {
@@ -162,53 +255,100 @@ async function runOurs() {
 
 export async function collectBackendSteps(sky) {
   const results = [];
-  const marker = `opensky-${Date.now()}`;
+  const stamp = Date.now();
+  const typed = `opensky-type-${stamp}`;
+  const pasted = `opensky-paste-${stamp}`;
+  const written = `opensky-set-${stamp}`;
   try {
     let appId = "TextEdit";
     await record(results, "list_apps", async () => {
       const apps = await sky.list_apps();
       if (!Array.isArray(apps)) throw new Error("list_apps did not return an array");
+      const hidden = apps.filter((app) => app?.id === "com.apple.loginwindow" || app?.id === "com.apple.WindowManager");
+      if (hidden.length) throw new Error(`list_apps included background processes: ${hidden.map((app) => app.id).join(", ")}`);
     });
     await record(results, "get_app_state", async () => {
       const state = await sky.get_app_state({ app: "TextEdit" });
       appId = state.app;
-      if (!state.screenshot?.url?.startsWith("file:")) throw new Error(`screenshot url ${state.screenshot?.url}`);
-      if (!state.text) throw new Error("empty tree");
+      if (!state.screenshot?.url?.startsWith("file:")) {
+        if (!state.screenshot?.error) throw new Error(`screenshot url ${state.screenshot?.url}`);
+      }
+      if (!state.text.includes("Window:")) throw new Error("tree is missing the window header");
+      if (!state.text.includes("The focused UI element")) throw new Error("tree is missing the focused element");
+      if (!state.text.includes("Selected text:")) throw new Error("tree is missing selected text");
     });
     await record(results, "type_text", async () => {
-      await sky.type_text({ app: appId, text: marker });
+      await sky.type_text({ app: appId, text: typed });
       const state = await sky.get_app_state({ app: appId, disableDiff: true });
-      if (!state.text.includes(marker)) throw new Error("marker was not visible in the tree");
+      if (!state.text.includes(typed)) throw new Error("marker was not visible in the tree");
+      const snapshot = await readTree(sky, appId);
+      if (snapshot && !valuesOf(snapshot).includes(typed)) {
+        throw new Error("marker was not in an accessibility value");
+      }
     });
     await record(results, "press_key", async () => {
-      await sky.press_key({ app: appId, key: "Left" });
+      const beforeTree = await readTree(sky, appId);
+      await sky.press_key({ app: appId, key: "x" });
+      const afterTree = await readTree(sky, appId);
+      if (beforeTree && afterTree && valuesOf(afterTree) === valuesOf(beforeTree)) {
+        throw new Error("press_key did not change an accessibility value");
+      }
     });
     await record(results, "click", async () => {
+      const beforeTree = await readTree(sky, appId);
+      const before = beforeTree ? `${beforeTree.focusedIndex ?? ""}:${beforeTree.selectedText ?? ""}:${valuesOf(beforeTree)}` : "";
       await sky.click({ app: appId, x: 40, y: 40, mouse_button: "left", click_count: 1 });
+      const afterTree = await readTree(sky, appId);
+      if (!beforeTree || !afterTree) return;
+      const after = `${afterTree.focusedIndex ?? ""}:${afterTree.selectedText ?? ""}:${valuesOf(afterTree)}`;
+      const focused = (afterTree.nodes ?? []).find((node) => node.index === afterTree.focusedIndex);
+      const focusedText = focused && /text|area|field/i.test(String(focused.role ?? ""));
+      if (after === before && !focusedText) {
+        throw new Error("click did not change focus, selection, or an accessibility value");
+      }
     });
     await record(results, "scroll", async () => {
-      await sky.scroll({ app: appId, x: 40, y: 40, direction: "down", pages: 0.25 });
+      await sky.type_text({ app: appId, text: "opensky-scroll-line\n".repeat(80) });
+      const before = scrollBarValue(await readTree(sky, appId));
+      const direction = before != null && before >= 0.5 ? "up" : "down";
+      await sky.scroll({ app: appId, x: 40, y: 40, direction, pages: 0.25 });
+      const after = scrollBarValue(await readTree(sky, appId));
+      if (scrollMoved(before, after) === "unchanged") {
+        throw new Error("scroll did not move the scroll bar");
+      }
     });
     await record(results, "drag", async () => {
       await sky.drag({ app: appId, from_x: 30, from_y: 30, to_x: 80, to_y: 50 });
     });
     await record(results, "paste", async () => {
       const before = await sky.backend.clipboardGet();
-      await sky.paste({ app: appId, text: `${marker}-paste`, format: "text" });
+      await sky.paste({ app: appId, text: pasted, format: "text" });
       const after = await sky.backend.clipboardGet();
       if (after.text !== before.text) throw new Error("clipboard was not restored");
+      const snapshot = await readTree(sky, appId);
+      if (snapshot && !valuesOf(snapshot).includes(pasted)) {
+        throw new Error("paste did not appear in an accessibility value");
+      }
     });
     await record(results, "set_value", async () => {
       const snapshot = await sky.backend.tree({ id: appId });
-      const node = snapshot.nodes.find((item) => item.value != null && item.role !== "window");
-      if (!node) throw new Error("no value element");
-      await sky.set_value({ app: appId, element_index: node.index, value: marker });
+      const node = valueTarget(snapshot.nodes);
+      if (!node) throw new Error("no settable text element");
+      await sky.set_value({ app: appId, element_index: node.index, value: written });
+      const again = await sky.backend.tree({ id: appId });
+      const updated = (again.nodes ?? []).find((item) => item.index === node.index);
+      if (String(updated?.value ?? "") !== written) throw new Error("set_value did not change the accessibility value");
     });
     await record(results, "select_text", async () => {
       const snapshot = await sky.backend.tree({ id: appId });
-      const node = snapshot.nodes.find((item) => String(item.value ?? "").includes(marker));
-      if (!node) throw new Error("marker was not in a value");
-      await sky.select_text({ app: appId, element_index: node.index, text: marker });
+      const node = (snapshot.nodes ?? []).find((item) => String(item.value ?? "").includes(written));
+      if (!node) throw new Error("set marker was not in a value");
+      const selected = await sky.select_text({ app: appId, element_index: node.index, text: written });
+      if (selected?.start == null || selected?.end == null) throw new Error("select_text did not return a range");
+      const again = await sky.backend.tree({ id: appId });
+      if (!String(again.selectedText ?? "").includes(written)) {
+        throw new Error("select_text did not change the accessibility selection");
+      }
     });
     try {
       const secondarySnapshot = await sky.backend.tree({ id: appId });
@@ -247,7 +387,7 @@ export async function collectBackendSteps(sky) {
   results.push({
     id: "cleanup",
     status: "note",
-    detail: `TextEdit may still show marker ${marker}. Delete that text if you do not want to keep it. This script does not close your other documents.`,
+    detail: `TextEdit may still show ${typed}, ${pasted}, or ${written}. Delete that text if you do not want to keep it. This script does not close your other documents.`,
   });
   return results;
 }
@@ -258,7 +398,9 @@ async function runReference(codexPath, outDir) {
     return [{ id: "codex", status: "not_run", detail: `Bundled codex was not found at ${codexPath}` }];
   }
   const workdir = path.join(outDir, "parity-work");
+  const rawDir = path.join(outDir, "reference");
   await mkdir(workdir, { recursive: true });
+  await mkdir(rawDir, { recursive: true });
   await runCommand("git", ["init"], workdir).catch(() => {});
   const discovery = [];
   for (const args of [["--version"], ["plugin", "list"], ["exec", "--help"]]) {
@@ -288,15 +430,22 @@ async function runReference(codexPath, outDir) {
       last = "";
     }
     const observed = await observeTextEdit(marker);
-    let status = "inconclusive";
-    if (result.code == null) status = "timeout";
-    else if (observed) status = "pass";
-    else if (result.code !== 0) status = "fail";
+    const rawPath = path.join(rawDir, `${id}.jsonl`);
+    await writeFile(rawPath, result.stdout ?? "");
+    const judged = judgeReferenceCase({
+      id,
+      exitCode: result.code,
+      stdout: result.stdout,
+      lastMessage: last,
+      observed,
+    });
     cases.push({
       id,
-      status,
+      status: judged.status,
       exitCode: result.code,
       observed,
+      claimed: judged.claimed,
+      raw: rawPath,
       lastMessage: clip(last),
       stderr: clip(result.stderr),
     });
@@ -305,12 +454,21 @@ async function runReference(codexPath, outDir) {
 }
 
 async function observeTextEdit(marker) {
-  const script = `tell application "TextEdit"
-    if (count of documents) is 0 then return ""
-    return text of document 1
-  end tell`;
-  const result = await runCommand("osascript", ["-e", script], root, { allowFail: true, timeoutMs: 10000 });
-  return result.stdout.includes(marker);
+  let sky;
+  try {
+    const { createSky } = await import("../src/sky.mjs");
+    sky = await createSky({ backendName: "macos" });
+    const state = await sky.get_app_state({ app: "TextEdit" });
+    return String(state.text ?? "").includes(marker);
+  } catch {
+    return false;
+  } finally {
+    try {
+      await sky?.backend?.close?.();
+    } catch {
+      // The helper may already be gone.
+    }
+  }
 }
 
 function errorMessage(error) {

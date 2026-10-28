@@ -3,9 +3,10 @@ import ApplicationServices
 import Carbon
 import Carbon.HIToolbox
 import CoreGraphics
+import ScreenCaptureKit
 
-let maxNodes = 2500
-let treeBudgetSeconds = 6.0
+let maxNodes = 1600
+let treeBudgetSeconds = 3.5
 let rowCap = 40
 
 // These are the CFString values of the kAX* globals. Swift 6 imports those
@@ -34,6 +35,7 @@ private enum AX {
     static let verticalScrollBar = "AXVerticalScrollBar"
     static let horizontalScrollBar = "AXHorizontalScrollBar"
     static let orientation = "AXOrientation"
+    static let parent = "AXParent"
 }
 
 func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = nil) {
@@ -76,6 +78,20 @@ func axCopy(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
 
 func axString(_ element: AXUIElement, _ attribute: String) -> String {
     axCopy(element, attribute) as? String ?? ""
+}
+
+func selectionText(_ element: AXUIElement) -> String {
+    let direct = axString(element, AX.selectedText)
+    if !direct.isEmpty { return direct }
+    guard let raw = axCopy(element, AX.selectedTextRange) else { return "" }
+    var range = CFRange(location: 0, length: 0)
+    guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.length > 0 else { return "" }
+    guard let value = axCopy(element, AX.value) as? String else { return "" }
+    let ns = value as NSString
+    let location = max(0, range.location)
+    if location >= ns.length { return "" }
+    let length = min(range.length, ns.length - location)
+    return ns.substring(with: NSRange(location: location, length: length))
 }
 
 func axFrame(_ element: AXUIElement) -> CGRect? {
@@ -347,13 +363,16 @@ func states(_ element: AXUIElement) -> [String] {
 
 func menuOpen(_ element: AXUIElement) -> Bool {
     if boolAttr(element, AX.selected) == true || boolAttr(element, AX.expanded) == true { return true }
-    for child in children(element) where roleName(child) == "AXMenu" {
-        if let frame = axFrame(child), frame.width > 1, frame.height > 1 { return true }
-        if children(child).contains(where: { roleName($0) == "AXMenuItem" && boolAttr($0, AX.selected) == true }) {
-            return true
-        }
+    for child in children(element) {
+        let role = roleName(child)
+        if role == "AXMenuItem" && boolAttr(child, AX.selected) == true { return true }
+        if role == "AXMenu" && (boolAttr(child, AX.selected) == true || boolAttr(child, AX.expanded) == true) { return true }
     }
     return false
+}
+
+func forgetMenus(_ pid: pid_t) {
+    recentMenus.removeAll { $0.pid == pid }
 }
 
 struct RecentMenu {
@@ -416,9 +435,20 @@ func cfBool(_ raw: CFTypeRef?) -> Bool? {
 
 func cfChildren(_ raw: CFTypeRef?) -> [AXUIElement] {
     guard let raw else { return [] }
-    if let list = raw as? [AXUIElement] { return list }
-    guard let list = raw as? NSArray else { return [] }
-    return list.compactMap { $0 as? AXUIElement }
+    if CFGetTypeID(raw) != CFArrayGetTypeID() { return [] }
+    let array = unsafeBitCast(raw, to: CFArray.self)
+    let count = CFArrayGetCount(array)
+    if count <= 0 { return [] }
+    var elements: [AXUIElement] = []
+    elements.reserveCapacity(count)
+    let elementType = AXUIElementGetTypeID()
+    for index in 0..<count {
+        guard let pointer = CFArrayGetValueAtIndex(array, index) else { continue }
+        let value = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
+        if CFGetTypeID(value) != elementType { continue }
+        elements.append(unsafeBitCast(value, to: AXUIElement.self))
+    }
+    return elements
 }
 
 func cfFrame(_ position: CFTypeRef?, _ size: CFTypeRef?) -> CGRect? {
@@ -491,10 +521,37 @@ func wantsActions(_ role: String) -> Bool {
     switch role {
     case "AXButton", "AXMenuItem", "AXMenuBarItem", "AXTextField", "AXTextArea", "AXCheckBox",
          "AXPopUpButton", "AXRadioButton", "AXSlider", "AXComboBox", "AXSearchField", "AXMenu",
-         "AXIncrementor", "AXLink":
+         "AXIncrementor":
         return true
     default:
         return false
+    }
+}
+
+func childPriority(_ element: AXUIElement) -> Int {
+    let role = roleName(element)
+    if role.contains("LandmarkNavigation") || role.contains("LandmarkBanner") { return 4 }
+    if role.contains("Landmark") { return 0 }
+    switch role {
+    case "AXHeading", "AXStaticText", "AXTextArea", "AXTextField", "AXToolbar", "AXWebArea":
+        return 0
+    case "AXLink":
+        return 5
+    case "AXTable", "AXOutline", "AXList":
+        return 4
+    case "AXGroup", "AXScrollArea", "AXSplitGroup":
+        let sample = children(element).prefix(8)
+        var links = 0
+        var prose = 0
+        for child in sample {
+            let childRole = roleName(child)
+            if childRole == "AXLink" || childRole == "AXTable" || childRole == "AXList" { links += 1 }
+            if childRole == "AXStaticText" || childRole == "AXHeading" || childRole == "AXTextArea" { prose += 1 }
+        }
+        if links >= 3 && links > prose { return 4 }
+        return 1
+    default:
+        return 1
     }
 }
 
@@ -509,7 +566,8 @@ func contentRank(_ role: String, _ name: String) -> Int {
         || foldedName.contains("navigation") || foldedName.contains("table of contents") || foldedName.contains("appearance") {
         return 4
     }
-    if foldedRole == "axlink" { return 3 }
+    if foldedRole == "axtable" || foldedRole == "axoutline" || foldedRole == "axlist" { return 5 }
+    if foldedRole == "axlink" { return 6 }
     return 2
 }
 
@@ -523,6 +581,7 @@ struct BuiltTree {
     var elements: [AXUIElement]
     var window: CGRect
     var pid: pid_t
+    var windowElement: AXUIElement
 }
 
 func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
@@ -599,9 +658,9 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
             return
         }
         let ordered: [AXUIElement]
-        if depth < 4 && kids.count > 1 && kids.count <= 80 {
+        if depth < 3 && kids.count > 1 && kids.count <= 40 {
             let ranked = kids.enumerated().map { offset, element in
-                (offset, element, contentRank(roleName(element), axString(element, AX.title)))
+                (offset, element, childPriority(element))
             }
             ordered = ranked.sorted { left, right in
                 if left.2 != right.2 { return left.2 < right.2 }
@@ -611,10 +670,15 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
             ordered = kids
         }
         var rows = 0
+        var links = 0
         for child in ordered {
             if nodes.count >= maxNodes || Date() >= deadline { return }
             let childRole = roleName(child)
             if collapsed && (childRole == "AXRow" || childRole == "AXOutlineRow") { continue }
+            if childRole == "AXLink" {
+                links += 1
+                if links > 12 { continue }
+            }
             if childRole == "AXRow" || childRole == "AXOutlineRow" {
                 rows += 1
                 if rows > rowCap { continue }
@@ -623,14 +687,13 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
             walk(child, depth + 1, index)
         }
     }
-    walk(window, 0, nil)
-    let menuCap = min(nodes.count + 64, maxNodes)
-    if let menu = axCopy(root, AX.menuBar), Date() < deadline {
+    let menuCap = min(64, maxNodes)
+    if let menu = axCopy(root, AX.menuBar) {
         let bar = menu as! AXUIElement
         if nodes.count < menuCap {
             let barIndex = add(bar, readSnapshot(bar), 0, nil)
             func walkOpen(_ element: AXUIElement, _ depth: Int, _ parent: Int, _ cap: Int) {
-                if nodes.count >= cap || Date() >= deadline { return }
+                if nodes.count >= cap { return }
                 let info = readSnapshot(element)
                 let index = add(element, info, depth, parent)
                 if info.role != "AXMenu" && !menuOpen(element) && !menuRemembered(element, app.processIdentifier) { return }
@@ -639,7 +702,7 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
                 }
             }
             for item in children(bar) where roleName(item) == "AXMenuBarItem" {
-                if nodes.count >= menuCap || Date() >= deadline { break }
+                if nodes.count >= menuCap { break }
                 let itemIndex = add(item, readSnapshot(item), 1, barIndex)
                 let open = menuOpen(item) || menuRemembered(item, app.processIdentifier)
                 if !open { continue }
@@ -650,16 +713,17 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
             }
         }
     }
+    walk(window, 0, nil)
     var focusedIndex: Any = NSNull()
     var selected = ""
     if let focused = axCopy(root, AX.focusedUIElement) {
         let focusedElement = focused as! AXUIElement
-        selected = axString(focusedElement, AX.selectedText)
+        selected = selectionText(focusedElement)
         if let match = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) }) {
             focusedIndex = match
         }
     }
-    if selected.isEmpty { selected = axString(window, AX.selectedText) }
+    if selected.isEmpty { selected = selectionText(window) }
     let snapshot: [String: Any] = [
         "app": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
         "appName": app.localizedName ?? "",
@@ -675,7 +739,7 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
         ],
         "nodes": nodes,
     ]
-    return BuiltTree(snapshot: snapshot, elements: elements, window: frame, pid: app.processIdentifier)
+    return BuiltTree(snapshot: snapshot, elements: elements, window: frame, pid: app.processIdentifier, windowElement: window)
 }
 
 func queryName(_ app: NSRunningApplication) -> String {
@@ -1086,6 +1150,12 @@ func layoutCode(for glyph: String) -> (code: Int, shift: Bool)? {
 }
 
 func resolveKey(_ name: String, _ fallback: Int?) -> (code: Int, shift: Bool)? {
+    switch name.lowercased() {
+    case "keypad_enter", "keypadenter", "kp_enter":
+        return (76, false)
+    default:
+        break
+    }
     if let glyph = keyGlyph(name), let mapped = layoutCode(for: glyph) { return mapped }
     if let fallback { return (fallback, false) }
     return nil
@@ -1093,7 +1163,7 @@ func resolveKey(_ name: String, _ fallback: Int?) -> (code: Int, shift: Bool)? {
 
 func isReturnKey(_ name: String, _ code: CGKeyCode) -> Bool {
     let folded = name.lowercased()
-    return code == 36 || code == 76 || folded == "return" || folded == "enter" || folded == "kp_enter"
+    return code == 36 || code == 76 || folded == "return" || folded == "enter" || folded == "kp_enter" || folded == "keypad_enter" || folded == "keypadenter"
 }
 
 func findPressable(_ root: AXUIElement, _ character: Character, _ limit: Int) -> AXUIElement? {
@@ -1126,12 +1196,28 @@ func defaultButton(_ root: AXUIElement, _ limit: Int) -> AXUIElement? {
     return visit(root)
 }
 
-func deliverReturn(_ app: NSRunningApplication) -> Bool {
+func textEntry(_ app: NSRunningApplication) -> AXUIElement? {
     let root = elementApp(app)
-    if let focused = axElement(root, AX.focusedUIElement), isTextEntry(focused), (try? insertText(focused, "\n")) == true {
+    if let focused = axElement(root, AX.focusedUIElement), isTextEntry(focused) { return focused }
+    guard let window = focusedWindow(root) else { return nil }
+    var seen = 0
+    func visit(_ element: AXUIElement) -> AXUIElement? {
+        if seen >= 80 { return nil }
+        seen += 1
+        if isTextEntry(element) && valueIsSettable(element) { return element }
+        for child in children(element) {
+            if let found = visit(child) { return found }
+        }
+        return nil
+    }
+    return visit(window)
+}
+
+func deliverReturn(_ app: NSRunningApplication) -> Bool {
+    if let focused = textEntry(app), (try? insertText(focused, "\n")) == true {
         return true
     }
-    guard let window = focusedWindow(root) else { return false }
+    guard let window = focusedWindow(elementApp(app)) else { return false }
     if let equals = findPressable(window, "=", 240) {
         return AXUIElementPerformAction(equals, "AXPress" as CFString) == .success
     }
@@ -1139,6 +1225,61 @@ func deliverReturn(_ app: NSRunningApplication) -> Bool {
         return AXUIElementPerformAction(button, "AXPress" as CFString) == .success
     }
     return false
+}
+
+func isEscapeKey(_ name: String, _ code: CGKeyCode) -> Bool {
+    let folded = name.lowercased()
+    return code == 53 || folded == "escape" || folded == "esc"
+}
+
+func cancelElement(_ element: AXUIElement) -> Bool {
+    guard rawActions(element).contains("AXCancel") else { return false }
+    return AXUIElementPerformAction(element, "AXCancel" as CFString) == .success
+}
+
+func closeOpenMenu(_ app: NSRunningApplication) -> Bool {
+    let root = elementApp(app)
+    var closed = false
+    if let focused = axElement(root, AX.focusedUIElement) {
+        var current: AXUIElement? = focused
+        var depth = 0
+        while let item = current, depth < 8 {
+            let role = roleName(item)
+            if role == "AXMenu" || role == "AXMenuBarItem" || role == "AXMenuItem" {
+                if cancelElement(item) { closed = true }
+            }
+            current = axElement(item, AX.parent)
+            depth += 1
+        }
+    }
+    if let menu = axCopy(root, AX.menuBar) {
+        let bar = menu as! AXUIElement
+        for item in children(bar) where roleName(item) == "AXMenuBarItem" {
+            let showing = menuOpen(item) || menuRemembered(item, app.processIdentifier)
+            if !showing { continue }
+            if cancelElement(item) { closed = true }
+            for child in children(item) where roleName(child) == "AXMenu" {
+                if cancelElement(child) { closed = true }
+            }
+        }
+    }
+    forgetMenus(app.processIdentifier)
+    return closed
+}
+
+func deliverCharacter(_ app: NSRunningApplication, _ names: [String], _ flags: CGEventFlags) -> Bool {
+    if names.count != 1 || !(flags.isEmpty || flags == .maskShift) { return false }
+    guard let glyph = keyGlyph(names[0]), glyph.count == 1, let character = glyph.first else { return false }
+    let letter = flags.contains(.maskShift) && character.isLetter ? String(character).uppercased() : glyph
+    guard let focused = textEntry(app) else { return false }
+    return (try? insertText(focused, letter)) == true
+}
+
+func deliverPaste(_ app: NSRunningApplication) -> Bool {
+    let value = NSPasteboard.general.string(forType: .string) ?? ""
+    if value.isEmpty { return false }
+    guard let focused = textEntry(app) else { return false }
+    return (try? insertText(focused, value)) == true
 }
 
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
@@ -1150,6 +1291,16 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let names = keys.map { $0.0 }
     let returning = !names.isEmpty && zip(names, codes).allSatisfy { isReturnKey($0.0, $0.1) } && resolvedFlags.isEmpty
     if returning && deliverReturn(app) { return }
+    let escaping = !names.isEmpty && zip(names, codes).allSatisfy { isEscapeKey($0.0, $0.1) } && resolvedFlags.isEmpty
+    if escaping && closeOpenMenu(app) { return }
+    let pasting = resolvedFlags.contains(.maskCommand)
+        && !resolvedFlags.contains(.maskShift)
+        && !resolvedFlags.contains(.maskControl)
+        && !resolvedFlags.contains(.maskAlternate)
+        && names.count == 1
+        && names[0].lowercased() == "v"
+    if pasting && deliverPaste(app) { return }
+    if resolvedFlags.subtracting(.maskShift).isEmpty && deliverCharacter(app, names, resolvedFlags) { return }
     let duration = number(message["duration"]) ?? 0
     let pid = app.processIdentifier
     for code in codes {
@@ -1211,8 +1362,23 @@ func secondary(_ message: [String: Any], _ tree: BuiltTree) throws {
     guard let actual = raw.first(where: { $0 == action || $0 == rawWanted || friendlyAction($0) == wanted }) else {
         try fail("unknown_action", "Element exposes \(actions(element)), not \(action)")
     }
+    let hostWindow = owningWindow(element)
+    let beforeFrame = hostWindow.flatMap(axFrame)
     let error = AXUIElementPerformAction(element, actual as CFString)
-    if error != .success { try fail("action_failed", "Action \(wanted) failed (\(error.rawValue))") }
+    if error != .success {
+        var happened = false
+        if wanted == "zoom" {
+            pump(0.08)
+            if framesDiffer(beforeFrame, hostWindow.flatMap(axFrame)) {
+                happened = true
+            } else if let hostWindow, let button = zoomButton(hostWindow) {
+                let pressed = AXUIElementPerformAction(button, "AXPress" as CFString)
+                pump(0.08)
+                happened = pressed == .success || framesDiffer(beforeFrame, axFrame(hostWindow))
+            }
+        }
+        if !happened { try fail("action_failed", "Action \(wanted) failed (\(error.rawValue))") }
+    }
     if roleName(element) == "AXMenuBarItem" && (wanted == "press" || actual == "AXPress" || actual == "AXShowMenu") {
         rememberMenu(element, tree.pid)
         waitForMenu(element)
@@ -1240,8 +1406,17 @@ func clipboardSet(_ message: [String: Any]) {
     board.setString(value, forType: .string)
 }
 
+func axWindowID(_ element: AXUIElement) -> CGWindowID? {
+    typealias Getter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+    let getter = unsafeBitCast(symbol, to: Getter.self)
+    var wid: CGWindowID = 0
+    if getter(element, &wid) != .success || wid == 0 { return nil }
+    return wid
+}
+
 func windowNumber(_ pid: pid_t, _ title: String, _ frame: CGRect) -> CGWindowID? {
-    guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+    guard let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
         return nil
     }
     var best: (id: CGWindowID, score: CGFloat)?
@@ -1267,46 +1442,136 @@ func windowNumber(_ pid: pid_t, _ title: String, _ frame: CGRect) -> CGWindowID?
     return best?.id
 }
 
-func writeWindowImage(_ image: CGImage, _ path: String) -> Bool {
-    let rep = NSBitmapImageRep(cgImage: image)
-    guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else { return false }
-    do {
-        try data.write(to: URL(fileURLWithPath: path))
-        return true
-    } catch {
-        return false
+func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
+    let targetW = max(width, 1)
+    let targetH = max(height, 1)
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    if let context = CGContext(
+        data: nil,
+        width: targetW,
+        height: targetH,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: bitmapInfo
+    ) {
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
+        if let copy = context.makeImage(),
+           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+            return data
+        }
     }
+    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
 }
 
-func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws -> [String: Any] {
+final class CapturedShot: @unchecked Sendable {
+    var data: Data?
+    var message: String?
+    var done = false
+}
+
+func captureIndependentWindow(_ wid: CGWindowID, _ width: Int, _ height: Int) -> (Data?, String?) {
+    let box = CapturedShot()
+    Task { @MainActor in
+        defer { box.done = true }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let window = content.windows.first(where: { $0.windowID == wid }) else {
+                box.message = "Window \(wid) is not in the shareable window list."
+                return
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            let config = SCStreamConfiguration()
+            let scale: CGFloat = 2
+            config.width = max(Int(window.frame.width * scale), 1)
+            config.height = max(Int(window.frame.height * scale), 1)
+            config.scalesToFit = true
+            config.showsCursor = false
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            box.data = jpegData(image, width, height)
+            if box.data == nil { box.message = "The window image could not be encoded." }
+        } catch {
+            box.message = error.localizedDescription
+        }
+    }
+    let deadline = Date().addingTimeInterval(8)
+    while !box.done && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    if !box.done { return (nil, "Screen capture timed out.") }
+    return (box.data, box.message)
+}
+
+func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String: Any] {
+    [
+        "error": message,
+        "width": width,
+        "height": height,
+        "fileWritten": false,
+        "mimeType": "image/jpeg",
+    ]
+}
+
+func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
     let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpg"
     let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpg" : requested
     let width = max(Int(tree.window.width), 1)
     let height = max(Int(tree.window.height), 1)
     let title = (tree.snapshot["windowTitle"] as? String) ?? ""
-    guard let wid = windowNumber(app.processIdentifier, title, tree.window) else {
-        try fail("screenshot_failed", "Could not find the target window. Grant Screen Recording to this helper and to Terminal.")
+    let wid = axWindowID(tree.windowElement) ?? windowNumber(app.processIdentifier, title, tree.window)
+    guard let wid else {
+        return screenshotError("Could not find window id \(title). The window is not in the window list.", width, height)
     }
-    var captured = false
-    let task = Process()
-    task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    task.arguments = ["-x", "-t", "jpg", "-o", "-l", String(wid), path]
-    if (try? task.run()) != nil {
-        task.waitUntilExit()
-        captured = task.terminationStatus == 0 && FileManager.default.fileExists(atPath: path)
+    if !CGPreflightScreenCaptureAccess() {
+        return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
-    if !captured,
-       let image = CGWindowListCreateImage(.null, .optionIncludingWindow, wid, [.boundsIgnoreFraming, .nominalResolution]) {
-        captured = writeWindowImage(image, path)
+    let (data, captureMessage) = captureIndependentWindow(wid, width, height)
+    guard let data else {
+        return screenshotError(captureMessage ?? "Could not capture window \(wid).", width, height)
     }
-    if !captured {
-        try fail("screenshot_failed", "Could not capture the target window. Grant Screen Recording to this helper and to Terminal.")
+    do {
+        try data.write(to: URL(fileURLWithPath: path))
+    } catch {
+        return screenshotError("Could not write the screenshot.", width, height)
     }
-    let resize = Process()
-    resize.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
-    resize.arguments = ["-s", "format", "jpeg", "-z", "\(height)", "\(width)", path]
-    if (try? resize.run()) != nil { resize.waitUntilExit() }
     return ["path": path, "width": width, "height": height, "fileWritten": true, "mimeType": "image/jpeg"]
+}
+
+func framesDiffer(_ before: CGRect?, _ after: CGRect?) -> Bool {
+    guard let before, let after else { return false }
+    return abs(before.width - after.width) > 1
+        || abs(before.height - after.height) > 1
+        || abs(before.minX - after.minX) > 1
+        || abs(before.minY - after.minY) > 1
+}
+
+func owningWindow(_ element: AXUIElement) -> AXUIElement? {
+    var current: AXUIElement? = element
+    var depth = 0
+    while let item = current, depth < 40 {
+        if roleName(item) == "AXWindow" { return item }
+        current = axElement(item, AX.parent)
+        depth += 1
+    }
+    return nil
+}
+
+func zoomButton(_ window: AXUIElement) -> AXUIElement? {
+    var seen = 0
+    func visit(_ element: AXUIElement) -> AXUIElement? {
+        if seen >= 80 { return nil }
+        seen += 1
+        if roleName(element) == "AXButton" {
+            let subrole = axString(element, "AXSubrole")
+            if subrole == "AXZoomButton" || subrole == "AXFullScreenButton" { return element }
+        }
+        for child in children(element) {
+            if let found = visit(child) { return found }
+        }
+        return nil
+    }
+    return visit(window)
 }
 
 func scrollBar(_ area: AXUIElement, _ vertical: Bool) -> AXUIElement? {
@@ -1328,17 +1593,77 @@ func scrollValue(_ element: AXUIElement) -> Double? {
     return nil
 }
 
-func knobFraction(_ bar: AXUIElement, _ vertical: Bool) -> Double? {
+func knobFraction(_ bar: AXUIElement) -> Double? {
     guard let barFrame = axFrame(bar) else { return nil }
-    let span = vertical ? barFrame.height : barFrame.width
-    if span <= 1 { return nil }
+    let track = max(barFrame.width, barFrame.height)
+    if track <= 1 { return nil }
     for child in children(bar) where roleName(child) == "AXValueIndicator" {
         guard let knob = axFrame(child) else { continue }
-        let knobSpan = vertical ? knob.height : knob.width
-        if knobSpan <= 0 { continue }
-        return min(1, Double(knobSpan / span))
+        let span = max(knob.width, knob.height)
+        if span <= 0 { continue }
+        let ratio = Double(span / track)
+        if ratio > 0 && ratio < 0.95 { return ratio }
     }
     return nil
+}
+
+func contentSpan(_ area: AXUIElement, _ vertical: Bool, _ viewport: Double) -> Double {
+    var best = viewport
+    var looked = 0
+    func visit(_ element: AXUIElement, _ depth: Int) {
+        if depth > 6 || looked > 80 { return }
+        looked += 1
+        let role = roleName(element)
+        if role == "AXScrollBar" || role == "AXLink" || role == "AXImage" { return }
+        if let frame = axFrame(element) {
+            let span = Double(vertical ? frame.height : frame.width)
+            if span > best { best = span }
+        }
+        if depth == 6 { return }
+        for child in children(element).prefix(12) {
+            visit(child, depth + 1)
+        }
+    }
+    for child in children(area).prefix(12) {
+        visit(child, 0)
+    }
+    return best
+}
+
+func textPageFraction(_ area: AXUIElement) -> Double? {
+    var looked = 0
+    func visit(_ element: AXUIElement, _ depth: Int) -> Double? {
+        if depth > 5 || looked > 30 { return nil }
+        looked += 1
+        let role = roleName(element)
+        if role == "AXTextArea" || role == "AXTextField" {
+            if let rawCount = axCopy(element, "AXNumberOfCharacters") as? NSNumber,
+               let rawRange = axCopy(element, "AXVisibleCharacterRange") {
+                var range = CFRange(location: 0, length: 0)
+                if AXValueGetValue(rawRange as! AXValue, .cfRange, &range) {
+                    let total = rawCount.doubleValue
+                    if total > 1 && range.length > 0 && Double(range.length) < total {
+                        return min(0.95, Double(range.length) / total)
+                    }
+                }
+            }
+        }
+        if depth == 5 { return nil }
+        for child in children(element).prefix(6) {
+            if let found = visit(child, depth + 1) { return found }
+        }
+        return nil
+    }
+    return visit(area, 0)
+}
+
+func pageFraction(_ area: AXUIElement, _ bar: AXUIElement, _ vertical: Bool, _ viewport: Double) -> Double? {
+    let content = contentSpan(area, vertical, viewport)
+    if content > viewport * 1.05 {
+        return min(0.95, viewport / content)
+    }
+    if let text = textPageFraction(area) { return text }
+    return knobFraction(bar)
 }
 
 func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
@@ -1356,12 +1681,18 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
     let vertical = direction == "up" || direction == "down"
     guard let bar = scrollBar(area, vertical), let current = scrollValue(bar) else { return false }
     let forward = direction == "down" || direction == "right"
+    let viewport = Double(max(vertical ? areaFrame.height : areaFrame.width, 1))
     let fractional = current >= 0 && current <= 1
-    let page = fractional
-        ? (knobFraction(bar, vertical) ?? 0.1)
-        : Double(max(vertical ? areaFrame.height : areaFrame.width, 1))
+    let page: Double
+    if fractional {
+        guard let fraction = pageFraction(area, bar, vertical, viewport) else { return false }
+        page = fraction
+    } else {
+        page = viewport
+    }
     var target = current + (forward ? pages * page : -pages * page)
     if fractional { target = min(1, max(0, target)) }
+    if abs(target - current) < 0.0001 { return true }
     let boxed = NSNumber(value: target)
     let error = AXUIElementSetAttributeValue(bar, AX.value as CFString, boxed)
     if error != .success { return false }
@@ -1372,16 +1703,32 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
         after = scrollValue(bar) ?? after
     }
     if abs(after - current) < 0.0001 {
+        if current <= 0.001 || current >= 0.999 { return true }
         try fail("scroll_failed", "The scroll bar did not move")
     }
     return true
+}
+
+func scrollViewport(_ tree: BuiltTree, _ message: [String: Any], _ vertical: Bool) -> CGFloat {
+    let point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
+    var best = CGFloat.greatestFiniteMagnitude
+    var span = vertical ? tree.window.height : tree.window.width
+    for element in tree.elements where roleName(element) == "AXScrollArea" {
+        guard let frame = axFrame(element), frame.contains(point) else { continue }
+        let size = max(frame.width, 1) * max(frame.height, 1)
+        if size < best {
+            best = size
+            span = vertical ? frame.height : frame.width
+        }
+    }
+    return max(span, 1)
 }
 
 func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) {
     let direction = text(message["direction"]) ?? "down"
     let pages = number(message["pages"]) ?? 1
     let vertical = direction == "up" || direction == "down"
-    let viewport = vertical ? tree.window.height : tree.window.width
+    let viewport = scrollViewport(tree, message, vertical)
     let pixels = Int32(max(1, Int((pages * Double(max(viewport, 1))).rounded())))
     var wheel1: Int32 = 0
     var wheel2: Int32 = 0
@@ -1397,6 +1744,7 @@ func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: 
     let y = number(message["y"]) ?? Double(tree.window.midY)
     event?.location = CGPoint(x: x, y: y)
     post(event, app.processIdentifier)
+    pump(0.08)
 }
 
 func looksLoading(_ element: AXUIElement) -> Bool {
@@ -1558,7 +1906,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         return ["snapshot": try buildTree(app).snapshot]
     case "screenshot":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        return try screenshot(message, app, try buildTree(app))
+        return screenshot(message, app, try buildTree(app))
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try click(message, app, try buildTree(app))

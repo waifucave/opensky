@@ -23,6 +23,8 @@ const result = spawnSync("swiftc", [
   "ApplicationServices",
   "-framework",
   "Carbon",
+  "-framework",
+  "ScreenCaptureKit",
 ], { stdio: "inherit" });
 
 if (result.error) {

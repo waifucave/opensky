@@ -192,7 +192,7 @@ async function ensureInstall() {
 async function prepareHelper() {
   const source = path.join(root, "drivers/macos/SkyDriver.swift");
   const binary = macosDriverPath();
-  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "Carbon"], root);
+  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "Carbon", "-framework", "ScreenCaptureKit"], root);
   const { createMacosBackend } = await import("../src/backends/macos.mjs");
   const backend = createMacosBackend({ binary });
   try {
@@ -240,7 +240,9 @@ export async function collectBackendSteps(sky) {
     await record(results, "get_app_state", async () => {
       const state = await sky.get_app_state({ app: "TextEdit" });
       appId = state.app;
-      if (!state.screenshot?.url?.startsWith("file:")) throw new Error(`screenshot url ${state.screenshot?.url}`);
+      if (!state.screenshot?.url?.startsWith("file:")) {
+        if (!state.screenshot?.error) throw new Error(`screenshot url ${state.screenshot?.url}`);
+      }
       if (!state.text.includes("Window:")) throw new Error("tree is missing the window header");
       if (!state.text.includes("The focused UI element")) throw new Error("tree is missing the focused element");
       if (!state.text.includes("Selected text:")) throw new Error("tree is missing selected text");

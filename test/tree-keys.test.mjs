@@ -17,6 +17,9 @@ test("uppercase letters and punctuation keys", () => {
   assert.equal(toMacCombo("+").keys[0].code, 69);
   assert.equal(toMacCombo("-").keys[0].code, 27);
   assert.equal(toMacCombo("shift").flags.includes("maskShift"), true);
+  assert.equal(toMacCombo("keypad_enter").keys[0].name, "KP_Enter");
+  assert.equal(toMacCombo("keypad_enter").keys[0].code, 76);
+  assert.equal(toMacCombo("kp_enter").keys[0].code, 76);
   assert.throws(
     () => toMacCombo("notakey"),
     (error) => error instanceof SkyError && error.code === "key_not_found" && error.message.includes("keyNotFound(\"notakey\")"),
@@ -160,6 +163,69 @@ test("stable ids still address the same element after the walk shifts", async ()
   assert.equal(written, 2);
   assert.equal(nodes[2].value, "zeta");
   assert.equal(nodes[1].value, "");
+});
+
+test("a unique control keeps its id when the walk inserts a wrapper", () => {
+  const first = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Safari", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "AXButton", name: "Reload", identifier: "reload-button", value: "", parentIndex: 0, depth: 1 },
+      { index: 2, role: "AXButton", name: "Share", value: "", parentIndex: 0, depth: 1 },
+    ],
+  }, null);
+  const reload = first.nodes.find((node) => node.identifier === "reload-button").index;
+  const share = first.nodes.find((node) => node.name === "Share").index;
+  const second = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Safari", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "AXGroup", name: "", value: "", parentIndex: 0, depth: 1 },
+      { index: 2, role: "AXButton", name: "Reload", identifier: "reload-button", value: "", parentIndex: 1, depth: 2 },
+      { index: 3, role: "AXButton", name: "Share", value: "", parentIndex: 1, depth: 2 },
+    ],
+  }, first);
+  assert.equal(second.nodes.find((node) => node.identifier === "reload-button").index, reload);
+  assert.equal(second.nodes.find((node) => node.name === "Share").index, share);
+});
+
+test("the menu bar and lead paragraph survive an infobox link flood", () => {
+  const links = Array.from({ length: 80 }, (_, index) => ({
+    index: index + 2,
+    role: "AXLink",
+    name: `Infobox link ${index} ${"reference ".repeat(6)}`.trim(),
+    value: "",
+    parentIndex: 1,
+    depth: 2,
+    actions: ["AXPress"],
+    states: [],
+    bounds: { x: 420, y: 80 + (index % 20) * 16, width: 280, height: 16 },
+  }));
+  const leadIndex = 82;
+  const snapshot = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Ada Lovelace — Wikipedia",
+    window: { screenX: 0, screenY: 0, width: 900, height: 700 },
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Ada Lovelace — Wikipedia", value: "", parentIndex: null, depth: 0, actions: [], states: [], bounds: { x: 0, y: 0, width: 900, height: 700 } },
+      { index: 1, role: "AXTable", name: "Infobox", value: "", parentIndex: 0, depth: 1, actions: [], states: [], bounds: { x: 400, y: 70, width: 360, height: 500 } },
+      ...links,
+      { index: leadIndex, role: "AXStaticText", name: "Ada Lovelace was a mathematician and writer.", value: "", parentIndex: 0, depth: 1, actions: [], states: [], bounds: { x: 16, y: 140, width: 360, height: 72 } },
+      { index: leadIndex + 1, role: "AXMenuBar", name: "Menu bar", value: "", parentIndex: null, depth: 0, actions: [], states: [] },
+      { index: leadIndex + 2, role: "AXMenuBarItem", name: "History", value: "", parentIndex: leadIndex + 1, depth: 1, actions: ["AXPress"], states: [] },
+      { index: leadIndex + 3, role: "AXMenuBarItem", name: "File", value: "", parentIndex: leadIndex + 1, depth: 1, actions: [], states: [] },
+    ],
+  }, null);
+  const text = formatTree(snapshot, { budget: 3500 });
+  assert.match(text, /mathematician/);
+  assert.match(text, /menu bar/);
+  assert.match(text, /History/);
+  const lead = text.indexOf("mathematician");
+  const link = text.indexOf("Infobox link 0");
+  assert.ok(lead >= 0);
+  if (link >= 0) assert.ok(lead < link);
 });
 
 test("toolbar and article text come before navigation in a short budget", () => {

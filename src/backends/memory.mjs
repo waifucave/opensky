@@ -202,7 +202,9 @@ export function createMemoryBackend() {
         found.selection = { start, end };
         found.caret = end;
       }
-      record("select_text", { app: found.id, elementIndex, start, end, caret: found.caret, selectionType });
+      const result = { start, end, caret: found.caret };
+      record("select_text", { app: found.id, elementIndex, ...result, selectionType });
+      return result;
     },
     async secondary({ app, elementIndex, action }) {
       const found = requireApp(app);

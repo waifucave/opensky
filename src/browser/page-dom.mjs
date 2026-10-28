@@ -26,6 +26,8 @@ export function collectNodes() {
     return /button|link|textbox|checkbox|radio|tab|menuitem|option|combobox|searchbox/.test(role);
   };
   const zone = (element) => {
+    if (element.tagName === "H1") return 0;
+    if (element.getAttribute && element.getAttribute("role") === "heading" && element.getAttribute("aria-level") === "1") return 0;
     let node = element;
     const seen = new Set();
     while (node && node.nodeType === 1 && !seen.has(node)) {
@@ -84,15 +86,23 @@ export function collectNodes() {
   const viewH = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
   const visible = (rect) => rect && rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < viewH && rect.left < viewW;
   found.sort((a, b) => {
+    const shown = (visible(a.rect) ? 0 : 1) - (visible(b.rect) ? 0 : 1);
+    if (shown) return shown;
+    const heading = (a.role === "h1" ? 0 : 1) - (b.role === "h1" ? 0 : 1);
+    if (heading) return heading;
     const zones = zone(a.element) - zone(b.element);
     if (zones) return zones;
     const ranks = (a.contentRank ?? 3) - (b.contentRank ?? 3);
     if (ranks) return ranks;
-    const shown = (visible(a.rect) ? 0 : 1) - (visible(b.rect) ? 0 : 1);
-    if (shown) return shown;
     return a.order - b.order;
   });
-  return found.slice(0, 2000).map((item, index) => ({
+  const kept = found.slice(0, 2000);
+  const missingHeading = found.find((item) => item.role === "h1" && !kept.includes(item));
+  if (missingHeading) {
+    kept.pop();
+    kept.unshift(missingHeading);
+  }
+  return kept.map((item, index) => ({
     index,
     role: item.role,
     name: item.name,

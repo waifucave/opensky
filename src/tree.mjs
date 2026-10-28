@@ -87,6 +87,7 @@ function annotate(nodes) {
       : annotated.find((item) => (item.driverIndex ?? item.index) === node.parentIndex) ?? annotated[node.parentIndex];
     const parentKey = parent?.key ?? "";
     const windowRoot = parent == null && humanRole(node.role) === "standard window";
+    const identity = node.identifier ? `${node.role}:id:${node.identifier}` : `${node.role}:${node.name}`;
     let siblingOrdinal;
     let key;
     if (windowRoot) {
@@ -94,10 +95,10 @@ function annotate(nodes) {
       windowOrdinal += 1;
       key = `window-root#${siblingOrdinal}`;
     } else {
-      const bucket = `${parentKey}/${node.role}:${node.name}`;
+      const bucket = `${parentKey}/${identity}`;
       siblingOrdinal = counts.get(bucket) ?? 0;
       counts.set(bucket, siblingOrdinal + 1);
-      key = `${parentKey}/${node.role}:${node.name}#${siblingOrdinal}`;
+      key = `${bucket}#${siblingOrdinal}`;
     }
     annotated.push({
       ...node,
@@ -127,22 +128,42 @@ export function assignStableIds(snapshot, previous) {
   let nextId = 0;
   const priorByKey = new Map();
   const priorByPlace = new Map();
+  const priorByIdentifier = new Map();
+  const priorBySignature = new Map();
   if (previous?.nodes) {
     for (const node of previous.nodes) {
       if (node.key) priorByKey.set(node.key, node.index);
       const place = `${node.driverIndex}/${node.role}/${node.name}`;
       if (node.driverIndex != null && !priorByPlace.has(place)) priorByPlace.set(place, node.index);
+      if (node.identifier) {
+        const idKey = `${node.role}\0${node.identifier}`;
+        if (priorByIdentifier.has(idKey)) priorByIdentifier.set(idKey, null);
+        else priorByIdentifier.set(idKey, node.index);
+      }
+      const signature = `${node.role}\0${node.name ?? ""}\0${node.identifier ?? ""}`;
+      if (priorBySignature.has(signature)) priorBySignature.set(signature, null);
+      else priorBySignature.set(signature, node.index);
       if (Number.isInteger(node.index)) nextId = Math.max(nextId, node.index + 1);
     }
+  }
+  const signatureCount = new Map();
+  for (const node of annotated) {
+    const signature = `${node.role}\0${node.name ?? ""}\0${node.identifier ?? ""}`;
+    signatureCount.set(signature, (signatureCount.get(signature) ?? 0) + 1);
   }
   const used = new Set();
   const nodes = annotated.map((node, ordinal) => {
     let index = ordinal;
     if (previous) {
       const place = `${node.driverIndex}/${node.role}/${node.name}`;
+      const signature = `${node.role}\0${node.name ?? ""}\0${node.identifier ?? ""}`;
       const keyed = priorByKey.get(node.key);
       const placed = priorByPlace.get(place);
-      if (Number.isInteger(keyed) && !used.has(keyed)) index = keyed;
+      const identified = node.identifier ? priorByIdentifier.get(`${node.role}\0${node.identifier}`) : undefined;
+      const signed = signatureCount.get(signature) === 1 ? priorBySignature.get(signature) : undefined;
+      if (Number.isInteger(identified) && !used.has(identified)) index = identified;
+      else if (Number.isInteger(keyed) && !used.has(keyed)) index = keyed;
+      else if (Number.isInteger(signed) && !used.has(signed)) index = signed;
       else if (Number.isInteger(placed) && !used.has(placed)) index = placed;
       else {
         index = nextId;
@@ -175,19 +196,38 @@ function childrenOf(nodes, parent) {
   return nodes.filter((node) => node.parentIndex === id);
 }
 
-function contentRank(node) {
-  const role = humanRole(node.role);
-  const name = String(node.name ?? "").toLowerCase();
-  if (role.includes("toolbar") || role.includes("heading")) return 0;
-  if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") return 1;
-  if (role.includes("navigation") || role === "menu bar" || name.includes("table of contents") || name === "navigation") return 4;
-  if (role === "link") return 3;
-  return 2;
+function onScreenNode(node, frame) {
+  const bounds = node.bounds;
+  if (!bounds || !frame?.width || !frame?.height) return true;
+  return bounds.x < frame.width && bounds.x + bounds.width > 0 && bounds.y < frame.height && bounds.y + bounds.height > 0;
 }
 
-function orderedChildren(nodes, parent) {
+function linkHeavy(node, nodes) {
+  const kids = childrenOf(nodes, node);
+  if (kids.length < 4) return false;
+  const heavy = kids.filter((kid) => {
+    const role = humanRole(kid.role);
+    return role === "link" || role === "table" || role === "row" || role === "cell";
+  }).length;
+  return heavy / kids.length >= 0.5;
+}
+
+function contentRank(node, nodes, frame) {
+  const role = humanRole(node.role);
+  const name = String(node.name ?? "").toLowerCase();
+  const visible = onScreenNode(node, frame) ? 0 : 20;
+  let rank = 3;
+  if (role.includes("toolbar") || role === "heading") rank = 0;
+  else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
+  else if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") rank = 1;
+  else if (linkHeavy(node, nodes) || role === "link" || role === "table") rank = 8;
+  else if (role.includes("navigation") || role === "menu bar" || name.includes("table of contents") || name === "navigation") rank = 9;
+  return rank + visible;
+}
+
+function orderedChildren(nodes, parent, frame) {
   return childrenOf(nodes, parent)
-    .sort((a, b) => contentRank(a) - contentRank(b) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
+    .sort((a, b) => contentRank(a, nodes, frame) - contentRank(b, nodes, frame) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
 }
 
 const QUIET_ACTIONS = new Set(["press", "show menu", "scroll to visible"]);
@@ -227,15 +267,16 @@ export function formatTree(snapshot, options = {}) {
   const showBounds = options.showBounds === true;
   const nodes = snapshot.nodes ?? [];
   const header = `Window: ${JSON.stringify(windowTitle(snapshot))}, App: ${appLabel(snapshot)}.`;
+  const frame = snapshot.window;
   const collect = (node, depth, into) => {
     if (isEmptyGroup(node)) {
-      for (const child of orderedChildren(nodes, node)) collect(child, depth, into);
+      for (const child of orderedChildren(nodes, node, frame)) collect(child, depth, into);
       return;
     }
     const parent = nodes.find((item) => (item.driverIndex ?? item.index) === node.parentIndex);
     const duplicateText = parent && node.name && node.name === parent.name && humanRole(node.role) === "text";
     if (!duplicateText) into.push(formatLine(node, depth, showBounds));
-    for (const child of orderedChildren(nodes, node)) collect(child, depth + 1, into);
+    for (const child of orderedChildren(nodes, node, frame)) collect(child, depth + 1, into);
   };
   const windowLines = [];
   const menuLines = [];
@@ -253,10 +294,19 @@ export function formatTree(snapshot, options = {}) {
   const budget = options.budget ?? TREE_CHAR_BUDGET;
   const fixed = [header, focus, ...tail];
   let used = fixed.reduce((sum, line) => sum + line.length + 1, 0);
+  const keptMenu = [];
+  let reserved = 0;
+  for (const line of menuLines) {
+    if (reserved + line.length + 1 > 3000) break;
+    keptMenu.push(line);
+    reserved += line.length + 1;
+  }
+  const bodyLimit = Math.max(used, budget - reserved);
   const body = [];
+  let bodyCut = false;
   let truncated = false;
-  const push = (line) => {
-    if (used + line.length + 1 > budget) {
+  const push = (line, limit) => {
+    if (used + line.length + 1 > limit) {
       truncated = true;
       return false;
     }
@@ -265,14 +315,16 @@ export function formatTree(snapshot, options = {}) {
     return true;
   };
   for (const line of windowLines) {
-    if (!push(line)) break;
-  }
-  if (!truncated) {
-    for (const line of menuLines) {
-      if (!push(line)) break;
+    if (!push(line, bodyLimit)) {
+      bodyCut = true;
+      break;
     }
   }
-  if (truncated) {
+  truncated = false;
+  for (const line of keptMenu) {
+    if (!push(line, budget)) break;
+  }
+  if (bodyCut || truncated) {
     const note = "…";
     if (body.length && used + note.length + 1 > budget) {
       used -= body[body.length - 1].length + 1;

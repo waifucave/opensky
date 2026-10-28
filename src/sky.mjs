@@ -254,7 +254,7 @@ export class Sky {
     if (!["text", "cursor_before", "cursor_after"].includes(selectionType)) {
       throw new SkyError("invalid_argument", "selection_type must be text, cursor_before, or cursor_after");
     }
-    await this.backend.selectText({
+    const selected = await this.backend.selectText({
       app,
       elementIndex: driverIndex(node),
       text,
@@ -263,6 +263,7 @@ export class Sky {
       selectionType,
     });
     this.#markAction(app.id);
+    return selected ?? null;
   }
 
   async set_value(args) {
@@ -407,7 +408,25 @@ export class Sky {
     await mkdir(this.shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpg" : "png";
     const file = path.join(this.shotDir, `${app.id.replace(/[^\w.-]+/g, "_")}-${this.now()}.${ext}`);
-    const image = await this.backend.screenshot({ app, snapshot, path: file });
+    let image;
+    try {
+      image = await this.backend.screenshot({ app, snapshot, path: file });
+    } catch (error) {
+      return {
+        url: null,
+        width: snapshot.window?.width ?? 0,
+        height: snapshot.window?.height ?? 0,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (image?.error && image.fileWritten !== true) {
+      return {
+        url: null,
+        width: image.width ?? snapshot.window?.width ?? 0,
+        height: image.height ?? snapshot.window?.height ?? 0,
+        error: String(image.error),
+      };
+    }
     if (image?.bytes && !image.fileWritten) await writeFile(file, image.bytes);
     return {
       url: pathToFileURL(image?.path ?? file).href,

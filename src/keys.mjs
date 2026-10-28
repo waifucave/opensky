@@ -55,6 +55,8 @@ const ALIASES = new Map([
   ["leftbracket", "leftbracket"],
   ["rightbracket", "rightbracket"],
   ["kp_enter", "KP_Enter"],
+  ["keypad_enter", "KP_Enter"],
+  ["keypadenter", "KP_Enter"],
   ["kp_plus", "plus"],
   ["kp_minus", "minus"],
 ]);

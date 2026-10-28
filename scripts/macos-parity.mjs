@@ -308,8 +308,10 @@ export async function collectBackendSteps(sky) {
       }
     });
     await record(results, "scroll", async () => {
+      await sky.type_text({ app: appId, text: "opensky-scroll-line\n".repeat(80) });
       const before = scrollBarValue(await readTree(sky, appId));
-      await sky.scroll({ app: appId, x: 40, y: 40, direction: "down", pages: 0.25 });
+      const direction = before != null && before >= 0.5 ? "up" : "down";
+      await sky.scroll({ app: appId, x: 40, y: 40, direction, pages: 0.25 });
       const after = scrollBarValue(await readTree(sky, appId));
       if (scrollMoved(before, after) === "unchanged") {
         throw new Error("scroll did not move the scroll bar");

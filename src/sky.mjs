@@ -420,7 +420,7 @@ export class Sky {
   async #screenshot(app, snapshot) {
     if (this.forceScreenshotError) {
       this.captureFailures += 1;
-      const raw = String(this.forceScreenshotError).repeat(this.captureFailures);
+      const raw = String(this.forceScreenshotError);
       return {
         url: null,
         width: snapshot.window?.width ?? 0,

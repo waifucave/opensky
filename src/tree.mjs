@@ -78,7 +78,11 @@ export function cleanActionName(name) {
 }
 
 function identityOf(node) {
-  return [node.role ?? "", node.subrole ?? "", node.identifier ?? "", node.name ?? "", node.description ?? ""].join("\0");
+  const identifier = node.identifier ?? "";
+  if (String(identifier) !== "") {
+    return [node.role ?? "", node.subrole ?? "", identifier].join("\0");
+  }
+  return [node.role ?? "", node.subrole ?? "", "", node.name ?? "", node.description ?? ""].join("\0");
 }
 
 function annotate(nodes) {

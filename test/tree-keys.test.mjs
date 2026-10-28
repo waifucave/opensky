@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SkyError } from "../src/errors.mjs";
 import { normalizeKeySpec, splitCombo, toMacCombo, toXdotoolCombo } from "../src/keys.mjs";
+import { producedCharacter } from "../src/layout-keys.mjs";
 import { Sky } from "../src/sky.mjs";
 import { assignStableIds, cleanActionName, createIdTable, diffTrees, formatTree } from "../src/tree.mjs";
 
@@ -12,6 +13,15 @@ test("uppercase letters and punctuation keys", () => {
   assert.equal(toXdotoolCombo("control+option+PageDown"), "ctrl+alt+Page_Down");
   assert.equal(toXdotoolCombo("esc"), "Escape");
   assert.deepEqual(splitCombo("!"), ["shift", "1"]);
+  assert.equal(toMacCombo("!").flags.includes("maskShift"), false);
+  assert.equal(toMacCombo("!").keys[0].name, "!");
+  assert.equal(toMacCombo("!").keys[0].code, undefined);
+  assert.equal(toMacCombo("?").keys[0].name, "?");
+  assert.equal(toMacCombo("?").flags.includes("maskShift"), false);
+  assert.equal(toMacCombo("A").flags.includes("maskShift"), true);
+  assert.equal(toMacCombo("A").keys[0].name, "a");
+  assert.equal(toMacCombo("shift+7").keys[0].code, 26);
+  assert.equal(toMacCombo("shift+0").keys[0].code, 29);
   assert.equal(toMacCombo("plus").keys[0].code, 69);
   assert.equal(toMacCombo("minus").keys[0].code, 27);
   assert.equal(toMacCombo("+").keys[0].code, 69);
@@ -454,4 +464,177 @@ test("a background menu bar item is pressed without a window coordinate", async 
   await sky.click({ app: "Safari", element_index: 1 });
   assert.equal(clicks[0].accessibilityOnly, true);
   assert.equal(clicks[0].elementIndex, 1);
+});
+
+const US_LAYOUT = {
+  0: { 0: "a", 2: "A" },
+  18: { 0: "1", 2: "!" },
+  24: { 0: "=", 2: "+" },
+  26: { 0: "7", 2: "&" },
+  27: { 0: "-", 2: "_" },
+  29: { 0: "0", 2: ")" },
+  44: { 0: "/", 2: "?" },
+};
+
+const PT_LAYOUT = {
+  0: { 0: "a", 2: "A" },
+  18: { 0: "1", 2: "!" },
+  24: { 0: "+", 2: "*" },
+  26: { 0: "7", 2: "/" },
+  27: { 0: "-", 2: "_" },
+  29: { 0: "0", 2: "=" },
+  39: { 0: "'", 2: "?" },
+  41: { 0: "ç", 2: "Ç" },
+  44: { 0: "~", 2: "^" },
+};
+
+test("characters follow the current layout instead of a US shift table", () => {
+  const specs = ["=", "equal", "/", "slash", "?", "!", "-", "_", "é", "ç", "shift+7", "shift+0", "shift+slash"];
+  const expected = {
+    "=": { us: "=", pt: "=" },
+    equal: { us: "=", pt: "=" },
+    "/": { us: "/", pt: "/" },
+    slash: { us: "/", pt: "/" },
+    "?": { us: "?", pt: "?" },
+    "!": { us: "!", pt: "!" },
+    "-": { us: "-", pt: "-" },
+    _: { us: "_", pt: "_" },
+    é: { us: "é", pt: "é" },
+    ç: { us: "ç", pt: "ç" },
+    "shift+7": { us: "&", pt: "/" },
+    "shift+0": { us: ")", pt: "=" },
+    "shift+slash": { us: "?", pt: "/" },
+  };
+  for (const spec of specs) {
+    const us = producedCharacter(spec, US_LAYOUT);
+    const pt = producedCharacter(spec, PT_LAYOUT);
+    assert.equal(us.text, expected[spec].us, `US ${spec}`);
+    assert.equal(pt.text, expected[spec].pt, `PT ${spec}`);
+  }
+  assert.equal(producedCharacter("é", US_LAYOUT).unicode, true);
+  assert.equal(producedCharacter("é", PT_LAYOUT).unicode, true);
+  assert.equal(producedCharacter("é", US_LAYOUT).code, undefined);
+  assert.equal(producedCharacter("ç", US_LAYOUT).unicode, true);
+  assert.equal(producedCharacter("ç", PT_LAYOUT).unicode, false);
+  assert.equal(producedCharacter("ç", PT_LAYOUT).code, 41);
+  assert.equal(producedCharacter("=", US_LAYOUT).code, 24);
+  assert.equal(producedCharacter("=", US_LAYOUT).modifier, 0);
+  assert.equal(producedCharacter("=", PT_LAYOUT).code, 29);
+  assert.equal(producedCharacter("=", PT_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("/", US_LAYOUT).code, 44);
+  assert.equal(producedCharacter("/", PT_LAYOUT).code, 26);
+  assert.equal(producedCharacter("/", PT_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("?", US_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("?", PT_LAYOUT).code, 39);
+  assert.equal(producedCharacter("!", PT_LAYOUT).code, 18);
+  assert.equal(producedCharacter("!", PT_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("-", PT_LAYOUT).modifier, 0);
+  assert.equal(producedCharacter("_", US_LAYOUT).code, 27);
+  assert.equal(producedCharacter("_", US_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("_", PT_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("shift+7", US_LAYOUT).code, 26);
+  assert.equal(producedCharacter("shift+7", US_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("shift+7", PT_LAYOUT).code, 26);
+  assert.equal(producedCharacter("shift+0", US_LAYOUT).code, 29);
+  assert.equal(producedCharacter("shift+0", PT_LAYOUT).code, 29);
+  assert.equal(producedCharacter("shift+0", PT_LAYOUT).text, "=");
+  assert.equal(producedCharacter("shift+slash", US_LAYOUT).code, 44);
+  assert.equal(producedCharacter("shift+slash", US_LAYOUT).modifier, 2);
+  assert.equal(producedCharacter("shift+slash", PT_LAYOUT).code, 26);
+  assert.notEqual(producedCharacter("shift+slash", PT_LAYOUT).text, "^");
+  assert.notEqual(producedCharacter("equal", PT_LAYOUT).text, "+");
+  assert.notEqual(producedCharacter("slash", PT_LAYOUT).text, "?");
+});
+
+test("a non-CGS capture failure does not grow screenshot.error", async () => {
+  const backend = {
+    platform: "macos",
+    async ensureApp() {
+      return { id: "notes", displayName: "Notes", path: "/Notes", isRunning: true };
+    },
+    async tree() {
+      return {
+        app: "notes",
+        appName: "Notes",
+        windowTitle: "Notes",
+        window: { screenX: 0, screenY: 0, width: 80, height: 40 },
+        focusedIndex: 0,
+        nodes: [
+          { index: 0, role: "AXWindow", name: "Notes", value: "", bounds: { x: 0, y: 0, width: 80, height: 40 }, actions: [], states: [], depth: 0, parentIndex: null },
+        ],
+      };
+    },
+    async screenshot() {
+      throw new Error("screenshot should not be called");
+    },
+    async isLoading() {
+      return false;
+    },
+  };
+  const sky = new Sky(backend, {
+    sleep: async () => {},
+    now: () => 0,
+    forceScreenshotError: "capture miss",
+  });
+  const first = await sky.get_app_state({ app: "Notes" });
+  const second = await sky.get_app_state({ app: "Notes" });
+  const third = await sky.get_app_state({ app: "Notes" });
+  assert.equal(first.screenshot.error, "capture miss");
+  assert.equal(first.screenshot.error.length, 12);
+  assert.equal(second.screenshot.error, first.screenshot.error);
+  assert.equal(third.screenshot.error, first.screenshot.error);
+  assert.equal(second.screenshot.error.length, 12);
+  assert.equal(third.screenshot.error.length, 12);
+});
+
+test("a toolbar identifier ignores a transient title", () => {
+  const table = createIdTable();
+  const window = { role: "AXWindow", name: "Wikipedia", value: "", parentIndex: null, depth: 0 };
+  const toolbar = { role: "AXToolbar", name: "toolbar", value: "", parentIndex: 0, depth: 1 };
+  const button = (index, name, identifier) => ({
+    index,
+    role: "AXButton",
+    subrole: "AXToolbarButton",
+    name,
+    description: `${name} description`,
+    identifier,
+    value: "",
+    parentIndex: 1,
+    depth: 2,
+  });
+  const fillers = Array.from({ length: 20 }, (_, index) => button(index + 2, `Filler ${index}`, `filler-${index}`));
+  const nodes = (title) => [
+    { ...window, index: 0 },
+    { ...toolbar, index: 1 },
+    ...fillers,
+    button(22, title, "ReloadButton"),
+  ];
+  const first = assignStableIds({ appName: "Safari", windowTitle: "Wikipedia", nodes: nodes("Reload") }, table);
+  const reload = first.nodes.find((node) => node.identifier === "ReloadButton").index;
+  const stopping = assignStableIds({ appName: "Safari", windowTitle: "Wikipedia", nodes: nodes("Stop") }, table);
+  assert.equal(stopping.nodes.find((node) => node.identifier === "ReloadButton").index, reload);
+  assert.equal(stopping.nodes.find((node) => node.identifier === "ReloadButton").name, "Stop");
+  const restored = assignStableIds({ appName: "Safari", windowTitle: "Wikipedia", nodes: nodes("Reload") }, table);
+  assert.equal(restored.nodes.find((node) => node.identifier === "ReloadButton").index, reload);
+  const unnamed = { role: "AXButton", name: "Share", description: "Share", value: "", parentIndex: 1, depth: 2 };
+  const named = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Wikipedia",
+    nodes: [
+      { ...window, index: 0 },
+      { ...toolbar, index: 1 },
+      { ...unnamed, index: 2 },
+    ],
+  }, null);
+  const share = named.nodes.find((node) => node.name === "Share").index;
+  const renamed = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Wikipedia",
+    nodes: [
+      { ...window, index: 0 },
+      { ...toolbar, index: 1 },
+      { ...unnamed, index: 2, name: "Share This", description: "Share This" },
+    ],
+  }, named);
+  assert.notEqual(renamed.nodes.find((node) => node.name === "Share This").index, share);
 });

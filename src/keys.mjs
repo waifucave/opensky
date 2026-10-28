@@ -169,7 +169,8 @@ function rawParts(spec) {
   return parts;
 }
 
-export function splitCombo(spec) {
+export function splitCombo(spec, options = {}) {
+  const usShifted = options.usShifted !== false;
   const out = [];
   const push = (key) => {
     if (MODIFIERS.has(key) && out.includes(key)) return;
@@ -178,7 +179,7 @@ export function splitCombo(spec) {
   for (const part of rawParts(spec)) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    const shifted = SHIFTED_CHARS.get(trimmed);
+    const shifted = usShifted ? SHIFTED_CHARS.get(trimmed) : undefined;
     if (shifted) {
       push("shift");
       push(canonicalKey(shifted));
@@ -205,7 +206,9 @@ export function toPlaywrightCombo(spec) {
 }
 
 export function toMacCombo(spec) {
-  const parts = splitCombo(normalizeKeySpec(spec));
+  const text = String(spec ?? "").trim();
+  const normalized = /^[A-Z]$/.test(text) ? `shift+${text.toLowerCase()}` : text;
+  const parts = splitCombo(normalized, { usShifted: false });
   const flags = [];
   const keys = [];
   for (const part of parts) {

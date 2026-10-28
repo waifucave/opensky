@@ -64,7 +64,7 @@ node scripts/macos-parity.mjs
 | `drag({ app, from_x, from_y, to_x, to_y })` | Window-relative points. |
 | `paste({ app, text, format })` | `format` is `text`, `md`, or `html`. The previous clipboard is restored. |
 | `perform_secondary_action({ app, element_index, action })` | The action must already be listed on that element. |
-| `press_key({ app, key, duration })` | xdotool-style keys, sent to that app. A single uppercase letter is shift plus that letter. Named keys such as `slash` resolve to the character, then to the current layout's key. Any single character, including `é`, is accepted. Return and Enter insert a newline in a text field, and press Equals in Calculator. Unknown names fail with `key_not_found`. |
+| `press_key({ app, key, duration })` | xdotool-style keys, sent to that app. A single uppercase letter is shift plus that letter. Named keys such as `slash` and any single character, including `é`, insert that character. The key and its modifiers come from the current layout, trying none, shift, option, and shift+option. An explicit combo such as `shift+7` inserts the character that layout produces. A character with no keycode is inserted as Unicode and is not Return. Return and Enter insert a newline in a text field, and press Equals in Calculator. Unknown names fail with `key_not_found`. |
 | `scroll({ app, element_index, x, y, direction, pages })` | Direction is `up`, `down`, `left`, `right`, or `u`, `d`, `l`, `r`. One page is the visible fraction of that scroll bar. |
 | `select_text({ app, element_index, text, prefix, suffix, selection_type })` | `selection_type` is `text`, `cursor_before`, or `cursor_after`. |
 | `set_value({ app, element_index, value })` | Sets an editable value. |

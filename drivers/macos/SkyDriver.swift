@@ -1186,49 +1186,7 @@ func modifierState(_ flags: CGEventFlags) -> UInt32 {
     return state
 }
 
-func shiftedForm(_ glyph: String) -> String? {
-    switch glyph {
-    case "1": return "!"
-    case "2": return "@"
-    case "3": return "#"
-    case "4": return "$"
-    case "5": return "%"
-    case "6": return "^"
-    case "7": return "&"
-    case "8": return "*"
-    case "9": return "("
-    case "0": return ")"
-    case "-": return "_"
-    case "=": return "+"
-    case "[": return "{"
-    case "]": return "}"
-    case "\\": return "|"
-    case ";": return ":"
-    case "'": return "\""
-    case ",": return "<"
-    case ".": return ">"
-    case "/": return "?"
-    case "`": return "~"
-    default:
-        guard glyph.unicodeScalars.count == 1, let scalar = glyph.unicodeScalars.first else { return nil }
-        let character = Character(scalar)
-        if character.isLetter { return String(character).uppercased() }
-        return nil
-    }
-}
-
-func characterFor(_ glyph: String, _ flags: CGEventFlags) -> String {
-    if flags.contains(.maskShift), let shifted = shiftedForm(glyph) { return shifted }
-    if flags.contains(.maskAlternate) || flags.contains(.maskShift),
-       let mapped = layoutCode(for: glyph),
-       let produced = translateKey(CGKeyCode(mapped.code), modifierState(flags)),
-       !produced.isEmpty {
-        return produced
-    }
-    return glyph
-}
-
-func layoutCode(for glyph: String) -> (code: Int, shift: Bool)? {
+func layoutCode(for glyph: String) -> (code: Int, modifier: UInt32)? {
     let unmanaged = TISCopyCurrentKeyboardLayoutInputSource()
         ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
     guard let unmanaged else { return nil }
@@ -1238,9 +1196,9 @@ func layoutCode(for glyph: String) -> (code: Int, shift: Bool)? {
     guard let bytes = CFDataGetBytePtr(data) else { return nil }
     let wanted = Array(glyph.utf16)
     return bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
-        let states: [(UInt32, Bool)] = [(0, false), (2, true)]
-        for keyCode in 0..<128 {
-            for (modifier, shifted) in states {
+        let states: [UInt32] = [0, 2, 8, 10]
+        for modifier in states {
+            for keyCode in 0..<128 {
                 var dead: UInt32 = 0
                 var chars = [UniChar](repeating: 0, count: 8)
                 var length = 0
@@ -1257,11 +1215,42 @@ func layoutCode(for glyph: String) -> (code: Int, shift: Bool)? {
                     &chars
                 )
                 if status != noErr || Int(length) != wanted.count { continue }
-                if Array(chars.prefix(Int(length))) == wanted { return (code: keyCode, shift: shifted) }
+                if Array(chars.prefix(Int(length))) == wanted { return (code: keyCode, modifier: modifier) }
             }
         }
         return nil
     }
+}
+
+func isAsciiLetterOrDigit(_ name: String) -> Bool {
+    guard name.unicodeScalars.count == 1, let scalar = name.unicodeScalars.first, scalar.isASCII else { return false }
+    let character = Character(scalar)
+    return character.isLetter || character.isNumber
+}
+
+func explicitCharacter(_ name: String, _ glyph: String, _ code: Int?, _ flags: CGEventFlags) -> (text: String, code: Int, modifier: UInt32)? {
+    let state = modifierState(flags)
+    if isAsciiLetterOrDigit(name), let code {
+        guard let produced = translateKey(CGKeyCode(code), state), !produced.isEmpty else { return nil }
+        return (produced, code, state)
+    }
+    if let hit = layoutCode(for: glyph) {
+        guard let produced = translateKey(CGKeyCode(hit.code), state), !produced.isEmpty else { return nil }
+        return (produced, hit.code, state)
+    }
+    if let code, let produced = translateKey(CGKeyCode(code), state), !produced.isEmpty {
+        return (produced, code, state)
+    }
+    return nil
+}
+
+func postLayoutKey(_ code: Int, _ modifier: UInt32, _ pid: pid_t) {
+    var postFlags = CGEventFlags()
+    if modifier & 2 != 0 { postFlags.insert(.maskShift) }
+    if modifier & 8 != 0 { postFlags.insert(.maskAlternate) }
+    let key = CGKeyCode(code)
+    postKey(key, true, postFlags, pid)
+    postKey(key, false, postFlags, pid)
 }
 
 func resolveKey(_ name: String, _ fallback: Int?) -> (code: Int, shift: Bool)? {
@@ -1271,7 +1260,9 @@ func resolveKey(_ name: String, _ fallback: Int?) -> (code: Int, shift: Bool)? {
     default:
         break
     }
-    if let glyph = keyGlyph(name), let mapped = layoutCode(for: glyph) { return mapped }
+    if let glyph = keyGlyph(name), let mapped = layoutCode(for: glyph) {
+        return (mapped.code, (mapped.modifier & 2) != 0)
+    }
     if let fallback { return (fallback, false) }
     return nil
 }
@@ -1381,23 +1372,25 @@ func closeOpenMenu(_ app: NSRunningApplication) -> Bool {
     return closed
 }
 
-func deliverCharacter(_ app: NSRunningApplication, _ names: [String], _: [CGKeyCode], _ flags: CGEventFlags) -> Bool {
-    if names.count != 1 { return false }
+func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ flags: CGEventFlags) -> Bool {
+    if keys.count != 1 { return false }
     if !flags.intersection([.maskCommand, .maskControl]).isEmpty { return false }
-    let base = keyGlyph(names[0]) ?? (names[0].unicodeScalars.count == 1 ? names[0] : nil)
-    guard let base else { return false }
-    let wanted = characterFor(base, flags)
-    if let focused = textEntry(app), (try? insertText(focused, wanted)) == true { return true }
-    if let mapped = layoutCode(for: wanted) {
-        var postFlags = CGEventFlags()
-        if mapped.shift { postFlags.insert(.maskShift) }
-        if flags.contains(.maskAlternate) { postFlags.insert(.maskAlternate) }
-        let code = CGKeyCode(mapped.code)
-        postKey(code, true, postFlags, app.processIdentifier)
-        postKey(code, false, postFlags, app.processIdentifier)
+    let name = keys[0].0
+    guard let glyph = keyGlyph(name) else { return false }
+    let explicit = !flags.intersection([.maskShift, .maskAlternate]).isEmpty
+    let pid = app.processIdentifier
+    if explicit {
+        guard let produced = explicitCharacter(name, glyph, keys[0].1, flags) else { return false }
+        if let focused = textEntry(app), (try? insertText(focused, produced.text)) == true { return true }
+        postLayoutKey(produced.code, produced.modifier, pid)
         return true
     }
-    postUnicode(wanted, app.processIdentifier)
+    if let focused = textEntry(app), (try? insertText(focused, glyph)) == true { return true }
+    if let mapped = layoutCode(for: glyph) {
+        postLayoutKey(mapped.code, mapped.modifier, pid)
+        return true
+    }
+    postUnicode(glyph, pid)
     return true
 }
 
@@ -1409,24 +1402,25 @@ func deliverPaste(_ app: NSRunningApplication) -> Bool {
 }
 
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
-    let (_, keys) = combo(from: message)
+    let (eventFlags, keys) = combo(from: message)
     let names = keys.map { $0.0 }
     let (resolvedFlags, codes) = try resolvedKeys(message)
-    if codes.isEmpty && resolvedFlags.isEmpty && !names.contains(where: isTypingName) {
+    if codes.isEmpty && eventFlags.isEmpty && !names.contains(where: isTypingName) {
         try fail("key_not_found", "keyNotFound(\"\")")
     }
-    let returning = !names.isEmpty && zip(names, codes).allSatisfy { isReturnKey($0.0, $0.1) } && resolvedFlags.isEmpty
+    let paired = !codes.isEmpty && codes.count == names.count
+    let returning = paired && eventFlags.isEmpty && zip(names, codes).allSatisfy { isReturnKey($0.0, $0.1) }
     if returning && deliverReturn(app) { return }
-    let escaping = !names.isEmpty && zip(names, codes).allSatisfy { isEscapeKey($0.0, $0.1) } && resolvedFlags.isEmpty
+    let escaping = paired && eventFlags.isEmpty && zip(names, codes).allSatisfy { isEscapeKey($0.0, $0.1) }
     if escaping && closeOpenMenu(app) { return }
-    let pasting = resolvedFlags.contains(.maskCommand)
-        && !resolvedFlags.contains(.maskShift)
-        && !resolvedFlags.contains(.maskControl)
-        && !resolvedFlags.contains(.maskAlternate)
+    let pasting = eventFlags.contains(.maskCommand)
+        && !eventFlags.contains(.maskShift)
+        && !eventFlags.contains(.maskControl)
+        && !eventFlags.contains(.maskAlternate)
         && names.count == 1
         && names[0].lowercased() == "v"
     if pasting && deliverPaste(app) { return }
-    if deliverCharacter(app, names, codes, resolvedFlags) { return }
+    if deliverCharacter(app, keys, eventFlags) { return }
     let duration = number(message["duration"]) ?? 0
     let pid = app.processIdentifier
     for code in codes {

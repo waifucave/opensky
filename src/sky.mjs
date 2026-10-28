@@ -150,7 +150,7 @@ export class Sky {
       count,
       elementIndex: node == null ? undefined : driverIndex(node),
       accessibilityOnly,
-      key: args.key ? toXdotoolCombo(args.key) : undefined,
+      key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
     });
     this.#markAction(app.id);
@@ -213,8 +213,9 @@ export class Sky {
   async press_key(args) {
     const app = await this.#app(args?.app);
     await this.#guard("press_key", args);
-    const key = normalizeKeySpec(required(args.key, "key"));
-    toMacCombo(key);
+    const raw = required(args.key, "key");
+    const key = this.target === "mac" ? raw : normalizeKeySpec(raw);
+    toMacCombo(this.target === "mac" ? raw : key);
     const duration = durationSeconds(args.duration);
     this.heldKeys.push({ app: app.id, key });
     try {

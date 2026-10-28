@@ -811,21 +811,53 @@ func post(_ event: CGEvent?, _ pid: pid_t) {
     event.postToPid(pid)
 }
 
-func postKey(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags, _ pid: pid_t) {
-    let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: down)
-    event?.flags = flags
-    keyedPids.insert(pid)
-    post(event, pid)
+func appIsFrontmost(_ app: NSRunningApplication) -> Bool {
+    NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
 }
 
-func postUnicode(_ text: String, _ pid: pid_t) {
+func elementPid(_ element: AXUIElement) -> pid_t {
+    var pid: pid_t = 0
+    AXUIElementGetPid(element, &pid)
+    return pid
+}
+
+func focusedBelongsToApp(_ app: NSRunningApplication) -> AXUIElement? {
+    guard let focused = axElement(elementApp(app), AX.focusedUIElement) else { return nil }
+    if elementPid(focused) != app.processIdentifier { return nil }
+    return focused
+}
+
+func mayPostKeyEvents(_ app: NSRunningApplication) -> Bool {
+    appIsFrontmost(app) && focusedBelongsToApp(app) != nil
+}
+
+func postKeyEvent(_ event: CGEvent?, _ pid: pid_t) {
+    guard let event, pid > 0 else { return }
+    event.postToPid(pid)
+    keyedPids.insert(pid)
+}
+
+func postKey(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags, _ app: NSRunningApplication) throws {
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "Refusing to send keys to a background app")
+    }
+    let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: down)
+    event?.flags = flags
+    postKeyEvent(event, app.processIdentifier)
+}
+
+func postUnicode(_ text: String, _ app: NSRunningApplication) throws {
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "Refusing to send keys to a background app")
+    }
+    let pid = app.processIdentifier
     let downs = CGEvent(keyboardEventSource: source(), virtualKey: 0, keyDown: true)
     var units = Array(text.utf16)
     downs?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-    post(downs, pid)
+    postKeyEvent(downs, pid)
     let ups = CGEvent(keyboardEventSource: source(), virtualKey: 0, keyDown: false)
     ups?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-    post(ups, pid)
+    postKeyEvent(ups, pid)
 }
 
 func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ pid: pid_t) {
@@ -964,8 +996,15 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltT
             return
         }
     }
+    if !codes.isEmpty || !eventFlags.isEmpty {
+        guard mayPostKeyEvents(app) else {
+            try fail("no_focused_element", "Refusing to send keys to a background app")
+        }
+    }
     for code in codes {
-        postKey(code, true, eventFlags, pid)
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = eventFlags
+        postKeyEvent(event, pid)
     }
     let mapped = buttonKind(name)
     if duration > 0 {
@@ -983,7 +1022,9 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltT
         }
     }
     for code in codes.reversed() {
-        postKey(code, false, eventFlags, pid)
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
+        event?.flags = eventFlags
+        postKeyEvent(event, pid)
     }
 }
 
@@ -997,9 +1038,13 @@ func isTextEntry(_ element: AXUIElement) -> Bool {
     return role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField"
 }
 
+func normalizedText(_ value: String) -> String {
+    value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+}
+
 func containsTyped(_ haystack: String, _ needle: String) -> Bool {
-    let left = haystack.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-    let right = needle.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    let left = normalizedText(haystack)
+    let right = normalizedText(needle)
     return right.isEmpty || left.contains(right)
 }
 
@@ -1024,9 +1069,13 @@ func insertText(_ element: AXUIElement, _ value: String) throws -> Bool {
     let updated = ns.replacingCharacters(in: NSRange(location: location, length: length), with: value)
     let error = AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString)
     if error != .success { return false }
-    if let after = axCopy(element, AX.value) as? String, containsTyped(after, value) { return true }
-    pump(0.05)
-    if let after = axCopy(element, AX.value) as? String, containsTyped(after, value) { return true }
+    let wanted = normalizedText(updated)
+    let deadline = Date().addingTimeInterval(0.6)
+    while true {
+        if let after = axCopy(element, AX.value) as? String, normalizedText(after) == wanted { return true }
+        if Date() >= deadline { break }
+        pump(0.05)
+    }
     try fail("type_failed", "Typed text did not appear in the focused element")
 }
 
@@ -1098,36 +1147,184 @@ func pressButtons(_ tree: BuiltTree, _ value: String) throws -> Bool {
     return true
 }
 
-func postChunks(_ value: String, _ pid: pid_t) {
+func postChunks(_ value: String, _ app: NSRunningApplication) throws {
     for character in value {
         if character == "\n" || character == "\r" {
-            postKey(36, true, [], pid)
-            postKey(36, false, [], pid)
+            try postKey(36, true, [], app)
+            try postKey(36, false, [], app)
         } else {
-            postUnicode(String(character), pid)
+            try postUnicode(String(character), app)
         }
         pump(0.012)
     }
 }
 
-func verifyTyped(_ element: AXUIElement?, _ value: String) throws {
-    guard let element, isTextEntry(element) else { return }
-    guard axCopy(element, AX.value) is String else { return }
-    if let current = axCopy(element, AX.value) as? String, containsTyped(current, value) { return }
-    pump(0.05)
-    if let current = axCopy(element, AX.value) as? String, containsTyped(current, value) { return }
-    try fail("type_failed", "Typed text did not appear in the focused element")
+func ownedFocusedText(_ app: NSRunningApplication) -> AXUIElement? {
+    guard let focused = focusedBelongsToApp(app), isTextEntry(focused), valueIsSettable(focused) else { return nil }
+    return focused
+}
+
+func textProbe(_ app: NSRunningApplication) -> String {
+    guard let focused = focusedBelongsToApp(app) else { return "" }
+    let value = (axCopy(focused, AX.value) as? String) ?? ""
+    return normalizedText(value) + "\u{1e}" + selectionText(focused)
+}
+
+func requireTextChange(_ app: NSRunningApplication, _ before: String, _ expected: String) throws {
+    let needle = normalizedText(expected)
+    let deadline = Date().addingTimeInterval(0.6)
+    while true {
+        let after = textProbe(app)
+        if after != before && (needle.isEmpty || after.contains(needle)) { return }
+        if Date() >= deadline { break }
+        pump(0.05)
+    }
+    try fail("type_failed", "Typed text did not appear in the target app")
+}
+
+func stripTrailingBreaks(_ value: String) -> String {
+    var text = value
+    while text.hasSuffix("\n") || text.hasSuffix("\r") { text.removeLast() }
+    return text
+}
+
+func focusElement(_ element: AXUIElement, _ app: NSRunningApplication) {
+    AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
+    if let focused = focusedBelongsToApp(app), CFEqual(focused, element) { return }
+    if rawActions(element).contains("AXPress") {
+        AXUIElementPerformAction(element, "AXPress" as CFString)
+    }
+}
+
+func isAddressField(_ element: AXUIElement) -> Bool {
+    let role = roleName(element)
+    guard role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField" else { return false }
+    let blob = [
+        axString(element, AX.title),
+        axString(element, AX.description),
+        axString(element, AX.identifier),
+        axString(element, AX.help),
+        axString(element, "AXPlaceholderValue"),
+    ].joined(separator: " ").lowercased()
+    return ["address", "url", "location", "omnibox", "smart search", "website"].contains { blob.contains($0) }
+}
+
+func addressField(in element: AXUIElement, _ depth: Int) -> AXUIElement? {
+    if depth > 8 { return nil }
+    if roleName(element) == "AXWebArea" { return nil }
+    if isAddressField(element) { return element }
+    for child in children(element).prefix(40) {
+        if let found = addressField(in: child, depth + 1) { return found }
+    }
+    return nil
+}
+
+func addressField(_ app: NSRunningApplication) -> AXUIElement? {
+    guard let window = focusedWindow(elementApp(app)) else { return nil }
+    return addressField(in: window, 0)
+}
+
+func webArea(in element: AXUIElement, _ depth: Int) -> AXUIElement? {
+    if depth > 8 { return nil }
+    if roleName(element) == "AXWebArea" { return element }
+    for child in children(element).prefix(40) {
+        if let found = webArea(in: child, depth + 1) { return found }
+    }
+    return nil
+}
+
+func navigationToken(_ app: NSRunningApplication) -> String {
+    guard let window = focusedWindow(elementApp(app)) else { return "" }
+    var parts = [axString(window, AX.title)]
+    if let web = webArea(in: window, 0) {
+        if let url = axCopy(web, AX.url) as? URL { parts.append(url.absoluteString) }
+        parts.append(axString(web, AX.title))
+    }
+    if let url = axCopy(window, AX.url) as? URL { parts.append(url.absoluteString) }
+    return parts.joined(separator: "\n")
+}
+
+func hostToken(_ value: String) -> String {
+    var text = normalizedText(value).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if text.hasPrefix("https://") { text.removeFirst(8) }
+    else if text.hasPrefix("http://") { text.removeFirst(7) }
+    return text.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == " " }).first.map(String.init) ?? ""
+}
+
+func navigationChanged(_ app: NSRunningApplication, _ before: String, _ expected: String) -> Bool {
+    let token = navigationToken(app)
+    if !token.isEmpty && token != before { return true }
+    let host = hostToken(expected)
+    return !host.isEmpty && token.lowercased().contains(host) && token != before
+}
+
+func waitForNavigation(_ app: NSRunningApplication, _ before: String, _ expected: String) -> Bool {
+    let deadline = Date().addingTimeInterval(1.2)
+    while true {
+        if navigationChanged(app, before, expected) { return true }
+        if Date() >= deadline { return false }
+        pump(0.05)
+    }
+}
+
+func replaceText(_ element: AXUIElement, _ value: String) throws {
+    guard valueIsSettable(element) else {
+        try fail("type_failed", "The text element is not settable")
+    }
+    if AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString) != .success {
+        try fail("type_failed", "The text element did not accept a value")
+    }
+    let needle = normalizedText(value).lowercased()
+    let deadline = Date().addingTimeInterval(0.6)
+    while true {
+        let after = normalizedText((axCopy(element, AX.value) as? String) ?? "").lowercased()
+        if after == needle || (!needle.isEmpty && after.contains(needle)) { return }
+        if Date() >= deadline { break }
+        pump(0.05)
+    }
+    try fail("type_failed", "The text element value did not change")
+}
+
+func confirmAddress(_ element: AXUIElement, _ app: NSRunningApplication, _ expected: String) throws {
+    let before = navigationToken(app)
+    if AXUIElementPerformAction(element, "AXConfirm" as CFString) == .success && waitForNavigation(app, before, expected) {
+        return
+    }
+    guard mayPostKeyEvents(app) else {
+        try fail("type_failed", "Return did not navigate")
+    }
+    try postKey(36, true, [], app)
+    try postKey(36, false, [], app)
+    if waitForNavigation(app, before, expected) { return }
+    try fail("type_failed", "Return did not navigate")
+}
+
+func typeAddress(_ element: AXUIElement, _ app: NSRunningApplication, _ value: String) throws {
+    focusElement(element, app)
+    let confirm = value.contains("\n") || value.contains("\r")
+    let body = confirm ? stripTrailingBreaks(value) : value
+    try replaceText(element, body)
+    if confirm { try confirmAddress(element, app, body) }
 }
 
 func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
     let value = text(message["text"]) ?? ""
     if value.isEmpty { return }
-    let root = elementApp(app)
-    let focused = waitForFocused(root, 0.4)
     if try pressButtons(tree, value) { return }
-    if let focused, isTextEntry(focused), try insertText(focused, value) { return }
-    postChunks(value, app.processIdentifier)
-    try verifyTyped(axElement(root, AX.focusedUIElement) ?? focused, value)
+    if let focused = ownedFocusedText(app), !isAddressField(focused) {
+        if try insertText(focused, value) { return }
+        try fail("type_failed", "Typed text did not appear in the focused element")
+    }
+    if let field = addressField(app) {
+        try typeAddress(field, app, value)
+        return
+    }
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    let before = textProbe(app)
+    try postChunks(value, app)
+    try requireTextChange(app, before, value)
 }
 
 func keyGlyph(_ name: String) -> String? {
@@ -1244,13 +1441,13 @@ func explicitCharacter(_ name: String, _ glyph: String, _ code: Int?, _ flags: C
     return nil
 }
 
-func postLayoutKey(_ code: Int, _ modifier: UInt32, _ pid: pid_t) {
+func postLayoutKey(_ code: Int, _ modifier: UInt32, _ app: NSRunningApplication) throws {
     var postFlags = CGEventFlags()
     if modifier & 2 != 0 { postFlags.insert(.maskShift) }
     if modifier & 8 != 0 { postFlags.insert(.maskAlternate) }
     let key = CGKeyCode(code)
-    postKey(key, true, postFlags, pid)
-    postKey(key, false, postFlags, pid)
+    try postKey(key, true, postFlags, app)
+    try postKey(key, false, postFlags, app)
 }
 
 func resolveKey(_ name: String, _ fallback: Int?) -> (code: Int, shift: Bool)? {
@@ -1302,35 +1499,28 @@ func defaultButton(_ root: AXUIElement, _ limit: Int) -> AXUIElement? {
     return visit(root)
 }
 
-func textEntry(_ app: NSRunningApplication) -> AXUIElement? {
-    let root = elementApp(app)
-    if let focused = axElement(root, AX.focusedUIElement), isTextEntry(focused) { return focused }
-    guard let window = focusedWindow(root) else { return nil }
-    var seen = 0
-    func visit(_ element: AXUIElement) -> AXUIElement? {
-        if seen >= 80 { return nil }
-        seen += 1
-        if isTextEntry(element) && valueIsSettable(element) { return element }
-        for child in children(element) {
-            if let found = visit(child) { return found }
+func deliverReturn(_ app: NSRunningApplication) throws {
+    if let focused = ownedFocusedText(app) {
+        if isAddressField(focused) {
+            try confirmAddress(focused, app, (axCopy(focused, AX.value) as? String) ?? "")
+            return
         }
-        return nil
+        if try insertText(focused, "\n") { return }
+        try fail("type_failed", "Return did not change the text")
     }
-    return visit(window)
-}
-
-func deliverReturn(_ app: NSRunningApplication) -> Bool {
-    if let focused = textEntry(app), (try? insertText(focused, "\n")) == true {
-        return true
+    if let window = focusedWindow(elementApp(app)) {
+        if let equals = findPressable(window, "=", 240),
+           AXUIElementPerformAction(equals, "AXPress" as CFString) == .success { return }
+        if let button = defaultButton(window, 240),
+           AXUIElementPerformAction(button, "AXPress" as CFString) == .success { return }
     }
-    guard let window = focusedWindow(elementApp(app)) else { return false }
-    if let equals = findPressable(window, "=", 240) {
-        return AXUIElementPerformAction(equals, "AXPress" as CFString) == .success
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
     }
-    if let button = defaultButton(window, 240) {
-        return AXUIElementPerformAction(button, "AXPress" as CFString) == .success
-    }
-    return false
+    let before = textProbe(app)
+    try postKey(36, true, [], app)
+    try postKey(36, false, [], app)
+    try requireTextChange(app, before, "\n")
 }
 
 func isEscapeKey(_ name: String, _ code: CGKeyCode) -> Bool {
@@ -1372,33 +1562,51 @@ func closeOpenMenu(_ app: NSRunningApplication) -> Bool {
     return closed
 }
 
-func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ flags: CGEventFlags) -> Bool {
+func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ flags: CGEventFlags) throws -> Bool {
     if keys.count != 1 { return false }
     if !flags.intersection([.maskCommand, .maskControl]).isEmpty { return false }
     let name = keys[0].0
     guard let glyph = keyGlyph(name) else { return false }
     let explicit = !flags.intersection([.maskShift, .maskAlternate]).isEmpty
-    let pid = app.processIdentifier
+    let produced: String
+    let send: () throws -> Void
     if explicit {
-        guard let produced = explicitCharacter(name, glyph, keys[0].1, flags) else { return false }
-        if let focused = textEntry(app), (try? insertText(focused, produced.text)) == true { return true }
-        postLayoutKey(produced.code, produced.modifier, pid)
-        return true
+        guard let mapped = explicitCharacter(name, glyph, keys[0].1, flags) else {
+            try fail("type_failed", "The layout did not produce a character")
+        }
+        produced = mapped.text
+        send = { try postLayoutKey(mapped.code, mapped.modifier, app) }
+    } else {
+        produced = glyph
+        send = {
+            if let mapped = layoutCode(for: glyph) {
+                try postLayoutKey(mapped.code, mapped.modifier, app)
+            } else {
+                try postUnicode(glyph, app)
+            }
+        }
     }
-    if let focused = textEntry(app), (try? insertText(focused, glyph)) == true { return true }
-    if let mapped = layoutCode(for: glyph) {
-        postLayoutKey(mapped.code, mapped.modifier, pid)
-        return true
+    if let focused = ownedFocusedText(app) {
+        if try insertText(focused, produced) { return true }
+        try fail("type_failed", "Typed text did not appear in the focused element")
     }
-    postUnicode(glyph, pid)
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    let before = textProbe(app)
+    try send()
+    try requireTextChange(app, before, produced)
     return true
 }
 
-func deliverPaste(_ app: NSRunningApplication) -> Bool {
+func deliverPaste(_ app: NSRunningApplication) throws {
     let value = NSPasteboard.general.string(forType: .string) ?? ""
-    if value.isEmpty { return false }
-    guard let focused = textEntry(app) else { return false }
-    return (try? insertText(focused, value)) == true
+    if value.isEmpty { try fail("type_failed", "The clipboard is empty") }
+    guard let focused = ownedFocusedText(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    if try insertText(focused, value) { return }
+    try fail("type_failed", "Paste did not appear in the focused element")
 }
 
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
@@ -1410,7 +1618,10 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     }
     let paired = !codes.isEmpty && codes.count == names.count
     let returning = paired && eventFlags.isEmpty && zip(names, codes).allSatisfy { isReturnKey($0.0, $0.1) }
-    if returning && deliverReturn(app) { return }
+    if returning {
+        try deliverReturn(app)
+        return
+    }
     let escaping = paired && eventFlags.isEmpty && zip(names, codes).allSatisfy { isEscapeKey($0.0, $0.1) }
     if escaping && closeOpenMenu(app) { return }
     let pasting = eventFlags.contains(.maskCommand)
@@ -1419,16 +1630,27 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
         && !eventFlags.contains(.maskAlternate)
         && names.count == 1
         && names[0].lowercased() == "v"
-    if pasting && deliverPaste(app) { return }
-    if deliverCharacter(app, keys, eventFlags) { return }
+    if pasting {
+        try deliverPaste(app)
+        return
+    }
+    if try deliverCharacter(app, keys, eventFlags) { return }
+    if codes.isEmpty && resolvedFlags.isEmpty { return }
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused element in the target app")
+    }
     let duration = number(message["duration"]) ?? 0
     let pid = app.processIdentifier
     for code in codes {
-        postKey(code, true, resolvedFlags, pid)
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = resolvedFlags
+        postKeyEvent(event, pid)
     }
     if duration > 0 { pump(min(duration, 10)) }
     for code in codes.reversed() {
-        postKey(code, false, resolvedFlags, pid)
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
+        event?.flags = resolvedFlags
+        postKeyEvent(event, pid)
     }
 }
 
@@ -2225,9 +2447,10 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         return ["loading": cheapLoading(app)]
     case "release_keys":
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let pids = keyedPids
         keyedPids.removeAll()
-        for pid in pids {
+        for pid in pids where pid == front {
             for code: CGKeyCode in [55, 56, 58, 59, 63] {
                 let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
                 event?.postToPid(pid)

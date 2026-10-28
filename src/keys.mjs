@@ -136,6 +136,34 @@ const WINDOWS_VK = new Map([
 
 const MODIFIERS = new Set(["ctrl", "alt", "shift", "super"]);
 
+/** Character names. Mac inserts the character; Linux xdotool keeps the X name. */
+const CHARACTER_NAMES = new Map([
+  ["question", "?"],
+  ["exclam", "!"],
+  ["exclamation", "!"],
+  ["colon", ":"],
+  ["at", "@"],
+  ["numbersign", "#"],
+  ["hash", "#"],
+  ["dollar", "$"],
+  ["percent", "%"],
+  ["asciicircum", "^"],
+  ["caret", "^"],
+  ["ampersand", "&"],
+  ["asterisk", "*"],
+  ["parenleft", "("],
+  ["parenright", ")"],
+  ["underscore", "_"],
+  ["braceleft", "{"],
+  ["braceright", "}"],
+  ["bar", "|"],
+  ["less", "<"],
+  ["greater", ">"],
+  ["asciitilde", "~"],
+  ["quotedbl", "\""],
+  ["apostrophe", "'"],
+]);
+
 export function canonicalKey(name) {
   const text = String(name ?? "").trim();
   if (!text) throw new Error("Empty key name");
@@ -217,15 +245,17 @@ export function toMacCombo(spec) {
     else if (part === "shift") flags.push("maskShift");
     else if (part === "super") flags.push("maskCommand");
     else {
-      const code = MAC_CODES.get(part);
+      const named = CHARACTER_NAMES.get(part.toLowerCase());
+      const keyName = named ?? part;
+      const code = MAC_CODES.get(keyName);
       if (code == null) {
-        if ([...part].length === 1) {
-          keys.push({ name: part });
+        if ([...keyName].length === 1) {
+          keys.push({ name: keyName });
           continue;
         }
         throw new SkyError("key_not_found", `keyNotFound(${JSON.stringify(part)})`);
       }
-      keys.push({ name: part, code });
+      keys.push({ name: keyName, code });
     }
   }
   if (!keys.length && !flags.length) {

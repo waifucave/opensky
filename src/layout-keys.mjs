@@ -68,14 +68,11 @@ function modifierState(flags) {
   return (flags.includes("maskShift") ? 2 : 0) | (flags.includes("maskAlternate") ? 8 : 0);
 }
 
-function isAsciiLetterOrDigit(name) {
-  return name.length === 1 && name.charCodeAt(0) < 128 && /[0-9a-z]/i.test(name);
-}
-
 /**
  * Character a press_key spec inserts on `table`.
  * No explicit shift/option: the glyph itself, located on the layout when a key produces it.
- * shift+7 uses that physical key. shift+slash shifts the key that produces "/".
+ * An explicit shift+named key is that US virtual key. shift+7 uses key 26.
+ * shift+slash uses the slash key (44), not the key that currently produces "/".
  * A glyph the layout does not produce is unicode insertion.
  */
 export function producedCharacter(spec, table) {
@@ -87,23 +84,16 @@ export function producedCharacter(spec, table) {
   if (!glyph) return null;
   const state = modifierState(combo.flags);
   if (state !== 0) {
-    if (isAsciiLetterOrDigit(key.name) && key.code != null) {
-      const text = translateLayout(table, key.code, state);
-      if (!text) return null;
-      return { text, code: key.code, modifier: state, unicode: false };
-    }
-    const hit = lookupGlyph(table, glyph);
-    if (hit) {
-      const text = translateLayout(table, hit.code, state);
-      if (!text) return null;
-      return { text, code: hit.code, modifier: state, unicode: false };
-    }
     if (key.code != null) {
       const text = translateLayout(table, key.code, state);
       if (!text) return null;
       return { text, code: key.code, modifier: state, unicode: false };
     }
-    return null;
+    const hit = lookupGlyph(table, glyph);
+    if (!hit) return null;
+    const text = translateLayout(table, hit.code, state);
+    if (!text) return null;
+    return { text, code: hit.code, modifier: state, unicode: false };
   }
   const hit = lookupGlyph(table, glyph);
   if (!hit) return { text: glyph, unicode: true };

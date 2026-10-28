@@ -4,14 +4,15 @@ import { readFileSync } from "node:fs";
 import { toMacCombo } from "../src/keys.mjs";
 import { producedCharacter } from "../src/layout-keys.mjs";
 import { Sky } from "../src/sky.mjs";
-import { addressTypePlan, planKeyDelivery, postedTextResult } from "../src/typing-policy.mjs";
+import { addressTypePlan, calculatorKeyPlan, looksLikeUrl, nonTextKeyPlan, planKeyDelivery, postedTextResult } from "../src/typing-policy.mjs";
 
 const PT = {
   18: { 0: "1", 2: "!" },
+  24: { 0: "+", 2: "*" },
   26: { 0: "7", 2: "/" },
   29: { 0: "0", 2: "=" },
   39: { 0: "'", 2: "?" },
-  44: { 0: "~", 2: "^" },
+  44: { 0: "-", 2: "_" },
 };
 
 test("no focused element in background app -> error, no events posted", () => {
@@ -59,7 +60,51 @@ test("address typing edits the field through accessibility", () => {
   assert.equal(plan.method, "ax");
   assert.equal(plan.value, "example.com");
   assert.equal(plan.confirm, true);
+  assert.equal(plan.error, null);
   assert.equal(addressTypePlan("example.com").confirm, false);
+  assert.equal(addressTypePlan("example.com").method, "ax");
+  assert.equal(looksLikeUrl("zz"), false);
+  const page = addressTypePlan("zz");
+  assert.equal(page.error, "no_focused_element");
+  assert.equal(page.method, null);
+  assert.equal(page.post, false);
+  const focused = addressTypePlan("zz", { addressFocused: true });
+  assert.equal(focused.method, "ax");
+  assert.equal(focused.error, null);
+  const newline = addressTypePlan("zz\n");
+  assert.equal(newline.method, "ax");
+  assert.equal(newline.confirm, true);
+  assert.equal(newline.value, "zz");
+});
+
+test("background calculator keys press a button and post nothing", () => {
+  for (const key of ["7", "plus", "2", "Escape"]) {
+    const plan = calculatorKeyPlan({ keypad: true, hasButton: true });
+    assert.equal(plan.ok, true, key);
+    assert.equal(plan.error, null, key);
+    assert.deepEqual(plan.events, [], key);
+  }
+  const missing = calculatorKeyPlan({ keypad: true, hasButton: false });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, "no_focused_element");
+  assert.deepEqual(missing.events, []);
+  const notKeypad = calculatorKeyPlan({ keypad: false, hasButton: true });
+  assert.equal(notKeypad.error, "no_focused_element");
+  assert.deepEqual(notKeypad.events, []);
+});
+
+test("non-text keys do not need a value change when focus is not text", () => {
+  const page = nonTextKeyPlan({ frontmost: true, focusedBelongsToTarget: true, focusedSettable: false });
+  assert.equal(page.ok, true);
+  assert.equal(page.error, null);
+  assert.deepEqual(page.events, ["postToPid"]);
+  const background = nonTextKeyPlan({ frontmost: false, focusedBelongsToTarget: false, focusedSettable: false });
+  assert.equal(background.ok, false);
+  assert.equal(background.error, "no_focused_element");
+  assert.deepEqual(background.events, []);
+  const text = nonTextKeyPlan({ frontmost: false, focusedBelongsToTarget: true, focusedSettable: true });
+  assert.equal(text.via, "ax");
+  assert.deepEqual(text.events, []);
 });
 
 test("mac press_key sends the character instead of a US shift rewrite", async () => {
@@ -103,6 +148,15 @@ test("mac press_key sends the character instead of a US shift rewrite", async ()
   assert.equal(producedCharacter("?", PT).text, "?");
   assert.notEqual(producedCharacter("?", PT).text, "/");
   assert.equal(producedCharacter("shift+7", PT).text, "/");
+  assert.equal(producedCharacter("shift+slash", PT).text, "_");
+  assert.equal(producedCharacter("shift+slash", PT).code, 44);
+  assert.notEqual(producedCharacter("shift+slash", PT).text, "/");
+  assert.equal(producedCharacter("shift+equal", PT).text, "*");
+  assert.notEqual(producedCharacter("shift+equal", PT).text, "=");
+  assert.equal(producedCharacter("question", PT).text, "?");
+  assert.equal(producedCharacter("exclam", PT).text, "!");
+  assert.equal(producedCharacter("colon", PT).text, ":");
+  assert.equal(producedCharacter("at", PT).text, "@");
   assert.equal(toMacCombo("shift+7").flags.includes("maskShift"), true);
   assert.equal(toMacCombo("shift+7").keys[0].name, "7");
   assert.equal(toMacCombo(sent.at(-2)).keys[0].code, 26);
@@ -118,4 +172,7 @@ test("the mac driver posts key events only to the target pid", () => {
   assert.match(source, /event\.postToPid\(pid\)/);
   assert.match(source, /no_focused_element/);
   assert.match(source, /type_failed/);
+  assert.match(source, /func pressKeypadKey/);
+  assert.match(source, /func looksLikeUrl/);
+  assert.match(source, /isTextEntry\(focused\)/);
 });

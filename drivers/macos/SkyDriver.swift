@@ -1307,6 +1307,29 @@ func typeAddress(_ element: AXUIElement, _ app: NSRunningApplication, _ value: S
     if confirm { try confirmAddress(element, app, body) }
 }
 
+func endsWithBreak(_ value: String) -> Bool {
+    value.hasSuffix("\n") || value.hasSuffix("\r")
+}
+
+func looksLikeUrl(_ value: String) -> Bool {
+    let body = stripTrailingBreaks(value).trimmingCharacters(in: .whitespacesAndNewlines)
+    if body.isEmpty { return false }
+    if body.contains(where: { $0.isWhitespace || $0.isNewline }) { return false }
+    let lowered = body.lowercased()
+    if lowered.contains("://") { return true }
+    if lowered.hasPrefix("www.") { return true }
+    let host = String(lowered.prefix { $0 != "/" && $0 != "?" && $0 != "#" && $0 != ":" })
+    if host == "localhost" { return true }
+    let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard labels.count >= 2, let tld = labels.last, tld.count >= 2, tld.allSatisfy({ $0.isLetter }) else { return false }
+    for label in labels {
+        if label.isEmpty || label.count > 63 { return false }
+        if label.hasPrefix("-") || label.hasSuffix("-") { return false }
+        if !label.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) { return false }
+    }
+    return true
+}
+
 func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
     let value = text(message["text"]) ?? ""
     if value.isEmpty { return }
@@ -1315,9 +1338,14 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Bui
         if try insertText(focused, value) { return }
         try fail("type_failed", "Typed text did not appear in the focused element")
     }
-    if let field = addressField(app) {
+    let addressFocused = ownedFocusedText(app).map(isAddressField) ?? false
+    let navigate = addressFocused || endsWithBreak(value) || looksLikeUrl(value)
+    if navigate, let field = addressFocused ? ownedFocusedText(app) : addressField(app) {
         try typeAddress(field, app, value)
         return
+    }
+    if addressField(app) != nil {
+        try fail("no_focused_element", "No focused text element in the target app")
     }
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused text element in the target app")
@@ -1336,11 +1364,31 @@ func keyGlyph(_ name: String) -> String? {
     case "comma", ",": return ","
     case "period", ".": return "."
     case "semicolon", ";": return ";"
-    case "quote", "'": return "'"
+    case "quote", "'", "apostrophe": return "'"
     case "grave", "`": return "`"
+    case "asciitilde": return "~"
     case "leftbracket", "[": return "["
     case "rightbracket", "]": return "]"
     case "plus", "+": return "+"
+    case "question": return "?"
+    case "exclam", "exclamation": return "!"
+    case "colon": return ":"
+    case "at": return "@"
+    case "numbersign", "hash": return "#"
+    case "dollar": return "$"
+    case "percent": return "%"
+    case "asciicircum", "caret": return "^"
+    case "ampersand": return "&"
+    case "asterisk": return "*"
+    case "parenleft": return "("
+    case "parenright": return ")"
+    case "underscore": return "_"
+    case "braceleft": return "{"
+    case "braceright": return "}"
+    case "bar": return "|"
+    case "less": return "<"
+    case "greater": return ">"
+    case "quotedbl": return "\""
     default:
         if name.count == 1 { return name }
         return nil
@@ -1419,24 +1467,16 @@ func layoutCode(for glyph: String) -> (code: Int, modifier: UInt32)? {
     }
 }
 
-func isAsciiLetterOrDigit(_ name: String) -> Bool {
-    guard name.unicodeScalars.count == 1, let scalar = name.unicodeScalars.first, scalar.isASCII else { return false }
-    let character = Character(scalar)
-    return character.isLetter || character.isNumber
-}
-
-func explicitCharacter(_ name: String, _ glyph: String, _ code: Int?, _ flags: CGEventFlags) -> (text: String, code: Int, modifier: UInt32)? {
+func explicitCharacter(_: String, _ glyph: String, _ code: Int?, _ flags: CGEventFlags) -> (text: String, code: Int, modifier: UInt32)? {
     let state = modifierState(flags)
-    if isAsciiLetterOrDigit(name), let code {
+    // shift+slash is the US slash key, not the key that currently produces "/".
+    if let code {
         guard let produced = translateKey(CGKeyCode(code), state), !produced.isEmpty else { return nil }
         return (produced, code, state)
     }
     if let hit = layoutCode(for: glyph) {
         guard let produced = translateKey(CGKeyCode(hit.code), state), !produced.isEmpty else { return nil }
         return (produced, hit.code, state)
-    }
-    if let code, let produced = translateKey(CGKeyCode(code), state), !produced.isEmpty {
-        return (produced, code, state)
     }
     return nil
 }
@@ -1499,6 +1539,55 @@ func defaultButton(_ root: AXUIElement, _ limit: Int) -> AXUIElement? {
     return visit(root)
 }
 
+func labelMatches(_ labels: [String], _ tokens: [String]) -> Bool {
+    labels.contains { label in
+        tokens.contains { token in
+            if token.count <= 2 { return label == token }
+            return label == token || label.contains(token)
+        }
+    }
+}
+
+func keypadTokens(_ name: String) -> [String]? {
+    switch name.lowercased() {
+    case "escape", "esc":
+        return ["clear", "c", "ac", "all clear", "escape"]
+    case "delete", "del", "backspace", "bksp":
+        return ["delete", "backspace", "del"]
+    default:
+        guard let glyph = keyGlyph(name), glyph.count == 1, let character = glyph.first else { return nil }
+        return buttonTokens(character)
+    }
+}
+
+func windowButtons(_ root: AXUIElement, _ limit: Int) -> [AXUIElement] {
+    var buttons: [AXUIElement] = []
+    func visit(_ element: AXUIElement) {
+        if buttons.count >= limit { return }
+        if roleName(element) == "AXButton" { buttons.append(element) }
+        for child in children(element) {
+            if buttons.count >= limit { return }
+            visit(child)
+        }
+    }
+    visit(root)
+    return buttons
+}
+
+func pressKeypadKey(_ app: NSRunningApplication, _ name: String) throws -> Bool {
+    guard let tokens = keypadTokens(name), let window = focusedWindow(elementApp(app)) else { return false }
+    let buttons = windowButtons(window, 400)
+    if !looksLikeKeypad(buttons) { return false }
+    guard let element = buttons.first(where: { rawActions($0).contains("AXPress") && labelMatches(buttonLabels($0), tokens) }) else {
+        return false
+    }
+    if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
+        try fail("action_failed", "Button press failed")
+    }
+    pump(0.02)
+    return true
+}
+
 func deliverReturn(_ app: NSRunningApplication) throws {
     if let focused = ownedFocusedText(app) {
         if isAddressField(focused) {
@@ -1517,10 +1606,13 @@ func deliverReturn(_ app: NSRunningApplication) throws {
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused text element in the target app")
     }
+    let focused = focusedBelongsToApp(app)
     let before = textProbe(app)
     try postKey(36, true, [], app)
     try postKey(36, false, [], app)
-    try requireTextChange(app, before, "\n")
+    if let focused, isTextEntry(focused) {
+        try requireTextChange(app, before, "\n")
+    }
 }
 
 func isEscapeKey(_ name: String, _ code: CGKeyCode) -> Bool {
@@ -1633,6 +1725,9 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     if pasting {
         try deliverPaste(app)
         return
+    }
+    if eventFlags.isEmpty && names.count == 1 && ownedFocusedText(app) == nil {
+        if try pressKeypadKey(app, names[0]) { return }
     }
     if try deliverCharacter(app, keys, eventFlags) { return }
     if codes.isEmpty && resolvedFlags.isEmpty { return }

@@ -485,11 +485,11 @@ const PT_LAYOUT = {
   29: { 0: "0", 2: "=" },
   39: { 0: "'", 2: "?" },
   41: { 0: "ç", 2: "Ç" },
-  44: { 0: "~", 2: "^" },
+  44: { 0: "-", 2: "_" },
 };
 
 test("characters follow the current layout instead of a US shift table", () => {
-  const specs = ["=", "equal", "/", "slash", "?", "!", "-", "_", "é", "ç", "shift+7", "shift+0", "shift+slash"];
+  const specs = ["=", "equal", "/", "slash", "?", "!", "-", "_", "é", "ç", "shift+7", "shift+0", "shift+slash", "shift+equal"];
   const expected = {
     "=": { us: "=", pt: "=" },
     equal: { us: "=", pt: "=" },
@@ -503,7 +503,8 @@ test("characters follow the current layout instead of a US shift table", () => {
     ç: { us: "ç", pt: "ç" },
     "shift+7": { us: "&", pt: "/" },
     "shift+0": { us: ")", pt: "=" },
-    "shift+slash": { us: "?", pt: "/" },
+    "shift+slash": { us: "?", pt: "_" },
+    "shift+equal": { us: "+", pt: "*" },
   };
   for (const spec of specs) {
     const us = producedCharacter(spec, US_LAYOUT);
@@ -540,10 +541,21 @@ test("characters follow the current layout instead of a US shift table", () => {
   assert.equal(producedCharacter("shift+0", PT_LAYOUT).text, "=");
   assert.equal(producedCharacter("shift+slash", US_LAYOUT).code, 44);
   assert.equal(producedCharacter("shift+slash", US_LAYOUT).modifier, 2);
-  assert.equal(producedCharacter("shift+slash", PT_LAYOUT).code, 26);
-  assert.notEqual(producedCharacter("shift+slash", PT_LAYOUT).text, "^");
+  assert.equal(producedCharacter("shift+slash", PT_LAYOUT).code, 44);
+  assert.equal(producedCharacter("shift+slash", PT_LAYOUT).text, "_");
+  assert.notEqual(producedCharacter("shift+slash", PT_LAYOUT).text, "/");
+  assert.equal(producedCharacter("shift+equal", PT_LAYOUT).code, 24);
+  assert.equal(producedCharacter("shift+equal", PT_LAYOUT).text, "*");
+  assert.notEqual(producedCharacter("shift+equal", PT_LAYOUT).text, "=");
+  assert.equal(producedCharacter("equal", PT_LAYOUT).text, "=");
   assert.notEqual(producedCharacter("equal", PT_LAYOUT).text, "+");
   assert.notEqual(producedCharacter("slash", PT_LAYOUT).text, "?");
+  assert.equal(toMacCombo("question").keys[0].name, "?");
+  assert.equal(toMacCombo("exclam").keys[0].name, "!");
+  assert.equal(toMacCombo("colon").keys[0].name, ":");
+  assert.equal(toMacCombo("at").keys[0].name, "@");
+  assert.equal(toMacCombo("question").flags.includes("maskShift"), false);
+  assert.equal(splitCombo("question").join("+"), "question");
 });
 
 test("a non-CGS capture failure does not grow screenshot.error", async () => {

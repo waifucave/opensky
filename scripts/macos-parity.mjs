@@ -74,11 +74,38 @@ export function valuesOf(snapshot) {
   return (snapshot?.nodes ?? []).map((node) => String(node.value ?? "")).join("\n");
 }
 
+function isVerticalBar(node) {
+  const orientation = String(node.orientation ?? "");
+  if (/horizontal/i.test(orientation)) return false;
+  if (/vertical/i.test(orientation)) return true;
+  const bounds = node.bounds;
+  if (bounds && Number(bounds.height) > 0 && Number(bounds.width) > 0) {
+    return Number(bounds.height) >= Number(bounds.width);
+  }
+  return false;
+}
+
 export function scrollBarValue(snapshot) {
-  const bar = (snapshot?.nodes ?? []).find((node) => /scroll/i.test(String(node.role ?? "")) && node.value != null && node.value !== "");
+  const bars = (snapshot?.nodes ?? []).filter((node) => {
+    const role = String(node.role ?? "");
+    if (!/scroll bar|AXScrollBar/i.test(role)) return false;
+    if (node.value == null || node.value === "") return false;
+    return Number.isFinite(Number(node.value));
+  });
+  const enabled = (node) => !(node.states ?? []).includes("disabled");
+  const bar = bars.find((node) => isVerticalBar(node) && enabled(node))
+    ?? bars.find((node) => isVerticalBar(node));
   if (!bar) return null;
-  const value = Number(bar.value);
-  return Number.isFinite(value) ? value : null;
+  return Number(bar.value);
+}
+
+export function valueTarget(nodes) {
+  return (nodes ?? []).find((node) => {
+    const role = String(node.role ?? "");
+    const states = node.states ?? [];
+    const textRole = /AXTextArea|AXTextField|AXSearchField|text entry area|text field/i.test(role);
+    return textRole && (states.includes("settable") || states.includes("editable"));
+  }) ?? null;
 }
 
 export function scrollMoved(before, after) {
@@ -192,7 +219,7 @@ async function ensureInstall() {
 async function prepareHelper() {
   const source = path.join(root, "drivers/macos/SkyDriver.swift");
   const binary = macosDriverPath();
-  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "Carbon", "-framework", "ScreenCaptureKit"], root);
+  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "Carbon", "-framework", "CoreVideo", "-framework", "ScreenCaptureKit"], root);
   const { createMacosBackend } = await import("../src/backends/macos.mjs");
   const backend = createMacosBackend({ binary });
   try {
@@ -228,7 +255,10 @@ async function runOurs() {
 
 export async function collectBackendSteps(sky) {
   const results = [];
-  const marker = `opensky-${Date.now()}`;
+  const stamp = Date.now();
+  const typed = `opensky-type-${stamp}`;
+  const pasted = `opensky-paste-${stamp}`;
+  const written = `opensky-set-${stamp}`;
   try {
     let appId = "TextEdit";
     await record(results, "list_apps", async () => {
@@ -248,11 +278,11 @@ export async function collectBackendSteps(sky) {
       if (!state.text.includes("Selected text:")) throw new Error("tree is missing selected text");
     });
     await record(results, "type_text", async () => {
-      await sky.type_text({ app: appId, text: marker });
+      await sky.type_text({ app: appId, text: typed });
       const state = await sky.get_app_state({ app: appId, disableDiff: true });
-      if (!state.text.includes(marker)) throw new Error("marker was not visible in the tree");
+      if (!state.text.includes(typed)) throw new Error("marker was not visible in the tree");
       const snapshot = await readTree(sky, appId);
-      if (snapshot && !valuesOf(snapshot).includes(marker)) {
+      if (snapshot && !valuesOf(snapshot).includes(typed)) {
         throw new Error("marker was not in an accessibility value");
       }
     });
@@ -290,31 +320,31 @@ export async function collectBackendSteps(sky) {
     });
     await record(results, "paste", async () => {
       const before = await sky.backend.clipboardGet();
-      await sky.paste({ app: appId, text: `${marker}-paste`, format: "text" });
+      await sky.paste({ app: appId, text: pasted, format: "text" });
       const after = await sky.backend.clipboardGet();
       if (after.text !== before.text) throw new Error("clipboard was not restored");
       const snapshot = await readTree(sky, appId);
-      if (snapshot && !valuesOf(snapshot).includes(`${marker}-paste`)) {
+      if (snapshot && !valuesOf(snapshot).includes(pasted)) {
         throw new Error("paste did not appear in an accessibility value");
       }
     });
     await record(results, "set_value", async () => {
       const snapshot = await sky.backend.tree({ id: appId });
-      const node = snapshot.nodes.find((item) => item.value != null && item.role !== "window");
-      if (!node) throw new Error("no value element");
-      await sky.set_value({ app: appId, element_index: node.index, value: marker });
+      const node = valueTarget(snapshot.nodes);
+      if (!node) throw new Error("no settable text element");
+      await sky.set_value({ app: appId, element_index: node.index, value: written });
       const again = await sky.backend.tree({ id: appId });
       const updated = (again.nodes ?? []).find((item) => item.index === node.index);
-      if (String(updated?.value ?? "") !== marker) throw new Error("set_value did not change the accessibility value");
+      if (String(updated?.value ?? "") !== written) throw new Error("set_value did not change the accessibility value");
     });
     await record(results, "select_text", async () => {
       const snapshot = await sky.backend.tree({ id: appId });
-      const node = snapshot.nodes.find((item) => String(item.value ?? "").includes(marker));
-      if (!node) throw new Error("marker was not in a value");
-      const selected = await sky.select_text({ app: appId, element_index: node.index, text: marker });
+      const node = (snapshot.nodes ?? []).find((item) => String(item.value ?? "").includes(written));
+      if (!node) throw new Error("set marker was not in a value");
+      const selected = await sky.select_text({ app: appId, element_index: node.index, text: written });
       if (selected?.start == null || selected?.end == null) throw new Error("select_text did not return a range");
       const again = await sky.backend.tree({ id: appId });
-      if (!String(again.selectedText ?? "").includes(marker)) {
+      if (!String(again.selectedText ?? "").includes(written)) {
         throw new Error("select_text did not change the accessibility selection");
       }
     });
@@ -355,7 +385,7 @@ export async function collectBackendSteps(sky) {
   results.push({
     id: "cleanup",
     status: "note",
-    detail: `TextEdit may still show marker ${marker}. Delete that text if you do not want to keep it. This script does not close your other documents.`,
+    detail: `TextEdit may still show ${typed}, ${pasted}, or ${written}. Delete that text if you do not want to keep it. This script does not close your other documents.`,
   });
   return results;
 }

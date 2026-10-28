@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon
 import Carbon.HIToolbox
 import CoreGraphics
+import CoreVideo
 import ScreenCaptureKit
 
 let maxNodes = 1600
@@ -233,14 +234,26 @@ func elementApp(_ app: NSRunningApplication) -> AXUIElement {
     AXUIElementCreateApplication(app.processIdentifier)
 }
 
+func isDesktopWindow(_ window: AXUIElement) -> Bool {
+    let subrole = axString(window, "AXSubrole")
+    if subrole == "AXStandardWindow" || subrole == "AXDialog" || subrole == "AXSystemDialog" || subrole == "AXFloatingWindow" || subrole == "AXSheet" {
+        return false
+    }
+    let title = axString(window, AX.title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let described = axString(window, "AXRoleDescription").lowercased()
+    if title == "desktop" || described.contains("desktop") || subrole == "AXDesktopWindow" { return true }
+    return false
+}
+
 func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
-    if let window = axCopy(app, AX.focusedWindow) {
-        return (window as! AXUIElement)
+    let windows = (axCopy(app, AX.windows) as? [AXUIElement]) ?? []
+    if let raw = axCopy(app, AX.focusedWindow) {
+        let window = raw as! AXUIElement
+        if !isDesktopWindow(window) { return window }
     }
-    if let windows = axCopy(app, AX.windows) as? [AXUIElement], let first = windows.first {
-        return first
-    }
-    return nil
+    if let browser = windows.first(where: { !isDesktopWindow($0) }) { return browser }
+    if let raw = axCopy(app, AX.focusedWindow) { return raw as! AXUIElement }
+    return windows.first
 }
 
 func children(_ element: AXUIElement) -> [AXUIElement] {
@@ -418,12 +431,15 @@ struct AxSnapshot {
     var expanded: Bool?
     var selected: Bool?
     var disclosed: Bool?
+    var subrole = ""
+    var orientation = ""
     var children: [AXUIElement] = []
 }
 
 let batchedAttributes = [
     AX.role, AX.title, AX.description, AX.value, AX.help, AX.identifier, AX.url,
     AX.position, AX.size, AX.enabled, AX.expanded, AX.selected, "AXDisclosed", AX.children,
+    "AXSubrole", AX.orientation,
 ]
 
 func cfBool(_ raw: CFTypeRef?) -> Bool? {
@@ -487,6 +503,8 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
             expanded: boolAttr(element, AX.expanded),
             selected: boolAttr(element, AX.selected),
             disclosed: boolAttr(element, "AXDisclosed"),
+            subrole: axString(element, "AXSubrole"),
+            orientation: axString(element, AX.orientation),
             children: children(element)
         )
     }
@@ -513,6 +531,8 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
         expanded: cfBool(item(10)),
         selected: cfBool(item(11)),
         disclosed: cfBool(item(12)),
+        subrole: item(14) as? String ?? "",
+        orientation: item(15) as? String ?? "",
         children: cfChildren(item(13))
     )
 }
@@ -617,6 +637,8 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
             "description": info.detail,
             "help": info.help,
             "identifier": info.identifier,
+            "subrole": info.subrole,
+            "orientation": info.orientation,
             "url": info.url,
             "value": info.value,
             "bounds": [
@@ -894,8 +916,13 @@ func elementAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String) -> (A
 
 func resolvedKeys(_ message: [String: Any]) throws -> (CGEventFlags, [CGKeyCode]) {
     var (eventFlags, keys) = combo(from: message)
+    let explicitShift = !eventFlags.intersection([.maskShift, .maskAlternate]).isEmpty
     var codes: [CGKeyCode] = []
     for key in keys {
+        if explicitShift, let fallback = key.1 {
+            codes.append(CGKeyCode(fallback))
+            continue
+        }
         guard let mapped = resolveKey(key.0, key.1) else {
             try fail("key_not_found", "keyNotFound(\"\(key.0)\")")
         }
@@ -1113,6 +1140,42 @@ func keyGlyph(_ name: String) -> String? {
     }
 }
 
+func translateKey(_ code: CGKeyCode, _ modifierState: UInt32) -> String? {
+    let unmanaged = TISCopyCurrentKeyboardLayoutInputSource()
+        ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
+    guard let unmanaged else { return nil }
+    let source = unmanaged.takeRetainedValue()
+    guard let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    let data = Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue()
+    guard let bytes = CFDataGetBytePtr(data) else { return nil }
+    return bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
+        var dead: UInt32 = 0
+        var chars = [UniChar](repeating: 0, count: 8)
+        var length = 0
+        let status = UCKeyTranslate(
+            layout,
+            UInt16(code),
+            UInt16(kUCKeyActionDisplay),
+            modifierState,
+            UInt32(LMGetKbdType()),
+            OptionBits(kUCKeyTranslateNoDeadKeysMask),
+            &dead,
+            chars.count,
+            &length,
+            &chars
+        )
+        if status != noErr || length <= 0 { return nil }
+        return String(utf16CodeUnits: chars, count: length)
+    }
+}
+
+func modifierState(_ flags: CGEventFlags) -> UInt32 {
+    var state: UInt32 = 0
+    if flags.contains(.maskShift) { state |= 2 }
+    if flags.contains(.maskAlternate) { state |= 8 }
+    return state
+}
+
 func layoutCode(for glyph: String) -> (code: Int, shift: Bool)? {
     let unmanaged = TISCopyCurrentKeyboardLayoutInputSource()
         ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
@@ -1267,12 +1330,19 @@ func closeOpenMenu(_ app: NSRunningApplication) -> Bool {
     return closed
 }
 
-func deliverCharacter(_ app: NSRunningApplication, _ names: [String], _ flags: CGEventFlags) -> Bool {
-    if names.count != 1 || !(flags.isEmpty || flags == .maskShift) { return false }
-    guard let glyph = keyGlyph(names[0]), glyph.count == 1, let character = glyph.first else { return false }
-    let letter = flags.contains(.maskShift) && character.isLetter ? String(character).uppercased() : glyph
+func deliverCharacter(_ app: NSRunningApplication, _ names: [String], _ codes: [CGKeyCode], _ flags: CGEventFlags) -> Bool {
+    if names.count != 1 || codes.count != 1 { return false }
+    if !flags.intersection([.maskCommand, .maskControl]).isEmpty { return false }
+    let glyph: String
+    if flags.contains(.maskShift) || flags.contains(.maskAlternate) {
+        guard let produced = translateKey(codes[0], modifierState(flags)), !produced.isEmpty else { return false }
+        glyph = produced
+    } else {
+        guard let plain = keyGlyph(names[0]), !plain.isEmpty else { return false }
+        glyph = plain
+    }
     guard let focused = textEntry(app) else { return false }
-    return (try? insertText(focused, letter)) == true
+    return (try? insertText(focused, glyph)) == true
 }
 
 func deliverPaste(_ app: NSRunningApplication) -> Bool {
@@ -1300,7 +1370,7 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
         && names.count == 1
         && names[0].lowercased() == "v"
     if pasting && deliverPaste(app) { return }
-    if resolvedFlags.subtracting(.maskShift).isEmpty && deliverCharacter(app, names, resolvedFlags) { return }
+    if deliverCharacter(app, names, codes, resolvedFlags) { return }
     let duration = number(message["duration"]) ?? 0
     let pid = app.processIdentifier
     for code in codes {
@@ -1312,11 +1382,24 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     }
 }
 
+func attributeText(_ raw: CFTypeRef?) -> String? {
+    if let value = raw as? String { return value }
+    if let value = raw as? NSNumber { return value.stringValue }
+    return nil
+}
+
 func setValue(_ message: [String: Any], _ tree: BuiltTree) throws {
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
+    guard valueIsSettable(element) else {
+        try fail("not_editable", "Element value is not settable")
+    }
     let error = AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString)
     if error != .success { try fail("not_editable", "Element did not accept a value (\(error.rawValue))") }
+    if attributeText(axCopy(element, AX.value)) == value { return }
+    pump(0.05)
+    if attributeText(axCopy(element, AX.value)) == value { return }
+    try fail("not_editable", "Element value did not change")
 }
 
 func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: Any] {
@@ -1471,28 +1554,85 @@ final class CapturedShot: @unchecked Sendable {
     var done = false
 }
 
-func captureIndependentWindow(_ wid: CGWindowID, _ width: Int, _ height: Int) -> (Data?, String?) {
+func connectWindowServer() {
+    let app = NSApplication.shared
+    if app.activationPolicy() != .accessory {
+        _ = app.setActivationPolicy(.accessory)
+    }
+    _ = CGMainDisplayID()
+    _ = CGSessionCopyCurrentDictionary()
+    _ = CGEvent(source: nil)?.location
+}
+
+func backingScale(_ frame: CGRect) -> CGFloat {
+    let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main
+    let scale = screen?.backingScaleFactor ?? 2
+    return scale > 0 ? scale : 2
+}
+
+func frameDistance(_ left: CGRect, _ right: CGRect) -> CGFloat {
+    abs(left.width - right.width) + abs(left.height - right.height)
+        + abs(left.minX - right.minX) + abs(left.minY - right.minY)
+}
+
+func pickShareableWindow(_ windows: [SCWindow], _ wid: CGWindowID, _ pid: pid_t, _ axFrame: CGRect) -> SCWindow? {
+    let owned = windows.filter { $0.owningApplication?.processID == pid }
+    let pool = owned.isEmpty ? windows.filter { $0.windowID == wid } : owned
+    let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
+    return pool.min { left, right in
+        func penalty(_ window: SCWindow) -> CGFloat {
+            let area = max(window.frame.width, 1) * max(window.frame.height, 1)
+            var score = frameDistance(window.frame, axFrame)
+            if axArea > 10_000 && area < axArea * 0.75 { score += 100_000 }
+            if window.windowID == wid { score -= 1 }
+            return score
+        }
+        return penalty(left) < penalty(right)
+    }
+}
+
+func singleFault(_ message: String) -> String {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "Could not capture the window." }
+    if trimmed.contains("CGS_REQUIRE_INIT") {
+        return "CoreGraphics was not initialized (CGS_REQUIRE_INIT)."
+    }
+    let line = trimmed.split(whereSeparator: \.isNewline).first.map(String.init) ?? trimmed
+    if line.count > 300 { return String(line.prefix(300)) }
+    return line
+}
+
+func captureIndependentWindow(_ wid: CGWindowID, _ pid: pid_t, _ axFrame: CGRect) -> (Data?, String?) {
+    connectWindowServer()
     let box = CapturedShot()
+    let scale = backingScale(axFrame)
+    let pixelW = max(Int((axFrame.width * scale).rounded()), 1)
+    let pixelH = max(Int((axFrame.height * scale).rounded()), 1)
     Task { @MainActor in
         defer { box.done = true }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let window = content.windows.first(where: { $0.windowID == wid }) else {
+            guard let window = pickShareableWindow(content.windows, wid, pid, axFrame) else {
                 box.message = "Window \(wid) is not in the shareable window list."
                 return
             }
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let config = SCStreamConfiguration()
-            let scale: CGFloat = 2
-            config.width = max(Int(window.frame.width * scale), 1)
-            config.height = max(Int(window.frame.height * scale), 1)
-            config.scalesToFit = true
+            config.width = pixelW
+            config.height = pixelH
+            let shareArea = max(window.frame.width, 1) * max(window.frame.height, 1)
+            let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
+            config.scalesToFit = shareArea >= axArea * 0.75
+            config.preservesAspectRatio = true
+            config.ignoreShadowsSingleWindow = true
             config.showsCursor = false
+            config.capturesAudio = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            box.data = jpegData(image, width, height)
+            box.data = jpegData(image, max(Int(axFrame.width), 1), max(Int(axFrame.height), 1))
             if box.data == nil { box.message = "The window image could not be encoded." }
         } catch {
-            box.message = error.localizedDescription
+            box.message = singleFault(error.localizedDescription)
         }
     }
     let deadline = Date().addingTimeInterval(8)
@@ -1514,6 +1654,7 @@ func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String:
 }
 
 func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
+    connectWindowServer()
     let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpg"
     let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpg" : requested
     let width = max(Int(tree.window.width), 1)
@@ -1526,9 +1667,9 @@ func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: B
     if !CGPreflightScreenCaptureAccess() {
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
-    let (data, captureMessage) = captureIndependentWindow(wid, width, height)
+    let (data, captureMessage) = captureIndependentWindow(wid, app.processIdentifier, tree.window)
     guard let data else {
-        return screenshotError(captureMessage ?? "Could not capture window \(wid).", width, height)
+        return screenshotError(singleFault(captureMessage ?? "Could not capture window \(wid)."), width, height)
     }
     do {
         try data.write(to: URL(fileURLWithPath: path))
@@ -1692,10 +1833,10 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
     }
     var target = current + (forward ? pages * page : -pages * page)
     if fractional { target = min(1, max(0, target)) }
-    if abs(target - current) < 0.0001 { return true }
-    let boxed = NSNumber(value: target)
-    let error = AXUIElementSetAttributeValue(bar, AX.value as CFString, boxed)
-    if error != .success { return false }
+    if abs(target - current) >= 0.0001 {
+        let boxed = NSNumber(value: target)
+        if AXUIElementSetAttributeValue(bar, AX.value as CFString, boxed) != .success { return false }
+    }
     let deadline = Date().addingTimeInterval(0.5)
     var after = scrollValue(bar) ?? current
     while abs(after - current) < 0.0001 && Date() < deadline {
@@ -1703,7 +1844,6 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
         after = scrollValue(bar) ?? after
     }
     if abs(after - current) < 0.0001 {
-        if current <= 0.001 || current >= 0.999 { return true }
         try fail("scroll_failed", "The scroll bar did not move")
     }
     return true
@@ -1866,6 +2006,9 @@ func listApps() -> [[String: Any]] {
         apps.append(item)
     }
     apps.sort { left, right in
+        let leftRunning = (left["isRunning"] as? Bool ?? false) ? 1 : 0
+        let rightRunning = (right["isRunning"] as? Bool ?? false) ? 1 : 0
+        if leftRunning != rightRunning { return leftRunning > rightRunning }
         let leftCount = left["useCount"] as? Int ?? 0
         let rightCount = right["useCount"] as? Int ?? 0
         if leftCount != rightCount { return leftCount > rightCount }
@@ -1874,7 +2017,17 @@ func listApps() -> [[String: Any]] {
         if leftDate != rightDate { return leftDate > rightDate }
         return (left["displayName"] as? String ?? "") < (right["displayName"] as? String ?? "")
     }
-    return apps
+    var seenIds = Set<String>()
+    var unique: [[String: Any]] = []
+    for app in apps {
+        let id = app["id"] as? String ?? ""
+        if !id.isEmpty {
+            if seenIds.contains(id) { continue }
+            seenIds.insert(id)
+        }
+        unique.append(app)
+    }
+    return unique
 }
 
 func handle(_ message: [String: Any]) throws -> [String: Any] {
@@ -1973,6 +2126,8 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         try fail("unknown_command", "Unknown command \(cmd)")
     }
 }
+
+connectWindowServer()
 
 while let line = readLine() {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)

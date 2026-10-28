@@ -424,7 +424,7 @@ export class Sky {
         url: null,
         width: image.width ?? snapshot.window?.width ?? 0,
         height: image.height ?? snapshot.window?.height ?? 0,
-        error: String(image.error),
+        error: freshScreenshotError(image.error),
       };
     }
     if (image?.bytes && !image.fileWritten) await writeFile(file, image.bytes);
@@ -434,6 +434,13 @@ export class Sky {
       height: image.height,
     };
   }
+}
+
+function freshScreenshotError(value) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return "Could not capture the window.";
+  if (text.includes("CGS_REQUIRE_INIT")) return "CoreGraphics was not initialized (CGS_REQUIRE_INIT).";
+  return text.length > 300 ? text.slice(0, 300) : text;
 }
 
 function driverIndex(node) {

@@ -24,6 +24,8 @@ const result = spawnSync("swiftc", [
   "-framework",
   "Carbon",
   "-framework",
+  "CoreVideo",
+  "-framework",
   "ScreenCaptureKit",
 ], { stdio: "inherit" });
 

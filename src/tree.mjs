@@ -87,7 +87,7 @@ function annotate(nodes) {
       : annotated.find((item) => (item.driverIndex ?? item.index) === node.parentIndex) ?? annotated[node.parentIndex];
     const parentKey = parent?.key ?? "";
     const windowRoot = parent == null && humanRole(node.role) === "standard window";
-    const identity = node.identifier ? `${node.role}:id:${node.identifier}` : `${node.role}:${node.name}`;
+    const identity = [node.role ?? "", node.identifier ?? "", node.name ?? "", node.description ?? "", node.subrole ?? ""].join("\0");
     let siblingOrdinal;
     let key;
     if (windowRoot) {
@@ -110,6 +110,10 @@ function annotate(nodes) {
   return annotated;
 }
 
+function contentSignature(node) {
+  return [node.role ?? "", node.name ?? "", node.description ?? "", node.identifier ?? "", node.subrole ?? ""].join("\0");
+}
+
 function blank(value) {
   return value == null || String(value).trim() === "";
 }
@@ -127,20 +131,17 @@ export function assignStableIds(snapshot, previous) {
   })));
   let nextId = 0;
   const priorByKey = new Map();
-  const priorByPlace = new Map();
   const priorByIdentifier = new Map();
   const priorBySignature = new Map();
   if (previous?.nodes) {
     for (const node of previous.nodes) {
       if (node.key) priorByKey.set(node.key, node.index);
-      const place = `${node.driverIndex}/${node.role}/${node.name}`;
-      if (node.driverIndex != null && !priorByPlace.has(place)) priorByPlace.set(place, node.index);
       if (node.identifier) {
         const idKey = `${node.role}\0${node.identifier}`;
         if (priorByIdentifier.has(idKey)) priorByIdentifier.set(idKey, null);
         else priorByIdentifier.set(idKey, node.index);
       }
-      const signature = `${node.role}\0${node.name ?? ""}\0${node.identifier ?? ""}`;
+      const signature = contentSignature(node);
       if (priorBySignature.has(signature)) priorBySignature.set(signature, null);
       else priorBySignature.set(signature, node.index);
       if (Number.isInteger(node.index)) nextId = Math.max(nextId, node.index + 1);
@@ -148,23 +149,20 @@ export function assignStableIds(snapshot, previous) {
   }
   const signatureCount = new Map();
   for (const node of annotated) {
-    const signature = `${node.role}\0${node.name ?? ""}\0${node.identifier ?? ""}`;
+    const signature = contentSignature(node);
     signatureCount.set(signature, (signatureCount.get(signature) ?? 0) + 1);
   }
   const used = new Set();
   const nodes = annotated.map((node, ordinal) => {
     let index = ordinal;
     if (previous) {
-      const place = `${node.driverIndex}/${node.role}/${node.name}`;
-      const signature = `${node.role}\0${node.name ?? ""}\0${node.identifier ?? ""}`;
+      const signature = contentSignature(node);
       const keyed = priorByKey.get(node.key);
-      const placed = priorByPlace.get(place);
       const identified = node.identifier ? priorByIdentifier.get(`${node.role}\0${node.identifier}`) : undefined;
       const signed = signatureCount.get(signature) === 1 ? priorBySignature.get(signature) : undefined;
       if (Number.isInteger(identified) && !used.has(identified)) index = identified;
       else if (Number.isInteger(keyed) && !used.has(keyed)) index = keyed;
       else if (Number.isInteger(signed) && !used.has(signed)) index = signed;
-      else if (Number.isInteger(placed) && !used.has(placed)) index = placed;
       else {
         index = nextId;
         nextId += 1;

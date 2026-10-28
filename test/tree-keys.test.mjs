@@ -191,6 +191,39 @@ test("a unique control keeps its id when the walk inserts a wrapper", () => {
   assert.equal(second.nodes.find((node) => node.name === "Share").index, share);
 });
 
+test("toolbar ids follow the control when a sibling appears or disappears", () => {
+  const window = { index: 0, role: "AXWindow", name: "Safari", value: "", parentIndex: null, depth: 0 };
+  const toolbar = { index: 1, role: "AXToolbar", name: "Toolbar", value: "", parentIndex: 0, depth: 1 };
+  const first = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      window,
+      toolbar,
+      { index: 2, role: "AXButton", name: "Translation", description: "Translation", parentIndex: 1, depth: 2 },
+      { index: 3, role: "AXButton", name: "Reload", description: "Reload this page", parentIndex: 1, depth: 2 },
+      { index: 4, role: "AXButton", name: "", description: "", subrole: "AXZoomButton", parentIndex: 0, depth: 1 },
+    ],
+  }, null);
+  const reload = first.nodes.find((node) => node.name === "Reload").index;
+  const zoom = first.nodes.find((node) => node.subrole === "AXZoomButton").index;
+  const second = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Safari",
+    nodes: [
+      { ...window, index: 0 },
+      { ...toolbar, index: 1 },
+      { index: 2, role: "AXButton", name: "Reload", description: "Reload this page", parentIndex: 1, depth: 2 },
+      { index: 3, role: "AXButton", name: "Sidebar", description: "Sidebar", parentIndex: 1, depth: 2 },
+      { index: 4, role: "AXButton", name: "", description: "", subrole: "AXFullScreenButton", parentIndex: 0, depth: 1 },
+      { index: 5, role: "AXButton", name: "", description: "", subrole: "AXZoomButton", parentIndex: 0, depth: 1 },
+    ],
+  }, first);
+  assert.equal(second.nodes.find((node) => node.name === "Reload").index, reload);
+  assert.equal(second.nodes.find((node) => node.subrole === "AXZoomButton").index, zoom);
+  assert.notEqual(second.nodes.find((node) => node.subrole === "AXFullScreenButton").index, zoom);
+});
+
 test("the menu bar and lead paragraph survive an infobox link flood", () => {
   const links = Array.from({ length: 80 }, (_, index) => ({
     index: index + 2,

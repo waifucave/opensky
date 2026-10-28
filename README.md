@@ -18,7 +18,7 @@ Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `xdotool`, `xclip`
 macOS builds the helper with:
 
 ```bash
-swiftc -O -o drivers/macos/opensky-sky-driver drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon -framework ScreenCaptureKit
+swiftc -O -o drivers/macos/opensky-sky-driver drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon -framework CoreVideo -framework ScreenCaptureKit
 ```
 
 `node scripts/macos-parity.mjs` compiles that helper for you.
@@ -167,7 +167,7 @@ npx playwright install chromium-headless-shell
 - Windows implements launch, tree, click, drag, scroll, type, and clipboard. `set_value`, `select_text`, `perform_secondary_action`, and screenshot return `not_wired`. `press_key` uses SendKeys, which is not per-window.
 - Anthropic `zoom`, cursor position, and mouse down or up are refused.
 - OpenRouter's public Messages schema used for this work did not list a native computer tool. Claude is given function tools, not a claim of native computer-tool passthrough.
-- macOS screenshots use ScreenCaptureKit `SCContentFilter(desktopIndependentWindow:)` so a Stage Manager window is captured at full size, including when it is off the main display. The JPEG is scaled in process to the window's point size. A missing window id or a capture failure is returned on the screenshot and does not drop the tree. `CGWindowListCreateImage` is not called. That path is not executed here.
+- macOS screenshots initialize CoreGraphics before ScreenCaptureKit. Capture uses `SCContentFilter(desktopIndependentWindow:)` sized to the accessibility frame times the screen scale, with `ignoreShadowsSingleWindow`, and prefers a shareable window whose frame matches that accessibility frame over a Stage Manager thumbnail. A capture failure is one fresh `screenshot.error` and does not drop the tree. `CGWindowListCreateImage` is not called. That path is not executed here.
 - The browser host is tested with a fake extension that speaks the native-messaging protocol. A real Winter for Chrome install, the popup consent switch, the extension's CDP allowlist, macOS `LOCAL_PEERPID`, and the Windows named-pipe ACL were not run here. Screenshot device pixels on a real Chrome tab are therefore unverified. The clip asks for CSS pixels at scale 1.
 
 ## Sources

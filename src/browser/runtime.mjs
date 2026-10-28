@@ -3,6 +3,10 @@ import { pngSize } from "../png.mjs";
 import { toPlaywrightCombo } from "../keys.mjs";
 import { ExtensionClient } from "./extension-client.mjs";
 import { ExtensionBrowser } from "./extension-session.mjs";
+import { LISTENER_RETRY_CAP_MS } from "./native-host.mjs";
+
+/** Covers one full host retry gap, then the extension hello. */
+export const EXTENSION_CONNECT_TIMEOUT_MS = LISTENER_RETRY_CAP_MS + 8_000;
 
 const NAMES = ["dot", "iab", "chrome", "edge", "extension", "firefox", "webkit", "chromium"];
 
@@ -101,7 +105,7 @@ class Agent {
   }
 
   async #startExtension() {
-    const timeoutMs = this.extensionTimeoutMs ?? 8000;
+    const timeoutMs = this.extensionTimeoutMs ?? EXTENSION_CONNECT_TIMEOUT_MS;
     if (!this.extensionInjected && (!this.extensionClient || this.extensionClient.closing)) {
       this.extensionClient = new ExtensionClient({
         socketPath: this.extensionSocketPath,

@@ -21,7 +21,7 @@ if (command === "help" || flags.help) {
   loop              OpenRouter tool loop. --model sonnet|deepseek. --mock when you have no key
   parity            Run the local parity scenarios and write parity-report.json and parity-report.md
   macos-parity      Same entry as node scripts/macos-parity.mjs
-  browser-host install [--dev] [--dry-run]
+  browser-host install [--dev] [--dry-run] [--user-data-dir DIR]
                     Install the Winter native-messaging host. This grants nothing by itself.
 
   --backend memory|linux|macos|windows
@@ -79,12 +79,18 @@ if (command === "repl") {
   process.exit(code);
 } else if (command === "browser-host") {
   if (args[1] !== "install") {
-    console.error("Usage: opensky browser-host install [--dev] [--dry-run]");
+    console.error("Usage: opensky browser-host install [--dev] [--dry-run] [--user-data-dir DIR]");
+    process.exit(2);
+  }
+  const userDataDir = flags["user-data-dir"];
+  if (userDataDir != null && typeof userDataDir !== "string") {
+    console.error("Usage: opensky browser-host install [--dev] [--dry-run] [--user-data-dir DIR]");
     process.exit(2);
   }
   const result = await installBrowserHost({
     dev: Boolean(flags.dev),
     dryRun: Boolean(flags["dry-run"] || flags.dryRun),
+    userDataDir,
   });
   console.log(formatHostInstall(result));
 } else {

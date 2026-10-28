@@ -8,7 +8,10 @@ Node 22 or newer.
 
 ```bash
 npm install
+npx playwright install chromium-headless-shell
 ```
+
+Playwright's headless Chromium is a separate download from the `chromium` browser package. `browsers.get("chromium")` and the browser tests need that shell.
 
 Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `xdotool`, `xclip`, and `ffmpeg` on X11. A Wayland-only session returns `wayland_input_unavailable` unless `ydotool` is installed, and pointer routing through ydotool is not implemented.
 
@@ -90,7 +93,7 @@ const tab = await browser.tabs.new();
 
 Names are `dot`, `iab`, `chrome`, `edge`, `extension`, `firefox`, `webkit`, and `chromium`. An explicit name never falls back to another browser. `dot` and `iab` are local Chromium stand-ins, not the ChatGPT in-app browser. `getDefault()` opens `iab`. Playwright screenshots use CSS pixels, so a `deviceScaleFactor` of 2 does not change the PNG size.
 
-`extension` does not ship a Chrome extension. It reuses Winter for Chrome. The extension connects only while its popup switch “Let opensky use this browser too” is on. That switch is off by default. opensky drives only tabs it opened, in a group named “opensky · …”, and it never calls the view-moving `tabs.present` method. Page reads run in an isolated world named `winter`. Clicks, typing, scrolling, and screenshots go through the extension's allowlisted CDP methods. There is no main-world JavaScript.
+`extension` does not ship a Chrome extension. It reuses Winter for Chrome. The extension connects only while its popup switch “Let opensky use this browser too” is on. That switch is off by default. opensky drives only tabs it opened, in a group named “opensky · …”, and it never calls the view-moving `tabs.present` method. Page reads run in an isolated world named `winter`. Clicks, typing, scrolling, and screenshots go through the extension's allowlisted CDP methods. There is no main-world JavaScript. A screenshot asks Winter to hide its overlay first, then shows the border, cursor, and working pill again after the PNG is taken.
 
 If the host is never contacted, `browsers.get("extension")` throws `browser_extension_missing` and tells you to install the host and turn the switch on.
 
@@ -100,13 +103,16 @@ If the host is never contacted, `browsers.get("extension")` throws `browser_exte
 node src/cli.mjs browser-host install
 node src/cli.mjs browser-host install --dev
 node src/cli.mjs browser-host install --dry-run
+node src/cli.mjs browser-host install --user-data-dir /path/to/chrome-profile
 ```
 
-`--dev` installs `com.opensky.browser.dev` and also allows the unpacked extension id `jikdcokcpbacalfeipkognejnlnobbbf`. The default host is `com.opensky.browser` and allows the Chrome Web Store id `flfkppajaamjgfmdljlklfdffkdcmicc` and the Edge id `bapmmpefcbjabfdfeehimdhldpjaoemd`. The command writes a launcher that runs this repo's `src/browser/native-host.mjs` with the absolute path of the current Node binary, because Chrome's PATH is too small to find `node`. It writes a manifest only where a browser support directory already exists, and it never deletes a manifest.
+`--dev` installs `com.opensky.browser.dev` and also allows the unpacked extension id `jikdcokcpbacalfeipkognejnlnobbbf`. The default host is `com.opensky.browser` and allows the Chrome Web Store id `flfkppajaamjgfmdljlklfdffkdcmicc` and the Edge id `bapmmpefcbjabfdfeehimdhldpjaoemd`. The command writes a launcher that runs this repo's `src/browser/native-host.mjs` with an absolute Node path, because Chrome's PATH is too small to find `node`. A Homebrew Cellar path such as `/opt/homebrew/Cellar/node/25.4.0/bin/node` is rewritten to the stable prefix `/opt/homebrew/bin/node` when that file exists, so `brew upgrade node` does not break the host. Other versioned installs use `node` as resolved on PATH at install time when that resolved path is not itself versioned. It writes a manifest only where a browser support directory already exists, and it never deletes a manifest.
+
+`--user-data-dir <dir>` also writes `<dir>/NativeMessagingHosts/<name>.json`. On macOS and Linux, Chrome reads user-level native-messaging hosts from the active user-data directory, so a browser started with `--user-data-dir` does not see the manifests in the default support directory. The host retries that socket about every 2.5 seconds while nothing is listening. Quit the browser and open it again after installing so it starts this host.
 
 - macOS: `~/Library/Application Support/<browser>/NativeMessagingHosts/com.opensky.browser.json` for Chrome, Chrome Beta, Dev, Canary, Chrome for Testing, Chromium, Edge and its channels, Brave and its channels, Vivaldi, Opera and its channels, and Arc, when that browser's support directory exists. The launcher is `~/.opensky/host/opensky-browser-host`. Dev uses `~/.opensky-dev`.
 - Linux: `~/.config/<browser>/NativeMessagingHosts/com.opensky.browser.json` for `google-chrome` and its channels, `chromium`, `microsoft-edge` and its channels, Brave, Opera, and Vivaldi, when that directory exists.
-- Windows: one manifest at `%LOCALAPPDATA%\opensky\com.opensky.browser.json`, plus an HKCU value under `Software\<browser>\NativeMessagingHosts\com.opensky.browser` for Chrome, Chromium, Edge, Brave, Vivaldi, and Opera when that browser's key already exists. The launcher is a `.cmd` that calls `node`. Dev uses the pipe `\\.\pipe\opensky-browser-dev` and the host name `com.opensky.browser.dev`.
+- Windows: one manifest at `%LOCALAPPDATA%\opensky\com.opensky.browser.json`, plus an HKCU value under `Software\<browser>\NativeMessagingHosts\com.opensky.browser` for Chrome, Chromium, Edge, Brave, Vivaldi, and Opera when that browser's key already exists. The launcher is a `.cmd` that calls `node`. Dev uses the pipe `\\.\pipe\opensky-browser-dev` and the host name `com.opensky.browser.dev`. Chrome for Testing does not need a separate registry entry. Since Chrome 146 its own host directories are macOS and Linux only; on Windows it still reads `Software\Google\Chrome\NativeMessagingHosts`, and `--user-data-dir` does not change that lookup. The installer still writes `<dir>/NativeMessagingHosts/<name>.json` when you pass `--user-data-dir`, and it does not create a missing `Software\Google\Chrome` key.
 
 The browser starts the host. The host connects to the opensky process on `~/.opensky/run/browser.sock` (mode `0600`; dev is `~/.opensky-dev/run/browser.sock`; Windows uses `\\.\pipe\opensky-browser`). On Linux the host checks `SO_PEERCRED`, and on macOS `LOCAL_PEERPID`, and it requires the runtime's pid and token. Installing the manifest does not let the extension in. Quit the browser and open it again after installing so it reloads the host list. Then turn on the Winter popup switch.
 
@@ -148,6 +154,7 @@ Install browsers before the browser test:
 
 ```bash
 npx playwright install chromium firefox webkit
+npx playwright install chromium-headless-shell
 ```
 
 ## Gaps

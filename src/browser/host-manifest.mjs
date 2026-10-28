@@ -56,7 +56,12 @@ export const LINUX_BROWSER_DIRS = [
   "vivaldi-snapshot",
 ];
 
-/** HKCU parents. The manifest is registered only when the parent key already exists. */
+/**
+ * HKCU parents. The manifest is registered only when the parent key already exists.
+ * Chrome for Testing does not get its own key. The Chrome 146 native-messaging
+ * split is macOS and Linux only; on Windows, Chrome for Testing still reads
+ * Software\Google\Chrome\NativeMessagingHosts, including with --user-data-dir.
+ */
 export const WINDOWS_BROWSER_KEYS = [
   "Software\\Google\\Chrome",
   "Software\\Google\\Chrome Beta",
@@ -89,6 +94,56 @@ export function originFromArgv(argv) {
 
 export function defaultScriptPath() {
   return fileURLToPath(new URL("./native-host.mjs", import.meta.url));
+}
+
+const VERSIONED_NODE = [
+  /\/Cellar\/node\/[^/]+\/bin\/node$/,
+  /\/versions\/node\/v[^/]+\/bin\/node$/,
+  /\/node-versions\/v[^/]+\/installation\/bin\/node$/,
+  /\/volta\/tools\/image\/node\/[^/]+\/bin\/node$/,
+  /\/nvm\/v[^/]+\/node\.exe$/i,
+];
+
+export function isVersionedNodePath(value) {
+  const text = String(value).replaceAll("\\", "/");
+  return VERSIONED_NODE.some((pattern) => pattern.test(text));
+}
+
+/** Homebrew Cellar node -> the prefix symlink, which brew upgrade retargets. */
+export function homebrewNodeBin(execPath) {
+  const text = String(execPath).replaceAll("\\", "/");
+  const match = text.match(/^(.*)\/Cellar\/node\/[^/]+\/bin\/node$/);
+  if (!match) return null;
+  return `${match[1]}/bin/node`;
+}
+
+function nodeFromPath(platform) {
+  const result = platform === "win32"
+    ? spawnSync("where", ["node"], { encoding: "utf8" })
+    : spawnSync("sh", ["-c", "command -v node"], { encoding: "utf8" });
+  if (result.status !== 0) return null;
+  const line = String(result.stdout ?? "").split(/\r?\n/).map((item) => item.trim()).find(Boolean);
+  return line || null;
+}
+
+/**
+ * Absolute Node path for the host launcher. Chrome's PATH cannot see `node`,
+ * and a Cellar path such as /opt/homebrew/Cellar/node/25.4.0/bin/node breaks
+ * on `brew upgrade node`. Prefer the Homebrew prefix, then a non-versioned
+ * `node` from PATH at install time.
+ */
+export function stableNodePath({
+  execPath = process.execPath,
+  platform = process.platform,
+  exists = existsSync,
+  pathNode,
+} = {}) {
+  const prefixBin = homebrewNodeBin(execPath);
+  if (prefixBin && exists(prefixBin)) return prefixBin;
+  if (!isVersionedNodePath(execPath)) return execPath;
+  const resolved = pathNode === undefined ? nodeFromPath(platform) : pathNode;
+  if (resolved && exists(resolved) && !isVersionedNodePath(resolved)) return resolved;
+  return execPath;
 }
 
 export function launcherSource({ execPath, scriptPath, dev, platform }) {
@@ -145,7 +200,12 @@ export async function installBrowserHost(options = {}) {
   const home = options.home ?? os.homedir();
   const dryRun = Boolean(options.dryRun);
   const name = hostName(dev);
-  const execPath = options.execPath ?? process.execPath;
+  const exists = options.exists ?? existsSync;
+  const execPath = options.execPath ?? stableNodePath({
+    platform,
+    exists,
+    pathNode: options.pathNode,
+  });
   const scriptPath = options.scriptPath ?? defaultScriptPath();
   const launcherPath = options.launcherPath ?? path.join(
     stateHome({ home, dev }),
@@ -154,8 +214,15 @@ export async function installBrowserHost(options = {}) {
   );
   const document = manifestDocument({ name, launcherPath, dev });
   const text = manifestText(document);
-  const exists = options.exists ?? existsSync;
-  const targets = manifestTargets({ platform, home, name, localAppData: options.localAppData, exists, registryExists: options.registryExists });
+  const targets = manifestTargets({
+    platform,
+    home,
+    name,
+    localAppData: options.localAppData,
+    userDataDir: options.userDataDir,
+    exists,
+    registryExists: options.registryExists,
+  });
   const result = {
     name,
     dev,
@@ -200,6 +267,7 @@ export function manifestTargets({
   home,
   name,
   localAppData,
+  userDataDir,
   exists = existsSync,
   registryExists = defaultRegistryExists,
 }) {
@@ -231,6 +299,9 @@ export function manifestTargets({
       if (exists(support)) files.push(file);
       else skipped.push(support);
     }
+  }
+  if (userDataDir) {
+    files.push(path.join(userDataDir, "NativeMessagingHosts", `${name}.json`));
   }
   return { files, skipped, registry };
 }

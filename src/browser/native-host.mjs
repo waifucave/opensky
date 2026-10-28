@@ -55,11 +55,14 @@ function sleep(ms) {
   });
 }
 
-function retryDelay(current, kind) {
+/** Longest quiet gap while the runtime socket is not listening. */
+export const LISTENER_RETRY_CAP_MS = 2_500;
+
+export function retryDelay(_current, kind) {
   const fixed = Number(process.env.OPENSKY_BROWSER_RETRY_MS ?? 0);
   if (fixed > 0) return fixed;
   if (kind === "unverified" || kind === "refused") return 30_000;
-  return Math.min((current || 1000) * 2, 60_000);
+  return LISTENER_RETRY_CAP_MS;
 }
 
 async function readExpected() {
@@ -216,13 +219,13 @@ async function main() {
   process.stdin.on("close", shutdown);
   process.stdin.on("error", shutdown);
   process.stdout.on("error", shutdown);
-  let delay = Number(process.env.OPENSKY_BROWSER_RETRY_MS ?? 0) || 2000;
+  let delay = Number(process.env.OPENSKY_BROWSER_RETRY_MS ?? 0) || LISTENER_RETRY_CAP_MS;
   while (!stopped) {
     try {
       await serveDaemon();
       if (stopped) return;
       status("unavailable");
-      delay = Number(process.env.OPENSKY_BROWSER_RETRY_MS ?? 0) || 2000;
+      delay = Number(process.env.OPENSKY_BROWSER_RETRY_MS ?? 0) || LISTENER_RETRY_CAP_MS;
     } catch (error) {
       if (stopped) return;
       const kind = error.status === "unverified" || error.status === "refused" ? error.status : "unavailable";

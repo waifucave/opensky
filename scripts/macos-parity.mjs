@@ -165,7 +165,7 @@ async function ensureInstall() {
 async function prepareHelper() {
   const source = path.join(root, "drivers/macos/SkyDriver.swift");
   const binary = macosDriverPath();
-  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices"], root);
+  await runCommand("swiftc", ["-O", "-o", binary, source, "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "Carbon"], root);
   const { createMacosBackend } = await import("../src/backends/macos.mjs");
   const backend = createMacosBackend({ binary });
   try {

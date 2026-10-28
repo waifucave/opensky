@@ -51,29 +51,53 @@ export function humanRole(role) {
   return stripped.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
 }
 
+const FRIENDLY_ACTIONS = new Map([
+  ["AXRaise", "raise"],
+  ["AXPress", "press"],
+  ["AXShowMenu", "show menu"],
+  ["AXConfirm", "confirm"],
+  ["AXCancel", "cancel"],
+  ["AXIncrement", "increment"],
+  ["AXDecrement", "decrement"],
+  ["AXShowAlternateUI", "show alternate ui"],
+  ["AXShowDefaultUI", "show default ui"],
+  ["AXPick", "pick"],
+]);
+
 export function cleanActionName(name) {
   const text = String(name ?? "");
   const named = text.match(/Name:([^\n\r]*)/);
-  const picked = named ? named[1] : text.split(/\r?\n/)[0];
-  return picked.trim();
+  const picked = (named ? named[1] : text.split(/\r?\n/)[0]).trim();
+  return FRIENDLY_ACTIONS.get(picked) ?? picked;
 }
 
 function annotate(nodes) {
   const annotated = [];
   const counts = new Map();
+  let windowOrdinal = 0;
   for (const node of nodes) {
     const parent = node.parentIndex == null
       ? null
       : annotated.find((item) => (item.driverIndex ?? item.index) === node.parentIndex) ?? annotated[node.parentIndex];
     const parentKey = parent?.key ?? "";
-    const bucket = `${parentKey}/${node.role}:${node.name}`;
-    const siblingOrdinal = counts.get(bucket) ?? 0;
-    counts.set(bucket, siblingOrdinal + 1);
+    const windowRoot = parent == null && humanRole(node.role) === "standard window";
+    let siblingOrdinal;
+    let key;
+    if (windowRoot) {
+      siblingOrdinal = windowOrdinal;
+      windowOrdinal += 1;
+      key = `window-root#${siblingOrdinal}`;
+    } else {
+      const bucket = `${parentKey}/${node.role}:${node.name}`;
+      siblingOrdinal = counts.get(bucket) ?? 0;
+      counts.set(bucket, siblingOrdinal + 1);
+      key = `${parentKey}/${node.role}:${node.name}#${siblingOrdinal}`;
+    }
     annotated.push({
       ...node,
       parentKey,
       siblingOrdinal,
-      key: `${parentKey}/${node.role}:${node.name}#${siblingOrdinal}`,
+      key,
     });
   }
   return annotated;
@@ -96,21 +120,30 @@ export function assignStableIds(snapshot, previous) {
   })));
   let nextId = 0;
   const priorByKey = new Map();
+  const priorByPlace = new Map();
   if (previous?.nodes) {
     for (const node of previous.nodes) {
       if (node.key) priorByKey.set(node.key, node.index);
+      const place = `${node.driverIndex}/${node.role}/${node.name}`;
+      if (node.driverIndex != null && !priorByPlace.has(place)) priorByPlace.set(place, node.index);
       if (Number.isInteger(node.index)) nextId = Math.max(nextId, node.index + 1);
     }
   }
+  const used = new Set();
   const nodes = annotated.map((node, ordinal) => {
     let index = ordinal;
     if (previous) {
-      if (priorByKey.has(node.key)) index = priorByKey.get(node.key);
+      const place = `${node.driverIndex}/${node.role}/${node.name}`;
+      const keyed = priorByKey.get(node.key);
+      const placed = priorByPlace.get(place);
+      if (Number.isInteger(keyed) && !used.has(keyed)) index = keyed;
+      else if (Number.isInteger(placed) && !used.has(placed)) index = placed;
       else {
         index = nextId;
         nextId += 1;
       }
     }
+    used.add(index);
     return { ...node, index };
   });
   const focused = nodes.find((node) => node.driverIndex === snapshot.focusedIndex);
@@ -165,28 +198,64 @@ function formatLine(node, depth, showBounds) {
   return `${pad}${node.index} ${humanRole(node.role)}${flagText}${name}${extraText}${bounds}`;
 }
 
+const TREE_CHAR_BUDGET = 15000;
+
 export function formatTree(snapshot, options = {}) {
   const showBounds = options.showBounds === true;
   const nodes = snapshot.nodes ?? [];
-  const lines = [`Window: ${JSON.stringify(windowTitle(snapshot))}, App: ${appLabel(snapshot)}.`];
-  const emit = (node, depth) => {
+  const header = `Window: ${JSON.stringify(windowTitle(snapshot))}, App: ${appLabel(snapshot)}.`;
+  const collect = (node, depth, into) => {
     if (isEmptyGroup(node)) {
-      for (const child of childrenOf(nodes, node)) emit(child, depth);
+      for (const child of childrenOf(nodes, node)) collect(child, depth, into);
       return;
     }
-    lines.push(formatLine(node, depth, showBounds));
-    for (const child of childrenOf(nodes, node)) emit(child, depth + 1);
+    into.push(formatLine(node, depth, showBounds));
+    for (const child of childrenOf(nodes, node)) collect(child, depth + 1, into);
   };
-  for (const node of roots(nodes)) emit(node, 0);
+  const windowLines = [];
+  const menuLines = [];
+  for (const node of roots(nodes)) {
+    const into = humanRole(node.role) === "menu bar" ? menuLines : windowLines;
+    collect(node, 0, into);
+  }
+  let focus = "The focused UI element is none";
   if (Number.isInteger(snapshot.focusedIndex)) {
     const focused = nodes.find((node) => node.index === snapshot.focusedIndex);
-    lines.push(`The focused UI element is ${snapshot.focusedIndex}${focused ? ` ${humanRole(focused.role)}` : ""}`);
-  } else {
-    lines.push("The focused UI element is none");
+    focus = `The focused UI element is ${snapshot.focusedIndex}${focused ? ` ${humanRole(focused.role)}` : ""}`;
   }
-  lines.push("Selected text:");
-  if (!blank(snapshot.selectedText)) lines.push(String(snapshot.selectedText));
-  return lines.join("\n");
+  const tail = ["Selected text:"];
+  if (!blank(snapshot.selectedText)) tail.push(String(snapshot.selectedText));
+  const budget = options.budget ?? TREE_CHAR_BUDGET;
+  const fixed = [header, focus, ...tail];
+  let used = fixed.reduce((sum, line) => sum + line.length + 1, 0);
+  const body = [];
+  let truncated = false;
+  const push = (line) => {
+    if (used + line.length + 1 > budget) {
+      truncated = true;
+      return false;
+    }
+    body.push(line);
+    used += line.length + 1;
+    return true;
+  };
+  for (const line of windowLines) {
+    if (!push(line)) break;
+  }
+  if (!truncated) {
+    for (const line of menuLines) {
+      if (!push(line)) break;
+    }
+  }
+  if (truncated) {
+    const note = "…";
+    if (body.length && used + note.length + 1 > budget) {
+      used -= body[body.length - 1].length + 1;
+      body.pop();
+    }
+    body.push(note);
+  }
+  return [header, ...body, focus, ...tail].join("\n");
 }
 
 function changedFields(prior, node) {

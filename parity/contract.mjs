@@ -173,8 +173,7 @@ export async function runContract() {
     await timed.get_app_state({ app: "Notes" });
     await timed.click({ app: "Notes", x: 30, y: 50 });
     await timed.get_app_state({ app: "Notes" });
-    assert.equal(sleeps[0], 40);
-    assert.ok(sleeps.every((ms) => ms < 1000));
+    assert.equal(sleeps.length, 0);
   });
 
   await check(results, "sky.get_app_state.settle_loading", async () => {
@@ -187,14 +186,14 @@ export async function runContract() {
       sleep: async (ms) => {
         sleeps.push(ms);
         clock += ms;
-        if (clock >= 1400) local.setLoading(false);
+        if (clock >= 120) local.setLoading(false);
       },
     });
     await timed.click({ app: "Notes", x: 30, y: 50 });
     await timed.get_app_state({ app: "Notes" });
-    assert.equal(sleeps[0], 40);
-    assert.ok(clock >= 1400);
-    assert.ok(sleeps.includes(100));
+    assert.equal(sleeps[0], 50);
+    assert.ok(clock >= 120);
+    assert.ok(clock < 400);
   });
 
   await check(results, "sky.click.element_index_wins", async () => {

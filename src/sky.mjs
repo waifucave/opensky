@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
 import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
-import { assignStableIds, diffTrees, findNode, formatTree, treeSignature } from "./tree.mjs";
+import { assignStableIds, cleanActionName, diffTrees, findNode, formatTree } from "./tree.mjs";
 
 const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
 const HIDDEN_APPS = new Set([
@@ -16,7 +16,8 @@ const HIDDEN_APPS = new Set([
   "com.apple.notificationcenterui",
   "com.apple.SystemUIServer",
 ]);
-const SETTLE_CAP_MS = 5000;
+const SETTLE_CAP_MS = 400;
+const SETTLE_POLL_MS = 50;
 const DIRECTIONS = new Map([
   ["up", "up"], ["u", "up"],
   ["down", "down"], ["d", "down"],
@@ -186,14 +187,16 @@ export class Sky {
     await this.#guard("perform_secondary_action", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     const action = required(args.action, "action");
-    if (!(node.actions ?? []).includes(action)) {
+    const available = (node.actions ?? []).map((name) => cleanActionName(name));
+    const wanted = cleanActionName(action);
+    if (!available.includes(wanted)) {
       throw new SkyError(
         "unknown_action",
-        `Element ${node.index} does not expose action ${JSON.stringify(action)}`,
-        { actions: node.actions ?? [] },
+        `Element ${node.index} does not expose action ${JSON.stringify(wanted)}`,
+        { actions: available },
       );
     }
-    await this.backend.secondary({ app, elementIndex: driverIndex(node), action });
+    await this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted });
     this.#markAction(app.id);
   }
 
@@ -370,25 +373,18 @@ export class Sky {
   async #settle(appId) {
     const acted = this.lastActionAt.get(appId);
     if (acted == null) return;
+    const loadingNow = async () => {
+      try {
+        return Boolean(await this.backend.isLoading?.(appId));
+      } catch {
+        return false;
+      }
+    };
+    if (!(await loadingNow())) return;
     const start = this.now();
-    let lastSignature = null;
     while (this.now() - start < SETTLE_CAP_MS) {
-      let loading = false;
-      let signature = null;
-      try {
-        loading = Boolean(await this.backend.isLoading?.(appId));
-      } catch {
-        loading = false;
-      }
-      try {
-        signature = treeSignature(await this.backend.tree({ id: appId }));
-      } catch {
-        signature = null;
-      }
-      if (!loading && lastSignature != null && signature != null && signature === lastSignature) return;
-      lastSignature = !loading && signature != null ? signature : null;
-      const elapsed = this.now() - start;
-      await this.sleep(elapsed < 200 ? 40 : 100);
+      await this.sleep(SETTLE_POLL_MS);
+      if (!(await loadingNow())) return;
     }
   }
 

@@ -18,7 +18,7 @@ Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `xdotool`, `xclip`
 macOS builds the helper with:
 
 ```bash
-swiftc -O -o drivers/macos/opensky-sky-driver drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices
+swiftc -O -o drivers/macos/opensky-sky-driver drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon
 ```
 
 `node scripts/macos-parity.mjs` compiles that helper for you.
@@ -68,11 +68,13 @@ node scripts/macos-parity.mjs
 | `scroll({ app, element_index, x, y, direction, pages })` | Direction is `up`, `down`, `left`, `right`, or `u`, `d`, `l`, `r`. |
 | `select_text({ app, element_index, text, prefix, suffix, selection_type })` | `selection_type` is `text`, `cursor_before`, or `cursor_after`. |
 | `set_value({ app, element_index, value })` | Sets an editable value. |
-| `type_text({ app, text })` | Newlines become Return. |
+| `type_text({ app, text })` | Types into the target app without activating it. A settable text value is edited directly. Otherwise keys are sent to that app, and newlines become Return. |
 
 `app` is a display name, a path, or a bundle id. Coordinates are pixels of that window's screenshot, origin at the top left. A point outside the window throws `out_of_bounds`.
 
-After an action, the next `get_app_state` polls the tree until two reads match and the app is not showing a loading control, for at most five seconds. The default text is a diff against the previous tree. Element ids stay stable across those diffs and are renumbered from 0 only on a full read. `disableDiff: true` returns the full tree. If the previous `text` property was never read, the next call also returns the full tree. Pass `showBounds: true` to include element bounds; they are hidden by default. An `element_index` that is not an integer throws `invalid_argument`.
+Clicks, typing, keys, scrolling, dragging, and paste are delivered to the target app in the background. They do not activate that app or take focus from whatever is already frontmost.
+
+After an action, the next `get_app_state` returns immediately when the app is not showing a loading control. While one is visible, it polls a cheap check every 50ms for at most 400ms. The default text is a diff against the previous tree. Element ids stay stable across those diffs, including when a window title changes, and are renumbered from 0 only on a full read. `disableDiff: true` returns the full tree. If the previous `text` property was never read, the next call also returns the full tree. The focused window is written first. The menu bar is top-level titles only, unless that menu is open, and it is dropped before window content if the text would pass 15,000 characters. Pass `showBounds: true` to include element bounds; they are hidden by default. An `element_index` that is not an integer throws `invalid_argument`. Secondary actions use friendly names such as `press`, `raise`, and `show menu`.
 
 `duration` is seconds. A number above 30 is treated as milliseconds. Holds are capped at 10 seconds.
 
@@ -93,7 +95,7 @@ const tab = await browser.tabs.new();
 
 Names are `dot`, `iab`, `chrome`, `edge`, `extension`, `firefox`, `webkit`, and `chromium`. An explicit name never falls back to another browser. `dot` and `iab` are local Chromium stand-ins, not the ChatGPT in-app browser. `getDefault()` opens `iab`. Playwright screenshots use CSS pixels, so a `deviceScaleFactor` of 2 does not change the PNG size.
 
-`extension` does not ship a Chrome extension. It reuses Winter for Chrome. The extension connects only while its popup switch “Let opensky use this browser too” is on. That switch is off by default. opensky drives only tabs it opened, in a group named “opensky · …”, and it never calls the view-moving `tabs.present` method. Page reads run in an isolated world named `winter`. Clicks, typing, scrolling, and screenshots go through the extension's allowlisted CDP methods. There is no main-world JavaScript. A screenshot asks Winter to hide its overlay first, then shows the border, cursor, and working pill again after the PNG is taken. The capture is the visual viewport, so a scrolled page is not cropped from the document origin. Each tab keeps the viewport size from its own attach. `snapshot`, selectors, and `content` walk open shadow roots, and `snapshot` keeps going past the old 500-node cap (up to 2000, with main content first). `tabs.new` waits for the document to settle so the title is filled in.
+`extension` does not ship a Chrome extension. It reuses Winter for Chrome. The extension connects only while its popup switch “Let opensky use this browser too” is on. That switch is off by default. opensky drives only tabs it opened, in a group named “opensky · …”, and it never calls the view-moving `tabs.present` method. Page reads run in an isolated world named `winter`. Clicks, typing, scrolling, and screenshots go through the extension's allowlisted CDP methods. There is no main-world JavaScript. A screenshot asks Winter to hide its overlay first, then shows the border, cursor, and working pill again after the PNG is taken. The capture is the visual viewport, so a scrolled page is not cropped from the document origin. Each tab keeps the viewport size from its own attach. `snapshot`, selectors, and `content` walk open shadow roots. A selector can cross those boundaries, including `>` into a shadow child. `snapshot` keeps at most 2000 nodes and prefers visible, interactive content in the main article over navigation, headers, and footers. Hidden, script, style, and svg nodes are skipped, and nameless layout wrappers are not recorded. `tabs.new` waits for the document to settle so the title is filled in.
 
 If the host is never contacted, `browsers.get("extension")` throws `browser_extension_missing` and tells you to install the host and turn the switch on.
 

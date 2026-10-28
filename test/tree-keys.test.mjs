@@ -25,7 +25,9 @@ test("uppercase letters and punctuation keys", () => {
 
 test("action names keep only the Name field", () => {
   assert.equal(cleanActionName("Name:Copy\nTarget:0x0\nSelector:(null)"), "Copy");
-  assert.equal(cleanActionName("AXPress"), "AXPress");
+  assert.equal(cleanActionName("AXPress"), "press");
+  assert.equal(cleanActionName("AXShowMenu"), "show menu");
+  assert.equal(cleanActionName("press"), "press");
 });
 
 test("empty groups collapse and bounds stay hidden", () => {
@@ -44,7 +46,7 @@ test("empty groups collapse and bounds stay hidden", () => {
   assert.match(text, /^Window: "Finder", App: Finder\./);
   assert.equal(text.includes("group"), false);
   assert.match(text, /button "Desktop"/);
-  assert.match(text, /Secondary Actions: AXPress/);
+  assert.match(text, /Secondary Actions: press/);
   assert.equal(text.includes("bounds="), false);
   assert.match(text, /The focused UI element is 2 button/);
   assert.match(text, /Selected text:/);
@@ -78,6 +80,32 @@ test("bounds-only diffs stay quiet and ids stay put", () => {
   assert.equal(second.nodes.find((node) => node.name === "Body").index, 1);
   assert.equal(second.nodes.find((node) => node.name === "New").index, 2);
   assert.equal(second.nodes.find((node) => node.name === "Body").driverIndex, 2);
+});
+
+test("window ids stay put when only the title changes", () => {
+  const first = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Start",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Start", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "AXWebArea", name: "content", value: "hello", parentIndex: 0, depth: 1 },
+      { index: 2, role: "AXButton", name: "Reload", value: "", parentIndex: 1, depth: 2 },
+    ],
+  }, null);
+  assert.equal(first.nodes[0].index, 0);
+  assert.equal(first.nodes[0].key, "window-root#0");
+  const renamed = assignStableIds({
+    appName: "Safari",
+    windowTitle: "Start — Wikipedia",
+    nodes: [
+      { index: 0, role: "AXWindow", name: "Start — Wikipedia", value: "", parentIndex: null, depth: 0 },
+      { index: 1, role: "AXWebArea", name: "content", value: "hello", parentIndex: 0, depth: 1 },
+      { index: 2, role: "AXButton", name: "Reload", value: "", parentIndex: 1, depth: 2 },
+    ],
+  }, first);
+  assert.equal(renamed.nodes.find((node) => node.role === "AXWindow").index, 0);
+  assert.equal(renamed.nodes.find((node) => node.name === "content").index, 1);
+  assert.equal(renamed.nodes.find((node) => node.name === "Reload").index, 2);
 });
 
 test("stable ids still address the same element after the walk shifts", async () => {

@@ -2,62 +2,250 @@
 
 export function collectNodes() {
   const root = document.body || document.documentElement;
-  const nodes = [];
-  const rank = (element) => {
-    const role = element.getAttribute && element.getAttribute("role");
-    if (element.tagName === "MAIN" || element.tagName === "ARTICLE" || role === "main") return 0;
+  const found = [];
+  let order = 0;
+  const skipTag = (element) => {
+    const tag = element.tagName;
+    return tag === "SCRIPT" || tag === "STYLE" || tag === "SVG" || tag === "NOSCRIPT" || tag === "TEMPLATE" || tag === "WINTER-AGENT-OVERLAY";
+  };
+  const hidden = (element) => {
+    if (element.hidden || element.getAttribute("aria-hidden") === "true") return true;
+    if (typeof getComputedStyle !== "function") return false;
+    try {
+      const style = getComputedStyle(element);
+      return style.display === "none" || style.visibility === "hidden";
+    } catch {
+      return false;
+    }
+  };
+  const interactive = (element) => {
+    const tag = element.tagName;
+    if (tag === "A" || tag === "BUTTON" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "SUMMARY" || tag === "LABEL") return true;
+    if (element.hasAttribute && element.hasAttribute("contenteditable")) return true;
+    const role = element.getAttribute("role") || "";
+    return /button|link|textbox|checkbox|radio|tab|menuitem|option|combobox|searchbox/.test(role);
+  };
+  const zone = (element) => {
+    let node = element;
+    const seen = new Set();
+    while (node && node.nodeType === 1 && !seen.has(node)) {
+      seen.add(node);
+      const role = node.getAttribute && node.getAttribute("role");
+      const tag = node.tagName;
+      if (tag === "MAIN" || tag === "ARTICLE" || role === "main") return 0;
+      if (tag === "NAV" || tag === "HEADER" || tag === "FOOTER" || tag === "ASIDE" || role === "navigation" || role === "banner" || role === "contentinfo") return 2;
+      const host = node.getRootNode && node.getRootNode() && node.getRootNode().host;
+      node = node.parentElement || (host && host !== node ? host : null);
+    }
     return 1;
   };
-  const childElements = (element) => {
-    const list = [];
-    const push = (node) => {
-      if (node && node.nodeType === 1 && node.tagName !== "WINTER-AGENT-OVERLAY") list.push(node);
-    };
-    if (element.shadowRoot) {
-      for (const child of element.shadowRoot.children) push(child);
-    }
-    for (const child of element.children) push(child);
-    list.sort((a, b) => rank(a) - rank(b));
-    return list;
-  };
   const visit = (element, depth) => {
-    if (!element || element.nodeType !== 1 || nodes.length >= 2000) return;
-    if (element.tagName === "WINTER-AGENT-OVERLAY") return;
-    const rect = element.getBoundingClientRect();
-    nodes.push({
-      index: nodes.length,
-      role: element.getAttribute("role") || element.tagName.toLowerCase(),
-      name: element.getAttribute("aria-label") || (element.innerText || "").trim().slice(0, 80),
-      depth,
-      bounds: {
-        x: Math.round(rect.x),
-        y: Math.round(rect.y),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
-      },
-    });
-    for (const child of childElements(element)) visit(child, depth + 1);
+    if (!element || element.nodeType !== 1 || skipTag(element) || hidden(element)) return;
+    const kids = [];
+    if (element.shadowRoot) {
+      for (const child of element.shadowRoot.children) kids.push(child);
+    }
+    for (const child of element.children || []) kids.push(child);
+    const role = element.getAttribute("role") || "";
+    const label = (element.getAttribute("aria-label") || element.getAttribute("alt") || "").trim();
+    const wrapperTag = element.tagName === "DIV" || element.tagName === "SPAN" || element.tagName === "SECTION" || element.tagName === "MAIN" || element.tagName === "ARTICLE" || element.tagName === "NAV" || element.tagName === "HEADER" || element.tagName === "FOOTER" || element.tagName === "ASIDE";
+    const isInteractive = interactive(element);
+    const wrapper = wrapperTag && !label && !role && !isInteractive;
+    if (!wrapper) {
+      const rect = element.getBoundingClientRect();
+      const leaf = element.childElementCount ? "" : String(element.innerText || element.textContent || "").trim().slice(0, 80);
+      found.push({
+        element,
+        depth,
+        order: order++,
+        rect,
+        role: role || element.tagName.toLowerCase(),
+        name: label || leaf,
+        interactive: isInteractive,
+      });
+    }
+    for (const child of kids) visit(child, wrapper ? depth : depth + 1);
   };
   if (root) visit(root, 0);
-  return nodes;
+  const viewW = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
+  const viewH = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
+  const visible = (rect) => rect && rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < viewH && rect.left < viewW;
+  found.sort((a, b) => {
+    const zones = zone(a.element) - zone(b.element);
+    if (zones) return zones;
+    const actions = (a.interactive ? 0 : 1) - (b.interactive ? 0 : 1);
+    if (actions) return actions;
+    const shown = (visible(a.rect) ? 0 : 1) - (visible(b.rect) ? 0 : 1);
+    if (shown) return shown;
+    return a.order - b.order;
+  });
+  return found.slice(0, 2000).map((item, index) => ({
+    index,
+    role: item.role,
+    name: item.name,
+    depth: item.depth,
+    bounds: {
+      x: Math.round(item.rect.x),
+      y: Math.round(item.rect.y),
+      width: Math.round(item.rect.width),
+      height: Math.round(item.rect.height),
+    },
+  }));
 }
 
 export function selectorPoint(selector) {
-  const queryDeep = (node, sel) => {
-    if (!node || !node.querySelector) return null;
-    const found = node.querySelector(sel);
-    if (found && found.tagName !== "WINTER-AGENT-OVERLAY") return found;
-    const all = node.querySelectorAll("*");
-    for (const element of all) {
-      if (element.shadowRoot) {
-        const inner = queryDeep(element.shadowRoot, sel);
-        if (inner) return inner;
+  const isOverlay = (element) => element && element.tagName === "WINTER-AGENT-OVERLAY";
+  const childElements = (node) => {
+    const list = [];
+    const push = (child) => {
+      if (child && child.nodeType === 1 && !isOverlay(child)) list.push(child);
+    };
+    if (node && node.shadowRoot) {
+      for (const child of node.shadowRoot.children || []) push(child);
+    }
+    if (!node || node.nodeType === 9) {
+      push(document.body || document.documentElement);
+      return list;
+    }
+    for (const child of node.children || []) push(child);
+    return list;
+  };
+  const descendants = (node) => {
+    const list = [];
+    const stack = childElements(node);
+    let index = 0;
+    while (index < stack.length) {
+      const current = stack[index++];
+      list.push(current);
+      for (const child of childElements(current)) stack.push(child);
+    }
+    return list;
+  };
+  const siblings = (node, adjacent) => {
+    const root = node.getRootNode && node.getRootNode();
+    const parent = node.parentElement || (root && root.host) || null;
+    if (!parent) return [];
+    const kids = childElements(parent);
+    const at = kids.indexOf(node);
+    if (at < 0) return [];
+    return adjacent ? kids.slice(at + 1, at + 2) : kids.slice(at + 1);
+  };
+  const splitList = (value) => {
+    const parts = [];
+    let buf = "";
+    let quote = "";
+    let bracket = 0;
+    for (const char of String(value)) {
+      if (quote) {
+        buf += char;
+        if (char === quote) quote = "";
+        continue;
       }
+      if (char === "\"" || char === "'") {
+        quote = char;
+        buf += char;
+        continue;
+      }
+      if (char === "[") bracket += 1;
+      if (char === "]") bracket = Math.max(0, bracket - 1);
+      if (char === "," && bracket === 0) {
+        if (buf.trim()) parts.push(buf.trim());
+        buf = "";
+        continue;
+      }
+      buf += char;
+    }
+    if (buf.trim()) parts.push(buf.trim());
+    return parts;
+  };
+  const tokenize = (value) => {
+    const steps = [];
+    let buf = "";
+    let comb = " ";
+    let quote = "";
+    let bracket = 0;
+    const push = () => {
+      const sel = buf.trim();
+      if (sel) steps.push({ comb, sel });
+      buf = "";
+    };
+    for (const char of value) {
+      if (quote) {
+        buf += char;
+        if (char === quote) quote = "";
+        continue;
+      }
+      if (char === "\"" || char === "'") {
+        quote = char;
+        buf += char;
+        continue;
+      }
+      if (char === "[") {
+        bracket += 1;
+        buf += char;
+        continue;
+      }
+      if (char === "]") {
+        bracket = Math.max(0, bracket - 1);
+        buf += char;
+        continue;
+      }
+      if (bracket === 0 && (char === ">" || char === "+" || char === "~")) {
+        push();
+        comb = char;
+        continue;
+      }
+      if (bracket === 0 && /\s/.test(char)) {
+        if (buf.trim()) {
+          push();
+          comb = " ";
+        }
+        continue;
+      }
+      buf += char;
+    }
+    push();
+    return steps;
+  };
+  const matches = (element, sel) => {
+    try {
+      return Boolean(element.matches && element.matches(sel));
+    } catch {
+      return false;
+    }
+  };
+  const find = (scope, steps, index) => {
+    if (index >= steps.length) return null;
+    const step = steps[index];
+    let candidates;
+    if (step.comb === ">") candidates = childElements(scope);
+    else if (step.comb === "+") candidates = siblings(scope, true);
+    else if (step.comb === "~") candidates = siblings(scope, false);
+    else candidates = descendants(scope);
+    for (const candidate of candidates) {
+      if (!matches(candidate, step.sel)) continue;
+      if (index === steps.length - 1) return candidate;
+      const next = find(candidate, steps, index + 1);
+      if (next) return next;
     }
     return null;
   };
-  const element = queryDeep(document, selector);
-  if (!element) return null;
+  const pierce = (value) => {
+    for (const alternative of splitList(value)) {
+      const found = find(document, tokenize(alternative), 0);
+      if (found) return found;
+    }
+    return null;
+  };
+  let element = null;
+  try {
+    const light = document.querySelector(selector);
+    if (light && !isOverlay(light)) element = light;
+  } catch {
+    element = null;
+  }
+  if (!element) element = pierce(selector);
+  if (!element || isOverlay(element)) return null;
   const rect = element.getBoundingClientRect();
   return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
 }

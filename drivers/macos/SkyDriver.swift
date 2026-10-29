@@ -2031,8 +2031,93 @@ func captureFailure(_ error: Error) -> String {
     return singleFault(text)
 }
 
+func oneCaptureLine(_ value: String) -> String {
+    value.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func appendCaptureError(_ existing: String?, _ next: String) -> String {
+    let addition = oneCaptureLine(next)
+    let current = oneCaptureLine(existing ?? "")
+    if current.isEmpty { return addition }
+    if addition.isEmpty || current.contains(addition) { return current }
+    let combined = current + " Fallback: " + addition
+    if combined.count > 300 { return String(combined.prefix(300)) }
+    return combined
+}
+
+func windowFacts(_ window: SCWindow, _ record: [String: Any]?) -> String {
+    let layer = (record?[kCGWindowLayer as String] as? NSNumber)?.intValue ?? window.windowLayer
+    let sharing = (record?[kCGWindowSharingState as String] as? NSNumber)?.intValue
+    let width = Int(window.frame.width.rounded())
+    let height = Int(window.frame.height.rounded())
+    var parts = ["layer \(layer)", window.isOnScreen ? "on-screen" : "off-screen", "frame \(width)x\(height)"]
+    if let sharing {
+        let name: String
+        switch sharing {
+        case 0: name = "none"
+        case 1: name = "read-only"
+        case 2: name = "read-write"
+        default: name = "\(sharing)"
+        }
+        parts.append("sharing \(name)")
+    }
+    return parts.joined(separator: ", ")
+}
+
+func withWindowFacts(_ message: String, _ facts: String) -> String {
+    guard !facts.isEmpty, message.lowercased().contains("invalid parameter"), !message.contains(facts) else { return message }
+    return message + " Window: " + facts + "."
+}
+
+func displayCropRect(_ window: SCWindow, _ axFrame: CGRect, _ display: SCDisplay?) -> CGRect? {
+    guard window.isOnScreen, let display else { return nil }
+    let sc = window.frame
+    let rect = (sc.width >= 2 && sc.height >= 2) ? sc : axFrame
+    if rect.width < 2 || rect.height < 2 { return nil }
+    if !display.frame.intersects(rect) { return nil }
+    return rect
+}
+
+func cgWindowList() -> [[String: Any]] {
+    CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+}
+
+func cgBounds(_ value: Any?) -> CGRect? {
+    guard let dict = value as? [String: Any] else { return nil }
+    func number(_ key: String) -> Double? {
+        (dict[key] as? NSNumber)?.doubleValue
+    }
+    guard let x = number("X"), let y = number("Y"), let width = number("Width"), let height = number("Height") else {
+        return nil
+    }
+    return CGRect(x: x, y: y, width: width, height: height)
+}
+
+func cgOnScreen(_ record: [String: Any]) -> Bool {
+    let value = record[kCGWindowIsOnscreen as String]
+    if let number = value as? NSNumber { return number.boolValue }
+    if let flag = value as? Bool { return flag }
+    return false
+}
+
+func windowIsCovered(_ wid: CGWindowID, _ frame: CGRect, _ windows: [[String: Any]]) -> Bool {
+    var above = true
+    for record in windows {
+        let id = (record[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+        if id == wid {
+            above = false
+            continue
+        }
+        if !above || !cgOnScreen(record) { continue }
+        guard let bounds = cgBounds(record[kCGWindowBounds as String]) else { return true }
+        if bounds.isEmpty || frame.isEmpty { continue }
+        if frame.intersects(bounds) { return true }
+    }
+    return above
+}
+
 @MainActor
-func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false) async throws -> CGImage {
+func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true) async throws -> CGImage {
     let filter: SCContentFilter
     let config = SCStreamConfiguration()
     config.width = max(pixelW, 1)
@@ -2060,17 +2145,57 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
         config.height = max(Int((CGFloat(pixelH) * clipped.height / height).rounded()), 1)
     } else {
         filter = SCContentFilter(desktopIndependentWindow: window)
-        config.ignoreShadowsSingleWindow = true
+        config.ignoreShadowsSingleWindow = ignoreShadows
     }
     return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
 }
 
 @MainActor
-func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool) async -> (CGImage?, String?) {
+func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ windowOnly: Bool) async throws -> CGImage {
+    let filter: SCContentFilter
+    if windowOnly {
+        filter = SCContentFilter(display: display, including: [window])
+    } else {
+        filter = SCContentFilter(display: display, excludingWindows: [])
+    }
+    let config = SCStreamConfiguration()
+    config.preservesAspectRatio = true
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.scalesToFit = true
+    let width = max(rect.width, 1)
+    let height = max(rect.height, 1)
+    let x = rect.minX - display.frame.minX
+    let y = flipY ? display.frame.maxY - rect.maxY : rect.minY - display.frame.minY
+    let bounds = CGRect(x: 0, y: 0, width: max(display.frame.width, 1), height: max(display.frame.height, 1))
+    let clipped = CGRect(x: x, y: y, width: width, height: height).intersection(bounds)
+    if clipped.width < 1 || clipped.height < 1 {
+        throw NSError(domain: "opensky.capture", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter).",
+        ])
+    }
+    config.sourceRect = clipped
+    config.width = max(Int((CGFloat(pixelW) * clipped.width / width).rounded()), 1)
+    config.height = max(Int((CGFloat(pixelH) * clipped.height / height).rounded()), 1)
+    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
+@MainActor
+func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "") async -> (CGImage?, String?) {
     do {
-        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY), nil)
+        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows), nil)
     } catch {
-        return (nil, captureFailure(error))
+        return (nil, withWindowFacts(captureFailure(error), facts))
+    }
+}
+
+@MainActor
+func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ facts: String, _ windowOnly: Bool) async -> (CGImage?, String?) {
+    do {
+        return (try await captureDisplayCrop(display, window, rect, pixelW, pixelH, flipY, windowOnly), nil)
+    } catch {
+        return (nil, withWindowFacts(captureFailure(error), facts))
     }
 }
 
@@ -2106,7 +2231,8 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             let shareArea = max(window.frame.width, 1) * max(window.frame.height, 1)
             let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
             let sidebar = axArea > 10_000 && shareArea < axArea * 0.75
-            let screen = content.displays.first { $0.frame.intersects(window.frame) } ?? content.displays.first
+            let facts = windowFacts(window, record)
+            let screen = content.displays.first { $0.frame.intersects(window.frame.width >= 2 ? window.frame : axFrame) } ?? content.displays.first
             let thumbScale = backingScale(window.frame)
             let thumbW = max(Int((window.frame.width * thumbScale).rounded()), 1)
             let thumbH = max(Int((window.frame.height * thumbScale).rounded()), 1)
@@ -2125,23 +2251,39 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 return true
             }
             func kept(_ shot: (CGImage?, String?), _ pointW: Int, _ pointH: Int) -> Bool {
-                if let failure = shot.1 { box.message = failure }
+                if let failure = shot.1 { box.message = appendCaptureError(box.message, failure) }
                 guard let image = shot.0 else { return false }
                 return keep(image, pointW, pointH)
             }
             if sidebar {
-                if kept(await captureOne(window, thumbW, thumbH, screen, true, false), thumbPointW, thumbPointH) { return }
-                if kept(await captureOne(window, thumbW, thumbH, screen, true, true), thumbPointW, thumbPointH) { return }
-                if kept(await captureOne(window, fullW, fullH, nil, false, false), axW, axH) { return }
-            } else {
-                if kept(await captureOne(window, fullW, fullH, nil, false, false), axW, axH) { return }
-                if kept(await captureOne(window, thumbW, thumbH, screen, true, false), thumbPointW, thumbPointH) { return }
-                if kept(await captureOne(window, thumbW, thumbH, screen, true, true), thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
+            }
+            if kept(await captureOne(window, fullW, fullH, nil, false, false, true, facts), axW, axH) { return }
+            if box.message?.lowercased().contains("invalid parameter") == true {
+                if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts), axW, axH) { return }
+            }
+            if let screen, let rect = displayCropRect(window, axFrame, screen) {
+                let cropScale = backingScale(rect)
+                let cropW = max(Int((rect.width * cropScale).rounded()), 1)
+                let cropH = max(Int((rect.height * cropScale).rounded()), 1)
+                let cropPointW = max(Int(rect.width.rounded()), 1)
+                let cropPointH = max(Int(rect.height.rounded()), 1)
+                if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
+                if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, true), cropPointW, cropPointH) { return }
+                if !windowIsCovered(wid, rect, cgWindowList()) {
+                    if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, false), cropPointW, cropPointH) { return }
+                    if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, false), cropPointW, cropPointH) { return }
+                }
+            }
+            if !sidebar {
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
             }
             box.data = nil
             if box.message == nil { box.message = "The window image is blank." }
         } catch {
-            box.message = captureFailure(error)
+            box.message = appendCaptureError(box.message, captureFailure(error))
         }
     }
     let deadline = Date().addingTimeInterval(12)

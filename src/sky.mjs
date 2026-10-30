@@ -8,7 +8,7 @@ import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
 import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
-import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree } from "./tree.mjs";
+import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole } from "./tree.mjs";
 
 const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
 const HIDDEN_APPS = new Set([
@@ -54,6 +54,7 @@ export class Sky {
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
     this.clickedFocus = new Map();
+    this.fullTreeAfterShot = new Set();
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
@@ -69,6 +70,7 @@ export class Sky {
     this.previousTextRead.clear();
     this.lastActionAt.clear();
     this.clickedFocus?.clear();
+    this.fullTreeAfterShot?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
   }
@@ -126,9 +128,16 @@ export class Sky {
         ? nodes.find((node) => node.driverIndex === raw.focusedIndex)
         : null;
       const clicked = this.clickedFocus.get(app.id);
-      const focusedIndex = mapped
+      let focusedIndex = mapped
         ? mapped.index
         : (Number.isInteger(clicked) ? clicked : null);
+      if (!Number.isInteger(focusedIndex) && Number.isInteger(previous.snapshot.focusedIndex)) {
+        const previousNode = nodes.find((node) => node.index === previous.snapshot.focusedIndex);
+        const previousRole = previousNode ? humanRole(previousNode.subrole || previousNode.role) : "";
+        if (previousRole === "text entry area" || previousRole === "text field") {
+          focusedIndex = previous.snapshot.focusedIndex;
+        }
+      }
       const snapshot = { ...previous.snapshot, focusedIndex };
       const rendered = diffTrees(snapshot, snapshot, {
         ...treeOptions,
@@ -136,7 +145,9 @@ export class Sky {
       });
       return this.#stateFrom(app, snapshot, rendered, args, previous.fullText, Boolean(previous.read));
     }
-    const forceFull = previous ? !previous.read : false;
+    const afterShot = this.fullTreeAfterShot.has(app.id);
+    if (afterShot) this.fullTreeAfterShot.delete(app.id);
+    const forceFull = afterShot || (previous ? !previous.read : false);
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
     if (!Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
       snapshot.focusedIndex = previous.snapshot.focusedIndex;
@@ -533,6 +544,7 @@ export class Sky {
       };
     }
     if (image?.bytes && !image.fileWritten) await writeFile(file, image.bytes);
+    this.fullTreeAfterShot.add(app.id);
     return {
       url: pathToFileURL(image?.path ?? file).href,
       width: image.width,

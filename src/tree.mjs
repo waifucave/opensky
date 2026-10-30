@@ -367,17 +367,20 @@ function contentRank(node, nodes, frame, inWeb = false, windowTitle = "", parent
   const chrome = role === "close button" || role === "minimize button" || role === "zoom button" || role === "full screen button";
   const realToolbar = axRole === "toolbar";
   const parentIsWindow = parent && humanRole(parent.role) === "standard window";
-  const titleBar = parentIsWindow && !chrome && !realToolbar && (role === "menu button" || role === "image" || role === "button");
+  const states = node.states ?? [];
+  const proxy = parentIsWindow && role === "image" && windowTitle
+    && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle);
+  const titleMenu = parentIsWindow && role === "menu button" && states.includes("disabled");
   if (role === "text" && windowTitle && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle)) rank = 8;
   else if (realToolbar) rank = 5;
   else if (chrome) rank = 6;
-  else if (titleBar) rank = 7;
+  else if (proxy || titleMenu) rank = 7;
   else if (role === "heading") rank = 0;
   else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
   else if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") rank = 1;
   else if (linkHeavy(node, nodes) || role === "link" || role === "table") rank = 8;
   else if (role.includes("navigation") || role === "menu bar" || name.includes("table of contents") || name === "navigation") rank = 9;
-  if (realToolbar || chrome || titleBar) return rank;
+  if (realToolbar || chrome || proxy || titleMenu) return rank;
   return rank + visible;
 }
 
@@ -416,25 +419,26 @@ function formatLine(node, depth, showBounds, parent) {
   const described = ["checkbox", "color well", "pop up button", "combo box"].includes(role);
   const structural = role === "container" || role === "split group" || role === "group";
   const ident = !blank(node.identifier) && !String(node.identifier).includes("_NS:") ? String(node.identifier) : "";
+  const richText = (role === "text entry area" || role === "text") && /[\n\r]/.test(String(node.value ?? ""));
   let hideValue = false;
-  if (role === "text" && blank(node.name) && !blank(node.value)) hideValue = true;
+  if ((role === "text" && blank(node.name) && !blank(node.value)) || (richText && blank(node.name))) hideValue = true;
   let name = "";
   if (structural) {
     const primary = !blank(node.name) ? String(node.name) : ident || (!blank(node.description) ? String(node.description) : "");
     const secondary = [node.description, ident, node.name].map((value) => (blank(value) ? "" : String(value))).find((value) => value && value !== primary);
     name = primary ? ` ${primary}${secondary ? `, ${secondary}` : ""}` : "";
-  } else if (role === "text" && hideValue) {
-    name = ` ${node.value}`;
+  } else if (hideValue && (role === "text" || richText)) {
+    name = ` ${String(node.value).replace(/\\/g, "\\\\").replace(/\r\n|\r|\n/g, "\\n")}`;
   } else if (!described && !blank(node.name)) {
     name = ` ${node.name}`;
   }
   const followers = [];
   if (!blank(node.help)) followers.push(`Help: ${node.help}`);
-  if (!blank(node.url)) followers.push(`URL: ${node.url}`);
   const sameId = ident && (ident === node.name || ident === node.description || (structural && name.includes(ident)));
   if (ident && !structural && !sameId) followers.push(`ID: ${ident}`);
   if (role === "scroll bar" && numeric) followers.push(String(node.value));
   else if (!hideValue && !blank(node.value)) followers.push(`Value: ${node.value}`);
+  const urlFollower = !blank(node.url) ? `URL: ${node.url}` : "";
   const descText = !blank(node.description) ? String(node.description) : (described && !blank(node.name) ? String(node.name) : "");
   const inToolbar = (parent && humanRole(parent.role) === "toolbar") || humanRole(node.subrole) === "toolbar button";
   const wantsDescription = !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
@@ -445,11 +449,12 @@ function formatLine(node, depth, showBounds, parent) {
   } else if (wantsDescription && blank(name)) name = ` ${descText}`;
   extras.push(...followers);
   const actions = (node.actions ?? []).map(cleanActionName).filter((item) => item && !QUIET_ACTIONS.has(item));
-  if (role === "standard window" && !actions.includes("Raise")) actions.push("Raise");
+  if (role.includes("window") && !actions.includes("Raise")) actions.push("Raise");
   if (role === "scroll area") {
+    const hadScroll = actions.some((item) => /scroll/i.test(item));
     const other = actions.filter((item) => !/scroll/i.test(item));
     actions.length = 0;
-    if (other.length === 0) actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
+    if (hadScroll && other.length === 0) actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
     else actions.push(...other);
   }
   if (role === "ruler marker" && !actions.some((item) => item.toLowerCase() === "delete")) actions.push("Delete");
@@ -458,6 +463,7 @@ function formatLine(node, depth, showBounds, parent) {
     return titled[item.toLowerCase()] ?? item;
   });
   if (shown.length) extras.push(`Secondary Actions: ${shown.join(", ")}`);
+  if (urlFollower) extras.push(urlFollower);
   const bounds = showBounds && node.bounds
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`
     : "";

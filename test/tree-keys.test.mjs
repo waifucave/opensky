@@ -653,7 +653,7 @@ test("a toolbar identifier ignores a transient title", () => {
 test("document trees keep containers, descriptions, and menu names", () => {
   const nodes = [
     { index: 0, role: "AXWindow", name: "te.rtf", url: "file:///tmp/te.rtf", parentIndex: null, depth: 0, actions: [], states: [] },
-    { index: 1, role: "AXScrollArea", name: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+    { index: 1, role: "AXScrollArea", name: "", parentIndex: 0, depth: 1, actions: ["AXScrollLeftByPage"], states: [] },
     { index: 2, role: "AXTextArea", name: "", identifier: "First Text View", value: "hello", parentIndex: 1, depth: 2, states: ["settable"], actions: [] },
     { index: 3, role: "AXScrollBar", name: "", value: "0.5", parentIndex: 1, depth: 2, states: ["disabled"], actions: [] },
     { index: 4, role: "AXRuler", name: "", parentIndex: 1, depth: 2, actions: [], states: [] },
@@ -673,7 +673,7 @@ test("document trees keep containers, descriptions, and menu names", () => {
     focusedIndex: 2,
     nodes,
   }, null));
-  assert.match(text, /0 standard window te\.rtf, URL: file:\/\/\/tmp\/te\.rtf, Secondary Actions: Raise/);
+  assert.match(text, /0 standard window te\.rtf, Secondary Actions: Raise, URL: file:\/\/\/tmp\/te\.rtf/);
   assert.match(text, /scroll area Secondary Actions: Scroll Left, Scroll Right, Scroll Up, Scroll Down/);
   assert.match(text, /scroll bar \(disabled, settable, float\) 0\.5/);
   assert.match(text, /ruler marker \(settable, float\) Value: 1\.5, Secondary Actions: Delete/);

@@ -291,28 +291,34 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
           ...(evaluated.emits ?? []),
           ...(evaluated.images ?? []).map((image) => ({ type: "image", ...image })),
         ];
-      let pendingWrite = "";
-      const flushWrite = () => {
-        if (!pendingWrite) return;
-        content.push({ type: "text", text: pendingWrite });
-        pendingWrite = "";
+      let pending = "";
+      let pendingKind = "";
+      const flushText = () => {
+        if (!pending) return;
+        content.push({ type: "text", text: pending });
+        pending = "";
+        pendingKind = "";
+      };
+      const appendText = (text, kind) => {
+        if (pendingKind && pendingKind !== kind) flushText();
+        pendingKind = kind;
+        pending += text ?? "";
       };
       for (const item of pieces) {
         if (item?.type === "image") {
-          flushWrite();
+          flushText();
           content.push({
             type: "image",
             data: Buffer.from(item.bytes ?? []).toString("base64"),
             mimeType: item.mimeType ?? "image/jpeg",
           });
         } else if (item?.kind === "write") {
-          pendingWrite += item.text ?? "";
+          appendText(item.text, "write");
         } else if (item?.text) {
-          if (pendingWrite && !pendingWrite.endsWith("\n")) pendingWrite += "\n";
-          pendingWrite += item.text;
+          appendText(item.text, "emit");
         }
       }
-      flushWrite();
+      flushText();
       const meta = {};
       const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
       if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;

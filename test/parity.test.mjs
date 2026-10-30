@@ -55,13 +55,25 @@ test("golden parity fixtures stay green", async () => {
 
   const texteditOrder = loaded.find((item) => item.id === "textedit-order");
   const orderedText = renderFixture(texteditOrder);
+  const beforeAt = texteditOrder.beforeChrome.map((label) => orderedText.indexOf(label));
   const chromeAt = texteditOrder.chrome.map((label) => orderedText.indexOf(label));
   const afterAt = texteditOrder.afterChrome.map((label) => orderedText.indexOf(label));
-  assert.equal(chromeAt.every((index) => index >= 0), true);
-  assert.equal(afterAt.every((index) => index >= 0), true);
+  assert.equal(beforeAt.every((index) => index >= 0), true, orderedText);
+  assert.equal(chromeAt.every((index) => index >= 0), true, orderedText);
+  assert.equal(afterAt.every((index) => index >= 0), true, orderedText);
   assert.deepEqual(chromeAt, [...chromeAt].sort((a, b) => a - b));
+  assert.ok(Math.max(...beforeAt) < Math.min(...chromeAt));
   assert.ok(Math.max(...chromeAt) < Math.min(...afterAt));
   assert.equal(orderedText.includes(texteditOrder.focus), true);
+
+  const stickies = loaded.find((item) => item.id === "stickies-tree");
+  const stickiesText = renderFixture(stickies);
+  assert.equal(stickiesText.includes(stickies.window), true, stickiesText);
+  const scrollAt = stickiesText.indexOf("scroll area");
+  for (const label of stickies.beforeScroll) assert.ok(stickiesText.indexOf(label) < scrollAt, label);
+  assert.equal(stickiesText.includes(stickies.rich), true, stickiesText);
+  for (const snippet of stickies.absent) assert.equal(stickiesText.includes(snippet), false, snippet);
+  assert.match(stickiesText, /The focused UI element is \d+ text entry area/);
 
   const chess = loaded.find((item) => item.id === "chess-menu");
   const chessText = renderFixture(chess);
@@ -289,14 +301,19 @@ test("auto-emitted text in one cell is a single content item", async () => {
     jsonrpc: "2.0",
     id: 1,
     method: "tools/call",
-    params: { name: "js", arguments: { code: "const app = await cua.getApp('Notes'); await app.getAXState()" } },
+    params: { name: "js", arguments: { code: "const app = await cua.getApp('Notes'); await app.getAXState(); nodeRepl.write('AFTER')" } },
   }));
   const deadline = Date.now() + 8000;
   while (!messages.some((message) => message.id === 1) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   attached.close();
-  const texts = messages.find((message) => message.id === 1).result.content.filter((item) => item.type === "text" && item.text.includes("Window:"));
-  assert.equal(texts.length, 1);
-  assert.match(texts[0].text, /There has been no change/);
+  const texts = messages.find((message) => message.id === 1).result.content.filter((item) => item.type === "text");
+  const emitted = texts.filter((item) => item.text.includes("Window:"));
+  const written = texts.filter((item) => item.text.includes("AFTER"));
+  assert.equal(emitted.length, 1);
+  assert.match(emitted[0].text, /There has been no change/);
+  assert.equal(emitted[0].text.includes("\nThere has been"), false);
+  assert.equal(written.length, 1);
+  assert.equal(written[0].text.includes("Window:"), false);
 });

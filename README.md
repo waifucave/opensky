@@ -82,9 +82,9 @@ After an action, the next `get_app_state` returns immediately when the app is no
 
 Confirmation categories are not inferred from pixels. Pass `category` on an action. Handoff and confirm categories throw `confirmation_required` unless `setPolicyHook` returns `{ allow: true }`. Preapproval categories pass only when that id is in `preapproved`.
 
-Inside the REPL, `import("@oai/sky")` resolves to this package. That alias exists only in the opensky REPL. The npm name is `opensky`.
+Inside the REPL, `import("@oai/sky")` and `import("@oai/cua")` resolve to this package. Those aliases exist only in the opensky REPL. The npm name is `opensky`. The cell global is `cua`, not `sky`.
 
-The REPL speaks MCP on stdio. It accepts Content-Length frames and newline-delimited JSON, and it answers in the framing the client used. The tools are `js`, `js_reset`, `turn_ended`, and `js_add_node_module_dir`. A `js` cell runs as one evaluation, so several lines with `await` finish in order. The default limit is 30 seconds. Pass `timeout_ms` to change it. `nodeRepl.cwd`, `nodeRepl.homeDir`, `nodeRepl.tmpDir`, and `nodeRepl.env` are the process environment. `turn_ended` releases keys and restores a clipboard left dirty when a paste was interrupted. `js` output is truncated at 100000 characters.
+The REPL speaks MCP on stdio as server `cua_repl`, protocol `2025-06-18`. It accepts Content-Length frames and newline-delimited JSON, and it answers in the framing the client used. The model-visible tools are `js` and `js_reset`. `turn_ended` and `js_add_node_module_dir` stay callable and are omitted from `tools/list`. Codex and Claude Code hook configs in `plugins/` call `turn_ended` on Stop, Interrupt, and SubagentStop. A `js` cell runs as one evaluation. The default limit is 30 seconds. On timeout the kernel resets. The first cell in a kernel, and the first after a reset or timeout, starts with opensky's own API and confirmation text. `nodeRepl.env` contains only `CUA_REPL_ENABLED_SURFACES`. Output is capped at 25000 tokens.
 
 ## Browser
 

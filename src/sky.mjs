@@ -83,13 +83,13 @@ export class Sky {
           displayName: app.displayName,
           path: app.path,
           isRunning: Boolean(app.isRunning),
-          lastUsedDate: usage.lastUsedDate ?? app.lastUsedDate ?? null,
+          lastUsedDate: usedAt(usage.lastUsedDate ?? app.lastUsedDate),
           useCount: Math.max(driverCount, sessionCount),
         };
       })
       .sort((a, b) => (
         b.useCount - a.useCount
-        || String(b.lastUsedDate ?? "").localeCompare(String(a.lastUsedDate ?? ""))
+        || usedAt(b.lastUsedDate) - usedAt(a.lastUsedDate)
         || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""))
       ));
   }
@@ -97,6 +97,7 @@ export class Sky {
   async get_app_state(args) {
     const query = required(args?.app, "app");
     const app = await this.backend.ensureApp(query, { background: true });
+    this.lastResolvedAppId = app.id;
     await this.#settle(app.id);
     const raw = await this.backend.tree(app);
     const previous = this.previousTextRead.get(app.id);
@@ -104,7 +105,9 @@ export class Sky {
     const renumber = Boolean(args?.disableDiff) || forceFull || !previous;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
     this.trees.set(app.id, snapshot);
-    const screenshot = await this.#screenshot(app, snapshot);
+    const screenshot = args?.capture === false
+      ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
+      : await this.#screenshot(app, snapshot);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
     const full = formatTree(snapshot, treeOptions);
     const rendered = renumber
@@ -134,6 +137,7 @@ export class Sky {
 
   async click(args) {
     const app = await this.#app(args?.app);
+    await this.backend.unminimize?.(app);
     await this.#guard("click", args);
     const button = args.mouse_button ?? "left";
     if (!BUTTONS.has(button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${button}`);
@@ -318,6 +322,7 @@ export class Sky {
 
   async #app(query) {
     const app = await this.backend.ensureApp(required(query, "app"), { background: true });
+    this.lastResolvedAppId = app.id;
     if (!this.trees.has(app.id)) {
       this.trees.set(app.id, assignStableIds(await this.backend.tree(app), this.#idTable(app.id)));
     }
@@ -413,7 +418,7 @@ export class Sky {
   #noteUse(appId) {
     const usage = this.usage.get(appId) ?? { useCount: 0 };
     usage.useCount += 1;
-    usage.lastUsedDate = new Date(this.now()).toISOString();
+    usage.lastUsedDate = this.now();
     this.usage.set(appId, usage);
   }
 
@@ -491,6 +496,15 @@ function freshScreenshotError(value) {
   if (!text) return "Could not capture the window.";
   if (text.includes("CGS_REQUIRE_INIT")) return "CoreGraphics was not initialized (CGS_REQUIRE_INIT).";
   return fitCaptureError(text);
+}
+
+function usedAt(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
 }
 
 function driverIndex(node) {

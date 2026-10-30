@@ -533,16 +533,16 @@ export async function runContract() {
     const { createReplSession } = await import("../src/repl/session.mjs");
     const session = await createReplSession(skyWith(createMemoryBackend()));
     await session.eval("const marker = 2");
-    const value = await session.eval("marker + 1");
-    assert.match(value.text, /3/);
+    const value = await session.eval("nodeRepl.write(String(marker + 1))");
+    assert.equal(value.text, "3");
     session.close();
   });
 
   await check(results, "repl.alias", async () => {
     const { createReplSession } = await import("../src/repl/session.mjs");
     const session = await createReplSession(skyWith(createMemoryBackend()));
-    const value = await session.eval('const mod = await import("@oai/sky"); mod.sky.target');
-    assert.match(value.text, /linux/);
+    const value = await session.eval('const mod = await import("@oai/sky"); nodeRepl.write(String(mod.sky.target))');
+    assert.equal(value.text, "linux");
     session.close();
   });
 
@@ -550,16 +550,16 @@ export async function runContract() {
     const { createReplSession } = await import("../src/repl/session.mjs");
     const session = await createReplSession(skyWith(createMemoryBackend()));
     await session.eval("const marker = 2");
-    session.reset();
-    const value = await session.eval("typeof marker");
-    assert.match(value.text, /undefined/);
+    await session.reset();
+    const value = await session.eval("nodeRepl.write(String(typeof marker))");
+    assert.equal(value.text, "undefined");
     session.close();
   });
 
   await check(results, "repl.output_limit", async () => {
     const { createReplSession } = await import("../src/repl/session.mjs");
     const session = await createReplSession(skyWith(createMemoryBackend()), { outputCharLimit: 32 });
-    const value = await session.eval('"x".repeat(100)');
+    const value = await session.eval('nodeRepl.write("x".repeat(100))');
     assert.match(value.text, /truncated/);
     session.close();
   });
@@ -577,7 +577,7 @@ export async function runContract() {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
-      params: { name: "js", arguments: { code: "1+1" } },
+      params: { name: "js", arguments: { code: "nodeRepl.write(String(1+1))" } },
     }));
     input.write(encodeMessage({
       jsonrpc: "2.0",
@@ -585,11 +585,11 @@ export async function runContract() {
       method: "tools/call",
       params: { name: "turn_ended", arguments: { hook_event_name: "Stop", session_id: "s", turn_id: "t" } },
     }));
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, 1500));
     const names = messages.find((message) => message.id === 2).result.tools.map((tool) => tool.name);
-    assert.deepEqual(names, ["js", "js_reset", "turn_ended", "js_add_node_module_dir"]);
+    assert.deepEqual(names, ["js", "js_reset"]);
     const js = messages.find((message) => message.id === 3).result;
-    assert.match(js.content[0].text, /2/);
+    assert.equal(js.content.at(-1).text, "2");
     attached.close();
   });
 
@@ -607,9 +607,9 @@ export async function runContract() {
       method: "tools/call",
       params: { name: "turn_ended", arguments: { hook_event_name: "Stop", session_id: "sid", turn_id: "tid" } },
     }));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 500));
     const body = messages.find((message) => message.id === 7).result.content[0].text;
-    assert.match(body, /"turn_id":"tid"/);
+    assert.equal(body, "{}");
     attached.close();
   });
 

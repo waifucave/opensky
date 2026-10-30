@@ -122,6 +122,11 @@ export function createMemoryBackend() {
       const { width, height } = snapshot.window;
       return { bytes: solidPng(width, height), width, height, fileWritten: false };
     },
+    async unminimize(app) {
+      const found = requireApp(app);
+      found.minimized = false;
+      found.hidden = false;
+    },
     async click({ app, x, y, button, count, key, duration, elementIndex }) {
       const found = requireApp(app);
       found.focused = true;

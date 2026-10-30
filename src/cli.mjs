@@ -15,7 +15,7 @@ const flags = parseFlags(args[0] && !args[0].startsWith("--") ? args.slice(1) : 
 
 if (command === "help" || flags.help) {
   console.log(`opensky commands
-  repl              MCP REPL on stdio (js, js_reset, turn_ended, js_add_node_module_dir)
+  repl              cua_repl MCP server on stdio (js, js_reset; turn_ended is a hook)
   doctor            Check the desktop backend
   js --code CODE    Evaluate one script against sky
   loop              OpenRouter tool loop. --model sonnet|deepseek. --mock when you have no key

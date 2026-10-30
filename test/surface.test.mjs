@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, mkdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { createMemoryBackend } from "../src/backends/memory.mjs";
+import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
+import { createReplSession } from "../src/repl/session.mjs";
+import { validateToolArgs, InvalidParams } from "../src/repl/validate.mjs";
+import { Sky } from "../src/sky.mjs";
+
+function sky() {
+  return new Sky(createMemoryBackend(), { sleep: async () => {}, now: () => 0 });
+}
+
+async function call(local, name, args, extra = {}) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const messages = [];
+  const parser = createFrameParser((message) => messages.push(message));
+  output.on("data", (chunk) => parser(chunk));
+  const attached = await attachMcp({ input, output, sky: local });
+  input.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name, arguments: args, ...extra },
+  }));
+  const deadline = Date.now() + 4000;
+  while (!messages.some((message) => message.id === 1) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  attached.close();
+  return messages.find((message) => message.id === 1);
+}
+
+test("js schema rejects unknown fields, bad types, and an empty title", () => {
+  assert.throws(() => validateToolArgs("js", { script: "1" }), (error) => {
+    assert.equal(error instanceof InvalidParams, true);
+    assert.equal(error.message, "js: unknown field `script`, expected one of `title`, `code`, `timeout_ms`");
+    return true;
+  });
+  assert.throws(() => validateToolArgs("js", {}), /js: missing field `code`/);
+  assert.throws(() => validateToolArgs("js", { code: 123 }), /js: invalid type: integer `123`, expected a string/);
+  assert.throws(() => validateToolArgs("js", { code: "1", title: "" }), /js: title must be non-empty/);
+  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: 0 }), /js: invalid value: integer `0`, expected a nonzero u64/);
+  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: 1.5 }), /js: invalid type: floating point `1.5`, expected a nonzero u64/);
+  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: "100" }), /js: invalid type: string "100", expected a nonzero u64/);
+  assert.equal(validateToolArgs("js", { code: "1", title: "t".repeat(81) }).title.length, 81);
+  assert.throws(() => validateToolArgs("js_reset", { x: 1 }), /js_reset: unknown field `x`, there are no fields/);
+  assert.throws(() => validateToolArgs("turn_ended", {}), /turn_ended: missing field `hook_event_name`/);
+  assert.throws(() => validateToolArgs("turn_ended", { hook_event_name: "Stop", session_id: "s", turn_id: "t", extra: 1 }), /turn_ended: unknown field `extra`/);
+});
+
+test("tools/list hides turn_ended and js_add_node_module_dir", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const messages = [];
+  const parser = createFrameParser((message) => messages.push(message));
+  output.on("data", (chunk) => parser(chunk));
+  const attached = await attachMcp({ input, output, sky: sky() });
+  input.write(encodeMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" }));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const tools = messages.find((message) => message.id === 2).result.tools;
+  assert.deepEqual(tools.map((tool) => tool.name), ["js", "js_reset"]);
+  assert.deepEqual(tools[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
+  const init = await call(sky(), "nope_tool", {});
+  assert.equal(init.result.isError, true);
+  assert.equal(init.result.content[0].text, "unknown tool: nope_tool");
+  const bad = await call(sky(), "js", { code: 123 });
+  assert.equal(bad.error.code, -32602);
+  assert.match(bad.error.message, /expected a string/);
+  attached.close();
+});
+
+test("js_reset and turn_ended use the cua_repl replies", async () => {
+  const local = sky();
+  local.overlay = { active: true, pill: true };
+  local.clipboardDirty = { text: "dirty" };
+  const reset = await call(local, "js_reset", {});
+  assert.equal(reset.result.content[0].text, "js kernel reset");
+  const ended = await call(local, "turn_ended", { hook_event_name: "Stop", session_id: "s", turn_id: "t" });
+  assert.equal(ended.result.content[0].text, "{}");
+  assert.equal(local.overlay.active, false);
+  const again = await call(local, "turn_ended", { hook_event_name: "Interrupt", session_id: "s", turn_id: "t" });
+  assert.equal(again.result.content[0].text, "{}");
+  const dir = await mkdtemp(path.join(tmpdir(), "opensky-nm-"));
+  const missing = await call(local, "js_add_node_module_dir", { path: path.join(dir, "nope") });
+  assert.equal(missing.error.code, -32602);
+  assert.match(missing.error.message, /path must name a node_modules directory/);
+  const real = path.join(dir, "node_modules");
+  await mkdir(real);
+  const added = await call(local, "js_add_node_module_dir", { path: real });
+  assert.equal(added.result.isError, false);
+});
+
+test("the kernel sandbox drops sky and process and blocks code generation", async () => {
+  const session = await createReplSession(sky());
+  try {
+  const names = await session.eval("nodeRepl.write([typeof cua, typeof agent, typeof sky, typeof process, typeof require, typeof module, typeof exports, typeof __filename, typeof __dirname, typeof tmpDir].join(','))");
+  assert.equal(names.text, "object,object,undefined,undefined,undefined,undefined,undefined,undefined,undefined,string");
+  assert.match(names.intro, /Confirmation policy/);
+  const frozen = await session.eval("nodeRepl.write(String(Object.isFrozen(nodeRepl)) + ' ' + nodeRepl.env.CUA_REPL_ENABLED_SURFACES + ' ' + Object.keys(nodeRepl.env).join(','))");
+  assert.equal(frozen.text, "true browser,computer CUA_REPL_ENABLED_SURFACES");
+  assert.equal(frozen.intro, null);
+  const generated = await session.eval("try { eval('1') } catch (e) { nodeRepl.write(e.message) }");
+  assert.equal(generated.text, "Code generation from strings disallowed for this context");
+  const blocked = await session.eval("try { await import('node:process') } catch (e) { nodeRepl.write(e.message) }");
+  assert.equal(blocked.text, 'Importing module "node:process" is not allowed in node_repl');
+  const meta = await session.eval("nodeRepl.write(JSON.stringify(nodeRepl.requestMeta))", { meta: { b: 1, a: 2 } });
+  assert.equal(meta.text, '{"a":2,"b":1}');
+  const plain = await session.eval("throw new Error('plain boom')");
+  assert.equal(plain.text, "plain boom");
+  assert.equal(plain.isError, true);
+  const objectThrow = await session.eval("throw { code: 1 }");
+  assert.equal(objectThrow.text, "[object Object]");
+  const syntax = await session.eval("let x = ;");
+  assert.equal(syntax.text, "[1:8-1:9]: Unexpected token: ';'");
+  } finally {
+    await session.close();
+  }
+});
+
+test("a timeout resets the kernel and the next cell shows the docs again", async () => {
+  const session = await createReplSession(sky());
+  try {
+  await session.eval("const marker = 4");
+  const timed = await session.eval("while (true) {}", { timeoutMs: 200 });
+  assert.equal(timed.text, "js execution timed out; kernel reset, rerun your request");
+  assert.equal(timed.errorCode, "execution_timeout");
+  const next = await session.eval("nodeRepl.write(String(typeof marker))");
+  assert.equal(next.text, "undefined");
+  assert.match(next.intro, /opensky cua_repl/);
+  } finally {
+    await session.close();
+  }
+});
+
+test("cua errors are plain messages and a bad getApp is in realm", async () => {
+  const session = await createReplSession(sky(), { elicit: async () => true });
+  try {
+  const badApp = await session.eval("try { await cua.getApp(1) } catch (e) { nodeRepl.write([e instanceof Error, e.message].join('|')) }");
+  assert.equal(badApp.text, "true|macOS getApp requires an app name, path, or bundle ID.");
+  const badState = await session.eval("try { await cua.computer.get_app_state({}) } catch (e) { nodeRepl.write(e.message) }");
+  assert.equal(badState.text, "Computer Use app approval requires app to be a plain data property");
+  const missing = await session.eval("try { await cua.getApp('NoSuchApp12345') } catch (e) { nodeRepl.write([e instanceof Error, e.message].join('|')) }");
+  assert.equal(missing.text, "false|Invalid app: NoSuchApp12345");
+  const clicked = await session.eval("try { const app = await cua.getApp('Notes'); await app.click(99999) } catch (e) { nodeRepl.write([e instanceof Error, e.message].join('|')) }");
+  assert.equal(clicked.text, "false|Computer Use server error -10005: 99999 is an invalid element ID");
+  const rpc = await session.eval("try { await nodeRepl.rpc('nope', {}) } catch (e) { nodeRepl.write(e.message) }");
+  assert.equal(rpc.text, "Trusted RPC service is not configured: nope");
+  const separate = await session.eval("const mod = await import('@oai/cua'); nodeRepl.write(String(mod.cua !== cua))");
+  assert.equal(separate.text, "true");
+  const listed = await session.eval("const apps = await cua.listApps(); nodeRepl.write(String(typeof apps[0].lastUsedDate))");
+  assert.equal(listed.text, "number");
+  const state = await session.eval("const s = await cua.computer.get_app_state({ app: 'Notes' }); nodeRepl.write([typeof s.app, typeof s.screenshot.url, typeof s.text, Object.keys(s).sort().join(',')].join('|'))");
+  assert.equal(state.text, "string|string|string|app,screenshot,text");
+  } finally {
+    await session.close();
+  }
+});

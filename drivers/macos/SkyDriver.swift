@@ -1104,7 +1104,24 @@ func isNavigationKey(_ name: String) -> Bool {
     }
 }
 
+func raiseMinimized(_ window: AXUIElement) {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return }
+    let minimized: Bool
+    if let flag = value as? Bool {
+        minimized = flag
+    } else if let number = value as? NSNumber {
+        minimized = number.boolValue
+    } else {
+        return
+    }
+    if minimized {
+        _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+    }
+}
+
 func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
+    raiseMinimized(tree.windowElement)
     clearRecentCaret()
     if try performedAccessibilityClick(message, tree) { return }
     if message["accessibilityOnly"] as? Bool == true {

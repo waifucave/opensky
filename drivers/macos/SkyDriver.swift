@@ -3327,7 +3327,9 @@ func recentApplicationPaths() -> [String] {
         guard let pointer = CFArrayGetValueAtIndex(items, index) else { continue }
         let item = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
         guard let url = resolve(item, 1, nil)?.takeRetainedValue() else { continue }
-        if url.isFileURL { paths.append(url.path) }
+        guard let copied = CFURLCopyPath(url) else { continue }
+        let decoded = (copied as String).removingPercentEncoding ?? (copied as String)
+        if !decoded.isEmpty { paths.append(decoded) }
     }
     return paths
 }

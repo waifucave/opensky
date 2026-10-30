@@ -91,7 +91,8 @@ test("tools/list keeps all four tools and hides two from the model", () => {
   assert.equal(plugin.mcpServers, "./.mcp.json");
   assert.match(launch, /playwright/);
   assert.match(launch, /CUA_REPL_ENABLED_SURFACES/);
-  assert.match(launch, /tmpdir\(\)/);
-  assert.equal(launch.includes(".npm-cache"), false);
+  assert.match(launch, /mkdtempSync/);
+  assert.match(launch, /rmSync/);
+  assert.equal(launch.includes("opensky-npm-cache"), false);
   assert.match(launch, /\["ignore", 2, 2\]/);
 });

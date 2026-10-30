@@ -175,18 +175,23 @@ function parentOf(nodes, node, dropped) {
   return nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
 }
 
+function isHosting(node) {
+  return humanRole(node?.role) === "hosting view" || humanRole(node?.subrole) === "hosting view";
+}
+
 /**
- * Nested hosting views collapse into one unlabeled container. A childless
- * empty group is not numbered, so it cannot skip an index. Toolbars stay.
+ * Hosting views, including a group whose subrole is a hosting view, collapse
+ * into one unlabeled container. Empty wrappers are removed so they cannot
+ * take an index that the printer will skip.
  */
 function simplifyNodes(nodes) {
   const dropped = new Set();
   const hostings = nodes
-    .filter((node) => humanRole(node.role) === "hosting view")
+    .filter((node) => isHosting(node))
     .sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0));
   for (const node of hostings) {
     const parent = parentOf(nodes, node, dropped);
-    if (parent && humanRole(parent.role) === "hosting view") {
+    if (parent && isHosting(parent)) {
       const id = nodeId(node);
       for (const child of nodes) {
         if (child.parentIndex === id) child.parentIndex = node.parentIndex;
@@ -200,23 +205,66 @@ function simplifyNodes(nodes) {
     node.description = "";
     node.identifier = "";
   }
-  for (const node of nodes) {
-    if (dropped.has(node)) continue;
-    const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
-    if (isEmptyGroup(node) && kids.length === 0) dropped.add(node);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const node of nodes) {
+      if (dropped.has(node)) continue;
+      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+      if (isEmptyGroup(node) && kids.length === 0) {
+        dropped.add(node);
+        changed = true;
+      }
+    }
   }
   return nodes.filter((node) => !dropped.has(node));
 }
 
+function wouldPrint(node, parent) {
+  const role = visibleRole(node);
+  if (role === "menu bar item" && node.name === "Apple") return false;
+  if (parent
+    && humanRole(parent.role) !== "standard window"
+    && node.name
+    && node.name === parent.name
+    && humanRole(node.role) === "text") return false;
+  return true;
+}
+
+/** Printed elements, in the same order formatTree emits them. */
+function nodesInPrintOrder(nodes, snapshot) {
+  const frame = snapshot.window;
+  const title = windowTitle(snapshot);
+  const printed = [];
+  const visit = (node, inWeb = false) => {
+    const web = inWeb || inWebContent(node);
+    const kids = orderedChildren(nodes, node, frame, web, title);
+    if (isEmptyGroup(node) && kids.length === 0) return;
+    const parent = nodes.find((item) => nodeId(item) === node.parentIndex);
+    if (wouldPrint(node, parent)) printed.push(node);
+    for (const child of kids) visit(child, web);
+  };
+  const windowRoots = [];
+  const menuRoots = [];
+  for (const node of roots(nodes)) {
+    if (humanRole(node.role) === "menu bar") menuRoots.push(node);
+    else windowRoots.push(node);
+  }
+  for (const node of windowRoots) visit(node);
+  for (const node of menuRoots) visit(node);
+  return printed;
+}
+
 export function assignStableIds(snapshot, previous) {
   const table = idTable(previous);
-  const annotated = annotate(simplifyNodes(withoutApple(snapshot.nodes ?? []).map((node) => ({
+  const simplified = annotate(simplifyNodes(withoutApple(snapshot.nodes ?? []).map((node) => ({
     ...node,
     driverIndex: node.driverIndex ?? node.index,
   }))));
+  const printed = nodesInPrintOrder(simplified, snapshot);
   const fresh = table.byKey.size === 0;
   const used = new Set(table.byKey.values());
-  const nodes = annotated.map((node, ordinal) => {
+  const nodes = printed.map((node, ordinal) => {
     let index = table.byKey.get(node.key);
     if (!Number.isInteger(index)) {
       index = fresh ? ordinal : table.nextId;
@@ -306,7 +354,7 @@ function visibleRole(node) {
   return role;
 }
 
-function formatLine(node, depth, showBounds) {
+function formatLine(node, depth, showBounds, parent) {
   const pad = "\t".repeat(depth);
   const role = visibleRole(node);
   if (role === "menu bar item" && node.name === "Apple") return "";
@@ -342,10 +390,13 @@ function formatLine(node, depth, showBounds) {
   if (role === "scroll bar" && numeric) followers.push(String(node.value));
   else if (!hideValue && !blank(node.value)) followers.push(`Value: ${node.value}`);
   const descText = !blank(node.description) ? String(node.description) : (described && !blank(node.name) ? String(node.name) : "");
-  const wantsDescription = !structural && descText && (described || blank(node.name) || descText !== node.name);
+  const inToolbar = (parent && humanRole(parent.role) === "toolbar") || humanRole(node.subrole) === "toolbar button";
+  const wantsDescription = !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
   const extras = [];
-  if (wantsDescription && followers.length) extras.push(`Description: ${descText}`);
-  else if (wantsDescription && blank(name)) name = ` ${descText}`;
+  if (wantsDescription && (followers.length || inToolbar || described)) {
+    extras.push(`Description: ${descText}`);
+    if (name === ` ${descText}`) name = "";
+  } else if (wantsDescription && blank(name)) name = ` ${descText}`;
   extras.push(...followers);
   const actions = (node.actions ?? []).map(cleanActionName).filter((item) => item && !QUIET_ACTIONS.has(item));
   if (role === "standard window" && !actions.includes("Raise")) actions.push("Raise");
@@ -356,7 +407,10 @@ function formatLine(node, depth, showBounds) {
     else actions.push(...other);
   }
   if (role === "ruler marker" && !actions.some((item) => item.toLowerCase() === "delete")) actions.push("Delete");
-  const shown = actions.map((item) => (item === "confirm" ? "Confirm" : item.toLowerCase() === "delete" ? "Delete" : item));
+  const shown = actions.map((item) => {
+    const titled = { confirm: "Confirm", delete: "Delete", increment: "Increment", decrement: "Decrement", cancel: "Cancel" };
+    return titled[item.toLowerCase()] ?? item;
+  });
   if (shown.length) extras.push(`Secondary Actions: ${shown.join(", ")}`);
   const bounds = showBounds && node.bounds
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`
@@ -384,7 +438,7 @@ export function formatTree(snapshot, options = {}) {
       && node.name
       && node.name === parent.name
       && humanRole(node.role) === "text";
-    const line = formatLine(node, depth, showBounds);
+    const line = formatLine(node, depth, showBounds, parent);
     if (!duplicateText && line) into.push(line);
     for (const child of orderedChildren(nodes, node, frame, web, windowTitle(snapshot))) collect(child, depth + 1, into, web);
   };
@@ -443,7 +497,8 @@ function focusLine(snapshot) {
   if (!Number.isInteger(snapshot?.focusedIndex)) return "The focused UI element is none";
   const node = (snapshot.nodes ?? []).find((item) => item.index === snapshot.focusedIndex);
   if (!node) return `The focused UI element is ${snapshot.focusedIndex}`;
-  const body = formatLine(node, 0, false).replace(/^\d+\s/, "");
+  const parent = (snapshot.nodes ?? []).find((item) => nodeId(item) === node.parentIndex);
+  const body = formatLine(node, 0, false, parent).replace(/^\d+\s/, "");
   return `The focused UI element is ${snapshot.focusedIndex} ${body}`;
 }
 

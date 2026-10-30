@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,18 +23,23 @@ function browserBackendEnabled() {
 const runtime = path.join(root, "runtime");
 const playwright = path.join(runtime, "node_modules", "playwright");
 if (browserBackendEnabled() && existsSync(path.join(runtime, "package.json")) && !existsSync(playwright)) {
-  const installed = spawnSync("npm", [
-    "install",
-    "--omit=dev",
-    "--no-audit",
-    "--no-fund",
-    "--cache",
-    path.join(tmpdir(), "opensky-npm-cache"),
-  ], {
-    cwd: runtime,
-    stdio: ["ignore", 2, 2],
-  });
-  if (installed.status !== 0) process.exit(installed.status ?? 1);
+  const cache = mkdtempSync(path.join(tmpdir(), "opensky-npm-"));
+  try {
+    const installed = spawnSync("npm", [
+      "install",
+      "--omit=dev",
+      "--no-audit",
+      "--no-fund",
+      "--cache",
+      cache,
+    ], {
+      cwd: runtime,
+      stdio: ["ignore", 2, 2],
+    });
+    if (installed.status !== 0) process.exit(installed.status ?? 1);
+  } finally {
+    rmSync(cache, { recursive: true, force: true });
+  }
 }
 
 if (process.platform === "darwin" && existsSync(driverSource) && !existsSync(driverBinary)) {

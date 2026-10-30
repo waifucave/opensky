@@ -14,7 +14,7 @@ function insideMarketplace(root, sourcePath) {
   return Boolean(relative) && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
-test("the marketplace manifest is local and the server starts from another cwd", async () => {
+test("the marketplace manifest is local and the server starts from another cwd", { timeout: 180_000 }, async () => {
   const built = spawnSync(process.execPath, ["scripts/bundle-codex-plugin.mjs"], {
     encoding: "utf8",
     env: { ...process.env, OPENSKY_SKIP_PLAYWRIGHT_BUNDLE: "1" },
@@ -49,6 +49,21 @@ test("the marketplace manifest is local and the server starts from another cwd",
     assert.deepEqual(server.args, ["./launch.mjs"]);
     assert.equal(pluginManifest.mcpServers, "./.mcp.json");
     assert.notEqual(path.resolve(plugin), path.resolve(process.cwd()));
+    if (process.platform === "darwin") {
+      const source = path.join(plugin, "runtime", "drivers", "macos", "SkyDriver.swift");
+      const binary = path.join(plugin, "runtime", "drivers", "macos", "opensky-sky-driver");
+      const compiled = spawnSync("swiftc", [
+        "-o", binary,
+        source,
+        "-framework", "Cocoa",
+        "-framework", "ApplicationServices",
+        "-framework", "Carbon",
+        "-framework", "CoreVideo",
+        "-framework", "ScreenCaptureKit",
+      ], { timeout: 150_000 });
+      assert.equal(compiled.status, 0, compiled.stderr?.toString() || "swiftc failed");
+      assert.equal(existsSync(binary), true);
+    }
     child = spawn(process.execPath, server.args, {
       cwd: plugin,
       env: { ...process.env, OPENSKY_BACKEND: "memory" },
@@ -59,7 +74,7 @@ test("the marketplace manifest is local and the server starts from another cwd",
     child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
     child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
-    const deadline = Date.now() + 8000;
+    const deadline = Date.now() + 90_000;
     while (!stdout.includes("\"js\"") && Date.now() < deadline) {
       if (child.exitCode != null) break;
       await new Promise((resolve) => setTimeout(resolve, 30));

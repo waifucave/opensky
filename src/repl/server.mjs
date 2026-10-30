@@ -11,6 +11,14 @@ if (!globalThis.__openskyLoaderRegistered) {
 
 const OUTPUT_TOKEN_LIMIT = 25_000;
 
+function sortedKeys(value) {
+  if (Array.isArray(value)) return value.map(sortedKeys);
+  if (!value || typeof value !== "object") return value;
+  const out = {};
+  for (const key of Object.keys(value).sort()) out[key] = sortedKeys(value[key]);
+  return out;
+}
+
 export function encodeMessage(message, framing = "content-length") {
   const body = Buffer.from(JSON.stringify(message));
   if (framing === "ndjson") return Buffer.concat([body, Buffer.from("\n")]);
@@ -308,28 +316,28 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       const meta = {};
       const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
       if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;
-      if (evaluated.invalidApp) {
+      if (evaluated.touched.apps.length) {
+        meta["codex/toolSurface"] = {
+          app: { appId: evaluated.touched.apps[0], kind: "appId" },
+          kind: "computerUse",
+        };
+      } else if (evaluated.invalidApp || evaluated.isError) {
         meta["codex/toolSurface"] = { app: null, kind: "computerUse" };
       } else if (evaluated.touched.browsers.length) {
         meta["codex/toolSurface"] = {
-          kind: "browserUse",
           backend: "chrome",
           browserFamily: "chrome",
           browserId: evaluated.touched.browsers[0],
+          kind: "browserUse",
         };
         meta["codex/browserUse"] = true;
         meta.browser_use = {};
-      } else if (evaluated.touched.apps.length) {
-        meta["codex/toolSurface"] = {
-          app: { kind: "appId", appId: evaluated.touched.apps[0] },
-          kind: "computerUse",
-        };
       }
       if (evaluated.isError) {
         meta["codex/telemetry"] = { error_code: evaluated.errorKind || evaluated.errorCode || "unknown" };
       }
       if (!content.length) content.push({ type: "text", text: "" });
-      return { content, isError: evaluated.isError, _meta: meta };
+      return { content, isError: evaluated.isError, _meta: sortedKeys(meta) };
     }
     if (name === "js_reset") {
       await session.reset();

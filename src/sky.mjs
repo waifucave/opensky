@@ -7,7 +7,7 @@ import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from ".
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
-import { orderListedApps } from "./listed-apps.mjs";
+import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
 import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree } from "./tree.mjs";
 
 const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
@@ -53,6 +53,7 @@ export class Sky {
     this.captureFailures = 0;
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
+    this.clickedFocus = new Map();
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
@@ -67,6 +68,7 @@ export class Sky {
     this.idTables.clear();
     this.previousTextRead.clear();
     this.lastActionAt.clear();
+    this.clickedFocus?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
   }
@@ -101,7 +103,7 @@ export class Sky {
           useCount,
         };
       });
-    return orderListedApps(listed);
+    return orderListedApps(listed.filter((app) => !isOmittedNonRunning(app)));
   }
 
   async get_app_state(args) {
@@ -113,11 +115,20 @@ export class Sky {
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
     if ((raw.minimized || raw.parked) && previous?.snapshot && !args?.disableDiff) {
-      const rendered = diffTrees(previous.snapshot, previous.snapshot, {
+      const nodes = previous.snapshot.nodes ?? [];
+      const mapped = Number.isInteger(raw.focusedIndex)
+        ? nodes.find((node) => node.driverIndex === raw.focusedIndex)
+        : null;
+      const clicked = this.clickedFocus.get(app.id);
+      const focusedIndex = mapped
+        ? mapped.index
+        : (Number.isInteger(clicked) ? clicked : null);
+      const snapshot = { ...previous.snapshot, focusedIndex };
+      const rendered = diffTrees(snapshot, snapshot, {
         ...treeOptions,
-        omitFocus: !Number.isInteger(raw.focusedIndex),
+        omitFocus: !Number.isInteger(focusedIndex),
       });
-      return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText, Boolean(previous.read));
+      return this.#stateFrom(app, snapshot, rendered, args, previous.fullText, Boolean(previous.read));
     }
     const forceFull = previous ? !previous.read : false;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
@@ -189,6 +200,7 @@ export class Sky {
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
     });
+    if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
   }
 
@@ -314,7 +326,8 @@ export class Sky {
       selectionType,
     });
     this.#markAction(app.id);
-    return selected ?? null;
+    if (!selected) return null;
+    return { caret: selected.caret, end: selected.end, start: selected.start };
   }
 
   async set_value(args) {

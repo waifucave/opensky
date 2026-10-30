@@ -3,7 +3,7 @@ import test from "node:test";
 import { readdir, readFile } from "node:fs/promises";
 import { PassThrough } from "node:stream";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
-import { orderListedApps } from "../src/listed-apps.mjs";
+import { isOmittedNonRunning, orderListedApps } from "../src/listed-apps.mjs";
 import { redactSource, createReplSession } from "../src/repl/session.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
@@ -44,9 +44,12 @@ test("golden parity fixtures stay green", async () => {
 
   const calculator = loaded.find((item) => item.id === "calculator-tree");
   const calculatorText = renderFixture(calculator);
+  assert.equal(calculatorText, calculator.output);
   for (const snippet of calculator.contains) assert.match(calculatorText, new RegExp(snippet.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   for (const snippet of calculator.absent) assert.equal(calculatorText.includes(snippet), false, snippet);
-  assert.ok(calculatorText.indexOf(calculator.toolbarAfter) < calculatorText.search(/^\t\d+ toolbar$/m));
+  const equalsNumber = Number(calculatorText.match(/(\d+) button Equals/)[1]);
+  const toolbarNumber = Number(calculatorText.match(/(\d+) toolbar/)[1]);
+  assert.ok(toolbarNumber > equalsNumber);
   assert.match(calculatorText, /^\t+\d+ container$/m);
   assert.match(calculatorText, /The focused UI element is \d+ scroll area/);
 
@@ -79,6 +82,36 @@ test("golden parity fixtures stay green", async () => {
     assert.equal(found.useCount, app.useCount);
     assert.equal(found.isRunning, app.isRunning);
   }
+  const visible = orderListedApps(listed.apps.filter((app) => !isOmittedNonRunning(app)));
+  assert.deepEqual(visible.map((app) => app.displayName), listed.kept);
+  assert.deepEqual(listed.apps.filter((app) => isOmittedNonRunning(app)).map((app) => app.displayName), listed.omitted);
+  assert.equal(isOmittedNonRunning({ isRunning: false, id: "com.apple.DiskImageMounter", path: "/System/Library/CoreServices/DiskImageMounter.app" }), true);
+  const driver = await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8");
+  assert.match(driver, /kMDItemContentType == 'com\.apple\.application-bundle' && kMDItemFSName == '\*\.app' && kMDItemLastUsedDate_Ranking >= \$time\.today\(-30\)/);
+  assert.match(driver, /fromMetadataQueryString/);
+  assert.equal(driver.includes("applicationDirectories"), false);
+  assert.match(driver, /for index in 0\.\.<query\.resultCount/);
+
+  const gap = loaded.find((item) => item.id === "index-gap");
+  const gapText = renderFixture(gap);
+  assert.equal(gapText, gap.output);
+  const gapNumbers = [...gapText.matchAll(/^\t*(\d+) /gm)].map((match) => Number(match[1]));
+  assert.deepEqual(gapNumbers, gapNumbers.map((_, index) => index));
+  assert.match(gapText, /minimize button/);
+
+  const backend = createMemoryBackend();
+  const clicked = new Sky(backend, { sleep: async () => {}, now: () => 0 });
+  const opened = await clicked.get_app_state({ app: "Notes", capture: false });
+  void opened.text;
+  const textIndex = opened.text.split("\n").map((line) => /^\t*(\d+) text/.exec(line)).find(Boolean);
+  await clicked.click({ app: "Notes", element_index: Number(textIndex[1]) });
+  const selected = await clicked.select_text({ app: "Notes", element_index: Number(textIndex[1]), text: "beta" });
+  assert.deepEqual(Object.keys(selected), ["caret", "end", "start"]);
+  backend.configure("Notes", { minimized: true, focusedIndex: null });
+  const afterClick = await clicked.get_app_state({ app: "Notes", capture: false });
+  assert.match(afterClick.text, new RegExp(`The focused UI element is ${textIndex[1]} text`));
+
+  const imports = loaded.find((item) => item.id === "imports");
 
   const repl = loaded.find((item) => item.id === "repl");
   assert.equal(
@@ -109,7 +142,13 @@ test("golden parity fixtures stay green", async () => {
   const meta = await session.eval("nodeRepl.write(Object.keys(nodeRepl.requestMeta).join(','))", {
     meta: { "codex/sandbox-state-meta": { leaked: true }, callId: "c" },
   });
+  const skyMod = await session.eval("const mod = await import('@oai/sky'); nodeRepl.write(Object.keys(mod).sort().join(','))");
+  const cuaMod = await session.eval("const mod = await import('@oai/cua'); nodeRepl.write(Object.keys(mod).sort().join(','))");
+  const badArgs = await session.eval("const app = await cua.getApp('Notes'); await app.click('no')");
   await session.close();
+  assert.equal(skyMod.text, imports.sky.join(","));
+  assert.equal(cuaMod.text, imports.cua.join(","));
+  assert.equal(badArgs.errorKind, "type_error");
   assert.equal(lengths.text, `${repl.methodLengths.getAXState},${repl.methodLengths.click},${repl.methodLengths.scroll}`);
   assert.equal(meta.text.split(",").includes(repl.hiddenMeta), false);
   const byId = (id) => messages.find((message) => message.id === id);
@@ -119,4 +158,45 @@ test("golden parity fixtures stay green", async () => {
   assert.equal(texts(2).includes(repl.timeoutText), true);
   assert.equal(byId(2).result.isError, true);
   assert.deepEqual(Object.keys(byId(5).result._meta["codex/toolSurface"]), repl.toolSurfaceKeys);
+  assert.deepEqual(Object.keys(byId(5).result._meta), Object.keys(byId(5).result._meta).sort());
+  const input2 = new PassThrough();
+  const output2 = new PassThrough();
+  const messages2 = [];
+  const parser2 = createFrameParser((message) => messages2.push(message));
+  output2.on("data", (chunk) => parser2(chunk));
+  const attached2 = await attachMcp({
+    input: input2,
+    output: output2,
+    sky: new Sky(createMemoryBackend(), { sleep: async () => {}, now: () => 0 }),
+    elicit: async () => true,
+  });
+  input2.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "js", arguments: { code: "await cua.getApp('Notes'); await cua.getState(); nodeRepl.write('ok')" } },
+  }));
+  const surfaceDeadline = Date.now() + 8000;
+  while (!messages2.some((message) => message.id === 1) && Date.now() < surfaceDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const surface = messages2.find((message) => message.id === 1).result._meta["codex/toolSurface"];
+  assert.equal(surface.kind, "computerUse");
+  assert.deepEqual(Object.keys(surface.app), ["appId", "kind"]);
+  input2.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "js", arguments: { code: "const app = await cua.getApp('Notes'); await app.click('no')" } },
+  }));
+  const badDeadline = Date.now() + 8000;
+  while (!messages2.some((message) => message.id === 2) && Date.now() < badDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const failed = messages2.find((message) => message.id === 2).result;
+  assert.equal(failed.isError, true);
+  assert.equal(failed._meta["codex/telemetry"].error_code, "type_error");
+  assert.equal(failed._meta["codex/toolSurface"].kind, "computerUse");
+  assert.deepEqual(Object.keys(failed._meta), Object.keys(failed._meta).sort());
+  attached2.close();
 });

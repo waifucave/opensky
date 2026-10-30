@@ -438,7 +438,7 @@ context[Symbol("kPerContextModuleId")] = 1;
 const checks = vm.runInContext(`({
   getApp(target) {
     if (typeof target !== "string" || target.trim() === "") {
-      throw new Error("macOS getApp requires an app name, path, or bundle ID.");
+      throw new TypeError("macOS getApp requires an app name, path, or bundle ID.");
     }
   },
   pressKey(key) {
@@ -446,7 +446,7 @@ const checks = vm.runInContext(`({
   },
   computerState(args) {
     if (args == null || typeof args !== "object" || Array.isArray(args) || typeof args.app !== "string") {
-      throw new Error("Computer Use app approval requires app to be a plain data property");
+      throw new TypeError("Computer Use app approval requires app to be a plain data property");
     }
   },
   getTab(ref) {
@@ -528,19 +528,17 @@ async function linker(specifier) {
   }
   if (specifier === prevUrl && prevModule) return prevModule;
   if (specifier === "@oai/sky" || specifier === "@oai/sky/service") {
-    return moduleFor(specifier, () => synthetic(specifier, specifier.endsWith("/service") ? ["handleRpc"] : ["sky", "default"], (module) => {
+    return moduleFor(specifier, () => synthetic(specifier, specifier.endsWith("/service") ? ["handleRpc"] : ["sky"], (module) => {
       if (specifier.endsWith("/service")) {
         module.setExport("handleRpc", (request) => callHost("rpc", { service: "sky", request }));
       } else {
         module.setExport("sky", skyObject);
-        module.setExport("default", { sky: skyObject });
       }
     }));
   }
   if (specifier === "@oai/cua") {
-    return moduleFor(specifier, () => synthetic(specifier, ["cua", "default"], (module) => {
+    return moduleFor(specifier, () => synthetic(specifier, ["cua"], (module) => {
       module.setExport("cua", importedCua);
-      module.setExport("default", { cua: importedCua });
     }));
   }
   if (ALLOWED.has(specifier)) return nativeModule(specifier);
@@ -571,6 +569,15 @@ function formatSyntax(error, code) {
   const line = before.split("\n").length;
   const col = at - (before.lastIndexOf("\n") + 1);
   return `[${line}:${col}-${line}:${col + Math.max(token.length, 1)}]: ${message}`;
+}
+
+function classifyError(error) {
+  const message = String(error?.message ?? "");
+  if (/not allowed in node_repl/.test(message)) return "import_error";
+  if (error?.name === "SyntaxError") return "syntax_error";
+  if (error?.name === "ReferenceError") return "reference_error";
+  if (error?.name === "TypeError" || /invalid type|invalid value|invalid params|must be|must include|expected a /i.test(message)) return "type_error";
+  return "unknown";
 }
 
 function errorText(error, code) {
@@ -679,7 +686,7 @@ parentPort.on("message", async (msg) => {
       emits: state.emits,
       output: [{ type: "text", text: errorText(error, String(msg.code ?? "")), kind: "write" }, ...state.output.filter((item) => item.kind === "emit" || item.type === "image")],
       isError: true,
-      errorKind: /not allowed in node_repl/.test(String(error?.message ?? "")) ? "import_error" : error?.name === "SyntaxError" ? "syntax_error" : error?.name === "TypeError" ? "type_error" : error?.name === "ReferenceError" ? "reference_error" : "unknown",
+      errorKind: classifyError(error),
       invalidApp: String(error?.message ?? "").startsWith("Invalid app:"),
       rewrite: state.rewrite,
     });

@@ -744,7 +744,7 @@ test("structural containers collapse and unnamed controls keep their labels", ()
   assert.match(text, /The focused UI element is \d+ scroll area Description: Edit field/);
   assert.match(text, /text te\.rtf/);
   assert.equal(text.includes("Value: te.rtf"), false);
-  const fullscreen = Number(text.match(/(\d+) full screen button/)[1]);
-  const menu = Number(text.match(/(\d+) menu button Description: list style/)[1]);
-  assert.equal(menu, fullscreen + 1);
+  const numbers = [...text.matchAll(/^\t*(\d+) /gm)].map((match) => Number(match[1]));
+  const unique = [...new Set(numbers)].sort((a, b) => a - b);
+  assert.deepEqual(unique, unique.map((_, index) => unique[0] + index));
 });

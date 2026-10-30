@@ -197,7 +197,6 @@ export function createDispatch(sky, hooks = {}) {
       if (name === "getState") {
         const apps = await listApps();
         const listed = [...browsers.values()].map((browser) => publicBrowser(browser, true));
-        if (listed.length) noteBrowser(listed[0].id);
         return { value: { apps, browsers: listed } };
       }
       if (name === "getApp") {

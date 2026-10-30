@@ -2747,11 +2747,13 @@ func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pix
 
 typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
 
-func captureWindowBacking(_ wid: CGWindowID) -> CGImage? {
+func captureWindowBacking(_ wid: CGWindowID, nominal: Bool = false) -> CGImage? {
     guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage") else { return nil }
     let create = unsafeBitCast(symbol, to: WindowImageFn.self)
     let list: UInt32 = 1 << 3
-    let imageOptions: UInt32 = (1 << 0) | (1 << 3)
+    // nominal is kCGWindowImageNominalResolution (1 << 4). The default path keeps
+    // boundsIgnoreFraming | bestResolution.
+    let imageOptions: UInt32 = nominal ? ((1 << 0) | (1 << 4)) : ((1 << 0) | (1 << 3))
     return create(.null, list, UInt32(wid), imageOptions)?.takeRetainedValue()
 }
 
@@ -2808,6 +2810,20 @@ func croppedContent(_ image: CGImage) -> CGImage {
     let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
     if rect.width >= full.width * 0.9 && rect.height >= full.height * 0.9 { return image }
     return image.cropping(to: rect) ?? image
+}
+
+/// A Stage Manager strip is about 64×127. Reject that, including when it has been
+/// drawn into the accessibility frame, and keep only content at least 200px on both sides.
+func fullWindowImage(_ image: CGImage) -> CGImage? {
+    if imageIsBlank(image) { return nil }
+    let cropped = croppedContent(image)
+    if cropped.width < 200 || cropped.height < 200 { return nil }
+    return cropped
+}
+
+func captureNote(_ message: String) {
+    let line = "opensky capture: \(message)\n"
+    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
 }
 
 func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
@@ -2872,10 +2888,36 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
             }
+            if parked {
+                let axPointW = max(axW, 1)
+                let axPointH = max(axH, 1)
+                let axScale = backingScale(axFrame)
+                let axPixelW = max(Int((CGFloat(axW) * axScale).rounded()), 1)
+                let axPixelH = max(Int((CGFloat(axH) * axScale).rounded()), 1)
+                // The window stays parked. These two attempts ask for its real frame;
+                // a 64×127 strip drawn into that frame is rejected.
+                let independent = await captureOne(window, axPixelW, axPixelH, nil, false, false, true, facts, false)
+                if let image = independent.0 {
+                    let content = croppedContent(image)
+                    captureNote("desktopIndependentWindow \(image.width)x\(image.height) content \(content.width)x\(content.height) scaleToFit=false")
+                    if let full = fullWindowImage(image), keep(full, axPointW, axPointH) { return }
+                } else {
+                    captureNote("desktopIndependentWindow failed: \(independent.1 ?? "no image")")
+                }
+                box.data = nil
+                if let nominal = captureWindowBacking(window.windowID, nominal: true) {
+                    let content = croppedContent(nominal)
+                    captureNote("CGWindowListCreateImage nominalResolution \(nominal.width)x\(nominal.height) content \(content.width)x\(content.height)")
+                    if let full = fullWindowImage(nominal), keep(full, axPointW, axPointH) { return }
+                } else {
+                    captureNote("CGWindowListCreateImage nominalResolution returned nil")
+                }
+            }
             if parked, let backing = captureWindowBacking(window.windowID) {
                 let image = croppedContent(backing)
                 let pointW = max(Int(image.width), 1)
                 let pointH = max(Int(image.height), 1)
+                captureNote("CGWindowListCreateImage boundsIgnoreFraming|bestResolution \(image.width)x\(image.height)")
                 if image.width >= 200 && image.height >= 200 {
                     if keep(image, axW, axH) { return }
                 } else if keep(image, pointW, pointH) { return }
@@ -3238,20 +3280,13 @@ func isoDate(_ date: Date) -> String {
     ISO8601DateFormatter().string(from: date)
 }
 
-func applicationDirectories() -> [String] {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    return [
-        "/Applications",
-        "/System/Applications",
-        "/System/Applications/Utilities",
-        (home as NSString).appendingPathComponent("Applications"),
-    ]
-}
-
 func spotlightApps() -> [[String: Any]] {
     let query = NSMetadataQuery()
     query.searchScopes = [NSMetadataQueryLocalComputerScope]
-    query.predicate = NSPredicate(format: "kMDItemContentTypeTree == %@", "com.apple.application-bundle")
+    // 30 days is inside the 3–86 day window that reproduced the reference set.
+    // This is Spotlight's ranking predicate, not a client-side date cut.
+    let spotlight = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == '*.app' && kMDItemLastUsedDate_Ranking >= $time.today(-30)"
+    query.predicate = NSPredicate(fromMetadataQueryString: spotlight) ?? NSPredicate(value: false)
     query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
     let box = LaunchBox()
     let token = NotificationCenter.default.addObserver(
@@ -3279,8 +3314,7 @@ func spotlightApps() -> [[String: Any]] {
     NotificationCenter.default.removeObserver(token)
     if !box.done { return [] }
     var items: [[String: Any]] = []
-    let limit = min(query.resultCount, 200)
-    for index in 0..<limit {
+    for index in 0..<query.resultCount {
         guard let item = query.result(at: index) as? NSMetadataItem else { continue }
         let path = item.value(forAttribute: "kMDItemPath") as? String ?? ""
         if !path.hasSuffix(".app") || path.contains(".app/") { continue }
@@ -3323,6 +3357,27 @@ func suppressesUsage(_ bundle: Bundle?) -> Bool {
     return flag("LSUIElement") || flag("LSBackgroundOnly")
 }
 
+func isBrowserBundle(_ id: String) -> Bool {
+    let browsers: Set<String> = [
+        "com.apple.safari",
+        "org.mozilla.firefox",
+        "com.microsoft.edgemac",
+        "com.brave.browser",
+        "com.operasoftware.opera",
+        "com.vivaldi.vivaldi",
+        "company.thebrowser.browser",
+        "org.chromium.chromium",
+        "com.google.chrome.canary",
+        "com.google.chrome.dev",
+        "com.google.chrome.beta",
+    ]
+    return browsers.contains(id.lowercased())
+}
+
+func isCoreServicesHelper(_ path: String) -> Bool {
+    path.contains("/System/Library/CoreServices/") || path.contains("/System/Library/PrivateFrameworks/")
+}
+
 func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
     let recent = spotlightApps()
     var byPath: [String: [String: Any]] = [:]
@@ -3344,10 +3399,10 @@ func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
     if !runningOnly {
         for item in recent {
             guard let path = item["path"] as? String, !path.isEmpty, !seen.contains(path) else { continue }
-            let parent = (path as NSString).deletingLastPathComponent
-            if !applicationDirectories().contains(parent) { continue }
             if item["lastUsedDate"] == nil { continue }
             let bundle = Bundle(url: URL(fileURLWithPath: path))
+            let id = (item["id"] as? String) ?? bundle?.bundleIdentifier ?? ""
+            if isBrowserBundle(id) || isCoreServicesHelper(path) { continue }
             if suppressesUsage(bundle) { continue }
             seen.insert(path)
             apps.append(item)

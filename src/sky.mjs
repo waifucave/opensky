@@ -7,6 +7,7 @@ import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from ".
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
+import { orderListedApps } from "./listed-apps.mjs";
 import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree } from "./tree.mjs";
 
 const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
@@ -99,16 +100,8 @@ export class Sky {
           lastUsedDate: cocoaDay(usage.lastUsedDate ?? app.lastUsedDate),
           useCount,
         };
-      })
-      .sort((a, b) => {
-        const running = Number(b.isRunning) - Number(a.isRunning);
-        if (running) return running;
-        const date = (b.lastUsedDate ?? -Infinity) - (a.lastUsedDate ?? -Infinity);
-        if (date) return date;
-        return (b.useCount ?? -Infinity) - (a.useCount ?? -Infinity)
-          || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""));
       });
-    return listed;
+    return orderListedApps(listed);
   }
 
   async get_app_state(args) {
@@ -120,7 +113,10 @@ export class Sky {
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
     if ((raw.minimized || raw.parked) && previous?.snapshot && !args?.disableDiff) {
-      const rendered = diffTrees(previous.snapshot, previous.snapshot, { ...treeOptions, omitFocus: true });
+      const rendered = diffTrees(previous.snapshot, previous.snapshot, {
+        ...treeOptions,
+        omitFocus: !Number.isInteger(raw.focusedIndex),
+      });
       return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText, Boolean(previous.read));
     }
     const forceFull = previous ? !previous.read : false;

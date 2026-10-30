@@ -13,12 +13,25 @@ if (!existsSync(cli)) {
   process.exit(1);
 }
 
+function browserBackendEnabled() {
+  const surfaces = process.env.CUA_REPL_ENABLED_SURFACES;
+  if (surfaces == null || surfaces === "") return false;
+  return surfaces.split(",").map((part) => part.trim()).includes("browser");
+}
+
 const runtime = path.join(root, "runtime");
 const playwright = path.join(runtime, "node_modules", "playwright");
-if (process.env.OPENSKY_BACKEND !== "memory" && existsSync(path.join(runtime, "package.json")) && !existsSync(playwright)) {
-  const installed = spawnSync("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+if (browserBackendEnabled() && existsSync(path.join(runtime, "package.json")) && !existsSync(playwright)) {
+  const installed = spawnSync("npm", [
+    "install",
+    "--omit=dev",
+    "--no-audit",
+    "--no-fund",
+    "--cache",
+    path.join(runtime, ".npm-cache"),
+  ], {
     cwd: runtime,
-    stdio: "inherit",
+    stdio: ["ignore", 2, 2],
   });
   if (installed.status !== 0) process.exit(installed.status ?? 1);
 }
@@ -32,7 +45,7 @@ if (process.platform === "darwin" && existsSync(driverSource) && !existsSync(dri
     "-framework", "Carbon",
     "-framework", "CoreVideo",
     "-framework", "ScreenCaptureKit",
-  ], { stdio: "inherit" });
+  ], { stdio: ["ignore", 2, 2] });
   if (compiled.status !== 0) process.exit(compiled.status ?? 1);
 }
 

@@ -39,44 +39,48 @@ const sandbox = {};
 const context = vm.createContext(sandbox, { codeGeneration: { strings: false } });
 const latePresent = LATE_GLOBALS.filter((name) => globalThis[name] !== undefined);
 const earlyPresent = EARLY_GLOBALS.filter((name) => globalThis[name] !== undefined);
-context.__openskySeed = {
-  early: Object.fromEntries(earlyPresent.map((name) => [name, globalThis[name]])),
-  late: Object.fromEntries(latePresent.map((name) => [name, globalThis[name]])),
-};
 vm.runInContext(`
 globalThis.console = globalThis.console;
-for (const name of Object.keys(globalThis.__openskySeed.early)) {
-  if (globalThis[name] === undefined) globalThis[name] = globalThis.__openskySeed.early[name];
-}
 globalThis.__STATSIG__ = {};
 globalThis.agent = {};
 globalThis.cua = {};
-globalThis.global = globalThis;
-for (const name of Object.keys(globalThis.__openskySeed.late)) globalThis[name] = globalThis.__openskySeed.late[name];
-delete globalThis.__openskySeed;
-globalThis.nodeRepl = {};
-globalThis.tmpDir = "";
 `, context);
+for (const name of earlyPresent) {
+  if (context[name] === undefined) context[name] = globalThis[name];
+}
+context.global = context;
+for (const name of latePresent) context[name] = globalThis[name];
+context.nodeRepl = {};
+context.tmpDir = "";
 
-const asRealmFunction = vm.runInContext(
-  "(fn) => function (...args) { return fn.apply(this, args); }",
-  context,
-);
-const revive = vm.runInContext(`function revive(value) {
-  if (value == null || typeof value !== "object") return value;
-  if (typeof value === "function") return value;
-  if (ArrayBuffer.isView(value)) return value;
-  const tag = Object.prototype.toString.call(value);
-  if (tag === "[object Error]") return value;
-  if (Array.isArray(value)) {
-    const out = [];
-    for (let i = 0; i < value.length; i += 1) out.push(revive(value[i]));
+const asRealmFunction = vm.runInContext(`(function () {
+  function bind(fn) {
+    const count = typeof fn.length === "number" ? fn.length : 0;
+    if (count <= 0) return function () { return fn.apply(this, arguments); };
+    if (count === 1) return function (a) { return fn.apply(this, arguments); };
+    if (count === 2) return function (a, b) { return fn.apply(this, arguments); };
+    return function (a, b, c) { return fn.apply(this, arguments); };
+  }
+  return bind;
+})()`, context);
+const revive = vm.runInContext(`(function () {
+  function copyValue(value) {
+    if (value == null || typeof value !== "object") return value;
+    if (typeof value === "function") return value;
+    if (ArrayBuffer.isView(value)) return value;
+    const tag = Object.prototype.toString.call(value);
+    if (tag === "[object Error]") return value;
+    if (Array.isArray(value)) {
+      const out = [];
+      for (let i = 0; i < value.length; i += 1) out.push(copyValue(value[i]));
+      return out;
+    }
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = copyValue(value[key]);
     return out;
   }
-  const out = {};
-  for (const key of Object.keys(value)) out[key] = revive(value[key]);
-  return out;
-} revive`, context);
+  return copyValue;
+})()`, context);
 const realmObject = vm.runInContext(
   `(spec) => {
     const obj = {};
@@ -164,10 +168,15 @@ context.console = {
   error(...args) { this.log(...args); },
 };
 
+const HIDDEN_META = new Set(["codex/sandbox-state-meta"]);
+
 function freezeMeta(meta) {
   const source = meta && typeof meta === "object" ? meta : {};
   const out = {};
-  for (const key of Object.keys(source).sort()) out[key] = freezeValue(source[key]);
+  for (const key of Object.keys(source).sort()) {
+    if (HIDDEN_META.has(key)) continue;
+    out[key] = freezeValue(source[key]);
+  }
   return Object.freeze(out);
 }
 

@@ -2,7 +2,7 @@
   "name": "opensky",
   "version": "0.1.0",
   "description": "Computer use through the cua_repl JavaScript runtime.",
-  "mcpServers": ".mcp.json",
+  "mcpServers": "./.mcp.json",
   "hooks": {
     "hooks": {
       "Stop": [

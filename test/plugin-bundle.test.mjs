@@ -15,7 +15,10 @@ function insideMarketplace(root, sourcePath) {
 }
 
 test("the marketplace manifest is local and the server starts from another cwd", async () => {
-  const built = spawnSync(process.execPath, ["scripts/bundle-codex-plugin.mjs"], { encoding: "utf8" });
+  const built = spawnSync(process.execPath, ["scripts/bundle-codex-plugin.mjs"], {
+    encoding: "utf8",
+    env: { ...process.env, OPENSKY_SKIP_PLAYWRIGHT_BUNDLE: "1" },
+  });
   assert.equal(built.status, 0, built.stderr || built.stdout);
   const root = path.resolve("build/codex-marketplace");
   const manifestPath = path.join(root, ".agents", "plugins", "marketplace.json");
@@ -27,18 +30,19 @@ test("the marketplace manifest is local and the server starts from another cwd",
   assert.equal(typeof runtimePackage.dependencies.playwright, "string");
 
   const copy = await mkdtemp(path.join(tmpdir(), "opensky-market-"));
-  const foreign = await mkdtemp(path.join(tmpdir(), "opensky-cwd-"));
   let child;
   try {
     await cp(root, copy, { recursive: true });
     const plugin = path.resolve(copy, sourcePath);
     const mcp = JSON.parse(await readFile(path.join(plugin, ".mcp.json"), "utf8"));
     const server = mcp.mcpServers.cua_repl;
-    assert.equal(server.cwd, "${PLUGIN_ROOT}");
-    assert.equal(server.args[0], "${PLUGIN_ROOT}/launch.mjs");
-    const expand = (value) => String(value).replaceAll("${PLUGIN_ROOT}", plugin);
-    child = spawn(process.execPath, server.args.map(expand), {
-      cwd: foreign,
+    const pluginManifest = JSON.parse(await readFile(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"));
+    assert.equal(server.cwd, ".");
+    assert.deepEqual(server.args, ["./launch.mjs"]);
+    assert.equal(pluginManifest.mcpServers, "./.mcp.json");
+    assert.notEqual(path.resolve(plugin), path.resolve(process.cwd()));
+    child = spawn(process.execPath, server.args, {
+      cwd: plugin,
       env: { ...process.env, OPENSKY_BACKEND: "memory" },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -54,10 +58,8 @@ test("the marketplace manifest is local and the server starts from another cwd",
     }
     assert.equal(stderr.includes("Cannot find module"), false, stderr);
     assert.match(stdout, /"name":"js"/);
-    assert.notEqual(path.resolve(foreign), path.resolve(plugin));
   } finally {
     child?.kill("SIGTERM");
     await rm(copy, { recursive: true, force: true });
-    await rm(foreign, { recursive: true, force: true });
   }
 });

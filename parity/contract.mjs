@@ -178,7 +178,7 @@ export async function runContract() {
     const local = skyWith(backend, { shotDir });
     const first = await local.get_app_state({ app: "Notes" });
     void first.text;
-    backend.configure("Notes", { minimized: true });
+    backend.configure("Notes", { minimized: true, focusedIndex: null });
     const parked = await local.get_app_state({ app: "Notes" });
     assert.match(parked.text, /^There has been no change/);
     assert.equal(parked.text.includes("focused"), false);

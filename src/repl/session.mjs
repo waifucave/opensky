@@ -219,7 +219,7 @@ export async function createReplSession(sky, options = {}) {
         text: "js execution timed out; kernel reset, rerun your request",
         images: [],
         emits: [],
-        output: [],
+        output: [{ type: "text", text: "js execution timed out; kernel reset, rerun your request", kind: "write" }],
         isError: true,
         errorCode: "execution_timeout",
         intro: null,

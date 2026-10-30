@@ -803,10 +803,17 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
     }
     var focusedIndex: Any = NSNull()
     var selected = ""
-    if let rawFocused = axCopy(root, AX.focusedUIElement), let focusedElement = axElementValue(rawFocused) {
+    if let rawFocused = axCopy(root, AX.focusedUIElement), var focusedElement = axElementValue(rawFocused) {
         selected = selectionText(focusedElement)
-        if let match = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) }) {
-            focusedIndex = match
+        var guardCount = 0
+        while guardCount < 12 {
+            if let match = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) }) {
+                focusedIndex = match
+                break
+            }
+            guard let parentRaw = axCopy(focusedElement, AX.parent), let parent = axElementValue(parentRaw) else { break }
+            focusedElement = parent
+            guardCount += 1
         }
     }
     if selected.isEmpty { selected = selectionText(window) }
@@ -3243,7 +3250,7 @@ func applicationDirectories() -> [String] {
 
 func spotlightApps() -> [[String: Any]] {
     let query = NSMetadataQuery()
-    query.searchScopes = applicationDirectories().map { URL(fileURLWithPath: $0) as NSURL }
+    query.searchScopes = [NSMetadataQueryLocalComputerScope]
     query.predicate = NSPredicate(format: "kMDItemContentTypeTree == %@", "com.apple.application-bundle")
     query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
     let box = LaunchBox()
@@ -3276,8 +3283,7 @@ func spotlightApps() -> [[String: Any]] {
     for index in 0..<limit {
         guard let item = query.result(at: index) as? NSMetadataItem else { continue }
         let path = item.value(forAttribute: "kMDItemPath") as? String ?? ""
-        let parent = (path as NSString).deletingLastPathComponent
-        if !path.hasSuffix(".app") || !applicationDirectories().contains(parent) { continue }
+        if !path.hasSuffix(".app") || path.contains(".app/") { continue }
         let bundle = Bundle(url: URL(fileURLWithPath: path))
         let id = bundle?.bundleIdentifier
             ?? (item.value(forAttribute: "kMDItemCFBundleIdentifier") as? String)
@@ -3338,7 +3344,9 @@ func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
     if !runningOnly {
         for item in recent {
             guard let path = item["path"] as? String, !path.isEmpty, !seen.contains(path) else { continue }
-            if item["useCount"] == nil && item["lastUsedDate"] == nil { continue }
+            let parent = (path as NSString).deletingLastPathComponent
+            if !applicationDirectories().contains(parent) { continue }
+            if item["lastUsedDate"] == nil { continue }
             let bundle = Bundle(url: URL(fileURLWithPath: path))
             if suppressesUsage(bundle) { continue }
             seen.insert(path)

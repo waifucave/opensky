@@ -427,7 +427,7 @@ test("toolbar and article text come before navigation in a short budget", () => 
   const nav = text.indexOf("Nav 0");
   assert.ok(toolbar >= 0);
   assert.ok(article >= 0);
-  assert.ok(toolbar < article);
+  assert.ok(article < toolbar);
   assert.equal(text.includes("Secondary Actions: press"), false);
   assert.equal(text.includes("scroll to visible"), false);
   assert.equal((text.match(/text "Ada Lovelace"$/gm) ?? []).length, 0);
@@ -693,26 +693,34 @@ test("structural containers collapse and unnamed controls keep their labels", ()
   const nodes = [
     { index: 0, role: "AXWindow", name: "Calculator", parentIndex: null, depth: 0, actions: [], states: [] },
     { index: 1, role: "AXToolbar", name: "", parentIndex: 0, depth: 1, actions: [], states: [] },
-    { index: 2, role: "AXButton", name: "Show Sidebar", parentIndex: 1, depth: 2, actions: [], states: [] },
+    { index: 2, role: "AXButton", name: "", description: "Show Sidebar", help: "Show or hide the sidebar", parentIndex: 1, depth: 2, actions: [], states: [] },
     { index: 3, role: "AXSplitGroup", name: "main", identifier: "main", description: "SidebarNavigationSplitView", parentIndex: 0, depth: 1, actions: [], states: [] },
     { index: 4, role: "AXHostingView", name: "", identifier: "SidebarHost", parentIndex: 3, depth: 2, actions: [], states: [] },
     { index: 5, role: "AXHostingView", name: "", parentIndex: 4, depth: 3, actions: [], states: [] },
     { index: 6, role: "AXGroup", name: "CalculatorKeypadView", identifier: "CalculatorKeypadView", parentIndex: 5, depth: 4, actions: [], states: [] },
-    { index: 7, role: "AXScrollArea", name: "", description: "Edit field", identifier: "StandardInputView", parentIndex: 6, depth: 5, actions: ["AXCopy"], states: [] },
+    { index: 7, role: "AXScrollArea", name: "", description: "Edit field", identifier: "StandardInputView", parentIndex: 6, depth: 5, actions: ["AXScrollLeftByPage", "AXCopy"], states: [] },
     { index: 8, role: "AXStaticText", name: "", value: "\u200e0", parentIndex: 7, depth: 6, actions: [], states: [] },
     { index: 9, role: "AXButton", name: "", description: "All Clear", identifier: "AllClear", parentIndex: 6, depth: 5, actions: [], states: [] },
     { index: 10, role: "AXButton", name: "Percent", identifier: "Percent", parentIndex: 6, depth: 5, actions: [], states: [] },
+    { index: 15, role: "AXButton", name: "Equals", identifier: "Equals", parentIndex: 6, depth: 5, actions: [], states: [] },
+    { index: 16, role: "AXButton", name: "", help: "Negate the display", identifier: "Negate", parentIndex: 6, depth: 5, actions: [], states: [] },
+    { index: 17, role: "AXButton", name: "", description: "font size", parentIndex: 0, depth: 1, actions: [], states: [] },
     { index: 11, role: "AXFullScreenButton", name: "", parentIndex: 0, depth: 1, actions: [], states: [] },
     { index: 12, role: "AXGroup", name: "", parentIndex: 11, depth: 2, actions: [], states: [] },
-    { index: 13, role: "AXMenuButton", name: "", description: "list style", parentIndex: 0, depth: 1, actions: [], states: [] },
+    { index: 13, role: "AXMenuButton", name: "", description: "list style", help: "Choose a list style", parentIndex: 0, depth: 1, actions: [], states: [] },
+    { index: 18, role: "AXMenuButton", name: "", description: "document actions", parentIndex: 0, depth: 1, actions: [], states: ["disabled"] },
     { index: 14, role: "AXStaticText", name: "", value: "te.rtf", parentIndex: 0, depth: 1, actions: [], states: [] },
   ];
   const tree = assignStableIds({ appName: "Calculator", windowTitle: "Calculator", nodes }, null);
-  assert.equal(tree.nodes.some((node) => humanRoleNeeded(node)), false);
-  const text = formatTree(tree);
-  assert.equal(text.includes("toolbar"), false);
-  assert.equal(text.includes("Show Sidebar"), false);
+  assert.equal(tree.nodes.some((node) => String(node.role).includes("Hosting")), false);
+  const text = formatTree({ ...tree, focusedIndex: tree.nodes.find((node) => node.role === "AXScrollArea").index });
+  assert.match(text, /^\t\d+ toolbar$/m);
+  assert.match(text, /button Description: Show Sidebar, Help: Show or hide the sidebar/);
+  const equalsAt = text.indexOf("button Equals");
+  const toolbarAt = text.search(/^\t\d+ toolbar$/m);
+  assert.ok(equalsAt >= 0 && toolbarAt > equalsAt);
   assert.equal(text.includes("hosting view"), false);
+  assert.match(text, /^\t+\d+ container$/m);
   assert.match(text, /split group main, SidebarNavigationSplitView/);
   assert.equal(text.includes("ID: main"), false);
   assert.match(text, /container CalculatorKeypadView/);
@@ -724,15 +732,19 @@ test("structural containers collapse and unnamed controls keep their labels", ()
   assert.match(text, /button Description: All Clear, ID: AllClear/);
   assert.match(text, /button Percent$/m);
   assert.equal(text.includes("ID: Percent"), false);
-  assert.match(text, /menu button Description: list style/);
+  assert.match(text, /button Equals$/m);
+  assert.equal(text.includes("ID: Equals"), false);
+  assert.match(text, /Help: Negate the display, ID: Negate/);
+  assert.equal(/ID: Negate, Help:/.test(text), false);
+  assert.match(text, /button font size$/m);
+  assert.equal(text.includes("Description: font size"), false);
+  assert.match(text, /menu button \(disabled\) document actions/);
+  assert.equal(text.includes("Description: document actions"), false);
+  assert.match(text, /menu button Description: list style, Help: Choose a list style/);
+  assert.match(text, /The focused UI element is \d+ scroll area Description: Edit field/);
   assert.match(text, /text te\.rtf/);
   assert.equal(text.includes("Value: te.rtf"), false);
   const fullscreen = Number(text.match(/(\d+) full screen button/)[1]);
-  const menu = Number(text.match(/(\d+) menu button/)[1]);
+  const menu = Number(text.match(/(\d+) menu button Description: list style/)[1]);
   assert.equal(menu, fullscreen + 1);
 });
-
-function humanRoleNeeded(node) {
-  const role = String(node.role ?? "");
-  return role === "AXToolbar" || role === "AXHostingView";
-}

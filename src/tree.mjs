@@ -171,51 +171,39 @@ function nodeId(node) {
   return node.driverIndex ?? node.index;
 }
 
-function donateLabel(parent, child) {
-  if (!parent) return;
-  const token = [child.name, child.description, child.identifier].find((value) => !blank(value));
-  if (blank(token)) return;
-  const seen = [parent.name, parent.description, parent.identifier].filter((value) => !blank(value)).map(String);
-  if (seen.includes(String(token))) return;
-  if (blank(parent.description)) parent.description = token;
-  else if (blank(parent.name)) parent.name = token;
+function parentOf(nodes, node, dropped) {
+  return nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
 }
 
-/** Toolbar chrome and empty wrappers are not numbered. Hosting views keep their children. */
+/**
+ * Nested hosting views collapse into one unlabeled container. A childless
+ * empty group is not numbered, so it cannot skip an index. Toolbars stay.
+ */
 function simplifyNodes(nodes) {
   const dropped = new Set();
-  const dropTree = (node) => {
-    const stack = [node];
-    while (stack.length) {
-      const current = stack.pop();
-      if (dropped.has(current)) continue;
-      dropped.add(current);
-      const id = nodeId(current);
-      for (const child of nodes) {
-        if (child.parentIndex === id) stack.push(child);
-      }
-    }
-  };
-  for (const node of nodes) {
-    if (humanRole(node.role) === "toolbar" && blank(node.name)) dropTree(node);
-  }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const node of nodes) {
-      if (dropped.has(node)) continue;
+  const hostings = nodes
+    .filter((node) => humanRole(node.role) === "hosting view")
+    .sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0));
+  for (const node of hostings) {
+    const parent = parentOf(nodes, node, dropped);
+    if (parent && humanRole(parent.role) === "hosting view") {
       const id = nodeId(node);
-      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === id);
-      const hosting = humanRole(node.role) === "hosting view";
-      if (!hosting && !(isEmptyGroup(node) && kids.length === 0)) continue;
-      if (hosting) {
-        const parent = nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
-        donateLabel(parent, node);
-        for (const child of kids) child.parentIndex = node.parentIndex;
+      for (const child of nodes) {
+        if (child.parentIndex === id) child.parentIndex = node.parentIndex;
       }
       dropped.add(node);
-      changed = true;
+      continue;
     }
+    node.role = "AXGroup";
+    node.subrole = "";
+    node.name = "";
+    node.description = "";
+    node.identifier = "";
+  }
+  for (const node of nodes) {
+    if (dropped.has(node)) continue;
+    const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+    if (isEmptyGroup(node) && kids.length === 0) dropped.add(node);
   }
   return nodes.filter((node) => !dropped.has(node));
 }
@@ -288,8 +276,11 @@ function contentRank(node, nodes, frame, inWeb = false, windowTitle = "") {
   const name = String(node.name ?? "").toLowerCase();
   const visible = inWeb || onScreenNode(node, frame) ? 0 : 20;
   let rank = 3;
-  if (role === "text" && windowTitle && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle)) rank = 7;
-  else if (role.includes("toolbar") || role === "heading") rank = 0;
+  const chrome = role === "close button" || role === "minimize button" || role === "zoom button" || role === "full screen button";
+  if (role === "text" && windowTitle && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle)) rank = 8;
+  else if (chrome) rank = 6;
+  else if (role === "toolbar") rank = 5;
+  else if (role === "heading") rank = 0;
   else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
   else if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") rank = 1;
   else if (linkHeavy(node, nodes) || role === "link" || role === "table") rank = 8;
@@ -331,38 +322,41 @@ function formatLine(node, depth, showBounds) {
   const described = ["checkbox", "color well", "pop up button", "combo box"].includes(role);
   const structural = role === "container" || role === "split group" || role === "group";
   const ident = !blank(node.identifier) && !String(node.identifier).includes("_NS:") ? String(node.identifier) : "";
-  let inline = "";
   let hideValue = false;
-  if (role === "text" && blank(node.name) && !blank(node.value)) {
-    inline = ` ${node.value}`;
-    hideValue = true;
-  }
+  if (role === "text" && blank(node.name) && !blank(node.value)) hideValue = true;
   let name = "";
   if (structural) {
     const primary = !blank(node.name) ? String(node.name) : ident || (!blank(node.description) ? String(node.description) : "");
     const secondary = [node.description, ident, node.name].map((value) => (blank(value) ? "" : String(value))).find((value) => value && value !== primary);
     name = primary ? ` ${primary}${secondary ? `, ${secondary}` : ""}` : "";
-  } else {
-    name = described || blank(node.name) ? inline : ` ${node.name}`;
+  } else if (role === "text" && hideValue) {
+    name = ` ${node.value}`;
+  } else if (!described && !blank(node.name)) {
+    name = ` ${node.name}`;
   }
-  const extras = [];
-  const label = node.description || node.name || "";
-  if (!structural && described && !blank(label)) extras.push(`Description: ${label}`);
-  else if (!structural && !blank(node.description) && (blank(node.name) || node.description !== node.name)) extras.push(`Description: ${node.description}`);
+  const followers = [];
+  if (!blank(node.help)) followers.push(`Help: ${node.help}`);
+  if (!blank(node.url)) followers.push(`URL: ${node.url}`);
   const sameId = ident && (ident === node.name || ident === node.description || (structural && name.includes(ident)));
-  if (ident && !structural && !sameId) extras.push(`ID: ${ident}`);
-  if (!blank(node.help)) extras.push(`Help: ${node.help}`);
-  if (!blank(node.url)) extras.push(`URL: ${node.url}`);
+  if (ident && !structural && !sameId) followers.push(`ID: ${ident}`);
+  if (role === "scroll bar" && numeric) followers.push(String(node.value));
+  else if (!hideValue && !blank(node.value)) followers.push(`Value: ${node.value}`);
+  const descText = !blank(node.description) ? String(node.description) : (described && !blank(node.name) ? String(node.name) : "");
+  const wantsDescription = !structural && descText && (described || blank(node.name) || descText !== node.name);
+  const extras = [];
+  if (wantsDescription && followers.length) extras.push(`Description: ${descText}`);
+  else if (wantsDescription && blank(name)) name = ` ${descText}`;
+  extras.push(...followers);
   const actions = (node.actions ?? []).map(cleanActionName).filter((item) => item && !QUIET_ACTIONS.has(item));
   if (role === "standard window" && !actions.includes("Raise")) actions.push("Raise");
-  if (role === "scroll area" && !actions.some((item) => !/^scroll\b/i.test(item))) {
+  if (role === "scroll area") {
+    const other = actions.filter((item) => !/scroll/i.test(item));
     actions.length = 0;
-    actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
+    if (other.length === 0) actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
+    else actions.push(...other);
   }
   if (role === "ruler marker" && !actions.some((item) => item.toLowerCase() === "delete")) actions.push("Delete");
   const shown = actions.map((item) => (item === "confirm" ? "Confirm" : item.toLowerCase() === "delete" ? "Delete" : item));
-  if (role === "scroll bar" && numeric) extras.push(String(node.value));
-  else if (!hideValue && !blank(node.value)) extras.push(`Value: ${node.value}`);
   if (shown.length) extras.push(`Secondary Actions: ${shown.join(", ")}`);
   const bounds = showBounds && node.bounds
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`

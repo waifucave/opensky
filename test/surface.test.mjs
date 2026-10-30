@@ -204,10 +204,10 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     const blocked = await session.eval("await import('node:process')");
     assert.equal(blocked.errorKind, "import_error");
     const names = await session.eval("nodeRepl.write(Object.getOwnPropertyNames(globalThis).join(','))");
-    const placed = await session.eval("globalThis.__sig = 1; globalThis.__shape = 2; globalThis.__err = 3; globalThis.__try = 4; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write(String(names.indexOf('cua') < names.indexOf('__sig') && names.indexOf('tmpDir') < names.indexOf('__sig')))");
+    const placed = await session.eval("globalThis.__sig = 1; globalThis.__shape = 2; globalThis.__err = 3; globalThis.__try = 4; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write(String(names.indexOf('cua') < names.indexOf('__sig') && names.indexOf('__sig') < names.indexOf('global') && names.includes('revive') === false))");
     assert.equal(placed.text, "true");
-    const later = await session.eval("globalThis.__later = 1; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write([names.indexOf('__STATSIG__') < names.indexOf('cua'), names.indexOf('cua') < names.indexOf('__sig'), names.indexOf('__sig') < names.indexOf('__later')].join('|'))");
-    assert.equal(later.text, "true|true|true");
+    const later = await session.eval("globalThis.__later = 1; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write([names.indexOf('__STATSIG__') < names.indexOf('cua'), names.indexOf('cua') < names.indexOf('__sig'), names.indexOf('__sig') < names.indexOf('__later'), names.indexOf('__later') < names.indexOf('global')].join('|'))");
+    assert.equal(later.text, "true|true|true|true");
     const realm = await session.eval("const app = await cua.getApp('Notes'); const state = await cua.getState(); nodeRepl.write([app.click instanceof Function, state.browsers instanceof Array, state.apps instanceof Array, state.browsers[0].tabs instanceof Array, state.browsers[0].tabs.length].join('|'))");
     assert.equal(realm.text, "true|true|true|true|0");
     const ordered = await session.eval("nodeRepl.write('before'); const opened = await cua.getApp('Notes'); nodeRepl.write('after')");

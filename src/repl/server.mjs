@@ -276,27 +276,40 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       }
       const content = [];
       if (evaluated.intro) content.push({ type: "text", text: evaluated.intro });
-      const pieces = Array.isArray(evaluated.output) ? evaluated.output : [
-        ...(evaluated.text ? [{ type: "text", text: evaluated.text }] : []),
-        ...(evaluated.emits ?? []),
-        ...(evaluated.images ?? []).map((image) => ({ type: "image", ...image })),
-      ];
+      const pieces = Array.isArray(evaluated.output) && (evaluated.output.length || !evaluated.text)
+        ? evaluated.output
+        : [
+          ...(evaluated.text ? [{ type: "text", text: evaluated.text, kind: "write" }] : []),
+          ...(evaluated.emits ?? []),
+          ...(evaluated.images ?? []).map((image) => ({ type: "image", ...image })),
+        ];
+      let pendingWrite = "";
+      const flushWrite = () => {
+        if (!pendingWrite) return;
+        content.push({ type: "text", text: pendingWrite });
+        pendingWrite = "";
+      };
       for (const item of pieces) {
         if (item?.type === "image") {
+          flushWrite();
           content.push({
             type: "image",
             data: Buffer.from(item.bytes ?? []).toString("base64"),
             mimeType: item.mimeType ?? "image/jpeg",
           });
+        } else if (item?.kind === "write") {
+          pendingWrite += item.text ?? "";
         } else if (item?.text) {
+          flushWrite();
           content.push({ type: "text", text: item.text });
         }
       }
+      flushWrite();
       const meta = {};
       const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
       if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;
       if (evaluated.invalidApp) {
-        meta["codex/toolSurface"] = { kind: "computerUse", app: null };
+        meta["codex/toolSurface"] = { app: null, kind: "computerUse" };
       } else if (evaluated.touched.browsers.length) {
         meta["codex/toolSurface"] = {
           kind: "browserUse",
@@ -308,8 +321,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
         meta.browser_use = {};
       } else if (evaluated.touched.apps.length) {
         meta["codex/toolSurface"] = {
-          kind: "computerUse",
           app: { kind: "appId", appId: evaluated.touched.apps[0] },
+          kind: "computerUse",
         };
       }
       if (evaluated.isError) {

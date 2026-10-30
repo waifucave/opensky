@@ -105,7 +105,8 @@ export async function runContract() {
     const apps = await sky.list_apps();
     assert.equal(apps[0].id, "com.opensky.Notes");
     assert.equal(apps[0].isRunning, false);
-    assert.equal(apps[0].useCount, 0);
+    assert.equal(apps[0].useCount, null);
+    assert.equal(apps[0].lastUsedDate, null);
   });
 
   await check(results, "sky.get_app_state.background_launch", async () => {
@@ -120,7 +121,7 @@ export async function runContract() {
     assert.match(state.text, /^Window:/);
     assert.match(state.text, /Body/);
     assert.match(state.text, /The focused UI element is/);
-    assert.match(state.text, /Selected text:/);
+    assert.equal(state.text.includes("Selected text:"), false);
     assert.equal(state.text.includes("bounds="), false);
     assert.match(state.screenshot.url, /^file:/);
   });
@@ -413,7 +414,7 @@ export async function runContract() {
       ],
     };
     const diff = diffTrees(previous, next);
-    assert.match(diff.text, /\t4 text entry area Body Value: b/);
+    assert.match(diff.text, /\t4 text entry area Body, Value: b/);
   });
 
   await check(results, "policy.modes", async () => {
@@ -587,7 +588,7 @@ export async function runContract() {
     }));
     await new Promise((resolve) => setTimeout(resolve, 1500));
     const names = messages.find((message) => message.id === 2).result.tools.map((tool) => tool.name);
-    assert.deepEqual(names, ["js", "js_reset", "js_add_node_module_dir", "turn_ended"]);
+    assert.deepEqual(names, ["js", "js_add_node_module_dir", "js_reset", "turn_ended"]);
     const js = messages.find((message) => message.id === 3).result;
     assert.equal(js.content.at(-1).text, "2");
     attached.close();

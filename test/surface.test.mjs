@@ -63,9 +63,11 @@ test("tools/list hides turn_ended and js_add_node_module_dir", async () => {
   input.write(encodeMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" }));
   await new Promise((resolve) => setTimeout(resolve, 30));
   const tools = messages.find((message) => message.id === 2).result.tools;
-  assert.deepEqual(tools.map((tool) => tool.name), ["js", "js_reset", "js_add_node_module_dir", "turn_ended"]);
+  assert.deepEqual(tools.map((tool) => tool.name), ["js", "js_add_node_module_dir", "js_reset", "turn_ended"]);
   assert.deepEqual(tools.find((tool) => tool.name === "turn_ended")._meta.ui.visibility, []);
-  assert.deepEqual(tools.find((tool) => tool.name === "js_add_node_module_dir")._meta.ui.visibility, []);
+  assert.equal(tools.find((tool) => tool.name === "js_add_node_module_dir")._meta, undefined);
+  assert.equal(tools.find((tool) => tool.name === "js_add_node_module_dir").inputSchema.properties.path.description, "Absolute path to a node_modules directory to add to Node package resolution.");
+  assert.deepEqual(tools.find((tool) => tool.name === "js_reset").annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
   assert.deepEqual(tools[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
   const init = await call(sky(), "nope_tool", {});
   assert.equal(init.result.isError, true);
@@ -161,4 +163,67 @@ test("cua errors are plain messages and a bad getApp is in realm", async () => {
   } finally {
     await session.close();
   }
+});
+
+test("cell output keeps stacks, skips truncation, and honors emit false", async () => {
+  const session = await createReplSession(sky(), { elicit: async () => true });
+  try {
+    const intro = await session.eval("nodeRepl.write('ready')", {
+      meta: { "openai/confirmation_policies": { computer_use: "POLICY-FROM-CLIENT" } },
+    });
+    assert.match(intro.intro, /## Computer Use/);
+    assert.match(intro.intro, /## API/);
+    assert.match(intro.intro, /## Native apps/);
+    assert.match(intro.intro, /### Windows screenshot regions/);
+    assert.match(intro.intro, /## Workflow/);
+    assert.match(intro.intro, /## Output/);
+    assert.match(intro.intro, /## Notes/);
+    assert.match(intro.intro, /## Confirmation policy/);
+    assert.match(intro.intro, /POLICY-FROM-CLIENT/);
+    assert.equal(intro.intro.includes("Example 1"), false);
+    const printed = await session.eval("nodeRepl.write('a'); nodeRepl.write('b'); console.log('c')");
+    assert.equal(printed.text, "abc");
+    const own = await session.eval("const error = new Error('x'); nodeRepl.write(Object.getOwnPropertyNames(error).filter((key) => key === 'stack' || key === 'message').sort().join(','))");
+    assert.equal(own.text, "message,stack");
+    const click = await session.eval("const app = await cua.getApp('Notes'); nodeRepl.write(String(await app.click(2)))");
+    assert.equal(click.text, "undefined");
+    const quiet = await session.eval("const app = await cua.getApp('Notes'); await app.getAXStateAndScreenshot({ emit: false }); nodeRepl.write('quiet')");
+    assert.equal(quiet.text, "quiet");
+    assert.equal(quiet.images.length, 0);
+    const loud = await session.eval("const app = await cua.getApp('Notes'); await app.getAXStateAndScreenshot(); nodeRepl.write('loud')");
+    assert.equal(loud.images.length > 0, true);
+    const blocked = await session.eval("await import('node:process')");
+    assert.equal(blocked.errorKind, "import_error");
+    const names = await session.eval("nodeRepl.write(Object.getOwnPropertyNames(globalThis).join(','))");
+    const order = ["console", "SharedArrayBuffer", "WebAssembly", "__STATSIG__", "agent", "cua", "global", "Buffer", "URL", "atob", "btoa", "nodeRepl", "tmpDir"];
+    const positions = order.map((name) => names.text.split(",").indexOf(name));
+    assert.equal(positions.every((index) => index >= 0), true);
+    assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
+  } finally {
+    await session.close();
+  }
+});
+
+test("null code is a JSON-RPC type error and empty code is rejected", async () => {
+  assert.throws(() => validateToolArgs("js", { code: null }), /js: invalid type: null, expected a string/);
+  const rejected = await call(sky(), "js", { code: "" });
+  assert.equal(rejected.result.isError, true);
+  assert.equal(rejected.result.content[0].text, "js expects non-empty JavaScript source");
+  assert.equal(rejected.result._meta["codex/telemetry"].error_code, "execution_rejected");
+  const invalid = await call(sky(), "js", { code: null });
+  assert.equal(invalid.error.code, -32602);
+  assert.equal(invalid.error.message, "js: invalid type: null, expected a string");
+});
+
+test("a minimized window reports no accessibility change", async () => {
+  const backend = createMemoryBackend();
+  const local = new Sky(backend, { sleep: async () => {}, now: () => 0 });
+  const first = await local.get_app_state({ app: "Notes", capture: false });
+  assert.match(first.text, /The focused UI element is/);
+  const original = backend.tree.bind(backend);
+  backend.tree = async (app) => ({ ...(await original(app)), minimized: true, focusedIndex: null, nodes: [] });
+  const second = await local.get_app_state({ app: "Notes", capture: false });
+  assert.match(second.text, /no change/i);
+  assert.match(second.text, /The focused UI element is 1 /);
+  assert.equal(second.text.includes("none"), false);
 });

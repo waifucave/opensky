@@ -23,16 +23,28 @@ export function trimCellError(text) {
   return kept.join("\n").trim();
 }
 
-function capOutput(text, { charLimit, tokenLimit = TOKEN_LIMIT } = {}) {
+function capOutput(text, { charLimit } = {}) {
   const value = String(text ?? "");
   if (charLimit != null && value.length > charLimit) {
     return `${value.slice(0, charLimit)}\n[output truncated at ${charLimit} characters]`;
   }
-  if (Math.ceil(value.length / 4) > tokenLimit) {
-    const chars = tokenLimit * 4;
-    return `${value.slice(0, chars)}\n[output truncated at ${tokenLimit} tokens]`;
-  }
   return value;
+}
+
+function policyBody(value) {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) return value.map(policyBody).filter(Boolean).join("\n\n");
+  if (value && typeof value === "object") {
+    if (typeof value.content === "string") return value.content.trim();
+    if (typeof value.text === "string") return value.text.trim();
+    return Object.keys(value).map((key) => policyBody(value[key])).filter(Boolean).join("\n\n");
+  }
+  return "";
+}
+
+function withPolicies(intro, meta) {
+  const extra = policyBody(meta?.["openai/confirmation_policies"]);
+  return extra ? `${intro}\n\n${extra}` : intro;
 }
 
 export async function createReplSession(sky, options = {}) {
@@ -138,7 +150,10 @@ export async function createReplSession(sky, options = {}) {
         await ready;
         sky.resetSession();
         needsDocs = true;
-        console.error(`node_repl js execution timed out timeout_ms=${timeoutMs} redacted_source=[redacted]`);
+        const osName = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
+        const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : process.arch;
+        const redacted = String(code).replace(/(['"`])(?:\\.|(?!\1).)*\1/g, "$1$1");
+        console.error(`${new Date().toISOString()} ERROR node_repl::diagnostics: node_repl js execution timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
         resolve({ timeout: true });
       }, timeoutMs);
       pending.set(id, {
@@ -166,7 +181,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? kernelIntro() : null;
+    const intro = needsDocs ? withPolicies(kernelIntro(), evalOptions.meta) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

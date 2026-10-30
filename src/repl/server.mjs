@@ -1,6 +1,7 @@
 import { register } from "node:module";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
+import { JS_TOOL_DESCRIPTION } from "./js-description.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
@@ -64,7 +65,7 @@ export function createFrameParser(onMessage) {
 const TOOLS = [
   {
     name: "js",
-    description: "Control native apps or browsers on the user's computer. code runs in the persistent cua_repl kernel. Bindings last until js_reset. cua is the computer and browser API. nodeRepl.write shows a value, and a timeout_ms argument overrides the 30 second limit.",
+    description: JS_TOOL_DESCRIPTION,
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -82,21 +83,27 @@ const TOOLS = [
     },
   },
   {
-    name: "js_reset",
-    description: "Reset the persistent cua_repl JavaScript session. All JavaScript bindings are discarded. The next cua_repl.js call initializes a fresh runtime for the enabled surfaces. This does not close browser tabs or native apps, or erase their state.",
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  },
-  {
     name: "js_add_node_module_dir",
     description: "Add an absolute `node_modules` directory for package imports. The directory remains available after `js_reset`.",
-    _meta: { ui: { visibility: [] } },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["path"],
-      properties: { path: { type: "string", minLength: 1 } },
+      properties: {
+        path: {
+          type: "string",
+          minLength: 1,
+          description: "Absolute path to a node_modules directory to add to Node package resolution.",
+        },
+      },
     },
+  },
+  {
+    name: "js_reset",
+    description: "Reset the persistent cua_repl JavaScript session. All JavaScript bindings are discarded. The next cua_repl.js call initializes a fresh runtime for the enabled surfaces. This does not close browser tabs or native apps, or erase their state.",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "turn_ended",
@@ -141,7 +148,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
     if (!elicitSupported) {
       throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
     }
-    const id = `elicit-${++elicitSeq}`;
+    const id = elicitSeq++;
     const response = await new Promise((resolve) => {
       elicitWaiters.set(id, resolve);
       send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
@@ -233,18 +240,29 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
 
   async function callTool(name, args, message) {
     if (name === "js") {
-      if (args.code == null || args.code === "") {
+      if (args.code === "") {
         return {
           content: [{ type: "text", text: "js expects non-empty JavaScript source" }],
           isError: true,
-          _meta: { "codex/telemetry": { error_code: "unknown" } },
+          _meta: { "codex/telemetry": { error_code: "execution_rejected" } },
         };
       }
-      if (elicitSupported) await ask(jsElicitation({ code: args.code, title: args.title }));
+      const callMeta = message.params?._meta ?? {};
+      if (elicitSupported) {
+        await ask(jsElicitation({
+          code: args.code,
+          title: args.title,
+          timeout_ms: args.timeout_ms,
+          description: JS_TOOL_DESCRIPTION,
+          meta: callMeta,
+        }));
+      }
+      sky.currentCallMeta = callMeta;
       const evaluated = await session.eval(args.code, {
         timeoutMs: args.timeout_ms,
-        meta: message.params?._meta ?? {},
+        meta: callMeta,
       });
+      sky.currentCallMeta = null;
       if (evaluated.touched.apps.length || evaluated.touched.browsers.length) {
         await sky.setOverlay?.(true);
         const meta = message.params?._meta ?? {};

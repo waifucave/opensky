@@ -8,12 +8,12 @@ import { parentPort } from "node:worker_threads";
 import { apiText, confirmationPolicy } from "./docs.mjs";
 
 const ALLOWED = new Set(["node:fs", "fs", "node:fs/promises", "node:child_process", "node:os", "node:path", "node:vm", "node:worker_threads"]);
-const COPY = [
-  "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal",
+const EARLY_GLOBALS = ["DisposableStack", "AsyncDisposableStack", "SharedArrayBuffer", "WebAssembly"];
+const LATE_GLOBALS = [
+  "Buffer", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal",
   "structuredClone", "fetch", "Headers", "Request", "Response", "performance", "crypto",
   "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask",
-  "setImmediate", "clearImmediate", "atob", "btoa", "Buffer", "WebAssembly",
-  "SharedArrayBuffer", "DisposableStack", "AsyncDisposableStack",
+  "setImmediate", "clearImmediate", "atob", "btoa",
 ];
 
 const state = {
@@ -35,15 +35,23 @@ const hostPending = new Map();
 const nativeCache = new Map();
 
 const sandbox = {};
-for (const name of COPY) {
+sandbox.console = {};
+for (const name of EARLY_GLOBALS) {
   if (globalThis[name] !== undefined) sandbox[name] = globalThis[name];
 }
+sandbox.__STATSIG__ = {};
+sandbox.agent = {};
+sandbox.cua = {};
+sandbox.global = {};
+for (const name of LATE_GLOBALS) {
+  if (globalThis[name] !== undefined) sandbox[name] = globalThis[name];
+}
+sandbox.nodeRepl = {};
+sandbox.tmpDir = "";
 const context = vm.createContext(sandbox, { codeGeneration: { strings: false } });
 
 function hostError(message) {
-  const error = new Error(message);
-  delete error.stack;
-  return error;
+  return new Error(message);
 }
 
 const MODIFIER_KEYS = new Set(["shift", "ctrl", "control", "alt", "option", "cmd", "command", "meta", "super"]);
@@ -83,7 +91,8 @@ function pushEmits(emits) {
 async function callHost(name, args) {
   const result = await hostCall(name, args);
   if (result?.emits) pushEmits(result.emits);
-  return result?.value ?? null;
+  if (!result || result.value == null) return undefined;
+  return result.value;
 }
 
 function formatArg(value) {
@@ -91,7 +100,7 @@ function formatArg(value) {
 }
 
 context.console = {
-  log(...args) { writeValue(`${args.map(formatArg).join(" ")}\n`); },
+  log(...args) { writeValue(args.map(formatArg).join(" ")); },
   info(...args) { this.log(...args); },
   debug(...args) { this.log(...args); },
   warn(...args) { this.log(...args); },
@@ -140,6 +149,7 @@ function installNodeRepl() {
 
 function makeApp(info) {
   const appId = info.appId;
+  const gate = (action) => callHost("app", { appId, method: "approve", payload: { action } });
   return {
     getAXState(opts) {
       return callHost("app", { appId, method: "getAXState", payload: opts ?? {} });
@@ -154,29 +164,36 @@ function makeApp(info) {
       }));
     },
     paste(text, opts) {
-      if (typeof text !== "string" || !["text", "md", "html"].includes(opts?.format)) throw hostError("Invalid params");
-      return callHost("app", { appId, method: "paste", payload: { text, format: opts.format } });
+      return gate("paste").then(() => {
+        if (typeof text !== "string" || !["text", "md", "html"].includes(opts?.format)) throw hostError("Invalid params");
+        return callHost("app", { appId, method: "paste", payload: { text, format: opts.format } });
+      });
     },
     click(target, opts) {
-      return callHost("app", { appId, method: "click", payload: clickPayload(target, opts ?? {}) });
+      return gate("click").then(() => callHost("app", { appId, method: "click", payload: clickPayload(target, opts ?? {}) }));
     },
     drag(from, to) {
-      const start = pair(from, "from");
-      const end = pair(to, "to");
-      return callHost("app", {
-        appId,
-        method: "drag",
-        payload: { from_x: start.x, from_y: start.y, to_x: end.x, to_y: end.y },
+      return gate("drag").then(() => {
+        const start = pair(from, "from");
+        const end = pair(to, "to");
+        return callHost("app", {
+          appId,
+          method: "drag",
+          payload: { from_x: start.x, from_y: start.y, to_x: end.x, to_y: end.y },
+        });
       });
     },
     pressKey(key, opts) {
-      checks.pressKey(key);
-      if (modifierOnly(key)) {
-        throw hostError(`Computer Use server error -10005: keyPressIncludedNoNonModifierKeys(${JSON.stringify(key)})`);
-      }
-      return callHost("app", { appId, method: "pressKey", payload: { key, duration: ((opts ?? {}).durationMs ?? 0) / 1000 } });
+      return gate("press_key").then(() => {
+        checks.pressKey(key);
+        if (modifierOnly(key)) {
+          throw hostError(`Computer Use server error -10005: keyPressIncludedNoNonModifierKeys(${JSON.stringify(key)})`);
+        }
+        return callHost("app", { appId, method: "pressKey", payload: { key, duration: ((opts ?? {}).durationMs ?? 0) / 1000 } });
+      });
     },
     scroll(target, direction, pages) {
+      return gate("scroll").then(() => {
       const payload = { direction, pages };
       if (typeof target === "number") payload.element_index = target;
       else if (Array.isArray(target)) {
@@ -184,8 +201,10 @@ function makeApp(info) {
         payload.y = target[1];
       }
       return callHost("app", { appId, method: "scroll", payload });
+      });
     },
     selectText(elementIndex, text, opts) {
+      return gate("select_text").then(() => {
       if (typeof text !== "string" || text.length === 0) throw hostError("Invalid params");
       return callHost("app", {
         appId,
@@ -198,19 +217,20 @@ function makeApp(info) {
           selection_type: opts?.selectionType ?? "text",
         },
       });
+      });
     },
     setValue(elementIndex, value) {
-      return callHost("app", { appId, method: "setValue", payload: { element_index: elementIndex, value } });
+      return gate("set_value").then(() => callHost("app", { appId, method: "setValue", payload: { element_index: elementIndex, value } }));
     },
     typeText(text, elementIndex) {
-      return callHost("app", { appId, method: "typeText", payload: { text, element_index: elementIndex } });
+      return gate("type_text").then(() => callHost("app", { appId, method: "typeText", payload: { text, element_index: elementIndex } }));
     },
     performSecondaryAction(elementIndex, action) {
-      return callHost("app", {
+      return gate("perform_secondary_action").then(() => callHost("app", {
         appId,
         method: "performSecondaryAction",
         payload: { element_index: elementIndex, action },
-      });
+      }));
     },
   };
 }
@@ -342,10 +362,9 @@ context.agent = {
   documentation: new Documentation(),
   browsers: cua.browsers,
 };
-context.__STATSIG__ = {};
-context[Symbol("kPerContextModuleId")] = 1;
 installNodeRepl();
 context.global = context;
+context[Symbol("kPerContextModuleId")] = 1;
 
 const checks = vm.runInContext(`({
   getApp(target) {
@@ -588,7 +607,7 @@ parentPort.on("message", async (msg) => {
       images: [],
       emits: state.emits,
       isError: true,
-      errorKind: error?.name === "SyntaxError" ? "syntax_error" : error?.name === "TypeError" ? "type_error" : error?.name === "ReferenceError" ? "reference_error" : "unknown",
+      errorKind: /not allowed in node_repl/.test(String(error?.message ?? "")) ? "import_error" : error?.name === "SyntaxError" ? "syntax_error" : error?.name === "TypeError" ? "type_error" : error?.name === "ReferenceError" ? "reference_error" : "unknown",
       invalidApp: String(error?.message ?? "").startsWith("Invalid app:"),
       rewrite: state.rewrite,
     });

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { appElicitation } from "./repl/elicit.mjs";
@@ -23,6 +24,7 @@ async function readShot(screenshot) {
 }
 
 export function createDispatch(sky, hooks = {}) {
+  const extensionInstanceId = randomUUID();
   const tabs = new Map();
   let tabSeq = 0;
   const browsers = new Map();
@@ -34,6 +36,7 @@ export function createDispatch(sky, hooks = {}) {
       action,
       appId: found.id,
       appName: found.displayName || query,
+      meta: sky.currentCallMeta,
     });
     if (typeof hooks.ask === "function") {
       await hooks.ask(params);
@@ -59,8 +62,8 @@ export function createDispatch(sky, hooks = {}) {
       displayName: app.displayName,
       id: app.id,
       isRunning: Boolean(app.isRunning),
-      lastUsedDate: typeof app.lastUsedDate === "number" ? app.lastUsedDate : 0,
-      useCount: app.useCount ?? 0,
+      lastUsedDate: typeof app.lastUsedDate === "number" ? app.lastUsedDate : null,
+      useCount: app.useCount == null ? null : app.useCount,
     }));
   }
 
@@ -72,11 +75,9 @@ export function createDispatch(sky, hooks = {}) {
     return {
       family: browser.family,
       id: browser.id,
-      metadata: browser.metadata ?? {},
+      metadata: { extensionInstanceId: browser.metadata?.extensionInstanceId },
       name: browser.name,
-      profileName: browser.profileName ?? "",
       type: browser.type,
-      tabs: browser.tabIds.map((id) => publicTab(tabs.get(id))).filter(Boolean),
     };
   }
 
@@ -100,7 +101,7 @@ export function createDispatch(sky, hooks = {}) {
       name: info.name ?? "Chrome",
       profileName: info.profileName ?? "",
       type: info.type ?? "extension",
-      metadata: info.metadata ?? { extensionInstanceId: info.extensionInstanceId ?? "winter" },
+      metadata: info.metadata ?? { extensionInstanceId: info.extensionInstanceId ?? extensionInstanceId },
       tabIds: [],
       pageFactory,
     };
@@ -115,7 +116,7 @@ export function createDispatch(sky, hooks = {}) {
       name: "Chrome",
       profileName: "",
       type: "extension",
-      metadata: { extensionInstanceId: "winter" },
+      metadata: { extensionInstanceId },
       tabIds: [],
       pageFactory: null,
     });
@@ -152,7 +153,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function appState(app, options = {}) {
-    await approve(app, options.action || "get_app_state");
+    if (options.approve !== false) await approve(app, options.action || "get_app_state");
     try {
       const state = await sky.get_app_state({
         app,
@@ -167,14 +168,14 @@ export function createDispatch(sky, hooks = {}) {
     }
   }
 
-  async function shotFor(app) {
-    const state = await appState(app, { capture: true });
+  async function shotFor(app, approveShot = true) {
+    const state = await appState(app, { capture: true, approve: approveShot });
     const image = await readShot(state.screenshot);
     return { state, image };
   }
 
-  async function callSky(method, args, query) {
-    if (args?.app) await approve(args.app, method);
+  async function callSky(method, args, query, approved = false) {
+    if (args?.app && !approved) await approve(args.app, method);
     try {
       const value = await sky[method](args);
       if (args?.app) noteApp(sky.lastResolvedAppId || args.app);
@@ -237,58 +238,60 @@ export function createDispatch(sky, hooks = {}) {
     const app = args.appId;
     const method = args.method;
     const payload = args.payload ?? {};
+    if (method === "approve") {
+      await approve(app, payload.action || "click");
+      return { value: null };
+    }
     if (method === "getAXState") {
-      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing });
+      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false });
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
       return { value: state.text, emits };
     }
     if (method === "getScreenshot") {
-      const { image } = await shotFor(app);
+      const { image } = await shotFor(app, false);
       const emits = payload.emit === false ? [] : [{ type: "image", ...image }];
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
-      const { state, image } = await shotFor(app);
-      return {
-        value: { state: state.text, screenshot: image },
-        emits: [{ type: "text", text: state.text }, { type: "image", ...image }],
-      };
+      const { state, image } = await shotFor(app, false);
+      const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
+      return { value: { state: state.text, screenshot: image }, emits };
     }
     if (method === "click") {
-      await callSky("click", { app, ...payload });
+      await callSky("click", { app, ...payload }, app, true);
       return { value: null };
     }
     if (method === "drag") {
-      await callSky("drag", { app, ...payload });
+      await callSky("drag", { app, ...payload }, app, true);
       return { value: null };
     }
     if (method === "scroll") {
-      await callSky("scroll", { app, ...payload });
+      await callSky("scroll", { app, ...payload }, app, true);
       return { value: null };
     }
     if (method === "selectText") {
-      await callSky("select_text", { app, ...payload });
+      await callSky("select_text", { app, ...payload }, app, true);
       return { value: null };
     }
     if (method === "setValue") {
-      await callSky("set_value", { app, ...payload });
+      await callSky("set_value", { app, ...payload }, app, true);
       return { value: null };
     }
     if (method === "paste") {
-      await callSky("paste", { app, ...payload });
+      await callSky("paste", { app, ...payload }, app, true);
       return { value: null };
     }
     if (method === "pressKey") {
-      await callSky("press_key", { app, ...payload });
+      await callSky("press_key", { app, ...payload }, app, true);
       return { value: null };
     }
     if (method === "typeText") {
-      if (payload.element_index != null) await callSky("click", { app, element_index: payload.element_index });
-      await callSky("type_text", { app, text: payload.text });
+      if (payload.element_index != null) await callSky("click", { app, element_index: payload.element_index }, app, true);
+      await callSky("type_text", { app, text: payload.text }, app, true);
       return { value: null };
     }
     if (method === "performSecondaryAction") {
-      await callSky("perform_secondary_action", { app, ...payload });
+      await callSky("perform_secondary_action", { app, ...payload }, app, true);
       return { value: null };
     }
     throw new Error(`Unknown app method ${method}`);

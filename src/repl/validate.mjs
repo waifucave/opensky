@@ -60,7 +60,8 @@ export function validateToolArgs(name, args) {
   if (name === "js") {
     rejectUnknown("js", input, JS_FIELDS);
     if (!Object.hasOwn(input, "code")) throw new InvalidParams("js: missing field `code`");
-    if (input.code == null || input.code === "") return { ...input, emptyCode: true };
+    if (input.code === null) throw new InvalidParams("js: invalid type: null, expected a string");
+    if (input.code === "") return { ...input, emptyCode: true };
     requireString("js", input, "code");
     if (Object.hasOwn(input, "title")) requireString("js", input, "title");
     if (Object.hasOwn(input, "timeout_ms")) {

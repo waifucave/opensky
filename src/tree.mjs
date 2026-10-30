@@ -11,7 +11,7 @@ const ROLE_NAMES = new Map([
   ["AXTextField", "text field"],
   ["text", "text entry area"],
   ["AXStaticText", "text"],
-  ["AXGroup", "group"],
+  ["AXGroup", "container"],
   ["group", "group"],
   ["AXScrollArea", "scroll area"],
   ["AXScrollBar", "scroll bar"],
@@ -68,7 +68,7 @@ const FRIENDLY_ACTIONS = new Map([
   ["AXShowDefaultUI", "show default ui"],
   ["AXPick", "pick"],
   ["AXScrollToVisible", "scroll to visible"],
-  ["AXZoomWindow", "zoom"],
+  ["AXZoomWindow", "zoom the window"],
   ["AXOpen", "open"],
   ["AXDelete", "delete"],
   ["AXMinimize", "minimize"],
@@ -159,9 +159,13 @@ export function isEmptyGroup(node) {
   return blank(node.name) && blank(node.value) && blank(node.description) && blank(node.help) && blank(node.identifier) && blank(node.url);
 }
 
+function withoutApple(nodes) {
+  return nodes.filter((node) => !(humanRole(node.subrole || node.role) === "menu bar item" && node.name === "Apple"));
+}
+
 export function assignStableIds(snapshot, previous) {
   const table = idTable(previous);
-  const annotated = annotate((snapshot.nodes ?? []).map((node) => ({
+  const annotated = annotate(withoutApple(snapshot.nodes ?? []).map((node) => ({
     ...node,
     driverIndex: node.driverIndex ?? node.index,
   })));
@@ -222,12 +226,13 @@ function inWebContent(node) {
   return role === "html content" || String(node?.role ?? "").includes("WebArea");
 }
 
-function contentRank(node, nodes, frame, inWeb = false) {
+function contentRank(node, nodes, frame, inWeb = false, windowTitle = "") {
   const role = humanRole(node.role);
   const name = String(node.name ?? "").toLowerCase();
   const visible = inWeb || onScreenNode(node, frame) ? 0 : 20;
   let rank = 3;
-  if (role.includes("toolbar") || role === "heading") rank = 0;
+  if (role === "text" && windowTitle && String(node.name ?? "") === windowTitle) rank = 7;
+  else if (role.includes("toolbar") || role === "heading") rank = 0;
   else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
   else if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") rank = 1;
   else if (linkHeavy(node, nodes) || role === "link" || role === "table") rank = 8;
@@ -235,10 +240,10 @@ function contentRank(node, nodes, frame, inWeb = false) {
   return rank + visible;
 }
 
-function orderedChildren(nodes, parent, frame, inWeb = false) {
+function orderedChildren(nodes, parent, frame, inWeb = false, windowTitle = "") {
   const web = inWeb || inWebContent(parent);
   return childrenOf(nodes, parent)
-    .sort((a, b) => contentRank(a, nodes, frame, web) - contentRank(b, nodes, frame, web) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
+    .sort((a, b) => contentRank(a, nodes, frame, web, windowTitle) - contentRank(b, nodes, frame, web, windowTitle) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
 }
 
 const QUIET_ACTIONS = new Set(["press", "show menu", "scroll to visible"]);
@@ -247,28 +252,49 @@ function roots(nodes) {
   return nodes.filter((node) => node.parentIndex == null);
 }
 
+function visibleRole(node) {
+  const role = humanRole(node.subrole || node.role);
+  if (role === "segment") return "checkbox";
+  return role;
+}
+
 function formatLine(node, depth, showBounds) {
   const pad = "\t".repeat(depth);
+  const role = visibleRole(node);
+  if (role === "menu bar item" && node.name === "Apple") return "";
+  if (role === "menu bar item") return `${pad}${node.index} ${node.name ?? ""}`.trimEnd();
   const flags = [];
   const states = node.states ?? [];
+  const numeric = node.value != null && node.value !== "" && Number.isFinite(Number(node.value));
   if (states.includes("disabled")) flags.push("disabled");
-  if (states.includes("settable") || states.includes("editable")) flags.push("settable");
+  if (states.includes("settable") || states.includes("editable") || ((role === "scroll bar" || role === "ruler marker") && numeric)) flags.push("settable");
   if (states.includes("expanded")) flags.push("expanded");
+  if ((role === "scroll bar" || role === "ruler marker") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
-  const role = humanRole(node.subrole || node.role);
-  const name = node.name ? ` ${node.name}` : "";
+  const described = ["checkbox", "color well", "pop up button", "combo box", "menu button"].includes(role);
+  const description = node.description || (described ? node.name : "");
+  const name = described || !node.name ? "" : ` ${node.name}`;
   const extras = [];
-  if (!blank(node.description) && node.description !== node.name) extras.push(`Description: ${node.description}`);
+  if (!blank(description)) extras.push(`Description: ${description}`);
   if (!blank(node.identifier) && !String(node.identifier).includes("_NS:")) extras.push(`ID: ${node.identifier}`);
   if (!blank(node.help)) extras.push(`Help: ${node.help}`);
   if (!blank(node.url)) extras.push(`URL: ${node.url}`);
-  if (!blank(node.value)) extras.push(`Value: ${node.value}`);
-  const actions = (node.actions ?? []).map(cleanActionName).filter((name) => name && !QUIET_ACTIONS.has(name));
-  if (actions.length) extras.push(`Secondary Actions: ${actions.join(", ")}`);
+  const actions = (node.actions ?? []).map(cleanActionName).filter((item) => item && !QUIET_ACTIONS.has(item));
+  if (role === "standard window" && !actions.includes("Raise")) actions.push("Raise");
+  if (role === "scroll area") {
+    for (const item of ["Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down"]) {
+      if (!actions.includes(item)) actions.push(item);
+    }
+  }
+  if (role === "ruler marker" && !actions.some((item) => item.toLowerCase() === "delete")) actions.push("Delete");
+  const shown = actions.map((item) => (item === "confirm" ? "Confirm" : item.toLowerCase() === "delete" ? "Delete" : item));
+  if (role === "scroll bar" && numeric) extras.push(String(node.value));
+  else if (!blank(node.value)) extras.push(`Value: ${node.value}`);
+  if (shown.length) extras.push(`Secondary Actions: ${shown.join(", ")}`);
   const bounds = showBounds && node.bounds
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`
     : "";
-  const extraText = extras.length ? ` ${extras.join(", ")}` : "";
+  const extraText = extras.length ? `${name ? "," : ""} ${extras.join(", ")}` : "";
   return `${pad}${node.index} ${role}${flagText}${name}${extraText}${bounds}`;
 }
 
@@ -281,14 +307,19 @@ export function formatTree(snapshot, options = {}) {
   const frame = snapshot.window;
   const collect = (node, depth, into, inWeb = false) => {
     const web = inWeb || inWebContent(node);
-    if (isEmptyGroup(node)) {
-      for (const child of orderedChildren(nodes, node, frame, web)) collect(child, depth, into, web);
+    if (isEmptyGroup(node) && orderedChildren(nodes, node, frame, web, windowTitle(snapshot)).length === 0) {
+      for (const child of orderedChildren(nodes, node, frame, web, windowTitle(snapshot))) collect(child, depth, into, web);
       return;
     }
     const parent = nodes.find((item) => (item.driverIndex ?? item.index) === node.parentIndex);
-    const duplicateText = parent && node.name && node.name === parent.name && humanRole(node.role) === "text";
-    if (!duplicateText) into.push(formatLine(node, depth, showBounds));
-    for (const child of orderedChildren(nodes, node, frame, web)) collect(child, depth + 1, into, web);
+    const duplicateText = parent
+      && humanRole(parent.role) !== "standard window"
+      && node.name
+      && node.name === parent.name
+      && humanRole(node.role) === "text";
+    const line = formatLine(node, depth, showBounds);
+    if (!duplicateText && line) into.push(line);
+    for (const child of orderedChildren(nodes, node, frame, web, windowTitle(snapshot))) collect(child, depth + 1, into, web);
   };
   const windowLines = [];
   const menuLines = [];
@@ -296,15 +327,9 @@ export function formatTree(snapshot, options = {}) {
     const into = humanRole(node.role) === "menu bar" ? menuLines : windowLines;
     collect(node, 0, into);
   }
-  let focus = "The focused UI element is none";
-  if (Number.isInteger(snapshot.focusedIndex)) {
-    const focused = nodes.find((node) => node.index === snapshot.focusedIndex);
-    focus = `The focused UI element is ${snapshot.focusedIndex}${focused ? ` ${humanRole(focused.role)}` : ""}`;
-  }
-  const tail = ["Selected text:"];
-  if (!blank(snapshot.selectedText)) tail.push(String(snapshot.selectedText));
+  const focus = focusLine(snapshot);
   const budget = options.budget ?? TREE_CHAR_BUDGET;
-  const fixed = [header, focus, ...tail];
+  const fixed = [header, focus];
   let used = fixed.reduce((sum, line) => sum + line.length + 1, 0);
   const keptMenu = [];
   let reserved = 0;
@@ -344,7 +369,15 @@ export function formatTree(snapshot, options = {}) {
     }
     body.push(note);
   }
-  return [header, ...body, focus, ...tail].join("\n");
+  return [header, ...body, focus].join("\n");
+}
+
+function focusLine(snapshot) {
+  if (!Number.isInteger(snapshot?.focusedIndex)) return "The focused UI element is none";
+  const node = (snapshot.nodes ?? []).find((item) => item.index === snapshot.focusedIndex);
+  if (!node) return `The focused UI element is ${snapshot.focusedIndex}`;
+  const body = formatLine(node, 0, false).replace(/^\d+\s/, "");
+  return `The focused UI element is ${snapshot.focusedIndex} ${body}`;
 }
 
 function changedFields(prior, node) {
@@ -407,9 +440,7 @@ export function diffTrees(previous, next, options = {}) {
   const addedVisible = added.filter((node) => !isEmptyGroup(node));
   const changedVisible = changed.filter((item) => !isEmptyGroup(item.node) || !isEmptyGroup(item.prior));
   const title = windowTitle(next);
-  const focus = Number.isInteger(next.focusedIndex)
-    ? `The focused UI element is ${next.focusedIndex}`
-    : "The focused UI element is none";
+  const focus = focusLine(next);
   if (!removedVisible.length && !addedVisible.length && !changedVisible.length) {
     return {
       kind: "diff",

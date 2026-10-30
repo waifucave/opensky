@@ -46,7 +46,7 @@ test("action names keep only the Name field", () => {
   assert.equal(cleanActionName("AXPress"), "press");
   assert.equal(cleanActionName("AXShowMenu"), "show menu");
   assert.equal(cleanActionName("AXScrollToVisible"), "scroll to visible");
-  assert.equal(cleanActionName("AXZoomWindow"), "zoom");
+  assert.equal(cleanActionName("AXZoomWindow"), "zoom the window");
   assert.equal(cleanActionName("AXOpen"), "open");
   assert.equal(cleanActionName("AXDelete"), "delete");
   assert.equal(cleanActionName("press"), "press");
@@ -70,10 +70,9 @@ test("empty groups collapse and bounds stay hidden", () => {
   assert.equal(text.includes("group"), false);
   assert.match(text, /button Desktop/);
   assert.equal(text.includes("Secondary Actions: press"), false);
-  assert.match(text, /Secondary Actions: zoom/);
+  assert.match(text, /Secondary Actions: zoom the window/);
   assert.equal(text.includes("bounds="), false);
-  assert.match(text, /The focused UI element is 2 button/);
-  assert.match(text, /Selected text:/);
+  assert.match(text, /The focused UI element is 2 button Desktop/);
   const shown = formatTree(snapshot, { showBounds: true });
   assert.match(shown, /bounds=/);
 });
@@ -649,4 +648,43 @@ test("a toolbar identifier ignores a transient title", () => {
     ],
   }, named);
   assert.notEqual(renamed.nodes.find((node) => node.name === "Share This").index, share);
+});
+
+test("document trees keep containers, descriptions, and menu names", () => {
+  const nodes = [
+    { index: 0, role: "AXWindow", name: "te.rtf", url: "file:///tmp/te.rtf", parentIndex: null, depth: 0, actions: [], states: [] },
+    { index: 1, role: "AXScrollArea", name: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+    { index: 2, role: "AXTextArea", name: "", identifier: "First Text View", value: "hello", parentIndex: 1, depth: 2, states: ["settable"], actions: [] },
+    { index: 3, role: "AXScrollBar", name: "", value: "0.5", parentIndex: 1, depth: 2, states: ["disabled"], actions: [] },
+    { index: 4, role: "AXRuler", name: "", parentIndex: 1, depth: 2, actions: [], states: [] },
+    { index: 5, role: "AXRulerMarker", name: "", value: "1.5", parentIndex: 4, depth: 3, actions: [], states: [] },
+    { index: 6, role: "AXGroup", name: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+    { index: 7, role: "AXCheckBox", subrole: "AXSegment", name: "bold", description: "bold", help: "Bold text", value: "0", parentIndex: 6, depth: 2, actions: [], states: [] },
+    { index: 8, role: "AXColorWell", name: "text color", description: "text color", help: "Click to choose the text color", value: "rgb 0 0 0 1", parentIndex: 0, depth: 1, actions: ["AXShowMenu"], states: [] },
+    { index: 9, role: "AXComboBox", name: "font size", description: "font size", value: "20", parentIndex: 0, depth: 1, actions: ["AXConfirm"], states: ["settable"] },
+    { index: 10, role: "AXStaticText", name: "te.rtf", parentIndex: 0, depth: 1, actions: [], states: [] },
+    { index: 11, role: "AXMenuBar", name: "", parentIndex: null, depth: 0, actions: [], states: [] },
+    { index: 12, role: "AXMenuBarItem", name: "Apple", parentIndex: 11, depth: 1, actions: ["AXCancel", "AXPick"], states: [] },
+    { index: 13, role: "AXMenuBarItem", name: "File", parentIndex: 11, depth: 1, actions: ["AXCancel", "AXPick"], states: [] },
+  ];
+  const text = formatTree(assignStableIds({
+    appName: "TextEdit",
+    windowTitle: "te.rtf",
+    focusedIndex: 2,
+    nodes,
+  }, null));
+  assert.match(text, /0 standard window te\.rtf, URL: file:\/\/\/tmp\/te\.rtf, Secondary Actions: Raise/);
+  assert.match(text, /scroll area Secondary Actions: Scroll Left, Scroll Right, Scroll Up, Scroll Down/);
+  assert.match(text, /scroll bar \(disabled, settable, float\) 0\.5/);
+  assert.match(text, /ruler marker \(settable, float\) Value: 1\.5, Secondary Actions: Delete/);
+  assert.match(text, /^\t\d+ container$/m);
+  assert.match(text, /checkbox Description: bold, Help: Bold text, Value: 0/);
+  assert.match(text, /color well Description: text color, Help: Click to choose the text color/);
+  assert.match(text, /combo box \(settable\) Description: font size, Value: 20, Secondary Actions: Confirm/);
+  assert.equal(text.includes("Apple"), false);
+  assert.equal(text.includes("menu bar item"), false);
+  assert.equal(text.includes("Selected text:"), false);
+  assert.match(text, /^\t\d+ File$/m);
+  assert.match(text, /The focused UI element is 2 text entry area \(settable\) ID: First Text View, Value: hello/);
+  assert.ok(text.indexOf("scroll area") < text.indexOf("text te.rtf"));
 });

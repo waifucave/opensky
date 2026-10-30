@@ -275,7 +275,6 @@ export async function collectBackendSteps(sky) {
       }
       if (!state.text.includes("Window:")) throw new Error("tree is missing the window header");
       if (!state.text.includes("The focused UI element")) throw new Error("tree is missing the focused element");
-      if (!state.text.includes("Selected text:")) throw new Error("tree is missing selected text");
     });
     await record(results, "type_text", async () => {
       await sky.type_text({ app: appId, text: typed });

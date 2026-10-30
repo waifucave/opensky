@@ -83,27 +83,31 @@ export class Sky {
   }
 
   async list_apps() {
-    const apps = await this.backend.listApps();
+    const apps = await this.backend.listApps({ all: true });
     return apps
       .filter((app) => !HIDDEN_APPS.has(app.id))
       .map((app) => {
         const usage = this.usage.get(app.id) ?? {};
-        const driverCount = Number(app.useCount) || 0;
         const sessionCount = usage.useCount ?? 0;
+        const driverCount = app.useCount == null ? null : Number(app.useCount);
+        const useCount = driverCount == null && !sessionCount ? null : Math.max(driverCount ?? 0, sessionCount);
         return {
           id: app.id,
           displayName: app.displayName,
           path: app.path,
           isRunning: Boolean(app.isRunning),
           lastUsedDate: cocoaDay(usage.lastUsedDate ?? app.lastUsedDate),
-          useCount: Math.max(driverCount, sessionCount),
+          useCount,
         };
       })
-      .sort((a, b) => (
-        b.useCount - a.useCount
-        || usedAt(b.lastUsedDate) - usedAt(a.lastUsedDate)
-        || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""))
-      ));
+      .sort((a, b) => {
+        const running = Number(b.isRunning) - Number(a.isRunning);
+        if (running) return running;
+        const date = (b.lastUsedDate ?? -Infinity) - (a.lastUsedDate ?? -Infinity);
+        if (date) return date;
+        return (b.useCount ?? -Infinity) - (a.useCount ?? -Infinity)
+          || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""));
+      });
   }
 
   async get_app_state(args) {
@@ -113,18 +117,28 @@ export class Sky {
     await this.#settle(app.id);
     const raw = await this.backend.tree(app);
     const previous = this.previousTextRead.get(app.id);
+    if (raw.minimized && previous?.snapshot) {
+      return this.#stateFrom(app, previous.snapshot, diffTrees(previous.snapshot, previous.snapshot, { showBounds: Boolean(args?.showBounds) }), args);
+    }
     const forceFull = previous ? !previous.read : false;
     const renumber = Boolean(args?.disableDiff) || forceFull || !previous;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
+    if (!Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
+      snapshot.focusedIndex = previous.snapshot.focusedIndex;
+    }
     this.trees.set(app.id, snapshot);
-    const screenshot = args?.capture === false
-      ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
-      : await this.#screenshot(app, snapshot);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
     const full = formatTree(snapshot, treeOptions);
     const rendered = renumber
       ? { kind: "full", text: full }
       : diffTrees(previous.snapshot, snapshot, treeOptions);
+    return this.#stateFrom(app, snapshot, rendered, args);
+  }
+
+  async #stateFrom(app, snapshot, rendered, args) {
+    const screenshot = args?.capture === false
+      ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
+      : await this.#screenshot(app, snapshot);
     const state = {
       app: app.path || app.id,
       screenshot,
@@ -513,8 +527,10 @@ function freshScreenshotError(value) {
 const COCOA_EPOCH_MS = Date.UTC(2001, 0, 1);
 
 function cocoaDay(value) {
+  if (value == null || value === "") return null;
+  if (typeof value === "number" && value > 0 && value < 1e11) return Math.floor(value / 86400) * 86400;
   const ms = usedAt(value);
-  if (!ms) return 0;
+  if (ms == null) return null;
   const seconds = Math.floor((ms - COCOA_EPOCH_MS) / 1000);
   return Math.floor(seconds / 86400) * 86400;
 }
@@ -525,7 +541,7 @@ function usedAt(value) {
     const parsed = Date.parse(value);
     if (Number.isFinite(parsed)) return parsed;
   }
-  return 0;
+  return null;
 }
 
 function driverIndex(node) {

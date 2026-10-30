@@ -353,6 +353,8 @@ func displayValue(_ element: AXUIElement) -> Any {
 func urlString(_ element: AXUIElement) -> String {
     if let value = axCopy(element, AX.url) as? String { return value }
     if let value = axCopy(element, AX.url) as? URL { return value.absoluteString }
+    if let document = axCopy(element, "AXDocument") as? String, !document.isEmpty { return document }
+    if let document = axCopy(element, "AXDocument") as? URL { return document.absoluteString }
     return ""
 }
 
@@ -520,9 +522,9 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
     else { value = NSNull() }
     let urlRaw = item(6)
     let url: String
-    if let text = urlRaw as? String { url = text }
+    if let text = urlRaw as? String, !text.isEmpty { url = text }
     else if let link = urlRaw as? URL { url = link.absoluteString }
-    else { url = "" }
+    else { url = urlString(element) }
     return AxSnapshot(
         role: item(0) as? String ?? "",
         title: item(1) as? String ?? "",
@@ -702,6 +704,15 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         ])
         return index
     }
+    let titleText = axString(window, AX.title)
+    func rank(_ element: AXUIElement) -> Int {
+        let role = roleName(element)
+        let name = axString(element, AX.title)
+        if !titleText.isEmpty && name == titleText && (role == "AXStaticText" || role == "AXImage") {
+            return 9
+        }
+        return childPriority(element)
+    }
     func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool) {
         if nodes.count >= maxNodes || Date() >= deadline { return }
         let info = readSnapshot(element)
@@ -732,7 +743,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         let ordered: [AXUIElement]
         if depth < 3 && kids.count > 1 && kids.count <= 40 {
             let ranked = kids.enumerated().map { offset, element in
-                (offset, element, childPriority(element))
+                (offset, element, rank(element))
             }
             ordered = ranked.sorted { left, right in
                 if left.2 != right.2 { return left.2 < right.2 }
@@ -775,6 +786,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             }
             for item in children(bar) where roleName(item) == "AXMenuBarItem" {
                 if nodes.count >= menuCap { break }
+                if axString(item, AX.title) == "Apple" { continue }
                 let itemIndex = add(item, readSnapshot(item), 1, barIndex)
                 let open = menuOpen(item) || menuRemembered(item, app.processIdentifier)
                 if !open { continue }
@@ -801,6 +813,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         "pid": Int(app.processIdentifier),
         "focusedIndex": focusedIndex,
         "selectedText": selected,
+        "minimized": minimizedFlag(window),
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),
@@ -1102,6 +1115,22 @@ func isNavigationKey(_ name: String) -> Bool {
     default:
         return false
     }
+}
+
+func minimizedFlag(_ window: AXUIElement) -> Bool {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return false }
+    if let flag = value as? Bool { return flag }
+    if let number = value as? NSNumber { return number.boolValue }
+    return false
+}
+
+func setMinimized(_ window: AXUIElement, _ flag: Bool) {
+    _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, flag ? kCFBooleanTrue : kCFBooleanFalse)
+}
+
+func performRaise(_ window: AXUIElement) {
+    _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
 }
 
 func raiseMinimized(_ window: AXUIElement) {
@@ -2700,7 +2729,7 @@ func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pix
     }
 }
 
-func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
+func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect, _ isolated: Bool = false) -> (Data?, String?, Int, Int) {
     connectWindowServer()
     let box = CapturedShot()
     let axW = max(Int(axFrame.width), 1)
@@ -2711,7 +2740,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
         defer { box.done = true }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let window = content.windows.first(where: { $0.windowID == wid }) else {
+            guard var window = content.windows.first(where: { $0.windowID == wid }) else {
                 box.message = "Window \(wid) is not in the shareable window list."
                 return
             }
@@ -2727,9 +2756,26 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 return
             }
             let parked = onScreenStrip(window, record, axW, axH)
-            let scale = backingScale(axFrame)
-            let fullW = max(Int((axFrame.width * scale).rounded()), 1)
-            let fullH = max(Int((axFrame.height * scale).rounded()), 1)
+            if parked, let pid = window.owningApplication?.processIdentifier {
+                let owned = content.windows.filter {
+                    $0.owningApplication?.processIdentifier == pid && $0.frame.width >= 200 && $0.frame.height >= 200
+                }
+                let currentTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let titled = owned.filter { candidate in
+                    let title = (candidate.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return !currentTitle.isEmpty && title == currentTitle
+                }
+                if let match = titled.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
+                    ?? owned.first(where: { $0.windowID == window.windowID })
+                    ?? owned.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
+                    window = match
+                }
+            }
+            let live = window.frame.width >= 200 && window.frame.height >= 200
+            let basis = live ? window.frame : (isolated ? window.frame : axFrame)
+            let scale = backingScale(basis)
+            let fullW = max(Int((basis.width * scale).rounded()), 1)
+            let fullH = max(Int((basis.height * scale).rounded()), 1)
             let shareArea = max(window.frame.width, 1) * max(window.frame.height, 1)
             let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
             let sidebar = axArea > 10_000 && shareArea < axArea * 0.75
@@ -2761,9 +2807,11 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
             }
-            if kept(await captureOne(window, fullW, fullH, nil, false, false, true, facts), axW, axH) { return }
+            let pointW = max(Int(basis.width.rounded()), 1)
+            let pointH = max(Int(basis.height.rounded()), 1)
+            if kept(await captureOne(window, fullW, fullH, nil, false, false, true, facts), pointW, pointH) { return }
             if box.message?.lowercased().contains("invalid parameter") == true {
-                if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts), axW, axH) { return }
+                if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts), pointW, pointH) { return }
             }
             var blockedCrop: String?
             let cropSource: CGRect? = parked ? axFrame : displayCropRect(window, axFrame, screen)
@@ -2775,7 +2823,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 let cropPointH = max(Int(rect.height.rounded()), 1)
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, true), cropPointW, cropPointH) { return }
-                let coverage = parked ? "window-only" : windowCoverage(wid, rect)
+                let coverage = (parked || isolated) ? "window-only" : windowCoverage(wid, rect)
                 if coverage == "clear" {
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, false), cropPointW, cropPointH) { return }
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, false), cropPointW, cropPointH) { return }
@@ -2830,7 +2878,21 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     if !CGPreflightScreenCaptureAccess() {
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
-    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window)
+    let mini = minimizedFlag(tree.windowElement)
+    let record = cgWindowRecord(wid)
+    let bounds = record.flatMap { cgBounds($0[kCGWindowBounds as String]) }
+    let cgW = bounds.map { max(Int($0.width.rounded()), 1) } ?? width
+    let cgH = bounds.map { max(Int($0.height.rounded()), 1) } ?? height
+    let reveal = mini || width <= 140 || height <= 140 || stripThumbnail(cgW, cgH, width, height)
+    if reveal {
+        setMinimized(tree.windowElement, false)
+        performRaise(tree.windowElement)
+        pump(0.35)
+    }
+    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window, reveal)
+    if mini {
+        setMinimized(tree.windowElement, true)
+    }
     guard let data else {
         return screenshotError(singleFault(captureMessage ?? "Could not capture window \(wid)."), width, height)
     }
@@ -3162,14 +3224,14 @@ func spotlightApps() -> [[String: Any]] {
         let name = (item.value(forAttribute: "kMDItemDisplayName") as? String)
             ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
             ?? fallback
-        let count = (item.value(forAttribute: "kMDItemUseCount") as? NSNumber)?.intValue ?? 0
+        let count = item.value(forAttribute: "kMDItemUseCount") as? NSNumber
         var entry: [String: Any] = [
             "id": id,
             "displayName": name,
             "path": path,
             "isRunning": false,
-            "useCount": count,
         ]
+        if let count { entry["useCount"] = count.intValue }
         if let date = item.value(forAttribute: "kMDItemLastUsedDate") as? Date {
             entry["lastUsedDate"] = isoDate(date)
         }
@@ -3191,10 +3253,8 @@ func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
         if !path.isEmpty { seen.insert(path) }
         var entry = publicApp(app)
         if let extra = byPath[path] {
-            entry["useCount"] = extra["useCount"] ?? 0
+            if let count = extra["useCount"] { entry["useCount"] = count }
             if let date = extra["lastUsedDate"] { entry["lastUsedDate"] = date }
-        } else {
-            entry["useCount"] = 0
         }
         apps.append(entry)
     }
@@ -3209,12 +3269,14 @@ func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
         let leftRunning = (left["isRunning"] as? Bool ?? false) ? 1 : 0
         let rightRunning = (right["isRunning"] as? Bool ?? false) ? 1 : 0
         if leftRunning != rightRunning { return leftRunning > rightRunning }
-        let leftCount = left["useCount"] as? Int ?? 0
-        let rightCount = right["useCount"] as? Int ?? 0
-        if leftCount != rightCount { return leftCount > rightCount }
-        let leftDate = left["lastUsedDate"] as? String ?? ""
-        let rightDate = right["lastUsedDate"] as? String ?? ""
-        if leftDate != rightDate { return leftDate > rightDate }
+        let leftDate = left["lastUsedDate"] as? String
+        let rightDate = right["lastUsedDate"] as? String
+        if (leftDate == nil) != (rightDate == nil) { return leftDate != nil }
+        if let leftDate, let rightDate, leftDate != rightDate { return leftDate > rightDate }
+        let leftCount = left["useCount"] as? Int
+        let rightCount = right["useCount"] as? Int
+        if (leftCount == nil) != (rightCount == nil) { return leftCount != nil }
+        if let leftCount, let rightCount, leftCount != rightCount { return leftCount > rightCount }
         return (left["displayName"] as? String ?? "") < (right["displayName"] as? String ?? "")
     }
     var seenIds = Set<String>()

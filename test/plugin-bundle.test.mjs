@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
-import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -26,6 +26,14 @@ test("the marketplace manifest is local and the server starts from another cwd",
   const sourcePath = market.plugins[0].source.path;
   assert.equal(insideMarketplace(root, sourcePath), true);
   assert.equal(existsSync(path.join(root, sourcePath, "launch.mjs")), true);
+  async function assertNoNpmCache(dir) {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      assert.equal(entry.name.includes(".npm-cache"), false, path.join(dir, entry.name));
+      if (entry.isDirectory()) await assertNoNpmCache(path.join(dir, entry.name));
+    }
+  }
+  await assertNoNpmCache(root);
   const runtimePackage = JSON.parse(await readFile(path.join(root, sourcePath, "runtime", "package.json"), "utf8"));
   assert.equal(typeof runtimePackage.dependencies.playwright, "string");
 

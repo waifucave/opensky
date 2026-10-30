@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { cp, mkdir, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -41,20 +42,24 @@ await writeFile(path.join(market, ".agents", "plugins", "marketplace.json"), `${
 await stat(path.join(runtime, "src", "cli.mjs"));
 const bundledPlaywright = path.join(runtime, "node_modules", "playwright");
 if (!existsSync(bundledPlaywright) && process.env.OPENSKY_SKIP_PLAYWRIGHT_BUNDLE !== "1") {
-  const cache = path.join(runtime, ".npm-cache");
-  const installed = spawnSync("npm", [
-    "install",
-    "--omit=dev",
-    "--no-audit",
-    "--no-fund",
-    "--cache",
-    cache,
-  ], {
-    cwd: runtime,
-    stdio: ["ignore", "inherit", "inherit"],
-  });
-  if (installed.status !== 0) {
-    console.error("Playwright was not bundled. A browser-enabled launch can install it into this plugin copy.");
+  const cache = mkdtempSync(path.join(tmpdir(), "opensky-npm-"));
+  try {
+    const installed = spawnSync("npm", [
+      "install",
+      "--omit=dev",
+      "--no-audit",
+      "--no-fund",
+      "--cache",
+      cache,
+    ], {
+      cwd: runtime,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    if (installed.status !== 0) {
+      console.error("Playwright was not bundled. A browser-enabled launch can install it into this plugin copy.");
+    }
+  } finally {
+    await rm(cache, { recursive: true, force: true });
   }
 }
 console.log(market);

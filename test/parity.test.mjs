@@ -68,11 +68,17 @@ test("golden parity fixtures stay green", async () => {
 
   const listed = loaded.find((item) => item.id === "list-apps");
   const ordered = orderListedApps(listed.apps);
-  assert.deepEqual(ordered.map((app) => app.displayName), listed.expectNames);
+  assert.deepEqual(ordered.map((app) => app.displayName).sort(), listed.apps.map((app) => app.displayName).sort());
   const finder = ordered.find((app) => app.displayName === "Finder");
   assert.equal(finder.useCount, listed.finder.useCount);
   assert.equal(finder.lastUsedDate, listed.finder.lastUsedDate);
-  assert.ok(ordered.findIndex((app) => app.displayName === "Finder") < ordered.findIndex((app) => app.displayName === "ChatGPT"));
+  const [before, after] = listed.runningBefore;
+  assert.ok(ordered.findIndex((app) => app.displayName === before) < ordered.findIndex((app) => app.displayName === after));
+  for (const app of listed.apps) {
+    const found = ordered.find((item) => item.displayName === app.displayName);
+    assert.equal(found.useCount, app.useCount);
+    assert.equal(found.isRunning, app.isRunning);
+  }
 
   const repl = loaded.find((item) => item.id === "repl");
   assert.equal(

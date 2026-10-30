@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,7 +29,7 @@ if (browserBackendEnabled() && existsSync(path.join(runtime, "package.json")) &&
     "--no-audit",
     "--no-fund",
     "--cache",
-    path.join(runtime, ".npm-cache"),
+    path.join(tmpdir(), "opensky-npm-cache"),
   ], {
     cwd: runtime,
     stdio: ["ignore", 2, 2],

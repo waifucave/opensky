@@ -57,8 +57,15 @@ const ALIASES = new Map([
   ["kp_enter", "KP_Enter"],
   ["keypad_enter", "KP_Enter"],
   ["keypadenter", "KP_Enter"],
-  ["kp_plus", "plus"],
-  ["kp_minus", "minus"],
+  ["kp_plus", "KP_Add"],
+  ["kp_add", "KP_Add"],
+  ["kp_minus", "KP_Subtract"],
+  ["kp_subtract", "KP_Subtract"],
+  ["kp_multiply", "KP_Multiply"],
+  ["kp_divide", "KP_Divide"],
+  ["kp_decimal", "KP_Decimal"],
+  ["kp_equal", "KP_Equal"],
+  ["kp_equals", "KP_Equal"],
 ]);
 
 /** Glyphs that are shift plus another key on a US keyboard. "+" is the keypad plus key. */
@@ -123,6 +130,12 @@ const MAC_CODES = new Map([
   ["KP_Enter", 76],
   ["KP_0", 82], ["KP_1", 83], ["KP_2", 84], ["KP_3", 85], ["KP_4", 86],
   ["KP_5", 87], ["KP_6", 88], ["KP_7", 89], ["KP_8", 91], ["KP_9", 92],
+  ["KP_Equal", 81],
+  ["KP_Decimal", 65],
+  ["KP_Multiply", 67],
+  ["KP_Add", 69],
+  ["KP_Divide", 75],
+  ["KP_Subtract", 78],
 ]);
 
 const WINDOWS_VK = new Map([

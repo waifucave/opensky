@@ -65,8 +65,8 @@ export function createMacosBackend(options = {}) {
     async drag({ app, fromX, fromY, toX, toY }) {
       return client.request("drag", { query: app.id, fromX, fromY, toX, toY });
     },
-    async scroll({ app, x, y, direction, clicks, pages }) {
-      return client.request("scroll", { query: app.id, x, y, direction, clicks, pages });
+    async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
+      return client.request("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });
     },
     async typeText({ app, text }) {
       return client.request("type_text", { query: app.id, text });

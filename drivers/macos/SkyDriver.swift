@@ -287,23 +287,24 @@ func cleanAction(_ name: String) -> String {
 }
 
 func friendlyAction(_ name: String) -> String {
-    switch cleanAction(name) {
-    case "AXRaise": return "raise"
-    case "AXPress": return "press"
-    case "AXShowMenu": return "show menu"
-    case "AXConfirm": return "confirm"
-    case "AXCancel": return "cancel"
-    case "AXIncrement": return "increment"
-    case "AXDecrement": return "decrement"
-    case "AXShowAlternateUI": return "show alternate ui"
-    case "AXShowDefaultUI": return "show default ui"
-    case "AXPick": return "pick"
-    case "AXScrollToVisible": return "scroll to visible"
-    case "AXZoomWindow": return "zoom"
-    case "AXOpen": return "open"
-    case "AXDelete": return "delete"
-    case "AXMinimize": return "minimize"
-    case "AXClose": return "close"
+    let folded = cleanAction(name).lowercased()
+    switch folded {
+    case "axraise", "raise": return "raise"
+    case "axpress", "press": return "press"
+    case "axshowmenu", "show menu": return "show menu"
+    case "axconfirm", "confirm": return "confirm"
+    case "axcancel", "cancel": return "cancel"
+    case "axincrement", "increment": return "increment"
+    case "axdecrement", "decrement": return "decrement"
+    case "axshowalternateui", "show alternate ui": return "show alternate ui"
+    case "axshowdefaultui", "show default ui": return "show default ui"
+    case "axpick", "pick": return "pick"
+    case "axscrolltovisible", "scroll to visible": return "scroll to visible"
+    case "axzoomwindow", "zoom": return "zoom"
+    case "axopen", "open": return "open"
+    case "axdelete", "delete": return "delete"
+    case "axminimize", "minimize": return "minimize"
+    case "axclose", "close": return "close"
     default: return cleanAction(name)
     }
 }
@@ -608,8 +609,51 @@ struct BuiltTree {
     var windowElement: AXUIElement
 }
 
-func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
+func enableWebAccessibility(_ root: AXUIElement) {
+    _ = AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+}
+
+func looksLikeBrowser(_ app: NSRunningApplication) -> Bool {
+    let id = (app.bundleIdentifier ?? "").lowercased()
+    let name = (app.localizedName ?? "").lowercased()
+    if name == "safari" || name.contains("chrome") || name.contains("firefox") || name.contains("edge") { return true }
+    return ["safari", "chrome", "webkit", "firefox", "edge", "brave", "opera"].contains { id.contains($0) }
+}
+
+func hasWebArea(_ element: AXUIElement, _ depth: Int) -> Bool {
+    if depth > 14 { return false }
+    if roleName(element) == "AXWebArea" { return true }
+    for child in children(element).prefix(40) {
+        if hasWebArea(child, depth + 1) { return true }
+    }
+    return false
+}
+
+func webTreeEmpty(_ nodes: [[String: Any]]) -> Bool {
+    var sawWeb = false
+    var sawText = false
+    for node in nodes {
+        let role = text(node["role"]) ?? ""
+        if role == "AXWebArea" { sawWeb = true }
+        if role == "AXStaticText" || role == "AXHeading" {
+            let name = text(node["name"]) ?? ""
+            let value = node["value"] as? String ?? ""
+            if !name.isEmpty || !value.isEmpty { sawText = true }
+        }
+    }
+    return sawWeb && !sawText
+}
+
+func shouldRetryWeb(_ nodes: [[String: Any]], _ app: NSRunningApplication) -> Bool {
+    if webTreeEmpty(nodes) { return true }
+    let sawWeb = nodes.contains { (text($0["role"]) ?? "") == "AXWebArea" }
+    return looksLikeBrowser(app) && !sawWeb
+}
+
+func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws -> BuiltTree {
     let root = elementApp(app)
+    enableWebAccessibility(root)
     guard let window = focusedWindow(root), let frame = axFrame(window) else {
         try fail("no_window", "No key window for \(app.localizedName ?? queryName(app))")
     }
@@ -658,11 +702,13 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
         ])
         return index
     }
-    func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?) {
+    func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool) {
         if nodes.count >= maxNodes || Date() >= deadline { return }
         let info = readSnapshot(element)
+        let web = inWeb || info.role == "AXWebArea"
         let listLike = info.role == "AXRow" || info.role == "AXCell" || info.role == "AXOutlineRow"
-        if depth > 0 && listLike && !onScreen(info.frame, frame) { return }
+        // Off-screen web content stays in the tree. Lists outside the page still keep on-screen rows.
+        if depth > 0 && listLike && !web && !onScreen(info.frame, frame) { return }
         let index = add(element, info, depth, parent)
         if info.role == "AXLink" && (!info.title.isEmpty || !info.detail.isEmpty) { return }
         let collapsed = info.disclosed == false || (info.role == "AXRow" && info.expanded == false)
@@ -677,9 +723,9 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
                 if seen >= rowCap || looked >= 400 || nodes.count >= maxNodes || Date() >= deadline { break }
                 looked += 1
                 let childFrame = axFrame(child)
-                if !onScreen(childFrame, frame) { continue }
+                if !web && !onScreen(childFrame, frame) { continue }
                 seen += 1
-                walk(child, depth + 1, index)
+                walk(child, depth + 1, index, web)
             }
             return
         }
@@ -707,10 +753,10 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
             }
             if childRole == "AXRow" || childRole == "AXOutlineRow" {
                 rows += 1
-                if rows > rowCap { continue }
-                if !onScreen(axFrame(child), frame) { continue }
+                if rows > rowCap && !web { continue }
+                if !web && !onScreen(axFrame(child), frame) { continue }
             }
-            walk(child, depth + 1, index)
+            walk(child, depth + 1, index, web)
         }
     }
     let menuCap = min(64, maxNodes)
@@ -738,7 +784,7 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
             }
         }
     }
-    walk(window, 0, nil)
+    walk(window, 0, nil, false)
     var focusedIndex: Any = NSNull()
     var selected = ""
     if let rawFocused = axCopy(root, AX.focusedUIElement), let focusedElement = axElementValue(rawFocused) {
@@ -763,6 +809,16 @@ func buildTree(_ app: NSRunningApplication) throws -> BuiltTree {
         ],
         "nodes": nodes,
     ]
+    if allowRetry && shouldRetryWeb(nodes, app) {
+        let deadline = Date().addingTimeInterval(0.6)
+        while Date() < deadline {
+            enableWebAccessibility(root)
+            if let window = focusedWindow(root), hasWebArea(window, 0) { break }
+            pump(0.12)
+        }
+        if webTreeEmpty(nodes) { pump(0.2) }
+        return try buildTree(app, false)
+    }
     return BuiltTree(snapshot: snapshot, elements: elements, window: frame, pid: app.processIdentifier, windowElement: window)
 }
 
@@ -770,11 +826,67 @@ func queryName(_ app: NSRunningApplication) -> String {
     app.localizedName ?? app.bundleIdentifier ?? "app"
 }
 
-func elementAt(_ tree: BuiltTree, _ index: Int) throws -> AXUIElement {
-    if index < 0 || index >= tree.elements.count {
-        try fail("element_not_found", "No element_index \(index)")
+struct PublishedElement {
+    var element: AXUIElement
+    var role: String
+    var name: String
+    var identifier: String
+    var subrole: String
+}
+
+var publishedByPid: [pid_t: [PublishedElement]] = [:]
+
+func publishTree(_ tree: BuiltTree) {
+    let nodes = tree.snapshot["nodes"] as? [[String: Any]] ?? []
+    var items: [PublishedElement] = []
+    for (index, element) in tree.elements.enumerated() {
+        let node = index < nodes.count ? nodes[index] : [:]
+        items.append(PublishedElement(
+            element: element,
+            role: text(node["role"]) ?? roleName(element),
+            name: text(node["name"]) ?? "",
+            identifier: text(node["identifier"]) ?? "",
+            subrole: text(node["subrole"]) ?? ""
+        ))
     }
-    return tree.elements[index]
+    publishedByPid[tree.pid] = items
+}
+
+func elementAlive(_ element: AXUIElement) -> Bool {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, AX.role as CFString, &value) == .success && value != nil
+}
+
+func sameIdentity(_ element: AXUIElement, _ item: PublishedElement) -> Bool {
+    if roleName(element) != item.role { return false }
+    if !item.identifier.isEmpty { return axString(element, AX.identifier) == item.identifier }
+    if !item.name.isEmpty {
+        if axString(element, AX.title) != item.name { return false }
+        if !item.subrole.isEmpty && axString(element, "AXSubrole") != item.subrole { return false }
+        return true
+    }
+    return item.subrole.isEmpty || axString(element, "AXSubrole") == item.subrole
+}
+
+func elementAt(_ tree: BuiltTree, _ index: Int) throws -> AXUIElement {
+    if let published = publishedByPid[tree.pid], index >= 0, index < published.count {
+        let item = published[index]
+        if elementAlive(item.element), roleName(item.element) == item.role {
+            return item.element
+        }
+        var best: (AXUIElement, Int)?
+        for (offset, candidate) in tree.elements.enumerated() where sameIdentity(candidate, item) {
+            let distance = abs(offset - index)
+            if best == nil || distance < best!.1 {
+                best = (candidate, distance)
+            }
+        }
+        if let best { return best.0 }
+    }
+    if index >= 0 && index < tree.elements.count {
+        return tree.elements[index]
+    }
+    try fail("element_not_found", "No element_index \(index)")
 }
 
 func source() -> CGEventSource? {
@@ -983,7 +1095,17 @@ func resolvedKeys(_ message: [String: Any]) throws -> (CGEventFlags, [CGKeyCode]
     return (eventFlags, codes)
 }
 
+func isNavigationKey(_ name: String) -> Bool {
+    switch name.lowercased() {
+    case "left", "right", "up", "down", "home", "end", "page_up", "page_down", "pageup", "pagedown", "tab":
+        return true
+    default:
+        return false
+    }
+}
+
 func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
+    clearRecentCaret()
     if try performedAccessibilityClick(message, tree) { return }
     if message["accessibilityOnly"] as? Bool == true {
         try fail("action_failed", "The element did not accept an accessibility press")
@@ -1057,20 +1179,22 @@ func containsTyped(_ haystack: String, _ needle: String) -> Bool {
     return right.isEmpty || left.contains(right)
 }
 
-func selectedRange(_ element: AXUIElement, _ utf16Length: Int) -> (location: Int, length: Int) {
+func selectedRange(_ element: AXUIElement, _ utf16Length: Int) -> (location: Int, length: Int, read: Bool) {
     var location = utf16Length
     var length = 0
+    var read = false
     if let raw = axCopy(element, AX.selectedTextRange) {
         var range = CFRange(location: utf16Length, length: 0)
         if AXValueGetValue(raw as! AXValue, .cfRange, &range) {
             location = range.location
             length = range.length
+            read = true
         }
     }
     if location < 0 || location > utf16Length { location = utf16Length }
     if length < 0 { length = 0 }
     if location + length > utf16Length { length = utf16Length - location }
-    return (location, length)
+    return (location, length, read)
 }
 
 func attributeSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
@@ -1086,15 +1210,44 @@ func valueLanded(_ element: AXUIElement, _ wanted: String, _ typed: String, _ al
     return allowContains && !needle.isEmpty && text.lowercased().contains(needle)
 }
 
-func insertText(_ element: AXUIElement, _ value: String) throws -> Bool {
+var recentCaret = -1
+var lastSelectedText: AXUIElement?
+
+func noteCaret(_ caret: Int) {
+    recentCaret = caret
+}
+
+func clearRecentCaret() {
+    recentCaret = -1
+}
+
+func resolvedInsertRange(_ reported: (location: Int, length: Int, read: Bool), _ utf16Length: Int) -> (location: Int, length: Int) {
+    if !reported.read, reported.length == 0, reported.location == 0, utf16Length > 0, recentCaret > 0, recentCaret <= utf16Length {
+        let caret = recentCaret
+        recentCaret = -1
+        return (caret, 0)
+    }
+    return (reported.location, reported.length)
+}
+
+func valueWithInsert(_ before: String, _ location: Int, _ length: Int, _ typed: String) -> String {
+    let ns = before as NSString
+    let loc = min(max(location, 0), ns.length)
+    let len = min(max(length, 0), ns.length - loc)
+    return ns.replacingCharacters(in: NSRange(location: loc, length: len), with: typed)
+}
+
+func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool = false) throws -> Bool {
     guard valueIsSettable(element) else { return false }
     let rawValue = axCopy(element, AX.value)
     if !(rawValue is String || (rawValue == nil && isTextEntry(element))) { return false }
     let current = (rawValue as? String) ?? ""
     let ns = current as NSString
-    let range = selectedRange(element, ns.length)
+    let rawRange = selectedRange(element, ns.length)
+    let range = resolvedInsertRange(rawRange, ns.length)
     let replacesAll = ns.length == 0 || (range.location == 0 && range.length >= ns.length)
-    let updated = replacesAll ? value : ns.replacingCharacters(in: NSRange(location: range.location, length: range.length), with: value)
+    let updated = replacesAll ? value : valueWithInsert(current, range.location, range.length, value)
+    let atRead = valueWithInsert(current, rawRange.location, rawRange.length, value)
     if replacesAll {
         if AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString) != .success { return false }
     } else if attributeSettable(element, AX.selectedText) {
@@ -1107,7 +1260,20 @@ func insertText(_ element: AXUIElement, _ value: String) throws -> Bool {
     let allowContains = replacesAll && isAddressField(element)
     let deadline = Date().addingTimeInterval(0.6)
     while true {
-        if valueLanded(element, updated, value, allowContains) { return true }
+        let actual = (axCopy(element, AX.value) as? String) ?? ""
+        let changed = normalizedText(actual) != normalizedText(current)
+        let landed = actual == updated || actual == atRead || valueLanded(element, updated, value, allowContains) || (acceptAnyChange && changed)
+        if landed {
+            let caretLocation = actual == atRead
+                ? rawRange.location + (value as NSString).length
+                : (replacesAll ? (value as NSString).length : range.location + (value as NSString).length)
+            noteCaret(caretLocation)
+            var caret = CFRange(location: caretLocation, length: 0)
+            if let boxed = AXValueCreate(.cfRange, &caret) {
+                _ = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, boxed)
+            }
+            return true
+        }
         if Date() >= deadline { break }
         pump(0.05)
     }
@@ -1223,11 +1389,55 @@ func stripTrailingBreaks(_ value: String) -> String {
     return text
 }
 
+func webAncestor(_ element: AXUIElement) -> AXUIElement? {
+    var current: AXUIElement? = element
+    var depth = 0
+    while let item = current, depth < 30 {
+        if roleName(item) == "AXWebArea" { return item }
+        current = axElement(item, AX.parent)
+        depth += 1
+    }
+    return nil
+}
+
+func isNativeTextView(_ element: AXUIElement) -> Bool {
+    let role = roleName(element)
+    if role != "AXTextArea" && role != "AXTextField" { return false }
+    return webAncestor(element) == nil
+}
+
+func elementIsFocused(_ element: AXUIElement, _ app: NSRunningApplication) -> Bool {
+    if boolAttr(element, "AXFocused") == true { return true }
+    if let focused = focusedBelongsToApp(app), CFEqual(focused, element) { return true }
+    return false
+}
+
+func focusWebText(_ element: AXUIElement, _ app: NSRunningApplication) {
+    if let web = webAncestor(element) {
+        _ = AXUIElementSetAttributeValue(web, "AXFocused" as CFString, kCFBooleanTrue)
+    }
+    _ = AXUIElementSetAttributeValue(elementApp(app), AX.focusedUIElement as CFString, element)
+    _ = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
+    if elementIsFocused(element, app) { return }
+    if let frame = axFrame(element), frame.width > 2, frame.height > 2 {
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        mouse(.leftMouseDown, point, .left, app.processIdentifier)
+        mouse(.leftMouseUp, point, .left, app.processIdentifier)
+        pump(0.05)
+    }
+}
+
 func focusElement(_ element: AXUIElement, _ app: NSRunningApplication) {
-    AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
+    let root = elementApp(app)
+    _ = AXUIElementSetAttributeValue(root, AX.focusedUIElement as CFString, element)
+    _ = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
     if let focused = focusedBelongsToApp(app), CFEqual(focused, element) { return }
     if rawActions(element).contains("AXPress") {
-        AXUIElementPerformAction(element, "AXPress" as CFString)
+        _ = AXUIElementPerformAction(element, "AXPress" as CFString)
+    }
+    pump(0.05)
+    if let window = owningWindow(element) {
+        _ = AXUIElementSetAttributeValue(window, AX.focusedUIElement as CFString, element)
     }
 }
 
@@ -1354,8 +1564,36 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Bui
     let value = text(message["text"]) ?? ""
     if value.isEmpty { return }
     if try pressButtons(tree, value) { return }
-    if let focused = ownedFocusedText(app), !isAddressField(focused) {
-        if try insertText(focused, value) { return }
+    var saved: AXUIElement?
+    if let candidate = lastSelectedText,
+       elementPid(candidate) == app.processIdentifier,
+       isTextEntry(candidate),
+       valueIsSettable(candidate) {
+        saved = candidate
+    }
+    if ownedFocusedText(app) == nil, let saved {
+        if webAncestor(saved) != nil {
+            focusWebText(saved, app)
+        } else if !elementIsFocused(saved, app) {
+            _ = AXUIElementSetAttributeValue(saved, "AXFocused" as CFString, kCFBooleanTrue)
+        }
+    }
+    let focusedTarget = ownedFocusedText(app) ?? saved
+    if let focused = focusedTarget, !isAddressField(focused) {
+        if webAncestor(focused) != nil { focusWebText(focused, app) }
+        if (try? insertText(focused, value)) == true { return }
+        let afterInsert = attributeText(axCopy(focused, AX.value)) ?? ""
+        if !value.isEmpty && afterInsert.contains(value) { return }
+        if webAncestor(focused) != nil, mayPostKeyEvents(app) {
+            let beforeKeys = afterInsert
+            try postChunks(value, app)
+            let deadline = Date().addingTimeInterval(0.6)
+            while Date() < deadline {
+                let after = attributeText(axCopy(focused, AX.value)) ?? ""
+                if after != beforeKeys && (value.isEmpty || after.contains(value)) { return }
+                pump(0.05)
+            }
+        }
         try fail("type_failed", "Typed text did not appear in the focused element")
     }
     let addressFocused = ownedFocusedText(app).map(isAddressField) ?? false
@@ -1608,14 +1846,46 @@ func pressAllClear(_ app: NSRunningApplication) throws -> Bool {
     return true
 }
 
+func keypadCharacter(_ name: String) -> String? {
+    let folded = name.lowercased()
+    if folded.count == 4, folded.hasPrefix("kp_"), let digit = folded.last, digit.isNumber {
+        return String(digit)
+    }
+    switch folded {
+    case "kp_add", "kp_plus": return "+"
+    case "kp_subtract", "kp_minus": return "-"
+    case "kp_multiply": return "*"
+    case "kp_divide": return "/"
+    case "kp_decimal": return "."
+    case "kp_equal", "kp_equals": return "="
+    default: return nil
+    }
+}
+
 func keypadTokens(_ name: String) -> [String]? {
     switch name.lowercased() {
     case "delete", "del", "backspace", "bksp":
         return ["delete", "backspace", "del"]
     default:
+        if let glyph = keypadCharacter(name), let character = glyph.first {
+            return buttonTokens(character)
+        }
         guard let glyph = keyGlyph(name), glyph.count == 1, let character = glyph.first else { return nil }
         return buttonTokens(character)
     }
+}
+
+func looksLikeKeypadWindow(_ app: NSRunningApplication) -> Bool {
+    guard let window = focusedWindow(elementApp(app)) else { return false }
+    return looksLikeKeypad(windowButtons(window, 400))
+}
+
+func pressProducedOnKeypad(_ app: NSRunningApplication, _ produced: String) throws -> Bool {
+    guard produced.count == 1, let character = produced.first, looksLikeKeypadWindow(app) else { return false }
+    guard let window = focusedWindow(elementApp(app)) else { return false }
+    guard let element = matchingButton(windowButtons(window, 400), character) else { return false }
+    try pressOne(element)
+    return true
 }
 
 func windowButtons(_ root: AXUIElement, _ limit: Int) -> [AXUIElement] {
@@ -1649,6 +1919,11 @@ func pressKeypadKey(_ app: NSRunningApplication, _ name: String) throws -> Bool 
 }
 
 func deliverReturn(_ app: NSRunningApplication) throws {
+    // Calculator Return presses Equals. TextEdit inserts the newline after the digit.
+    if looksLikeKeypadWindow(app), let window = focusedWindow(elementApp(app)) {
+        if let equals = findPressable(window, "=", 240),
+           AXUIElementPerformAction(equals, "AXPress" as CFString) == .success { return }
+    }
     if let focused = ownedFocusedText(app) {
         if isAddressField(focused) {
             try confirmAddress(focused, app, (axCopy(focused, AX.value) as? String) ?? "")
@@ -1738,6 +2013,20 @@ func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ f
             }
         }
     }
+    if looksLikeKeypadWindow(app) {
+        let before = textProbe(app)
+        if try pressProducedOnKeypad(app, produced) { return true }
+        if let focused = ownedFocusedText(app) {
+            if try insertText(focused, produced, true) { return true }
+        }
+        if textProbe(app) != before { return true }
+        guard mayPostKeyEvents(app) else {
+            try fail("no_focused_element", "No focused text element in the target app")
+        }
+        try send()
+        if textProbe(app) != before || ownedFocusedText(app) == nil { return true }
+        try fail("type_failed", "Typed text did not appear in the focused element")
+    }
     if let focused = ownedFocusedText(app) {
         if try insertText(focused, produced) { return true }
         try fail("type_failed", "Typed text did not appear in the focused element")
@@ -1751,7 +2040,35 @@ func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ f
     return true
 }
 
+func pasteboardHTML() -> String {
+    NSPasteboard.general.string(forType: .html) ?? ""
+}
+
+func postCommandV(_ app: NSRunningApplication) throws {
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    try postKey(9, true, .maskCommand, app)
+    try postKey(9, false, .maskCommand, app)
+}
+
 func deliverPaste(_ app: NSRunningApplication) throws {
+    let rich = pasteboardHTML()
+    if !rich.isEmpty {
+        guard let focused = ownedFocusedText(app) else {
+            try fail("no_focused_element", "No focused text element in the target app")
+        }
+        focusElement(focused, app)
+        let before = (axCopy(focused, AX.value) as? String) ?? ""
+        try postCommandV(app)
+        let deadline = Date().addingTimeInterval(0.6)
+        while Date() < deadline {
+            let after = (axCopy(focused, AX.value) as? String) ?? ""
+            if after != before { return }
+            pump(0.05)
+        }
+        return
+    }
     let value = NSPasteboard.general.string(forType: .string) ?? ""
     if value.isEmpty { try fail("type_failed", "The clipboard is empty") }
     guard let focused = ownedFocusedText(app) else {
@@ -1764,6 +2081,7 @@ func deliverPaste(_ app: NSRunningApplication) throws {
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let (eventFlags, keys) = combo(from: message)
     let names = keys.map { $0.0 }
+    if names.contains(where: isNavigationKey) { clearRecentCaret() }
     let (resolvedFlags, codes) = try resolvedKeys(message)
     if codes.isEmpty && eventFlags.isEmpty && !names.contains(where: isTypingName) {
         try fail("key_not_found", "keyNotFound(\"\")")
@@ -1786,8 +2104,9 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
         try deliverPaste(app)
         return
     }
-    if eventFlags.isEmpty && names.count == 1 && ownedFocusedText(app) == nil {
-        if try pressKeypadKey(app, names[0]) { return }
+    if names.count == 1 && eventFlags.intersection([.maskCommand, .maskControl]).isEmpty {
+        if eventFlags.isEmpty, try pressKeypadKey(app, names[0]) { return }
+        if let glyph = keypadCharacter(names[0]), try deliverCharacter(app, [(glyph, nil)], eventFlags) { return }
     }
     if try deliverCharacter(app, keys, eventFlags) { return }
     if codes.isEmpty && resolvedFlags.isEmpty { return }
@@ -1816,20 +2135,41 @@ func attributeText(_ raw: CFTypeRef?) -> String? {
 }
 
 func setValue(_ message: [String: Any], _ tree: BuiltTree) throws {
+    clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
     guard valueIsSettable(element) else {
         try fail("not_editable", "Element value is not settable")
     }
-    let error = AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString)
-    if error != .success { try fail("not_editable", "Element did not accept a value (\(error.rawValue))") }
+    let app = NSRunningApplication(processIdentifier: tree.pid)
+    if webAncestor(element) != nil, let app {
+        focusWebText(element, app)
+    }
+    _ = AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString)
     if attributeText(axCopy(element, AX.value)) == value { return }
     pump(0.05)
     if attributeText(axCopy(element, AX.value)) == value { return }
+    if webAncestor(element) != nil, let app {
+        let current = attributeText(axCopy(element, AX.value)) ?? ""
+        var all = CFRange(location: 0, length: (current as NSString).length)
+        if let boxed = AXValueCreate(.cfRange, &all) {
+            _ = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, boxed)
+        }
+        if (try? insertText(element, value, true)) == true { return }
+        if attributeText(axCopy(element, AX.value)) == value { return }
+        if mayPostKeyEvents(app) {
+            try postKey(0, true, .maskCommand, app)
+            try postKey(0, false, .maskCommand, app)
+            try postChunks(value, app)
+            pump(0.05)
+            if attributeText(axCopy(element, AX.value)) == value { return }
+        }
+    }
     try fail("not_editable", "Element value did not change")
 }
 
 func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: Any] {
+    clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let needle = text(message["text"]) ?? ""
     let prefix = text(message["prefix"])
@@ -1860,6 +2200,18 @@ func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: 
         let error = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, value)
         if error != .success { try fail("select_failed", "Could not set the selection (\(error.rawValue))") }
     }
+    lastSelectedText = element
+    if let app = NSRunningApplication(processIdentifier: tree.pid), !elementIsFocused(element, app) || webAncestor(element) != nil {
+        if isNativeTextView(element) {
+            _ = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
+        } else {
+            focusWebText(element, app)
+            if let again = AXValueCreate(.cfRange, &range) {
+                _ = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, again)
+            }
+        }
+    }
+    noteCaret(caret)
     return ["start": start, "end": end, "caret": caret]
 }
 
@@ -1905,13 +2257,49 @@ func clipboardGet() -> [String: Any] {
     ]
 }
 
+func edgeSpaceSpan(_ spaces: String) -> String {
+    "<span style=\"white-space:pre\">" + spaces + "</span>"
+}
+
+func preserveEdgeSpaces(_ fragment: String) -> String {
+    var start = fragment.startIndex
+    while start < fragment.endIndex && fragment[start] == " " {
+        start = fragment.index(after: start)
+    }
+    var end = fragment.endIndex
+    while end > start {
+        let previous = fragment.index(before: end)
+        if fragment[previous] != " " { break }
+        end = previous
+    }
+    if start == fragment.startIndex && end == fragment.endIndex { return fragment }
+    let lead = String(fragment[..<start])
+    let trail = String(fragment[end...])
+    let core = String(fragment[start..<end])
+    return (lead.isEmpty ? "" : edgeSpaceSpan(lead)) + core + (trail.isEmpty ? "" : edgeSpaceSpan(trail))
+}
+
+func htmlPasteboard(_ fragment: String) -> String {
+    let kept = preserveEdgeSpaces(fragment)
+    let body = kept.contains("<html") ? kept : """
+    <!DOCTYPE html><html><head><meta charset="utf-8"></head><body><!--StartFragment-->\(kept)<!--EndFragment--></body></html>
+    """
+    return body
+}
+
 func clipboardSet(_ message: [String: Any]) {
     let board = NSPasteboard.general
     board.clearContents()
     let format = text(message["format"]) ?? "text"
     let value = text(message["text"]) ?? ""
+    let html = text(message["html"]) ?? ""
+    if (format == "html" || format == "md"), !html.isEmpty {
+        board.setString(htmlPasteboard(html), forType: .html)
+        board.setString(value, forType: .string)
+        return
+    }
     if format == "html" {
-        board.setString(text(message["html"]) ?? value, forType: .html)
+        board.setString(htmlPasteboard(value), forType: .html)
     }
     board.setString(value, forType: .string)
 }
@@ -2040,9 +2428,16 @@ func appendCaptureError(_ existing: String?, _ next: String) -> String {
     let current = oneCaptureLine(existing ?? "")
     if current.isEmpty { return addition }
     if addition.isEmpty || current.contains(addition) { return current }
-    let combined = current + " Fallback: " + addition
-    if combined.count > 300 { return String(combined.prefix(300)) }
-    return combined
+    let marker = " Fallback: "
+    let suffix = marker + addition
+    if let range = current.range(of: marker) {
+        let prior = String(current[..<range.lowerBound])
+        let ending = String(current[range.lowerBound...]) + suffix
+        let room = max(0, 300 - ending.count)
+        return String(prior.prefix(room)) + ending
+    }
+    let room = max(0, 300 - suffix.count)
+    return String(current.prefix(room)) + suffix
 }
 
 func windowFacts(_ window: SCWindow, _ record: [String: Any]?) -> String {
@@ -2100,20 +2495,109 @@ func cgOnScreen(_ record: [String: Any]) -> Bool {
     return false
 }
 
-func windowIsCovered(_ wid: CGWindowID, _ frame: CGRect, _ windows: [[String: Any]]) -> Bool {
-    var above = true
-    for record in windows {
-        let id = (record[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
-        if id == wid {
-            above = false
-            continue
-        }
-        if !above || !cgOnScreen(record) { continue }
-        guard let bounds = cgBounds(record[kCGWindowBounds as String]) else { return true }
-        if bounds.isEmpty || frame.isEmpty { continue }
-        if frame.intersects(bounds) { return true }
+func cgLayer(_ record: [String: Any]) -> Int? {
+    (record[kCGWindowLayer as String] as? NSNumber)?.intValue
+}
+
+func cgWindowID(_ record: [String: Any]) -> CGWindowID {
+    (record[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+}
+
+func cgOwnerName(_ record: [String: Any]) -> String {
+    (record[kCGWindowOwnerName as String] as? String) ?? ""
+}
+
+func cgWindowTitle(_ record: [String: Any]) -> String {
+    (record[kCGWindowName as String] as? String) ?? ""
+}
+
+func isIgnoredCover(_ record: [String: Any], _ frame: CGRect) -> Bool {
+    let owner = cgOwnerName(record).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let name = cgWindowTitle(record).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if owner == "dock" || name == "dock" { return true }
+    if owner == "notification center" || name == "notification center" { return true }
+    if owner == "control center" || owner == "controlcenter" { return true }
+    if owner == "systemuiserver" { return true }
+    if owner == "window server" && (name.contains("menu") || name == "cursor" || name == "menubar") { return true }
+    if owner == "windowmanager" || owner == "window manager" { return true }
+    if owner == "chatgpt computer use" && name == "software cursor" { return true }
+    let layer = cgLayer(record) ?? 0
+    let systemOwner = owner.isEmpty || owner == "window server" || owner == "dock"
+        || owner == "notification center" || owner == "control center" || owner == "systemuiserver"
+        || owner == "windowmanager" || owner == "window manager"
+    if layer >= 20, systemOwner, let bounds = cgBounds(record[kCGWindowBounds as String]),
+       bounds.width >= frame.width, bounds.height >= frame.height, frame.intersects(bounds) {
+        return true
     }
-    return above
+    return false
+}
+
+func overlapCovers(_ frame: CGRect, _ record: [String: Any]) -> String? {
+    if isIgnoredCover(record, frame) { return nil }
+    guard let bounds = cgBounds(record[kCGWindowBounds as String]) else { return "unknown" }
+    if bounds.isEmpty || frame.isEmpty { return nil }
+    if frame.intersects(bounds) { return "covered" }
+    return nil
+}
+
+func windowCoverage(_ wid: CGWindowID, _ frame: CGRect) -> String {
+    guard let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], wid) as? [[String: Any]] else {
+        return "unknown"
+    }
+    for record in above {
+        if cgWindowID(record) == wid { continue }
+        if let verdict = overlapCovers(frame, record) { return verdict }
+    }
+    guard let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        return "unknown"
+    }
+    guard let target = onScreen.first(where: { cgWindowID($0) == wid }), let targetLayer = cgLayer(target) else {
+        return "unknown"
+    }
+    for record in onScreen {
+        if cgWindowID(record) == wid { continue }
+        if isIgnoredCover(record, frame) { continue }
+        guard let bounds = cgBounds(record[kCGWindowBounds as String]) else { return "unknown" }
+        if bounds.isEmpty || frame.isEmpty || !frame.intersects(bounds) { continue }
+        guard let layer = cgLayer(record) else { return "unknown" }
+        if layer > targetLayer { return "covered" }
+    }
+    return "clear"
+}
+
+func stripThumbnail(_ onScreenW: Int, _ onScreenH: Int, _ reportedW: Int, _ reportedH: Int) -> Bool {
+    reportedW >= 200 && reportedH >= 200 && onScreenW <= 140 && onScreenH <= 140
+}
+
+func onScreenStrip(_ window: SCWindow, _ record: [String: Any]?, _ reportedW: Int, _ reportedH: Int) -> Bool {
+    let scW = max(Int(window.frame.width.rounded()), 1)
+    let scH = max(Int(window.frame.height.rounded()), 1)
+    if stripThumbnail(scW, scH, reportedW, reportedH) { return true }
+    if let bounds = record.flatMap({ cgBounds($0[kCGWindowBounds as String]) }) {
+        let cgW = max(Int(bounds.width.rounded()), 1)
+        let cgH = max(Int(bounds.height.rounded()), 1)
+        if stripThumbnail(cgW, cgH, reportedW, reportedH) { return true }
+    }
+    return false
+}
+
+func captureSaysNotVisible(_ message: String?) -> Bool {
+    message?.contains("The window is not visible.") == true
+}
+
+func windowIsCovered(_ wid: CGWindowID, _ frame: CGRect) -> Bool {
+    windowCoverage(wid, frame) != "clear"
+}
+
+func coveredCropMessage(_ coverage: String) -> String? {
+    switch coverage {
+    case "covered":
+        return "The window is covered by another window."
+    case "unknown":
+        return "Could not determine whether the window is covered."
+    default:
+        return nil
+    }
 }
 
 @MainActor
@@ -2225,6 +2709,11 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 box.message = "Window \(wid) is not a document window."
                 return
             }
+            if onScreenStrip(window, record, axW, axH) {
+                box.data = nil
+                box.message = "The window is not visible."
+                return
+            }
             let scale = backingScale(axFrame)
             let fullW = max(Int((axFrame.width * scale).rounded()), 1)
             let fullH = max(Int((axFrame.height * scale).rounded()), 1)
@@ -2239,6 +2728,11 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             let thumbPointW = max(Int(window.frame.width.rounded()), 1)
             let thumbPointH = max(Int(window.frame.height.rounded()), 1)
             func keep(_ image: CGImage, _ pointW: Int, _ pointH: Int) -> Bool {
+                if captureSaysNotVisible(box.message) || stripThumbnail(pointW, pointH, axW, axH) {
+                    box.data = nil
+                    box.message = "The window is not visible."
+                    return false
+                }
                 if imageIsBlank(image) { return false }
                 box.data = jpegData(image, pointW, pointH)
                 if box.data == nil {
@@ -2263,6 +2757,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             if box.message?.lowercased().contains("invalid parameter") == true {
                 if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts), axW, axH) { return }
             }
+            var blockedCrop: String?
             if let screen, let rect = displayCropRect(window, axFrame, screen) {
                 let cropScale = backingScale(rect)
                 let cropW = max(Int((rect.width * cropScale).rounded()), 1)
@@ -2271,16 +2766,27 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 let cropPointH = max(Int(rect.height.rounded()), 1)
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, true), cropPointW, cropPointH) { return }
-                if !windowIsCovered(wid, rect, cgWindowList()) {
+                let coverage = windowCoverage(wid, rect)
+                if coverage == "clear" {
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, false), cropPointW, cropPointH) { return }
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, false), cropPointW, cropPointH) { return }
+                } else {
+                    blockedCrop = coveredCropMessage(coverage)
                 }
             }
             if !sidebar {
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
             }
+            if captureSaysNotVisible(box.message) {
+                box.data = nil
+                box.message = "The window is not visible."
+                return
+            }
             box.data = nil
+            if let blockedCrop {
+                box.message = appendCaptureError(box.message, blockedCrop)
+            }
             if box.message == nil { box.message = "The window image is blank." }
         } catch {
             box.message = appendCaptureError(box.message, captureFailure(error))
@@ -2477,9 +2983,11 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
     let forward = direction == "down" || direction == "right"
     let viewport = Double(max(vertical ? areaFrame.height : areaFrame.width, 1))
     let fractional = current >= 0 && current <= 1
+    let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
+    if atEnd { return true }
     let page: Double
     if boolAttr(bar, AX.enabled) == false {
-        try fail("scroll_failed", "The scroll bar did not move")
+        return false
     }
     if fractional {
         guard let fraction = pageFraction(area, bar, vertical, viewport) else {
@@ -2504,9 +3012,35 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
         after = scrollValue(bar) ?? after
     }
     if abs(after - current) < 0.0001 {
+        let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
+        if atEnd { return true }
         try fail("scroll_failed", "The scroll bar did not move")
     }
     return true
+}
+
+func enclosingScrollArea(_ element: AXUIElement) -> AXUIElement? {
+    if roleName(element) == "AXScrollArea" { return element }
+    var current: AXUIElement? = element
+    var depth = 0
+    while let item = current, depth < 14 {
+        if roleName(item) == "AXScrollArea" { return item }
+        current = axElement(item, AX.parent)
+        depth += 1
+    }
+    if roleName(element) == "AXWebArea" {
+        for child in children(element).prefix(30) where roleName(child) == "AXScrollArea" {
+            return child
+        }
+    }
+    return nil
+}
+
+func visiblePoint(_ element: AXUIElement, _ window: CGRect, _ fallback: CGPoint) -> CGPoint {
+    guard let frame = axFrame(element) else { return fallback }
+    let visible = frame.intersection(window)
+    if visible.isNull || visible.isEmpty { return fallback }
+    return CGPoint(x: visible.midX, y: visible.midY)
 }
 
 func scrollViewport(_ tree: BuiltTree, _ message: [String: Any], _ vertical: Bool) -> CGFloat {
@@ -2716,7 +3250,9 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         return ["app": publicApp(app)]
     case "tree":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        return ["snapshot": try buildTree(app).snapshot]
+        let built = try buildTree(app)
+        publishTree(built)
+        return ["snapshot": built.snapshot]
     case "screenshot":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return screenshot(message, app, try buildTree(app))
@@ -2736,9 +3272,28 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         let tree = try buildTree(app)
-        let point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
+        var point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
         let direction = text(message["direction"]) ?? "down"
         let pages = number(message["pages"]) ?? 1
+        if let rawIndex = number(message["elementIndex"]) {
+            let index = Int(rawIndex)
+            if index >= 0 && index < tree.elements.count {
+                let element = tree.elements[index]
+                point = visiblePoint(element, tree.window, point)
+                if let area = enclosingScrollArea(element) ?? (roleName(element) == "AXScrollArea" ? element : nil) {
+                    if try scrollByAccessibility(tree, CGPoint(x: point.x, y: point.y), direction, pages) {
+                        return ["ok": true]
+                    }
+                    if roleName(element) == "AXWebArea" || roleName(area) == "AXScrollArea" {
+                        var aimed = message
+                        aimed["x"] = point.x
+                        aimed["y"] = point.y
+                        scrollWheel(aimed, app, tree)
+                        return ["ok": true]
+                    }
+                }
+            }
+        }
         if try scrollByAccessibility(tree, point, direction, pages) { return ["ok": true] }
         scrollWheel(message, app, tree)
         return ["ok": true]

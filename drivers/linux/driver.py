@@ -616,15 +616,39 @@ def clipboard_get():
     return {"text": text, "html": html, "markdown": "", "format": "text"}
 
 
+def preserve_edge_spaces(fragment):
+    if not fragment:
+        return fragment
+    start = 0
+    while start < len(fragment) and fragment[start] == " ":
+        start += 1
+    end = len(fragment)
+    while end > start and fragment[end - 1] == " ":
+        end -= 1
+    if start == 0 and end == len(fragment):
+        return fragment
+    lead = fragment[:start]
+    trail = fragment[end:]
+    core = fragment[start:end]
+    def span(spaces):
+        return '<span style="white-space:pre">' + spaces + "</span>"
+    return (span(lead) if lead else "") + core + (span(trail) if trail else "")
+
+
 def clipboard_set(data):
     if not shutil_which("xclip"):
         fail("clipboard_unavailable", "xclip is not installed")
     text = data.get("text") or ""
     fmt = data.get("format") or "text"
-    proc_type = "text/html" if fmt == "html" else "text/plain"
-    payload = (data.get("html") or text) if fmt == "html" else text
-    if fmt == "md":
-        payload = data.get("markdown") or text
+    html = data.get("html") or ""
+    if fmt in ("html", "md") and html:
+        proc_type = "text/html"
+        payload = preserve_edge_spaces(html)
+    else:
+        proc_type = "text/plain"
+        payload = text
+        if fmt == "md":
+            payload = data.get("markdown") or text
     proc = subprocess.Popen(
         ["xclip", "-selection", "clipboard", "-t", proc_type],
         stdin=subprocess.PIPE,

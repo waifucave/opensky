@@ -77,6 +77,17 @@ export function cleanActionName(name) {
   return FRIENDLY_ACTIONS.get(picked) ?? picked;
 }
 
+/** `Press`, `press`, and `AXPress` are the same action. AX names stay as aliases. */
+export function canonicalAction(name) {
+  const cleaned = cleanActionName(name).trim();
+  const folded = cleaned.toLowerCase().replace(/\s+/g, " ");
+  const compact = folded.replace(/\s+/g, "");
+  for (const [ax, friendly] of FRIENDLY_ACTIONS) {
+    if (friendly === folded || ax.toLowerCase() === compact) return friendly;
+  }
+  return folded;
+}
+
 function identityOf(node) {
   const identifier = node.identifier ?? "";
   if (String(identifier) !== "") {
@@ -201,10 +212,15 @@ function linkHeavy(node, nodes) {
   return heavy / kids.length >= 0.5;
 }
 
-function contentRank(node, nodes, frame) {
+function inWebContent(node) {
+  const role = humanRole(node?.role);
+  return role === "html content" || String(node?.role ?? "").includes("WebArea");
+}
+
+function contentRank(node, nodes, frame, inWeb = false) {
   const role = humanRole(node.role);
   const name = String(node.name ?? "").toLowerCase();
-  const visible = onScreenNode(node, frame) ? 0 : 20;
+  const visible = inWeb || onScreenNode(node, frame) ? 0 : 20;
   let rank = 3;
   if (role.includes("toolbar") || role === "heading") rank = 0;
   else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
@@ -214,9 +230,10 @@ function contentRank(node, nodes, frame) {
   return rank + visible;
 }
 
-function orderedChildren(nodes, parent, frame) {
+function orderedChildren(nodes, parent, frame, inWeb = false) {
+  const web = inWeb || inWebContent(parent);
   return childrenOf(nodes, parent)
-    .sort((a, b) => contentRank(a, nodes, frame) - contentRank(b, nodes, frame) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
+    .sort((a, b) => contentRank(a, nodes, frame, web) - contentRank(b, nodes, frame, web) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
 }
 
 const QUIET_ACTIONS = new Set(["press", "show menu", "scroll to visible"]);
@@ -257,15 +274,16 @@ export function formatTree(snapshot, options = {}) {
   const nodes = snapshot.nodes ?? [];
   const header = `Window: ${JSON.stringify(windowTitle(snapshot))}, App: ${appLabel(snapshot)}.`;
   const frame = snapshot.window;
-  const collect = (node, depth, into) => {
+  const collect = (node, depth, into, inWeb = false) => {
+    const web = inWeb || inWebContent(node);
     if (isEmptyGroup(node)) {
-      for (const child of orderedChildren(nodes, node, frame)) collect(child, depth, into);
+      for (const child of orderedChildren(nodes, node, frame, web)) collect(child, depth, into, web);
       return;
     }
     const parent = nodes.find((item) => (item.driverIndex ?? item.index) === node.parentIndex);
     const duplicateText = parent && node.name && node.name === parent.name && humanRole(node.role) === "text";
     if (!duplicateText) into.push(formatLine(node, depth, showBounds));
-    for (const child of orderedChildren(nodes, node, frame)) collect(child, depth + 1, into);
+    for (const child of orderedChildren(nodes, node, frame, web)) collect(child, depth + 1, into, web);
   };
   const windowLines = [];
   const menuLines = [];

@@ -1,5 +1,6 @@
 import { SkyError } from "../errors.mjs";
 import { solidPng } from "../png.mjs";
+import { canonicalAction } from "../tree.mjs";
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -137,12 +138,12 @@ export function createMemoryBackend() {
       const found = requireApp(app);
       record("drag", { app: found.id, fromX, fromY, toX, toY, targeted: true });
     },
-    async scroll({ app, x, y, direction, clicks, pages }) {
+    async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
       const found = requireApp(app);
       const delta = direction === "up" || direction === "left" ? -clicks : clicks;
       if (direction === "left" || direction === "right") found.scroll.x += delta;
       else found.scroll.y += delta;
-      record("scroll", { app: found.id, x, y, direction, clicks, pages, scroll: { ...found.scroll } });
+      record("scroll", { app: found.id, x, y, direction, clicks, pages, elementIndex, scroll: { ...found.scroll } });
     },
     async typeText({ app, text }) {
       const found = requireApp(app);
@@ -209,10 +210,12 @@ export function createMemoryBackend() {
     async secondary({ app, elementIndex, action }) {
       const found = requireApp(app);
       const node = found.nodes[elementIndex];
-      if (!(node.actions ?? []).includes(action)) {
+      const names = (node.actions ?? []).map((name) => canonicalAction(name));
+      const wanted = canonicalAction(action);
+      if (!names.includes(wanted)) {
         throw new SkyError("unknown_action", `Missing action ${action}`);
       }
-      record("secondary", { app: found.id, elementIndex, action });
+      record("secondary", { app: found.id, elementIndex, action: wanted });
     },
     async clipboardGet() {
       return clone(clipboard);
@@ -224,7 +227,7 @@ export function createMemoryBackend() {
         markdown: next.markdown ?? (next.format === "md" ? next.text : ""),
         format: next.format ?? "text",
       };
-      record("clipboard", { format: clipboard.format, text: clipboard.text });
+      record("clipboard", { format: clipboard.format, text: clipboard.text, html: clipboard.html });
     },
     async isLoading() {
       return loading;

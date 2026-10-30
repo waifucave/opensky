@@ -5,7 +5,9 @@ import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
 import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
-import { assignStableIds, cleanActionName, diffTrees, findNode, formatTree } from "./tree.mjs";
+import { fitCaptureError } from "./capture-error.mjs";
+import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
+import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree } from "./tree.mjs";
 
 const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
 const HIDDEN_APPS = new Set([
@@ -181,8 +183,17 @@ export class Sky {
     required(args.text, "text");
     const saved = await this.backend.clipboardGet();
     this.clipboardDirty = saved;
+    const payload = { text: args.text, format };
+    if (format === "md") {
+      payload.markdown = args.text;
+      payload.html = preserveEdgeSpaces(markdownToHtml(args.text));
+      payload.text = markdownToPlain(args.text);
+    } else if (format === "html") {
+      payload.html = preserveEdgeSpaces(args.text);
+      payload.text = htmlToPlain(args.text);
+    }
     try {
-      await this.backend.clipboardSet({ text: args.text, format });
+      await this.backend.clipboardSet(payload);
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
       await this.backend.pressKey({ app, key: combo, duration: 0 });
     } finally {
@@ -197,8 +208,8 @@ export class Sky {
     await this.#guard("perform_secondary_action", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     const action = required(args.action, "action");
-    const available = (node.actions ?? []).map((name) => cleanActionName(name));
-    const wanted = cleanActionName(action);
+    const available = (node.actions ?? []).map((name) => canonicalAction(name));
+    const wanted = canonicalAction(action);
     if (!available.includes(wanted)) {
       throw new SkyError(
         "unknown_action",
@@ -233,8 +244,8 @@ export class Sky {
     if (!direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
     const pages = args.pages == null ? 1 : Number(args.pages);
     if (!Number.isFinite(pages) || pages <= 0) throw new SkyError("invalid_argument", "pages must be a positive number");
-    const point = this.#point(app, args, true);
     const node = args.element_index == null ? null : this.#node(app, args.element_index);
+    const point = node ? this.#scrollPoint(app, node) : this.#point(app, args, true);
     const span = direction === "up" || direction === "down"
       ? (node?.bounds?.height || app.window?.height || 400)
       : (node?.bounds?.width || app.window?.width || 400);
@@ -246,6 +257,7 @@ export class Sky {
       direction,
       clicks,
       pages,
+      elementIndex: node == null ? undefined : driverIndex(node),
     });
     this.#markAction(app.id);
   }
@@ -345,6 +357,20 @@ export class Sky {
       throw new SkyError("missing_argument", "Provide element_index or both x and y");
     }
     return this.#windowPoint(app, args.x, args.y);
+  }
+
+  #scrollPoint(app, node) {
+    const window = this.trees.get(app.id)?.window;
+    const bounds = node.bounds ?? { x: 0, y: 0, width: 0, height: 0 };
+    let x = bounds.x + Math.floor((bounds.width ?? 0) / 2);
+    let y = bounds.y + Math.floor((bounds.height ?? 0) / 2);
+    if (window) {
+      const maxX = Math.max((window.width ?? 1) - 1, 0);
+      const maxY = Math.max((window.height ?? 1) - 1, 0);
+      x = Math.min(Math.max(x, 0), maxX);
+      y = Math.min(Math.max(y, 0), maxY);
+    }
+    return this.#windowPoint(app, x, y);
   }
 
   #windowPoint(app, x, y) {
@@ -464,7 +490,7 @@ function freshScreenshotError(value) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   if (!text) return "Could not capture the window.";
   if (text.includes("CGS_REQUIRE_INIT")) return "CoreGraphics was not initialized (CGS_REQUIRE_INIT).";
-  return text.length > 300 ? text.slice(0, 300) : text;
+  return fitCaptureError(text);
 }
 
 function driverIndex(node) {

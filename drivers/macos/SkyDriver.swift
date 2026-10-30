@@ -2769,11 +2769,12 @@ func captureHardwareWindow(_ wid: CGWindowID) -> (CGImage?, String) {
     guard let list = capture(connection, &window, 1, options)?.takeRetainedValue() else {
         return (nil, "returned nil")
     }
-    let images = list as NSArray
-    guard images.count > 0, let image = images.object(at: 0) as? CGImage else {
+    guard CFArrayGetCount(list) > 0, let pointer = CFArrayGetValueAtIndex(list, 0) else {
         return (nil, "returned nil")
     }
-    return (image, "")
+    let candidate = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
+    guard CFGetTypeID(candidate) == CGImage.typeID else { return (nil, "returned nil") }
+    return (unsafeDowncast(candidate, to: CGImage.self), "")
 }
 
 func captureWindowBacking(_ wid: CGWindowID, nominal: Bool = false) -> CGImage? {

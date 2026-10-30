@@ -23,6 +23,7 @@ const state = {
   chunks: [],
   images: [],
   emits: [],
+  output: [],
   rewrite: false,
 };
 const modules = new Map();
@@ -35,20 +36,70 @@ const hostPending = new Map();
 const nativeCache = new Map();
 
 const sandbox = {};
-sandbox.console = {};
-for (const name of EARLY_GLOBALS) {
-  if (globalThis[name] !== undefined) sandbox[name] = globalThis[name];
-}
-sandbox.__STATSIG__ = {};
-sandbox.agent = {};
-sandbox.cua = {};
-sandbox.global = {};
-for (const name of LATE_GLOBALS) {
-  if (globalThis[name] !== undefined) sandbox[name] = globalThis[name];
-}
-sandbox.nodeRepl = {};
-sandbox.tmpDir = "";
 const context = vm.createContext(sandbox, { codeGeneration: { strings: false } });
+const latePresent = LATE_GLOBALS.filter((name) => globalThis[name] !== undefined);
+const earlyPresent = EARLY_GLOBALS.filter((name) => globalThis[name] !== undefined);
+context.__openskySeed = {
+  early: Object.fromEntries(earlyPresent.map((name) => [name, globalThis[name]])),
+  late: Object.fromEntries(latePresent.map((name) => [name, globalThis[name]])),
+};
+vm.runInContext(`
+globalThis.console = globalThis.console;
+for (const name of Object.keys(globalThis.__openskySeed.early)) {
+  if (globalThis[name] === undefined) globalThis[name] = globalThis.__openskySeed.early[name];
+}
+globalThis.__STATSIG__ = {};
+globalThis.agent = {};
+globalThis.cua = {};
+globalThis.global = globalThis;
+for (const name of Object.keys(globalThis.__openskySeed.late)) globalThis[name] = globalThis.__openskySeed.late[name];
+delete globalThis.__openskySeed;
+globalThis.nodeRepl = {};
+globalThis.tmpDir = "";
+`, context);
+
+const asRealmFunction = vm.runInContext(
+  "(fn) => function (...args) { return fn.apply(this, args); }",
+  context,
+);
+const revive = vm.runInContext(`function revive(value) {
+  if (value == null || typeof value !== "object") return value;
+  if (typeof value === "function") return value;
+  if (ArrayBuffer.isView(value)) return value;
+  const tag = Object.prototype.toString.call(value);
+  if (tag === "[object Error]") return value;
+  if (Array.isArray(value)) {
+    const out = [];
+    for (let i = 0; i < value.length; i += 1) out.push(revive(value[i]));
+    return out;
+  }
+  const out = {};
+  for (const key of Object.keys(value)) out[key] = revive(value[key]);
+  return out;
+} revive`, context);
+const realmObject = vm.runInContext(
+  `(spec) => {
+    const obj = {};
+    for (const key of Object.keys(spec)) obj[key] = spec[key];
+    return obj;
+  }`,
+  context,
+);
+const bufferFrom = vm.runInContext("(bytes) => Buffer.from(bytes)", context);
+
+function publish(source) {
+  const spec = {};
+  const wrapped = new Map();
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value !== "function") {
+      spec[key] = value;
+      continue;
+    }
+    if (!wrapped.has(value)) wrapped.set(value, asRealmFunction(value));
+    spec[key] = wrapped.get(value);
+  }
+  return realmObject(spec);
+}
 
 function hostError(message) {
   return new Error(message);
@@ -70,20 +121,26 @@ function hostCall(name, args) {
 }
 
 function writeValue(value) {
-  state.chunks.push(typeof value === "string" ? value : inspect(value, {
+  const text = typeof value === "string" ? value : inspect(value, {
     colors: false,
     depth: 6,
     maxArrayLength: 100,
     maxStringLength: 20_000,
-  }));
+  });
+  state.chunks.push(text);
+  state.output.push({ type: "text", text, kind: "write" });
 }
 
 function pushEmits(emits) {
   for (const item of emits ?? []) {
     if (item?.type === "image") {
-      state.images.push({ bytes: item.bytes, mimeType: item.mimeType ?? "image/jpeg" });
+      const image = { type: "image", bytes: item.bytes, mimeType: item.mimeType ?? "image/jpeg" };
+      state.images.push(image);
+      state.output.push(image);
     } else if (item?.text != null) {
-      state.emits.push({ type: "text", text: String(item.text) });
+      const entry = { type: "text", text: String(item.text), kind: "emit" };
+      state.emits.push(entry);
+      state.output.push(entry);
     }
   }
 }
@@ -92,7 +149,7 @@ async function callHost(name, args) {
   const result = await hostCall(name, args);
   if (result?.emits) pushEmits(result.emits);
   if (!result || result.value == null) return undefined;
-  return result.value;
+  return revive(result.value);
 }
 
 function formatArg(value) {
@@ -100,7 +157,7 @@ function formatArg(value) {
 }
 
 context.console = {
-  log(...args) { writeValue(`${args.map(formatArg).join(" ")}\n`); },
+  log(...args) { writeValue(args.map(formatArg).join(" ")); },
   info(...args) { this.log(...args); },
   debug(...args) { this.log(...args); },
   warn(...args) { this.log(...args); },
@@ -135,10 +192,13 @@ function installNodeRepl() {
     requestMeta: freezeMeta(state.meta),
     write(value, _itemId) { writeValue(value); },
     emitImage(image) {
-      state.images.push({
+      const entry = {
+        type: "image",
         bytes: image?.bytes ?? new Uint8Array(),
         mimeType: image?.mimeType ?? "image/png",
-      });
+      };
+      state.images.push(entry);
+      state.output.push(entry);
     },
     rpc(service, request) {
       return callHost("rpc", { service, request });
@@ -150,17 +210,17 @@ function installNodeRepl() {
 function makeApp(info) {
   const appId = info.appId;
   const gate = (action) => callHost("app", { appId, method: "approve", payload: { action } });
-  return {
+  return publish({
     getAXState(opts) {
       return callHost("app", { appId, method: "getAXState", payload: opts ?? {} });
     },
     getScreenshot(opts) {
-      return callHost("app", { appId, method: "getScreenshot", payload: opts ?? {} }).then((image) => Buffer.from(image?.bytes ?? []));
+      return callHost("app", { appId, method: "getScreenshot", payload: opts ?? {} }).then((image) => bufferFrom(image?.bytes ?? []));
     },
     getAXStateAndScreenshot(opts) {
-      return callHost("app", { appId, method: "getAXStateAndScreenshot", payload: opts ?? {} }).then((value) => ({
+      return callHost("app", { appId, method: "getAXStateAndScreenshot", payload: opts ?? {} }).then((value) => publish({
         state: value?.state,
-        screenshot: Buffer.from(value?.screenshot?.bytes ?? []),
+        screenshot: bufferFrom(value?.screenshot?.bytes ?? []),
       }));
     },
     paste(text, opts) {
@@ -232,7 +292,7 @@ function makeApp(info) {
         payload: { element_index: elementIndex, action },
       }));
     },
-  };
+  });
 }
 
 function pair(value, label) {
@@ -270,33 +330,33 @@ function makeComputer() {
     checks.computerState(payload);
     return callHost("computer", { method: "get_app_state", payload });
   };
-  return computer;
-}
-
-class BrowserProvider {
-  list() { return callHost("listBrowsers", {}); }
-  get(id) { return callHost("getBrowser", { id }); }
-  getDefault() { return callHost("getBrowser", { id: "1" }); }
-  getForUrl(url) { return callHost("getBrowser", { id: "1", url }); }
-}
-
-class Documentation {
-  get(name) {
-    if (name == null || name === "api") return apiText();
-    if (name === "confirmation" || name === "confirmation-policy") return confirmationPolicy();
-    throw new Error(`No document named ${name}`);
-  }
+  return publish(computer);
 }
 
 function makeBrowsers() {
-  return new BrowserProvider();
+  return publish({
+    list() { return callHost("listBrowsers", {}); },
+    get(id) { return callHost("getBrowser", { id }); },
+    getDefault() { return callHost("getBrowser", { id: "1" }); },
+    getForUrl(url) { return callHost("getBrowser", { id: "1", url }); },
+  });
+}
+
+function makeDocumentation() {
+  return publish({
+    get(name) {
+      if (name == null || name === "api") return apiText();
+      if (name === "confirmation" || name === "confirmation-policy") return confirmationPolicy();
+      throw new Error(`No document named ${name}`);
+    },
+  });
 }
 
 function makeCua() {
   async function getState(_opts) {
     return callHost("getState", {});
   }
-  return {
+  return publish({
     getState,
     initialize: getState,
     async getApp(target) {
@@ -323,12 +383,12 @@ function makeCua() {
     rewriteDocumentation() { state.rewrite = true; },
     browsers: null,
     computer: null,
-  };
+  });
 }
 
 function makeTab(info) {
   const tabId = info?.id;
-  return {
+  return publish({
     id: tabId,
     async paste(elementIndex, text, opts = {}) {
       await callHost("tab", { tabId, method: "paste", payload: { elementIndex, text, format: opts.format } });
@@ -347,7 +407,7 @@ function makeTab(info) {
     async close() { await callHost("tab", { tabId, method: "close", payload: {} }); },
     markDeliverable() { return callHost("tab", { tabId, method: "markDeliverable", payload: {} }); },
     markHandoff() { return callHost("tab", { tabId, method: "markHandoff", payload: {} }); },
-  };
+  });
 }
 
 const cua = makeCua();
@@ -358,10 +418,10 @@ importedCua.computer = makeComputer();
 importedCua.browsers = cua.browsers;
 
 context.cua = cua;
-context.agent = {
-  documentation: new Documentation(),
+context.agent = publish({
+  documentation: makeDocumentation(),
   browsers: cua.browsers,
-};
+});
 installNodeRepl();
 context.global = context;
 context[Symbol("kPerContextModuleId")] = 1;
@@ -523,15 +583,7 @@ async function runCell(code) {
     : "";
   const body = source.trim() ? exportTop(source) : "export {}";
   const reexport = imports.map((name) => `export { ${name} };`).join("\n");
-  const reorder = `const __openskyOrder = { __STATSIG__: globalThis.__STATSIG__, agent: globalThis.agent, cua: globalThis.cua };
-delete globalThis.__STATSIG__;
-delete globalThis.agent;
-delete globalThis.cua;
-globalThis.__STATSIG__ = __openskyOrder.__STATSIG__;
-globalThis.agent = __openskyOrder.agent;
-globalThis.cua = __openskyOrder.cua;
-`;
-  const text = `${header}${reorder}${body}\n${reexport}\n`;
+  const text = `${header}${body}\n${reexport}\n`;
   generation += 1;
   const url = pathToFileURL(path.join(tmpdir(), `opensky-cell-${process.pid}-${generation}.mjs`)).href;
   let mod;
@@ -593,6 +645,7 @@ parentPort.on("message", async (msg) => {
   state.chunks = [];
   state.images = [];
   state.emits = [];
+  state.output = [];
   state.rewrite = false;
   state.meta = msg.meta ?? {};
   installNodeRepl();
@@ -604,6 +657,7 @@ parentPort.on("message", async (msg) => {
       text: state.chunks.join(""),
       images: state.images,
       emits: state.emits,
+      output: state.output,
       isError: false,
       rewrite: state.rewrite,
     });
@@ -614,6 +668,7 @@ parentPort.on("message", async (msg) => {
       text: errorText(error, String(msg.code ?? "")),
       images: [],
       emits: state.emits,
+      output: [{ type: "text", text: errorText(error, String(msg.code ?? "")), kind: "write" }, ...state.output.filter((item) => item.kind === "emit" || item.type === "image")],
       isError: true,
       errorKind: /not allowed in node_repl/.test(String(error?.message ?? "")) ? "import_error" : error?.name === "SyntaxError" ? "syntax_error" : error?.name === "TypeError" ? "type_error" : error?.name === "ReferenceError" ? "reference_error" : "unknown",
       invalidApp: String(error?.message ?? "").startsWith("Invalid app:"),

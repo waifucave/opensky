@@ -6,7 +6,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
-import { createReplSession } from "../src/repl/session.mjs";
+import { createReplSession, redactSource } from "../src/repl/session.mjs";
 import { validateToolArgs, InvalidParams } from "../src/repl/validate.mjs";
 import { Sky } from "../src/sky.mjs";
 
@@ -173,6 +173,14 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
       meta: { "openai/confirmation_policies": { computer_use: "POLICY-FROM-CLIENT" } },
     });
     assert.match(intro.intro, /## Computer Use/);
+    assert.match(intro.intro, /## Scope/);
+    assert.match(intro.intro, /AppInfo/);
+    assert.match(intro.intro, /BrowserInfo/);
+    assert.match(intro.intro, /TabInfo/);
+    assert.match(intro.intro, /WindowInfo/);
+    assert.match(intro.intro, /BrowserState/);
+    assert.match(intro.intro, /Direction/);
+    assert.match(intro.intro, /MouseButton/);
     assert.match(intro.intro, /## API/);
     assert.match(intro.intro, /## Native apps/);
     assert.match(intro.intro, /### Windows screenshot regions/);
@@ -183,7 +191,7 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     assert.match(intro.intro, /POLICY-FROM-CLIENT/);
     assert.equal(intro.intro.includes("Example 1"), false);
     const printed = await session.eval("nodeRepl.write('a'); nodeRepl.write('b'); console.log('c')");
-    assert.equal(printed.text, "abc\n");
+    assert.equal(printed.text, "abc");
     const own = await session.eval("const error = new Error('x'); nodeRepl.write(Object.getOwnPropertyNames(error).filter((key) => key === 'stack' || key === 'message').sort().join(','))");
     assert.equal(own.text, "message,stack");
     const click = await session.eval("const app = await cua.getApp('Notes'); nodeRepl.write(String(await app.click(2)))");
@@ -196,8 +204,16 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     const blocked = await session.eval("await import('node:process')");
     assert.equal(blocked.errorKind, "import_error");
     const names = await session.eval("nodeRepl.write(Object.getOwnPropertyNames(globalThis).join(','))");
-    const placed = await session.eval("globalThis.__sig = 1; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write(String(names.indexOf('cua') < names.indexOf('__sig')))");
+    const placed = await session.eval("globalThis.__sig = 1; globalThis.__shape = 2; globalThis.__err = 3; globalThis.__try = 4; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write(String(names.indexOf('cua') < names.indexOf('__sig') && names.indexOf('tmpDir') < names.indexOf('__sig')))");
     assert.equal(placed.text, "true");
+    const later = await session.eval("globalThis.__later = 1; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write([names.indexOf('__STATSIG__') < names.indexOf('cua'), names.indexOf('cua') < names.indexOf('__sig'), names.indexOf('__sig') < names.indexOf('__later')].join('|'))");
+    assert.equal(later.text, "true|true|true");
+    const realm = await session.eval("const app = await cua.getApp('Notes'); const state = await cua.getState(); nodeRepl.write([app.click instanceof Function, state.browsers instanceof Array, state.apps instanceof Array, state.browsers[0].tabs instanceof Array, state.browsers[0].tabs.length].join('|'))");
+    assert.equal(realm.text, "true|true|true|true|0");
+    const ordered = await session.eval("nodeRepl.write('before'); const opened = await cua.getApp('Notes'); nodeRepl.write('after')");
+    assert.equal(ordered.output[0].text, "before");
+    assert.match(ordered.output[1].text, /Window:/);
+    assert.equal(ordered.output[2].text, "after");
     const order = ["console", "SharedArrayBuffer", "WebAssembly", "__STATSIG__", "agent", "cua", "global", "Buffer", "URL", "atob", "btoa", "nodeRepl", "tmpDir"];
     const positions = order.map((name) => names.text.split(",").indexOf(name));
     assert.equal(positions.every((index) => index >= 0), true);
@@ -205,6 +221,14 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
   } finally {
     await session.close();
   }
+});
+
+test("timeout redaction renames locals and keeps the call formatting", () => {
+  const source = 'nodeRepl.write("hello"); await new Promise((resolve) => setTimeout(resolve, 8000)); nodeRepl.write("x");';
+  assert.equal(
+    redactSource(source),
+    'nodeRepl.write(""); await new Promise((id0) => setTimeout(id0, 8000)); nodeRepl.write("");',
+  );
 });
 
 test("null code is a JSON-RPC type error and empty code is rejected", async () => {
@@ -227,6 +251,5 @@ test("a minimized window reports no accessibility change", async () => {
   backend.tree = async (app) => ({ ...(await original(app)), minimized: true, focusedIndex: null, nodes: [] });
   const second = await local.get_app_state({ app: "Notes", capture: false });
   assert.match(second.text, /no change/i);
-  assert.match(second.text, /The focused UI element is 1 /);
-  assert.equal(second.text.includes("none"), false);
+  assert.equal(second.text.includes("focused"), false);
 });

@@ -276,16 +276,21 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       }
       const content = [];
       if (evaluated.intro) content.push({ type: "text", text: evaluated.intro });
-      if (evaluated.text) content.push({ type: "text", text: evaluated.text });
-      for (const item of evaluated.emits ?? []) {
-        if (item.type === "text") content.push({ type: "text", text: item.text });
-      }
-      for (const image of [...(evaluated.emits ?? []).filter((item) => item.type === "image"), ...(evaluated.images ?? [])]) {
-        content.push({
-          type: "image",
-          data: Buffer.from(image.bytes ?? []).toString("base64"),
-          mimeType: image.mimeType ?? "image/jpeg",
-        });
+      const pieces = Array.isArray(evaluated.output) ? evaluated.output : [
+        ...(evaluated.text ? [{ type: "text", text: evaluated.text }] : []),
+        ...(evaluated.emits ?? []),
+        ...(evaluated.images ?? []).map((image) => ({ type: "image", ...image })),
+      ];
+      for (const item of pieces) {
+        if (item?.type === "image") {
+          content.push({
+            type: "image",
+            data: Buffer.from(item.bytes ?? []).toString("base64"),
+            mimeType: item.mimeType ?? "image/jpeg",
+          });
+        } else if (item?.text) {
+          content.push({ type: "text", text: item.text });
+        }
       }
       const meta = {};
       const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";

@@ -120,8 +120,8 @@ export class Sky {
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
     if ((raw.minimized || raw.parked) && previous?.snapshot && !args?.disableDiff) {
-      const rendered = diffTrees(previous.snapshot, previous.snapshot, treeOptions);
-      return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText);
+      const rendered = diffTrees(previous.snapshot, previous.snapshot, { ...treeOptions, omitFocus: true });
+      return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText, Boolean(previous.read));
     }
     const forceFull = previous ? !previous.read : false;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
@@ -139,10 +139,10 @@ export class Sky {
     } else {
       rendered = diffTrees(previous.snapshot, snapshot, treeOptions);
     }
-    return this.#stateFrom(app, snapshot, rendered, args, full);
+    return this.#stateFrom(app, snapshot, rendered, args, full, Boolean(previous?.read) && same);
   }
 
-  async #stateFrom(app, snapshot, rendered, args, fullText) {
+  async #stateFrom(app, snapshot, rendered, args, fullText, initialRead = false) {
     const screenshot = args?.capture === false
       ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
       : await this.#screenshot(app, snapshot);
@@ -150,7 +150,7 @@ export class Sky {
       app: app.path || app.id,
       screenshot,
     };
-    let read = false;
+    let read = Boolean(initialRead);
     Object.defineProperty(state, "text", {
       enumerable: true,
       get() {

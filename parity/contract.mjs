@@ -22,6 +22,8 @@ export const BEHAVIORS = [
   "sky.get_app_state.disableDiff",
   "sky.get_app_state.diff",
   "sky.get_app_state.unread_text",
+  "sky.get_app_state.screenshot_keeps_baseline",
+  "sky.get_app_state.minimized_omits_focus",
   "sky.get_app_state.background_launch",
   "sky.get_app_state.app_path",
   "sky.get_app_state.settle_1s",
@@ -158,6 +160,28 @@ export async function runContract() {
     await quiet.set_value({ app: "Notes", element_index: 1, value: "changed" });
     const second = await quiet.get_app_state({ app: "Notes" });
     assert.match(second.text, /^Window:/);
+  });
+
+  await check(results, "sky.get_app_state.screenshot_keeps_baseline", async () => {
+    const quiet = skyWith(createMemoryBackend(), { shotDir });
+    const first = await quiet.get_app_state({ app: "Notes" });
+    void first.text;
+    const shot = await quiet.get_app_state({ app: "Notes" });
+    void shot.screenshot;
+    const third = await quiet.get_app_state({ app: "Notes" });
+    assert.match(third.text, /There has been no change/);
+    assert.match(third.text, /The focused UI element is/);
+  });
+
+  await check(results, "sky.get_app_state.minimized_omits_focus", async () => {
+    const backend = createMemoryBackend();
+    const local = skyWith(backend, { shotDir });
+    const first = await local.get_app_state({ app: "Notes" });
+    void first.text;
+    backend.configure("Notes", { minimized: true });
+    const parked = await local.get_app_state({ app: "Notes" });
+    assert.match(parked.text, /^There has been no change/);
+    assert.equal(parked.text.includes("focused"), false);
   });
 
   await check(results, "sky.get_app_state.settle_1s", async () => {

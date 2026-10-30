@@ -17,4 +17,13 @@ test("the Chrome profile name is the last-used Local State entry", () => {
   }), "Work");
   assert.equal(profileNameFromLocalState({ profile: { info_cache: {} } }), null);
   assert.equal(profileNameFromLocalState({}), null);
+  assert.equal(profileNameFromLocalState({
+    profile: {
+      profiles_order: ["Default"],
+      info_cache: { Default: { name: "Beta Chrome" } },
+    },
+  }), "Beta Chrome");
+  assert.equal(profileNameFromLocalState({
+    profile: { info_cache: { Default: { name: "Only Default" } } },
+  }), "Only Default");
 });

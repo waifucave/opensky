@@ -31,12 +31,22 @@ export function chromeProfileRoots({
   ];
 }
 
-/** Name of the last-used Chrome profile from a Local State document. */
+function profileKey(profile) {
+  if (typeof profile?.last_used === "string" && profile.last_used) return profile.last_used;
+  const ordered = profile?.profiles_order;
+  if (Array.isArray(ordered) && typeof ordered[0] === "string" && ordered[0]) return ordered[0];
+  if (profile?.info_cache?.Default) return "Default";
+  return "";
+}
+
+/** Name of the Chrome profile from a Local State document. */
 export function profileNameFromLocalState(state) {
-  const last = state?.profile?.last_used;
-  const cache = state?.profile?.info_cache;
-  if (typeof last !== "string" || !cache || typeof cache !== "object") return null;
-  const name = cache[last]?.name;
+  const profile = state?.profile;
+  const cache = profile?.info_cache;
+  if (!cache || typeof cache !== "object") return null;
+  const key = profileKey(profile);
+  if (!key) return null;
+  const name = cache[key]?.name;
   return typeof name === "string" && name.trim() ? name : null;
 }
 

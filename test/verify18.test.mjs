@@ -77,7 +77,8 @@ test("tools/list keeps all four tools and hides two from the model", () => {
   assert.equal(plugin.hooks.hooks.Interrupt[0].hooks[0].tool, "turn_ended");
   const manifest = JSON.parse(readFileSync(new URL("../plugins/codex/.mcp.json", import.meta.url), "utf8"));
   assert.deepEqual(manifest.mcpServers.cua_repl.omit_tools_from, ["code_mode", "deferred"]);
-  assert.deepEqual(manifest.mcpServers.cua_repl.args, ["./launch.mjs"]);
+  assert.deepEqual(manifest.mcpServers.cua_repl.args, ["${PLUGIN_ROOT}/launch.mjs"]);
+  assert.equal(manifest.mcpServers.cua_repl.cwd, "${PLUGIN_ROOT}");
   const launch = readFileSync(new URL("../plugins/codex/launch.mjs", import.meta.url), "utf8");
   assert.match(launch, /SIGTERM/);
   assert.match(launch, /SIGINT/);
@@ -87,6 +88,7 @@ test("tools/list keeps all four tools and hides two from the model", () => {
   assert.equal(manifest.mcpServers.cua_repl.enabled, true);
   assert.equal(manifest.mcpServers.cua_repl.tools.js.output_token_limit, 25000);
   assert.equal(typeof plugin.description, "string");
-  const market = JSON.parse(readFileSync(new URL("../plugins/marketplace.json", import.meta.url), "utf8"));
-  assert.equal(market.plugins[0].source.path, "../build/codex-plugin");
+  assert.equal(plugin.mcpServers, ".mcp.json");
+  assert.match(launch, /playwright/);
+  assert.match(launch, /OPENSKY_BACKEND/);
 });

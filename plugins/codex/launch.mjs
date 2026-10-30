@@ -13,6 +13,16 @@ if (!existsSync(cli)) {
   process.exit(1);
 }
 
+const runtime = path.join(root, "runtime");
+const playwright = path.join(runtime, "node_modules", "playwright");
+if (process.env.OPENSKY_BACKEND !== "memory" && existsSync(path.join(runtime, "package.json")) && !existsSync(playwright)) {
+  const installed = spawnSync("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+    cwd: runtime,
+    stdio: "inherit",
+  });
+  if (installed.status !== 0) process.exit(installed.status ?? 1);
+}
+
 if (process.platform === "darwin" && existsSync(driverSource) && !existsSync(driverBinary)) {
   const compiled = spawnSync("swiftc", [
     "-o", driverBinary,

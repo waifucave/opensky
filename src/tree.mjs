@@ -72,6 +72,8 @@ const FRIENDLY_ACTIONS = new Map([
   ["AXZoom", "zoom the window"],
   ["zoom", "zoom the window"],
   ["AXOpen", "open"],
+  ["AXCopy", "Copy"],
+  ["copy", "Copy"],
   ["AXDelete", "delete"],
   ["AXMinimize", "minimize"],
   ["AXClose", "close"],
@@ -165,12 +167,65 @@ function withoutApple(nodes) {
   return nodes.filter((node) => !(humanRole(node.subrole || node.role) === "menu bar item" && node.name === "Apple"));
 }
 
+function nodeId(node) {
+  return node.driverIndex ?? node.index;
+}
+
+function donateLabel(parent, child) {
+  if (!parent) return;
+  const token = [child.name, child.description, child.identifier].find((value) => !blank(value));
+  if (blank(token)) return;
+  const seen = [parent.name, parent.description, parent.identifier].filter((value) => !blank(value)).map(String);
+  if (seen.includes(String(token))) return;
+  if (blank(parent.description)) parent.description = token;
+  else if (blank(parent.name)) parent.name = token;
+}
+
+/** Toolbar chrome and empty wrappers are not numbered. Hosting views keep their children. */
+function simplifyNodes(nodes) {
+  const dropped = new Set();
+  const dropTree = (node) => {
+    const stack = [node];
+    while (stack.length) {
+      const current = stack.pop();
+      if (dropped.has(current)) continue;
+      dropped.add(current);
+      const id = nodeId(current);
+      for (const child of nodes) {
+        if (child.parentIndex === id) stack.push(child);
+      }
+    }
+  };
+  for (const node of nodes) {
+    if (humanRole(node.role) === "toolbar" && blank(node.name)) dropTree(node);
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const node of nodes) {
+      if (dropped.has(node)) continue;
+      const id = nodeId(node);
+      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === id);
+      const hosting = humanRole(node.role) === "hosting view";
+      if (!hosting && !(isEmptyGroup(node) && kids.length === 0)) continue;
+      if (hosting) {
+        const parent = nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
+        donateLabel(parent, node);
+        for (const child of kids) child.parentIndex = node.parentIndex;
+      }
+      dropped.add(node);
+      changed = true;
+    }
+  }
+  return nodes.filter((node) => !dropped.has(node));
+}
+
 export function assignStableIds(snapshot, previous) {
   const table = idTable(previous);
-  const annotated = annotate(withoutApple(snapshot.nodes ?? []).map((node) => ({
+  const annotated = annotate(simplifyNodes(withoutApple(snapshot.nodes ?? []).map((node) => ({
     ...node,
     driverIndex: node.driverIndex ?? node.index,
-  })));
+  }))));
   const fresh = table.byKey.size === 0;
   const used = new Set(table.byKey.values());
   const nodes = annotated.map((node, ordinal) => {
@@ -274,25 +329,40 @@ function formatLine(node, depth, showBounds) {
   if ((role === "scroll bar" || role === "ruler marker") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
   const described = ["checkbox", "color well", "pop up button", "combo box"].includes(role);
-  const label = node.description || node.name || "";
-  const name = described || !node.name ? "" : ` ${node.name}`;
+  const structural = role === "container" || role === "split group" || role === "group";
+  const ident = !blank(node.identifier) && !String(node.identifier).includes("_NS:") ? String(node.identifier) : "";
+  let inline = "";
+  let hideValue = false;
+  if (role === "text" && blank(node.name) && !blank(node.value)) {
+    inline = ` ${node.value}`;
+    hideValue = true;
+  }
+  let name = "";
+  if (structural) {
+    const primary = !blank(node.name) ? String(node.name) : ident || (!blank(node.description) ? String(node.description) : "");
+    const secondary = [node.description, ident, node.name].map((value) => (blank(value) ? "" : String(value))).find((value) => value && value !== primary);
+    name = primary ? ` ${primary}${secondary ? `, ${secondary}` : ""}` : "";
+  } else {
+    name = described || blank(node.name) ? inline : ` ${node.name}`;
+  }
   const extras = [];
-  if (described && !blank(label)) extras.push(`Description: ${label}`);
-  else if (!described && !blank(node.description) && node.description !== node.name) extras.push(`Description: ${node.description}`);
-  if (!blank(node.identifier) && !String(node.identifier).includes("_NS:")) extras.push(`ID: ${node.identifier}`);
+  const label = node.description || node.name || "";
+  if (!structural && described && !blank(label)) extras.push(`Description: ${label}`);
+  else if (!structural && !blank(node.description) && (blank(node.name) || node.description !== node.name)) extras.push(`Description: ${node.description}`);
+  const sameId = ident && (ident === node.name || ident === node.description || (structural && name.includes(ident)));
+  if (ident && !structural && !sameId) extras.push(`ID: ${ident}`);
   if (!blank(node.help)) extras.push(`Help: ${node.help}`);
   if (!blank(node.url)) extras.push(`URL: ${node.url}`);
   const actions = (node.actions ?? []).map(cleanActionName).filter((item) => item && !QUIET_ACTIONS.has(item));
   if (role === "standard window" && !actions.includes("Raise")) actions.push("Raise");
-  if (role === "scroll area") {
-    for (const item of ["Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down"]) {
-      if (!actions.includes(item)) actions.push(item);
-    }
+  if (role === "scroll area" && !actions.some((item) => !/^scroll\b/i.test(item))) {
+    actions.length = 0;
+    actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
   }
   if (role === "ruler marker" && !actions.some((item) => item.toLowerCase() === "delete")) actions.push("Delete");
   const shown = actions.map((item) => (item === "confirm" ? "Confirm" : item.toLowerCase() === "delete" ? "Delete" : item));
   if (role === "scroll bar" && numeric) extras.push(String(node.value));
-  else if (!blank(node.value)) extras.push(`Value: ${node.value}`);
+  else if (!hideValue && !blank(node.value)) extras.push(`Value: ${node.value}`);
   if (shown.length) extras.push(`Secondary Actions: ${shown.join(", ")}`);
   const bounds = showBounds && node.bounds
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`
@@ -443,11 +513,11 @@ export function diffTrees(previous, next, options = {}) {
   const addedVisible = added.filter((node) => !isEmptyGroup(node));
   const changedVisible = changed.filter((item) => !isEmptyGroup(item.node) || !isEmptyGroup(item.prior));
   const title = windowTitle(next);
-  const focus = focusLine(next);
   if (!removedVisible.length && !addedVisible.length && !changedVisible.length) {
+    const lead = `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.`;
     return {
       kind: "diff",
-      text: `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.\n${focus}`,
+      text: options.omitFocus ? lead : `${lead}\n${focusLine(next)}`,
     };
   }
   return { kind: "full", text: formatTree(next, options) };

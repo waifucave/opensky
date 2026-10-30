@@ -19,6 +19,8 @@ function buildSnapshot(app) {
     windowTitle: app.nodes[0]?.name ?? app.displayName,
     focusedIndex: app.focusedIndex,
     selectedText: selected,
+    minimized: app.minimized === true,
+    parked: app.parked === true,
     nodes,
   };
 }
@@ -243,6 +245,11 @@ export function createMemoryBackend() {
     snapshot(query) {
       const app = resolve(query);
       return app ? buildSnapshot(app) : null;
+    },
+    configure(query, patch) {
+      const app = resolve(query);
+      if (!app) throw new SkyError("app_not_found", `No app matches ${query}`);
+      Object.assign(app, patch);
     },
   };
 }

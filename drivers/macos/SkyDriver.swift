@@ -302,6 +302,7 @@ func friendlyAction(_ name: String) -> String {
     case "axscrolltovisible", "scroll to visible": return "scroll to visible"
     case "axzoomwindow", "zoom": return "zoom"
     case "axopen", "open": return "open"
+    case "axcopy", "copy": return "copy"
     case "axdelete", "delete": return "delete"
     case "axminimize", "minimize": return "minimize"
     case "axclose", "close": return "close"
@@ -324,6 +325,7 @@ func axActionName(_ name: String) -> String {
     case "scroll to visible": return "AXScrollToVisible"
     case "zoom": return "AXZoomWindow"
     case "open": return "AXOpen"
+    case "copy": return "AXCopy"
     case "delete": return "AXDelete"
     case "minimize": return "AXMinimize"
     case "close": return "AXClose"
@@ -548,7 +550,7 @@ func wantsActions(_ role: String) -> Bool {
     switch role {
     case "AXButton", "AXMenuItem", "AXMenuBarItem", "AXTextField", "AXTextArea", "AXCheckBox",
          "AXPopUpButton", "AXRadioButton", "AXSlider", "AXComboBox", "AXSearchField", "AXMenu",
-         "AXIncrementor", "AXColorWell":
+         "AXIncrementor", "AXColorWell", "AXScrollArea":
         return true
     default:
         return false
@@ -683,7 +685,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         nodes.append([
             "index": index,
             "role": info.role,
-            "name": info.title.isEmpty ? info.detail : info.title,
+            "name": info.title,
             "description": info.detail,
             "help": info.help,
             "identifier": info.identifier,
@@ -3229,9 +3231,19 @@ func isoDate(_ date: Date) -> String {
     ISO8601DateFormatter().string(from: date)
 }
 
+func applicationDirectories() -> [String] {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return [
+        "/Applications",
+        "/System/Applications",
+        "/System/Applications/Utilities",
+        (home as NSString).appendingPathComponent("Applications"),
+    ]
+}
+
 func spotlightApps() -> [[String: Any]] {
     let query = NSMetadataQuery()
-    query.searchScopes = [NSMetadataQueryLocalComputerScope]
+    query.searchScopes = applicationDirectories().map { URL(fileURLWithPath: $0) as NSURL }
     query.predicate = NSPredicate(format: "kMDItemContentTypeTree == %@", "com.apple.application-bundle")
     query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
     let box = LaunchBox()
@@ -3260,11 +3272,12 @@ func spotlightApps() -> [[String: Any]] {
     NotificationCenter.default.removeObserver(token)
     if !box.done { return [] }
     var items: [[String: Any]] = []
-    let limit = min(query.resultCount, 40)
+    let limit = min(query.resultCount, 200)
     for index in 0..<limit {
         guard let item = query.result(at: index) as? NSMetadataItem else { continue }
         let path = item.value(forAttribute: "kMDItemPath") as? String ?? ""
-        if !path.hasSuffix(".app") { continue }
+        let parent = (path as NSString).deletingLastPathComponent
+        if !path.hasSuffix(".app") || !applicationDirectories().contains(parent) { continue }
         let bundle = Bundle(url: URL(fileURLWithPath: path))
         let id = bundle?.bundleIdentifier
             ?? (item.value(forAttribute: "kMDItemCFBundleIdentifier") as? String)
@@ -3304,36 +3317,6 @@ func suppressesUsage(_ bundle: Bundle?) -> Bool {
     return flag("LSUIElement") || flag("LSBackgroundOnly")
 }
 
-func recentApplicationPaths() -> [String] {
-    let services = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW)
-    guard let services else { return [] }
-    typealias CreateList = @convention(c) (CFAllocator?, CFString, UnsafeRawPointer?) -> Unmanaged<CFTypeRef>?
-    typealias CopySnapshot = @convention(c) (CFTypeRef, UnsafeMutablePointer<UInt32>?) -> Unmanaged<CFArray>?
-    typealias CopyURL = @convention(c) (CFTypeRef, UInt32, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
-    guard
-        let createSym = dlsym(services, "LSSharedFileListCreate"),
-        let snapshotSym = dlsym(services, "LSSharedFileListCopySnapshot"),
-        let resolveSym = dlsym(services, "LSSharedFileListItemCopyResolvedURL")
-    else { return [] }
-    let create = unsafeBitCast(createSym, to: CreateList.self)
-    let snapshot = unsafeBitCast(snapshotSym, to: CopySnapshot.self)
-    let resolve = unsafeBitCast(resolveSym, to: CopyURL.self)
-    let listName = "com.apple.LSSharedFileList.RecentApplications" as CFString
-    guard let list = create(nil, listName, nil)?.takeRetainedValue() else { return [] }
-    var seed: UInt32 = 0
-    guard let items = snapshot(list, &seed)?.takeRetainedValue() else { return [] }
-    var paths: [String] = []
-    for index in 0..<CFArrayGetCount(items) {
-        guard let pointer = CFArrayGetValueAtIndex(items, index) else { continue }
-        let item = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
-        guard let url = resolve(item, 1, nil)?.takeRetainedValue() else { continue }
-        guard let copied = CFURLCopyPath(url) else { continue }
-        let decoded = (copied as String).removingPercentEncoding ?? (copied as String)
-        if !decoded.isEmpty { paths.append(decoded) }
-    }
-    return paths
-}
-
 func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
     let recent = spotlightApps()
     var byPath: [String: [String: Any]] = [:]
@@ -3353,25 +3336,13 @@ func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
         apps.append(entry)
     }
     if !runningOnly {
-        for path in recentApplicationPaths() where !path.isEmpty && !seen.contains(path) {
+        for item in recent {
+            guard let path = item["path"] as? String, !path.isEmpty, !seen.contains(path) else { continue }
+            if item["useCount"] == nil && item["lastUsedDate"] == nil { continue }
+            let bundle = Bundle(url: URL(fileURLWithPath: path))
+            if suppressesUsage(bundle) { continue }
             seen.insert(path)
-            let url = URL(fileURLWithPath: path)
-            let bundle = Bundle(url: url)
-            let id = bundle?.bundleIdentifier ?? path
-            if backgroundBundles.contains(id) { continue }
-            let name = (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
-                ?? url.deletingPathExtension().lastPathComponent
-            var entry: [String: Any] = [
-                "id": id,
-                "displayName": name,
-                "path": path,
-                "isRunning": false,
-            ]
-            if !suppressesUsage(bundle), let extra = byPath[path] {
-                if let count = extra["useCount"] { entry["useCount"] = count }
-                if let date = extra["lastUsedDate"] { entry["lastUsedDate"] = date }
-            }
-            apps.append(entry)
+            apps.append(item)
         }
     }
     apps.sort { left, right in

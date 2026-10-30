@@ -2,7 +2,8 @@
   "mcpServers": {
     "cua_repl": {
       "command": "node",
-      "args": ["./launch.mjs"],
+      "args": ["${PLUGIN_ROOT}/launch.mjs"],
+      "cwd": "${PLUGIN_ROOT}",
       "enabled": true,
       "enabled_tools": ["js", "js_reset", "turn_ended"],
       "omit_tools_from": ["code_mode", "deferred"],

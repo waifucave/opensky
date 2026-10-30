@@ -82,7 +82,7 @@ export function createDispatch(sky, hooks = {}) {
       profileName: browser.profileName || discoveredProfile,
       type: browser.type,
     };
-    if (withTabs) row.tabs = {};
+    if (withTabs) row.tabs = [];
     return row;
   }
 

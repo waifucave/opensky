@@ -25,15 +25,42 @@ export function trimCellError(text) {
 
 const REDACT_KEYWORDS = new Set("await async new return const let var function if else for while do switch case break continue try catch finally throw typeof instanceof in of class extends super this yield import export from default delete void true false null undefined".split(" "));
 
-function redactSource(code) {
-  const stripped = String(code).replace(/(['"`])(?:\\.|(?!\1).)*\1/g, "$1$1");
+function bindingNames(text) {
+  const names = [];
+  if (!text) return names;
+  for (const part of text.split(",")) {
+    const cleaned = part.trim().replace(/^\.\.\./, "").replace(/=[\s\S]*$/, "").trim();
+    for (const match of cleaned.matchAll(/[A-Za-z_$][\w$]*/g)) names.push(match[0]);
+  }
+  return names;
+}
+
+/** Rename local bindings only. Globals, member names, and whitespace stay. */
+export function redactSource(code) {
+  const stripped = String(code).replace(/(['"`])(?:\\.|(?!\1)[\s\S])*?\1/g, "$1$1");
+  const locals = new Set();
+  const add = (name) => {
+    if (name && !REDACT_KEYWORDS.has(name)) locals.add(name);
+  };
+  for (const match of stripped.matchAll(/\b(?:const|let|var)\s+(\{[^}]*\}|\[[^\]]*\]|[A-Za-z_$][\w$]*)/g)) {
+    for (const name of bindingNames(match[1])) add(name);
+  }
+  for (const match of stripped.matchAll(/\bfunction\b\s*([A-Za-z_$][\w$]*)?\s*\(([^)]*)\)/g)) {
+    add(match[1]);
+    for (const name of bindingNames(match[2])) add(name);
+  }
+  for (const match of stripped.matchAll(/\(([^)]*)\)\s*=>/g)) {
+    for (const name of bindingNames(match[1])) add(name);
+  }
+  for (const match of stripped.matchAll(/(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*=>/g)) add(match[1]);
+  for (const match of stripped.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) add(match[1]);
+  for (const match of stripped.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)/g)) add(match[1]);
   const names = new Map();
-  const renamed = stripped.replace(/[A-Za-z_$][\w$]*/g, (name) => {
-    if (REDACT_KEYWORDS.has(name)) return name;
+  return stripped.replace(/[A-Za-z_$][\w$]*/g, (name) => {
+    if (!locals.has(name)) return name;
     if (!names.has(name)) names.set(name, `id${names.size}`);
     return names.get(name);
   });
-  return renamed.replace(/\s+/g, " ").replace(/\s*([(){}[\].,;:+\-*/%=<>!&|?])\s*/g, "$1").trim();
 }
 
 function timestampMicros(date = new Date()) {
@@ -192,6 +219,7 @@ export async function createReplSession(sky, options = {}) {
         text: "js execution timed out; kernel reset, rerun your request",
         images: [],
         emits: [],
+        output: [],
         isError: true,
         errorCode: "execution_timeout",
         intro: null,
@@ -209,6 +237,7 @@ export async function createReplSession(sky, options = {}) {
       text,
       images: timeout.images ?? [],
       emits: timeout.emits ?? [],
+      output: timeout.output ?? [],
       isError: Boolean(timeout.isError),
         errorCode: timeout.isError ? (timeout.errorKind === "syntax_error" ? "unknown" : "unknown") : null,
         errorKind: timeout.errorKind ?? (timeout.isError ? "unknown" : null),

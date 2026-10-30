@@ -759,6 +759,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             walk(child, depth + 1, index, web)
         }
     }
+    walk(window, 0, nil, false)
     let menuCap = min(64, maxNodes)
     if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu) {
         if nodes.count < menuCap {
@@ -784,7 +785,6 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             }
         }
     }
-    walk(window, 0, nil, false)
     var focusedIndex: Any = NSNull()
     var selected = ""
     if let rawFocused = axCopy(root, AX.focusedUIElement), let focusedElement = axElementValue(rawFocused) {
@@ -2726,11 +2726,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 box.message = "Window \(wid) is not a document window."
                 return
             }
-            if onScreenStrip(window, record, axW, axH) {
-                box.data = nil
-                box.message = "The window is not visible."
-                return
-            }
+            let parked = onScreenStrip(window, record, axW, axH)
             let scale = backingScale(axFrame)
             let fullW = max(Int((axFrame.width * scale).rounded()), 1)
             let fullH = max(Int((axFrame.height * scale).rounded()), 1)
@@ -2745,11 +2741,6 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             let thumbPointW = max(Int(window.frame.width.rounded()), 1)
             let thumbPointH = max(Int(window.frame.height.rounded()), 1)
             func keep(_ image: CGImage, _ pointW: Int, _ pointH: Int) -> Bool {
-                if captureSaysNotVisible(box.message) || stripThumbnail(pointW, pointH, axW, axH) {
-                    box.data = nil
-                    box.message = "The window is not visible."
-                    return false
-                }
                 if imageIsBlank(image) { return false }
                 box.data = jpegData(image, pointW, pointH)
                 if box.data == nil {
@@ -2766,7 +2757,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 guard let image = shot.0 else { return false }
                 return keep(image, pointW, pointH)
             }
-            if sidebar {
+            if sidebar && !parked {
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
             }
@@ -2775,7 +2766,8 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts), axW, axH) { return }
             }
             var blockedCrop: String?
-            if let screen, let rect = displayCropRect(window, axFrame, screen) {
+            let cropSource: CGRect? = parked ? axFrame : displayCropRect(window, axFrame, screen)
+            if let screen, let rect = cropSource {
                 let cropScale = backingScale(rect)
                 let cropW = max(Int((rect.width * cropScale).rounded()), 1)
                 let cropH = max(Int((rect.height * cropScale).rounded()), 1)
@@ -2783,7 +2775,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 let cropPointH = max(Int(rect.height.rounded()), 1)
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, true), cropPointW, cropPointH) { return }
-                let coverage = windowCoverage(wid, rect)
+                let coverage = parked ? "window-only" : windowCoverage(wid, rect)
                 if coverage == "clear" {
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, false), cropPointW, cropPointH) { return }
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, false), cropPointW, cropPointH) { return }
@@ -2791,14 +2783,9 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                     blockedCrop = coveredCropMessage(coverage)
                 }
             }
-            if !sidebar {
+            if !sidebar && !parked {
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
-            }
-            if captureSaysNotVisible(box.message) {
-                box.data = nil
-                box.message = "The window is not visible."
-                return
             }
             box.data = nil
             if let blockedCrop {
@@ -3191,7 +3178,7 @@ func spotlightApps() -> [[String: Any]] {
     return items
 }
 
-func listApps() -> [[String: Any]] {
+func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
     let recent = spotlightApps()
     var byPath: [String: [String: Any]] = [:]
     for item in recent {
@@ -3211,10 +3198,12 @@ func listApps() -> [[String: Any]] {
         }
         apps.append(entry)
     }
-    for item in recent {
-        let path = item["path"] as? String ?? ""
-        if path.isEmpty || seen.contains(path) { continue }
-        apps.append(item)
+    if !runningOnly {
+        for item in recent {
+            let path = item["path"] as? String ?? ""
+            if path.isEmpty || seen.contains(path) { continue }
+            apps.append(item)
+        }
     }
     apps.sort { left, right in
         let leftRunning = (left["isRunning"] as? Bool ?? false) ? 1 : 0
@@ -3241,9 +3230,42 @@ func listApps() -> [[String: Any]] {
     return unique
 }
 
+var overlayPanel: NSPanel?
+
+func setOverlay(_ active: Bool) {
+    DispatchQueue.main.async {
+        if !active {
+            overlayPanel?.orderOut(nil)
+            return
+        }
+        NSApplication.shared.setActivationPolicy(.accessory)
+        if overlayPanel == nil {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 80, y: 80, width: 66, height: 20),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.title = "Window"
+            panel.isFloatingPanel = true
+            panel.level = .statusBar
+            panel.backgroundColor = NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.86, alpha: 0.95)
+            panel.isOpaque = false
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+            overlayPanel = panel
+        }
+        overlayPanel?.orderFrontRegardless()
+    }
+}
+
 func handle(_ message: [String: Any]) throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
     switch cmd {
+    case "overlay":
+        setOverlay(message["active"] as? Bool ?? false)
+        return ["ok": true]
     case "ping":
         let prompt = message["prompt"] as? Bool ?? false
         let trusted: Bool
@@ -3261,7 +3283,8 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         }
         return ["platform": "macos", "accessibility": trusted, "screenRecording": screen]
     case "list_apps":
-        return ["apps": listApps()]
+        let runningOnly = message["runningOnly"] as? Bool ?? true
+        return ["apps": listApps(runningOnly)]
     case "ensure_app":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return ["app": publicApp(app)]

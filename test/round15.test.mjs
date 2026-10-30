@@ -31,7 +31,7 @@ test("newline-delimited JSON is accepted and answered in the same framing", asyn
   input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(messages[0].id, 1);
-  assert.equal(messages[0].result.serverInfo.name, "cua_repl");
+  assert.equal(messages[0].result.serverInfo.name, "rmcp");
   assert.equal(messages[0].result.protocolVersion, "2025-06-18");
   const js = messages.find((message) => message.id === 2).result.tools.find((tool) => tool.name === "js");
   assert.match(js.description, /Control native apps or browsers/);

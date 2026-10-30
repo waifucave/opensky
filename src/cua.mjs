@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
 
@@ -26,10 +27,22 @@ export function createDispatch(sky, hooks = {}) {
   let tabSeq = 0;
   const browsers = new Map();
 
-  async function approve(query) {
+  async function approve(query, action) {
+    const found = await sky.lookupApp(query);
+    if (!found) throw new Error(`Invalid app: ${query}`);
+    const params = appElicitation({
+      action,
+      appId: found.id,
+      appName: found.displayName || query,
+    });
+    if (typeof hooks.ask === "function") {
+      await hooks.ask(params);
+      return found;
+    }
     if (typeof hooks.elicit !== "function") throw new Error(ELICIT_UNAVAILABLE);
-    const allowed = await hooks.elicit(String(query));
-    if (!allowed) throw new Error("The user declined computer use for this app.");
+    const allowed = await hooks.elicit(params);
+    if (allowed === false) throw new Error(`The user declined Computer Use for "${found.displayName || query}".`);
+    return found;
   }
 
   function noteApp(appId) {
@@ -95,6 +108,19 @@ export function createDispatch(sky, hooks = {}) {
     return browser;
   }
 
+  if (!browsers.has("1")) {
+    browsers.set("1", {
+      id: "1",
+      family: "chrome",
+      name: "Chrome",
+      profileName: "",
+      type: "extension",
+      metadata: { extensionInstanceId: "winter" },
+      tabIds: [],
+      pageFactory: null,
+    });
+  }
+
   async function createTab(browserId, url) {
     const browser = await ensureBrowser(browserId);
     const id = `tab-${++tabSeq}`;
@@ -126,7 +152,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function appState(app, options = {}) {
-    await approve(app);
+    await approve(app, options.action || "get_app_state");
     try {
       const state = await sky.get_app_state({
         app,
@@ -148,7 +174,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function callSky(method, args, query) {
-    if (args?.app) await approve(args.app);
+    if (args?.app) await approve(args.app, method);
     try {
       const value = await sky[method](args);
       if (args?.app) noteApp(sky.lastResolvedAppId || args.app);
@@ -165,6 +191,7 @@ export function createDispatch(sky, hooks = {}) {
       if (name === "getState") {
         const apps = await listApps();
         const listed = await listBrowsers();
+        if (listed.length) noteBrowser(listed[0].id);
         return { value: { apps, browsers: listed } };
       }
       if (name === "getApp") {

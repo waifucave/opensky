@@ -1,10 +1,6 @@
-export async function handleTrustedRpc(sky, service, request) {
+export async function handleTrustedRpc(_sky, service, request) {
   if (service === "sky") {
-    if (request == null || typeof request !== "object" || Array.isArray(request) || typeof request.method !== "string") {
-      throw new Error("[object Object]");
-    }
-    if (typeof sky[request.method] !== "function") throw new Error("[object Object]");
-    return sky[request.method](request.args ?? {});
+    throw new Error("[object Object]");
   }
   if (service === "browser") {
     if (request == null || typeof request !== "object" || typeof request.type !== "string") {

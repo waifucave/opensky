@@ -46,7 +46,12 @@ function requireString(tool, args, key) {
   if (typeof value !== "string") {
     throw new InvalidParams(`${tool}: invalid type: ${typeName(value)} ${literal(value)}, expected a string`);
   }
-  if (value.length < 1) throw new InvalidParams(`${tool}: ${key} must be non-empty`);
+  if (value.length < 1) {
+    if (tool === "turn_ended") {
+      throw new InvalidParams("turn_ended requires non-empty event, session, and turn IDs");
+    }
+    throw new InvalidParams(`${tool}: ${key} must be non-empty`);
+  }
   return value;
 }
 
@@ -54,6 +59,8 @@ export function validateToolArgs(name, args) {
   const input = args ?? {};
   if (name === "js") {
     rejectUnknown("js", input, JS_FIELDS);
+    if (!Object.hasOwn(input, "code")) throw new InvalidParams("js: missing field `code`");
+    if (input.code == null || input.code === "") return { ...input, emptyCode: true };
     requireString("js", input, "code");
     if (Object.hasOwn(input, "title")) requireString("js", input, "title");
     if (Object.hasOwn(input, "timeout_ms")) {

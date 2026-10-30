@@ -52,7 +52,7 @@ test("the mac capture keeps the first ScreenCaptureKit error and crops only that
   assert.match(filter, /if windowOnly \{[\s\S]*including: \[window\][\s\S]*\} else \{[\s\S]*excludingWindows: \[\]/);
   assert.match(source, /optionOnScreenAboveWindow/);
   assert.match(source, /kCGWindowLayer/);
-  const body = source.slice(source.indexOf("if let screen, let rect = displayCropRect"));
+  const body = source.slice(source.indexOf("let cropSource"));
   const gate = body.indexOf("if coverage == \"clear\"");
   assert.equal(gate > 0, true);
   assert.equal(body.slice(0, gate).includes("facts, false"), false);
@@ -66,12 +66,11 @@ test("the mac capture keeps the first ScreenCaptureKit error and crops only that
   assert.equal(source.includes("stage manager"), false);
   assert.match(source, /white-space:pre/);
   const capture = source.slice(source.indexOf("func captureIndependentWindow"), source.indexOf("func screenshotError"));
-  const early = capture.indexOf('box.message = "The window is not visible."');
-  const firstShot = capture.indexOf("captureOne(");
-  assert.equal(early > 0 && firstShot > early, true);
-  const settle = capture.lastIndexOf("if captureSaysNotVisible(box.message)");
+  assert.equal(capture.includes("The window is not visible."), false);
+  assert.match(capture, /let parked = onScreenStrip/);
+  assert.match(capture, /if sidebar && !parked/);
   const coveredAppend = capture.indexOf("appendCaptureError(box.message, blockedCrop)");
-  assert.equal(settle > 0 && coveredAppend > settle, true);
+  assert.equal(coveredAppend > 0, true);
   assert.match(source, /box\.message = appendCaptureError\(box\.message, blockedCrop\)/);
   assert.equal(source.includes('box.message = blockedCrop ?? "The window image is blank."'), false);
   assert.match(source, /if box\.message == nil \{ box\.message = "The window image is blank\." \}/);

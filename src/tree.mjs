@@ -1,6 +1,10 @@
 const ROLE_NAMES = new Map([
   ["AXWindow", "standard window"],
   ["window", "standard window"],
+  ["AXCloseButton", "close button"],
+  ["AXMinimizeButton", "minimize button"],
+  ["AXZoomButton", "zoom button"],
+  ["AXFullScreenButton", "full screen button"],
   ["AXButton", "button"],
   ["button", "button"],
   ["AXTextArea", "text entry area"],
@@ -52,7 +56,8 @@ export function humanRole(role) {
 }
 
 const FRIENDLY_ACTIONS = new Map([
-  ["AXRaise", "raise"],
+  ["AXRaise", "Raise"],
+  ["AXScroll", "Scroll"],
   ["AXPress", "press"],
   ["AXShowMenu", "show menu"],
   ["AXConfirm", "confirm"],
@@ -248,23 +253,23 @@ function formatLine(node, depth, showBounds) {
   const states = node.states ?? [];
   if (states.includes("disabled")) flags.push("disabled");
   if (states.includes("settable") || states.includes("editable")) flags.push("settable");
-  if (states.includes("selectable")) flags.push("selectable");
   if (states.includes("expanded")) flags.push("expanded");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
-  const name = node.name ? ` ${JSON.stringify(node.name)}` : "";
+  const role = humanRole(node.subrole || node.role);
+  const name = node.name ? ` ${node.name}` : "";
   const extras = [];
   if (!blank(node.description) && node.description !== node.name) extras.push(`Description: ${node.description}`);
-  if (!blank(node.identifier)) extras.push(`ID: ${node.identifier}`);
+  if (!blank(node.identifier) && !String(node.identifier).includes("_NS:")) extras.push(`ID: ${node.identifier}`);
   if (!blank(node.help)) extras.push(`Help: ${node.help}`);
   if (!blank(node.url)) extras.push(`URL: ${node.url}`);
-  if (!blank(node.value)) extras.push(`Value: ${JSON.stringify(node.value)}`);
+  if (!blank(node.value)) extras.push(`Value: ${node.value}`);
   const actions = (node.actions ?? []).map(cleanActionName).filter((name) => name && !QUIET_ACTIONS.has(name));
   if (actions.length) extras.push(`Secondary Actions: ${actions.join(", ")}`);
   const bounds = showBounds && node.bounds
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`
     : "";
   const extraText = extras.length ? ` ${extras.join(", ")}` : "";
-  return `${pad}${node.index} ${humanRole(node.role)}${flagText}${name}${extraText}${bounds}`;
+  return `${pad}${node.index} ${role}${flagText}${name}${extraText}${bounds}`;
 }
 
 const TREE_CHAR_BUDGET = 15000;
@@ -402,26 +407,16 @@ export function diffTrees(previous, next, options = {}) {
   const addedVisible = added.filter((node) => !isEmptyGroup(node));
   const changedVisible = changed.filter((item) => !isEmptyGroup(item.node) || !isEmptyGroup(item.prior));
   const title = windowTitle(next);
+  const focus = Number.isInteger(next.focusedIndex)
+    ? `The focused UI element is ${next.focusedIndex}`
+    : "The focused UI element is none";
   if (!removedVisible.length && !addedVisible.length && !changedVisible.length) {
     return {
       kind: "diff",
-      text: `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.`,
+      text: `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.\n${focus}`,
     };
   }
-  const lines = [
-    `The following is a diff of the accessibility tree for Window: ${JSON.stringify(title)}, App: ${appLabel(next)}.`,
-  ];
-  if (removedVisible.length) lines.push(`Removed element IDs: ${idRanges(removedVisible.map((node) => node.index))}`);
-  for (const item of changedVisible) {
-    const name = item.node.name ? ` ${JSON.stringify(item.node.name)}` : "";
-    let line = `~${item.node.index} ${humanRole(item.node.role)}${name}`;
-    if (String(item.prior.value ?? "") !== String(item.node.value ?? "")) {
-      line += ` Value: ${JSON.stringify(item.prior.value ?? "")} -> ${JSON.stringify(item.node.value ?? "")}`;
-    }
-    lines.push(line);
-  }
-  for (const node of addedVisible) lines.push(`+ ${formatLine(node, node.depth ?? 0, options.showBounds === true).trimStart()}`);
-  return { kind: "diff", text: lines.join("\n") };
+  return { kind: "full", text: formatTree(next, options) };
 }
 
 export function findNode(snapshot, index) {

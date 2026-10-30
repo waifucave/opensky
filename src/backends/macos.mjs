@@ -34,9 +34,12 @@ export function createMacosBackend(options = {}) {
     async permissions(prompt = true) {
       return client.request("ping", { prompt });
     },
-    async listApps() {
-      const result = await client.request("list_apps");
+    async listApps(options = {}) {
+      const result = await client.request("list_apps", { runningOnly: options.all !== true });
       return result.apps;
+    },
+    async setOverlay(active) {
+      return client.request("overlay", { active: Boolean(active) });
     },
     async ensureApp(query) {
       const result = await client.request("ensure_app", { query });

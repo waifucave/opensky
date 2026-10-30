@@ -1,5 +1,6 @@
 import { register } from "node:module";
 import { createReplSession } from "./session.mjs";
+import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
@@ -83,7 +84,19 @@ const TOOLS = [
   {
     name: "js_reset",
     description: "Reset the persistent cua_repl JavaScript session. All JavaScript bindings are discarded. The next cua_repl.js call initializes a fresh runtime for the enabled surfaces. This does not close browser tabs or native apps, or erase their state.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "js_add_node_module_dir",
+    description: "Add an absolute `node_modules` directory for package imports. The directory remains available after `js_reset`.",
+    _meta: { ui: { visibility: [] } },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["path"],
+      properties: { path: { type: "string", minLength: 1 } },
+    },
   },
   {
     name: "turn_ended",
@@ -101,56 +114,42 @@ const TOOLS = [
       },
     },
   },
-  {
-    name: "js_add_node_module_dir",
-    description: "Add an absolute `node_modules` directory for package imports. The directory remains available after `js_reset`.",
-    _meta: { ui: { visibility: [] } },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["path"],
-      properties: { path: { type: "string", minLength: 1 } },
-    },
-  },
 ];
 
-export function visibleTools() {
-  return TOOLS.filter((tool) => tool._meta?.ui?.visibility?.length !== 0);
+export function listedTools() {
+  return TOOLS;
 }
 
 export async function attachMcp({ input, output, sky, outputCharLimit, elicit } = {}) {
   let elicitSupported = false;
   let elicitSeq = 0;
   const elicitWaiters = new Map();
+  let ask = async () => {
+    throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
+  };
   const session = await createReplSession(sky, {
     outputCharLimit,
     tokenLimit: OUTPUT_TOKEN_LIMIT,
-    elicit: elicit ?? (async (query) => {
-      if (!elicitSupported) {
-        throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
-      }
-      const id = `elicit-${++elicitSeq}`;
-      const response = await new Promise((resolve) => {
-        elicitWaiters.set(id, resolve);
-        send({
-          jsonrpc: "2.0",
-          id,
-          method: "elicitation/create",
-          params: {
-            mode: "form",
-            message: `Allow computer use for ${query}?`,
-          },
-        });
-      });
-      const action = response?.result?.action;
-      return action === "accept" || action === "accepted";
-    }),
+    elicit: elicit ?? ((params) => ask(params)),
   });
   let framing = "content-length";
   const finishedTurns = new Set();
   const claims = new Map();
   sky.overlay = sky.overlay ?? { active: false };
   const send = (message) => output.write(encodeMessage(message, framing));
+  ask = async (params) => {
+    if (!elicitSupported) {
+      throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
+    }
+    const id = `elicit-${++elicitSeq}`;
+    const response = await new Promise((resolve) => {
+      elicitWaiters.set(id, resolve);
+      send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
+    });
+    const failure = elicitationOutcome(response, params?._meta?.tool_params_display?.[0]?.value);
+    if (failure) throw failure;
+    return true;
+  };
   const parser = createFrameParser(async (message, meta) => {
     if (meta?.framing) framing = meta.framing;
     try {
@@ -183,14 +182,26 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
         result: {
           protocolVersion: "2025-06-18",
           capabilities: { experimental: { "codex/sandbox-state-meta": {} }, tools: { listChanged: true } },
-          serverInfo: { name: "cua_repl", version: "1.5.0" },
+          serverInfo: { name: "rmcp", version: "1.5.0" },
           instructions: "UI automation through cua_repl using the initialized cua API.",
         },
       });
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: visibleTools() } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools() } });
+      return;
+    }
+    if (message.method === "ping") {
+      send({ jsonrpc: "2.0", id: message.id, result: {} });
+      return;
+    }
+    if (message.method === "resources/list") {
+      send({ jsonrpc: "2.0", id: message.id, result: { resources: [] } });
+      return;
+    }
+    if (message.method === "prompts/list") {
+      send({ jsonrpc: "2.0", id: message.id, result: { prompts: [] } });
       return;
     }
     if (message.method === "tools/call") {
@@ -215,19 +226,27 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       send({
         jsonrpc: "2.0",
         id: message.id,
-        error: { code: -32601, message: `Unknown method ${message.method}` },
+        error: { code: -32601, message: String(message.method ?? "") },
       });
     }
   }
 
   async function callTool(name, args, message) {
     if (name === "js") {
+      if (args.code == null || args.code === "") {
+        return {
+          content: [{ type: "text", text: "js expects non-empty JavaScript source" }],
+          isError: true,
+          _meta: { "codex/telemetry": { error_code: "unknown" } },
+        };
+      }
+      if (elicitSupported) await ask(jsElicitation({ code: args.code, title: args.title }));
       const evaluated = await session.eval(args.code, {
         timeoutMs: args.timeout_ms,
         meta: message.params?._meta ?? {},
       });
       if (evaluated.touched.apps.length || evaluated.touched.browsers.length) {
-        sky.overlay = { active: true, cursor: true, border: true, pill: true };
+        await sky.setOverlay?.(true);
         const meta = message.params?._meta ?? {};
         const sessionId = meta.sessionId ?? meta["x-codex-turn-metadata"]?.session_id ?? null;
         if (sessionId) {
@@ -239,7 +258,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       }
       const content = [];
       if (evaluated.intro) content.push({ type: "text", text: evaluated.intro });
-      content.push({ type: "text", text: evaluated.text ?? "" });
+      if (evaluated.text) content.push({ type: "text", text: evaluated.text });
       for (const item of evaluated.emits ?? []) {
         if (item.type === "text") content.push({ type: "text", text: item.text });
       }
@@ -250,8 +269,12 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
           mimeType: image.mimeType ?? "image/jpeg",
         });
       }
-      const meta = { "codex/nodeReplExecutionDurationMs": evaluated.durationMs };
-      if (evaluated.touched.browsers.length) {
+      const meta = {};
+      const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
+      if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;
+      if (evaluated.invalidApp) {
+        meta["codex/toolSurface"] = { kind: "computerUse", app: null };
+      } else if (evaluated.touched.browsers.length) {
         meta["codex/toolSurface"] = {
           kind: "browserUse",
           backend: "chrome",
@@ -266,7 +289,10 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
           app: { kind: "appId", appId: evaluated.touched.apps[0] },
         };
       }
-      if (evaluated.isError) meta["codex/telemetry"] = { error_code: evaluated.errorCode ?? "unknown" };
+      if (evaluated.isError) {
+        meta["codex/telemetry"] = { error_code: evaluated.errorKind || evaluated.errorCode || "unknown" };
+      }
+      if (!content.length) content.push({ type: "text", text: "" });
       return { content, isError: evaluated.isError, _meta: meta };
     }
     if (name === "js_reset") {
@@ -278,14 +304,14 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       if (!finishedTurns.has(key)) {
         finishedTurns.add(key);
         claims.delete(args.session_id);
-        sky.overlay = { active: false, cursor: false, border: false, pill: false };
+        await sky.setOverlay?.(false);
         await sky.turnEnded(args);
       }
       return { content: [{ type: "text", text: "{}" }], isError: false };
     }
     if (name === "js_add_node_module_dir") {
-      const dirs = await session.addModuleDir(args.path);
-      return { content: [{ type: "text", text: JSON.stringify({ dirs }) }], isError: false };
+      await session.addModuleDir(args.path);
+      return { content: [{ type: "text", text: "true" }], isError: false };
     }
     return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
   }

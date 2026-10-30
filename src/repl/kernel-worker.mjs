@@ -7,7 +7,7 @@ import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
 import { apiText, confirmationPolicy } from "./docs.mjs";
 
-const ALLOWED = new Set(["node:fs", "fs", "node:fs/promises", "node:child_process", "node:os", "node:path"]);
+const ALLOWED = new Set(["node:fs", "fs", "node:fs/promises", "node:child_process", "node:os", "node:path", "node:vm", "node:worker_threads"]);
 const COPY = [
   "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal",
   "structuredClone", "fetch", "Headers", "Request", "Response", "performance", "crypto",
@@ -42,9 +42,15 @@ const context = vm.createContext(sandbox, { codeGeneration: { strings: false } }
 
 function hostError(message) {
   const error = new Error(message);
-  error.name = "Error";
   delete error.stack;
   return error;
+}
+
+const MODIFIER_KEYS = new Set(["shift", "ctrl", "control", "alt", "option", "cmd", "command", "meta", "super"]);
+
+function modifierOnly(key) {
+  const parts = String(key ?? "").split("+").map((part) => part.trim().toLowerCase()).filter(Boolean);
+  return parts.length > 0 && parts.every((part) => MODIFIER_KEYS.has(part));
 }
 
 function hostCall(name, args) {
@@ -85,7 +91,7 @@ function formatArg(value) {
 }
 
 context.console = {
-  log(...args) { writeValue(args.map(formatArg).join(" ")); },
+  log(...args) { writeValue(`${args.map(formatArg).join(" ")}\n`); },
   info(...args) { this.log(...args); },
   debug(...args) { this.log(...args); },
   warn(...args) { this.log(...args); },
@@ -110,89 +116,97 @@ function freezeValue(value) {
 }
 
 const env = Object.freeze({ CUA_REPL_ENABLED_SURFACES: "browser,computer" });
-const nodeRepl = Object.freeze({
-  get cwd() { return process.cwd(); },
-  get homeDir() { return homedir(); },
-  get tmpDir() { return tmpdir(); },
-  env,
-  get requestMeta() { return freezeMeta(state.meta); },
-  write(value, _itemId) { writeValue(value); },
-  emitImage(image) {
-    state.images.push({
-      bytes: image?.bytes ?? new Uint8Array(),
-      mimeType: image?.mimeType ?? "image/png",
-    });
-  },
-  async rpc(service, request) {
-    return callHost("rpc", { service, request });
-  },
-});
+
+function installNodeRepl() {
+  context.nodeRepl = Object.freeze({
+    cwd: process.cwd(),
+    homeDir: homedir(),
+    tmpDir: tmpdir(),
+    env,
+    requestMeta: freezeMeta(state.meta),
+    write(value, _itemId) { writeValue(value); },
+    emitImage(image) {
+      state.images.push({
+        bytes: image?.bytes ?? new Uint8Array(),
+        mimeType: image?.mimeType ?? "image/png",
+      });
+    },
+    rpc(service, request) {
+      return callHost("rpc", { service, request });
+    },
+  });
+  context.tmpDir = context.nodeRepl.tmpDir;
+}
 
 function makeApp(info) {
   const appId = info.appId;
   return {
-    async getAXState(opts = {}) {
-      return callHost("app", { appId, method: "getAXState", payload: opts });
+    getAXState(opts) {
+      return callHost("app", { appId, method: "getAXState", payload: opts ?? {} });
     },
-    async getScreenshot(opts = {}) {
-      const image = await callHost("app", { appId, method: "getScreenshot", payload: opts });
-      return Buffer.from(image?.bytes ?? []);
+    getScreenshot(opts) {
+      return callHost("app", { appId, method: "getScreenshot", payload: opts ?? {} }).then((image) => Buffer.from(image?.bytes ?? []));
     },
-    async getAXStateAndScreenshot() {
-      const value = await callHost("app", { appId, method: "getAXStateAndScreenshot", payload: {} });
-      return { state: value?.state, screenshot: Buffer.from(value?.screenshot?.bytes ?? []) };
+    getAXStateAndScreenshot(opts) {
+      return callHost("app", { appId, method: "getAXStateAndScreenshot", payload: opts ?? {} }).then((value) => ({
+        state: value?.state,
+        screenshot: Buffer.from(value?.screenshot?.bytes ?? []),
+      }));
     },
-    async click(target, opts = {}) {
-      await callHost("app", { appId, method: "click", payload: clickPayload(target, opts) });
+    paste(text, opts) {
+      if (typeof text !== "string" || !["text", "md", "html"].includes(opts?.format)) throw hostError("Invalid params");
+      return callHost("app", { appId, method: "paste", payload: { text, format: opts.format } });
     },
-    async drag(from, to) {
+    click(target, opts) {
+      return callHost("app", { appId, method: "click", payload: clickPayload(target, opts ?? {}) });
+    },
+    drag(from, to) {
       const start = pair(from, "from");
       const end = pair(to, "to");
-      await callHost("app", {
+      return callHost("app", {
         appId,
         method: "drag",
         payload: { from_x: start.x, from_y: start.y, to_x: end.x, to_y: end.y },
       });
     },
-    async scroll(target, direction, pages) {
+    pressKey(key, opts) {
+      checks.pressKey(key);
+      if (modifierOnly(key)) {
+        throw hostError(`Computer Use server error -10005: keyPressIncludedNoNonModifierKeys(${JSON.stringify(key)})`);
+      }
+      return callHost("app", { appId, method: "pressKey", payload: { key, duration: ((opts ?? {}).durationMs ?? 0) / 1000 } });
+    },
+    scroll(target, direction, pages) {
       const payload = { direction, pages };
       if (typeof target === "number") payload.element_index = target;
       else if (Array.isArray(target)) {
         payload.x = target[0];
         payload.y = target[1];
       }
-      await callHost("app", { appId, method: "scroll", payload });
+      return callHost("app", { appId, method: "scroll", payload });
     },
-    async selectText(elementIndex, text, opts = {}) {
+    selectText(elementIndex, text, opts) {
       if (typeof text !== "string" || text.length === 0) throw hostError("Invalid params");
-      await callHost("app", {
+      return callHost("app", {
         appId,
         method: "selectText",
         payload: {
           element_index: elementIndex,
           text,
-          prefix: opts.prefix,
-          suffix: opts.suffix,
-          selection_type: opts.selectionType ?? "text",
+          prefix: opts?.prefix,
+          suffix: opts?.suffix,
+          selection_type: opts?.selectionType ?? "text",
         },
       });
     },
-    async setValue(elementIndex, value) {
-      await callHost("app", { appId, method: "setValue", payload: { element_index: elementIndex, value } });
+    setValue(elementIndex, value) {
+      return callHost("app", { appId, method: "setValue", payload: { element_index: elementIndex, value } });
     },
-    async paste(text, opts = {}) {
-      if (typeof text !== "string" || !["text", "md", "html"].includes(opts.format)) throw hostError("Invalid params");
-      await callHost("app", { appId, method: "paste", payload: { text, format: opts.format } });
+    typeText(text, elementIndex) {
+      return callHost("app", { appId, method: "typeText", payload: { text, element_index: elementIndex } });
     },
-    async pressKey(key, opts = {}) {
-      context.__checkPressKey(key);
-      await callHost("app", { appId, method: "pressKey", payload: { key, duration: (opts.durationMs ?? 0) / 1000 } });
-    },
-    async typeText(text, elementIndex) {
-      await callHost("app", { appId, method: "typeText", payload: { text, element_index: elementIndex } });
-    },
-    async performSecondaryAction(elementIndex, action) {
-      await callHost("app", {
+    performSecondaryAction(elementIndex, action) {
+      return callHost("app", {
         appId,
         method: "performSecondaryAction",
         payload: { element_index: elementIndex, action },
@@ -233,19 +247,29 @@ function makeComputer() {
     computer[method] = async (payload) => callHost("computer", { method, payload: payload ?? {} });
   }
   computer.get_app_state = async (payload) => {
-    context.__checkComputerState(payload);
+    checks.computerState(payload);
     return callHost("computer", { method: "get_app_state", payload });
   };
   return computer;
 }
 
+class BrowserProvider {
+  list() { return callHost("listBrowsers", {}); }
+  get(id) { return callHost("getBrowser", { id }); }
+  getDefault() { return callHost("getBrowser", { id: "1" }); }
+  getForUrl(url) { return callHost("getBrowser", { id: "1", url }); }
+}
+
+class Documentation {
+  get(name) {
+    if (name == null || name === "api") return apiText();
+    if (name === "confirmation" || name === "confirmation-policy") return confirmationPolicy();
+    throw new Error(`No document named ${name}`);
+  }
+}
+
 function makeBrowsers() {
-  return {
-    async list() { return callHost("listBrowsers", {}); },
-    async get(id) { return callHost("getBrowser", { id }); },
-    async getDefault() { return callHost("getBrowser", { id: "1" }); },
-    async getForUrl(url) { return callHost("getBrowser", { id: "1", url }); },
-  };
+  return new BrowserProvider();
 }
 
 function makeCua() {
@@ -256,7 +280,7 @@ function makeCua() {
     getState,
     initialize: getState,
     async getApp(target) {
-      context.__checkGetApp(target);
+      checks.getApp(target);
       const info = await callHost("getApp", { target });
       return makeApp(info ?? { appId: target });
     },
@@ -270,7 +294,7 @@ function makeCua() {
       return makeTab(info);
     },
     async getTab(ref, _opts) {
-      context.__checkGetTab(ref);
+      checks.getTab(ref);
       const info = await callHost("getTab", { ref });
       return makeTab(info);
     },
@@ -315,42 +339,34 @@ importedCua.browsers = cua.browsers;
 
 context.cua = cua;
 context.agent = {
-  documentation: {
-    get(name) {
-      if (name == null || name === "api") return apiText();
-      if (name === "confirmation" || name === "confirmation-policy") return confirmationPolicy();
-      throw new Error(`No document named ${name}`);
-    },
-  },
+  documentation: new Documentation(),
   browsers: cua.browsers,
 };
-context.nodeRepl = nodeRepl;
-context.tmpDir = tmpdir();
+context.__STATSIG__ = {};
+context[Symbol("kPerContextModuleId")] = 1;
+installNodeRepl();
 context.global = context;
 
-vm.runInContext(`
-globalThis.__checkGetApp = function (target) {
-  if (typeof target !== "string" || target.trim() === "") {
-    throw new Error("macOS getApp requires an app name, path, or bundle ID.");
-  }
-};
-globalThis.__checkPressKey = function (key) {
-  if (typeof key !== "string") {
-    const missing = undefined;
-    missing.trim();
-  }
-};
-globalThis.__checkComputerState = function (args) {
-  if (args == null || typeof args !== "object" || Array.isArray(args) || typeof args.app !== "string") {
-    throw new Error("Computer Use app approval requires app to be a plain data property");
-  }
-};
-globalThis.__checkGetTab = function (ref) {
-  if (ref == null || ref === "" || (typeof ref === "object" && ref.id == null && ref.tabId == null)) {
-    throw new Error("Tab not found in browser 1.");
-  }
-};
-`, context);
+const checks = vm.runInContext(`({
+  getApp(target) {
+    if (typeof target !== "string" || target.trim() === "") {
+      throw new Error("macOS getApp requires an app name, path, or bundle ID.");
+    }
+  },
+  pressKey(key) {
+    if (typeof key !== "string") throw new Error("Cannot read properties of undefined (reading 'trim')");
+  },
+  computerState(args) {
+    if (args == null || typeof args !== "object" || Array.isArray(args) || typeof args.app !== "string") {
+      throw new Error("Computer Use app approval requires app to be a plain data property");
+    }
+  },
+  getTab(ref) {
+    if (ref == null || ref === "" || (typeof ref === "object" && ref.id == null && ref.tabId == null)) {
+      throw new Error("Tab not found in browser 1.");
+    }
+  },
+})`, context);
 
 function synthetic(identifier, names, assign) {
   const exported = [...names];
@@ -552,6 +568,7 @@ parentPort.on("message", async (msg) => {
   state.emits = [];
   state.rewrite = false;
   state.meta = msg.meta ?? {};
+  installNodeRepl();
   try {
     await runCell(msg.code);
     parentPort.postMessage({
@@ -571,6 +588,8 @@ parentPort.on("message", async (msg) => {
       images: [],
       emits: state.emits,
       isError: true,
+      errorKind: error?.name === "SyntaxError" ? "syntax_error" : error?.name === "TypeError" ? "type_error" : error?.name === "ReferenceError" ? "reference_error" : "unknown",
+      invalidApp: String(error?.message ?? "").startsWith("Invalid app:"),
       rewrite: state.rewrite,
     });
   }

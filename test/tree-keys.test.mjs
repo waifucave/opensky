@@ -68,7 +68,7 @@ test("empty groups collapse and bounds stay hidden", () => {
   const text = formatTree(snapshot);
   assert.match(text, /^Window: "Finder", App: Finder\./);
   assert.equal(text.includes("group"), false);
-  assert.match(text, /button "Desktop"/);
+  assert.match(text, /button Desktop/);
   assert.equal(text.includes("Secondary Actions: press"), false);
   assert.match(text, /Secondary Actions: zoom/);
   assert.equal(text.includes("bounds="), false);
@@ -173,7 +173,7 @@ test("stable ids still address the same element after the walk shifts", async ()
     { ...nodes[1], parentIndex: 0, depth: 1 },
   ];
   const second = await sky.get_app_state({ app: "Notes" });
-  assert.match(second.text, /button "New"/);
+  assert.match(second.text, /button New/);
   await sky.set_value({ app: "Notes", element_index: 1, value: "zeta" });
   assert.equal(written, 2);
   assert.equal(nodes[2].value, "zeta");
@@ -215,7 +215,7 @@ test("element ids stay put when the text was not read", async () => {
   const second = await sky.get_app_state({ app: "Safari", disableDiff: true });
   const again = sky.trees.get("com.apple.Safari").nodes.find((node) => node.name === "Reload").index;
   assert.equal(again, reload);
-  assert.match(second.text, new RegExp(`^\\t*${reload} button "Reload"`, "m"));
+  assert.match(second.text, new RegExp(`^\\t*${reload} button Reload`, "m"));
 });
 
 test("a forced capture failure does not grow screenshot.error", async () => {

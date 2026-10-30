@@ -144,9 +144,9 @@ export async function runContract() {
     void first.text;
     await sky.set_value({ app: "Notes", element_index: 1, value: "changed" });
     const second = await sky.get_app_state({ app: "Notes" });
-    assert.match(second.text, /diff of the accessibility tree/);
     assert.match(second.text, /Body/);
-    assert.match(second.text, /->/);
+    assert.match(second.text, /changed/);
+    assert.match(second.text, /The focused UI element is/);
     assert.equal(second.text.includes("bounds="), false);
   });
 
@@ -413,7 +413,7 @@ export async function runContract() {
       ],
     };
     const diff = diffTrees(previous, next);
-    assert.match(diff.text, /~4 /);
+    assert.match(diff.text, /\t4 text entry area Body Value: b/);
   });
 
   await check(results, "policy.modes", async () => {
@@ -587,7 +587,7 @@ export async function runContract() {
     }));
     await new Promise((resolve) => setTimeout(resolve, 1500));
     const names = messages.find((message) => message.id === 2).result.tools.map((tool) => tool.name);
-    assert.deepEqual(names, ["js", "js_reset"]);
+    assert.deepEqual(names, ["js", "js_reset", "js_add_node_module_dir", "turn_ended"]);
     const js = messages.find((message) => message.id === 3).result;
     assert.equal(js.content.at(-1).text, "2");
     attached.close();

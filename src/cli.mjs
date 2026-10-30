@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createSky } from "./sky.mjs";
+import { defaultBackendName } from "./backends/index.mjs";
 import { Computer, createMemoryDisplay } from "./openai/computer.mjs";
 import { anthropicToActions } from "./openai/anthropic.mjs";
 import { anthropicTools, computerTool, jsTool } from "./openai/schema.mjs";
@@ -33,7 +34,7 @@ if (command === "help" || flags.help) {
 const backendName = flags.backend ?? (command === "loop" || command === "js" ? "memory" : undefined);
 
 if (command === "repl") {
-  const sky = await createSky({ backendName: backendName ?? "memory" });
+  const sky = await createSky({ backendName: backendName ?? defaultBackendName() });
   await serveStdio(sky);
 } else if (command === "doctor") {
   const sky = await createSky({ backendName });

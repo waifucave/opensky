@@ -70,6 +70,18 @@ export class Sky {
     this.heldKeys = [];
   }
 
+  async lookupApp(query) {
+    const apps = await this.backend.listApps?.({ all: true }) ?? [];
+    const needle = String(query ?? "");
+    const folded = needle.toLowerCase();
+    return apps.find((app) => app.id === needle || app.path === needle || String(app.displayName ?? "").toLowerCase() === folded) ?? null;
+  }
+
+  async setOverlay(active) {
+    this.overlay = { active: Boolean(active), cursor: Boolean(active), border: Boolean(active), pill: Boolean(active) };
+    await this.backend.setOverlay?.(Boolean(active));
+  }
+
   async list_apps() {
     const apps = await this.backend.listApps();
     return apps
@@ -83,7 +95,7 @@ export class Sky {
           displayName: app.displayName,
           path: app.path,
           isRunning: Boolean(app.isRunning),
-          lastUsedDate: usedAt(usage.lastUsedDate ?? app.lastUsedDate),
+          lastUsedDate: cocoaDay(usage.lastUsedDate ?? app.lastUsedDate),
           useCount: Math.max(driverCount, sessionCount),
         };
       })
@@ -496,6 +508,15 @@ function freshScreenshotError(value) {
   if (!text) return "Could not capture the window.";
   if (text.includes("CGS_REQUIRE_INIT")) return "CoreGraphics was not initialized (CGS_REQUIRE_INIT).";
   return fitCaptureError(text);
+}
+
+const COCOA_EPOCH_MS = Date.UTC(2001, 0, 1);
+
+function cocoaDay(value) {
+  const ms = usedAt(value);
+  if (!ms) return 0;
+  const seconds = Math.floor((ms - COCOA_EPOCH_MS) / 1000);
+  return Math.floor(seconds / 86400) * 86400;
 }
 
 function usedAt(value) {

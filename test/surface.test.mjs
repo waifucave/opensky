@@ -63,7 +63,9 @@ test("tools/list hides turn_ended and js_add_node_module_dir", async () => {
   input.write(encodeMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" }));
   await new Promise((resolve) => setTimeout(resolve, 30));
   const tools = messages.find((message) => message.id === 2).result.tools;
-  assert.deepEqual(tools.map((tool) => tool.name), ["js", "js_reset"]);
+  assert.deepEqual(tools.map((tool) => tool.name), ["js", "js_reset", "js_add_node_module_dir", "turn_ended"]);
+  assert.deepEqual(tools.find((tool) => tool.name === "turn_ended")._meta.ui.visibility, []);
+  assert.deepEqual(tools.find((tool) => tool.name === "js_add_node_module_dir")._meta.ui.visibility, []);
   assert.deepEqual(tools[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
   const init = await call(sky(), "nope_tool", {});
   assert.equal(init.result.isError, true);

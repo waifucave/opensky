@@ -2663,7 +2663,7 @@ func coveredCropMessage(_ coverage: String) -> String? {
 }
 
 @MainActor
-func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true, _ scaleToFit: Bool = true) async throws -> CGImage {
+func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true, _ scaleToFit: Bool = true, _ best: Bool = false) async throws -> CGImage {
     let filter: SCContentFilter
     let config = SCStreamConfiguration()
     config.width = max(pixelW, 1)
@@ -2692,6 +2692,10 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
     } else {
         filter = SCContentFilter(desktopIndependentWindow: window)
         config.ignoreShadowsSingleWindow = ignoreShadows
+        if best {
+            config.captureResolution = .best
+            config.sourceRect = CGRect(x: 0, y: 0, width: CGFloat(pixelW), height: CGFloat(pixelH))
+        }
     }
     return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
 }
@@ -2728,9 +2732,9 @@ func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect
 }
 
 @MainActor
-func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "", _ scaleToFit: Bool = true) async -> (CGImage?, String?) {
+func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "", _ scaleToFit: Bool = true, _ best: Bool = false) async -> (CGImage?, String?) {
     do {
-        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows, scaleToFit), nil)
+        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows, scaleToFit, best), nil)
     } catch {
         return (nil, withWindowFacts(captureFailure(error), facts))
     }
@@ -2746,6 +2750,31 @@ func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pix
 }
 
 typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+
+/// Window-server capture of the full backing store. `fullSize` (1<<19) is the bit that
+/// asks Stage Manager for the real window instead of the strip. Nothing here orders the window front.
+func captureHardwareWindow(_ wid: CGWindowID) -> (CGImage?, String) {
+    let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+    guard
+        let connectionSymbol = dlsym(sky, "SLSMainConnectionID") ?? dlsym(dlopen(nil, RTLD_NOW), "SLSMainConnectionID"),
+        let captureSymbol = dlsym(sky, "CGSHWCaptureWindowList") ?? dlsym(dlopen(nil, RTLD_NOW), "CGSHWCaptureWindowList")
+    else { return (nil, "symbol missing") }
+    typealias ConnectionFn = @convention(c) () -> Int32
+    typealias CaptureFn = @convention(c) (Int32, UnsafeMutablePointer<UInt32>, UInt32, UInt32) -> Unmanaged<CFArray>?
+    let connection = unsafeBitCast(connectionSymbol, to: ConnectionFn.self)()
+    let capture = unsafeBitCast(captureSymbol, to: CaptureFn.self)
+    var window = UInt32(wid)
+    // ignoreGlobalClipShape | bestResolution | fullSize
+    let options: UInt32 = (1 << 11) | (1 << 8) | (1 << 19)
+    guard let list = capture(connection, &window, 1, options)?.takeRetainedValue() else {
+        return (nil, "returned nil")
+    }
+    let images = list as NSArray
+    guard images.count > 0, let image = images.object(at: 0) as? CGImage else {
+        return (nil, "returned nil")
+    }
+    return (image, "")
+}
 
 func captureWindowBacking(_ wid: CGWindowID, nominal: Bool = false) -> CGImage? {
     guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage") else { return nil }
@@ -2905,6 +2934,23 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                     captureNote("desktopIndependentWindow failed: \(independent.1 ?? "no image")")
                 }
                 box.data = nil
+                let bestShot = await captureOne(window, axPixelW, axPixelH, nil, false, false, true, facts, false, true)
+                if let image = bestShot.0 {
+                    let content = croppedContent(image)
+                    captureNote("desktopIndependentWindow captureResolution=best sourceRect=\(axPixelW)x\(axPixelH) \(image.width)x\(image.height) content \(content.width)x\(content.height)")
+                    if let full = fullWindowImage(image), keep(full, axPointW, axPointH) { return }
+                } else {
+                    captureNote("desktopIndependentWindow captureResolution=best failed: \(bestShot.1 ?? "no image")")
+                }
+                box.data = nil
+                let hardware = captureHardwareWindow(window.windowID)
+                if let image = hardware.0 {
+                    let content = croppedContent(image)
+                    captureNote("CGSHWCaptureWindowList fullSize|bestResolution|ignoreGlobalClipShape \(image.width)x\(image.height) content \(content.width)x\(content.height)")
+                    if let full = fullWindowImage(image), keep(full, axPointW, axPointH) { return }
+                } else {
+                    captureNote("CGSHWCaptureWindowList fullSize|bestResolution|ignoreGlobalClipShape \(hardware.1)")
+                }
                 if let nominal = captureWindowBacking(window.windowID, nominal: true) {
                     let content = croppedContent(nominal)
                     captureNote("CGWindowListCreateImage nominalResolution \(nominal.width)x\(nominal.height) content \(content.width)x\(content.height)")

@@ -99,14 +99,14 @@ export async function createReplSession(sky, options = {}) {
   let seq = 0;
   let readyResolve = null;
   const pending = new Map();
-  const touched = { apps: new Set(), browsers: new Set() };
+  const touched = { sequence: [] };
   const dispatch = createDispatch(sky, {
     async elicit(query) {
       if (typeof options.elicit === "function") return options.elicit(query);
       throw new Error(ELICIT_UNAVAILABLE);
     },
-    noteApp(id) { touched.apps.add(String(id)); },
-    noteBrowser(id) { touched.browsers.add(String(id)); },
+    noteApp(id) { touched.sequence.push({ kind: "app", id: String(id) }); },
+    noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
   });
 
   function failPending(error) {
@@ -182,8 +182,7 @@ export async function createReplSession(sky, options = {}) {
   async function evaluate(code, evalOptions = {}) {
     const id = ++seq;
     const timeoutMs = evalOptions.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    touched.apps.clear();
-    touched.browsers.clear();
+    touched.sequence.length = 0;
     const started = Date.now();
     const timeout = await new Promise((resolve, reject) => {
       const timer = setTimeout(async () => {
@@ -224,7 +223,7 @@ export async function createReplSession(sky, options = {}) {
         errorCode: "execution_timeout",
         intro: null,
         durationMs,
-        touched: { apps: [], browsers: [] },
+        touched: { sequence: [], apps: [], browsers: [] },
       };
     }
     const intro = needsDocs ? withPolicies(kernelIntro(), evalOptions.meta) : null;
@@ -244,7 +243,11 @@ export async function createReplSession(sky, options = {}) {
         invalidApp: Boolean(timeout.invalidApp),
       intro,
       durationMs,
-      touched: { apps: [...touched.apps], browsers: [...touched.browsers] },
+      touched: {
+        sequence: touched.sequence.map((item) => ({ ...item })),
+        apps: touched.sequence.filter((item) => item.kind === "app").map((item) => item.id),
+        browsers: touched.sequence.filter((item) => item.kind === "browser").map((item) => item.id),
+      },
     };
   }
 

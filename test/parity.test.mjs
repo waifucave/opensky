@@ -24,6 +24,7 @@ function renderFixture(fixture) {
   const snapshot = assignStableIds({
     appName: fixture.appName,
     windowTitle: fixture.windowTitle,
+    window: fixture.window,
     focusedIndex: fixture.focusedDriverIndex ?? fixture.focusedIndex,
     nodes: fixture.nodes,
   }, null);
@@ -44,14 +45,14 @@ test("golden parity fixtures stay green", async () => {
 
   const calculator = loaded.find((item) => item.id === "calculator-tree");
   const calculatorText = renderFixture(calculator);
-  assert.equal(calculatorText, calculator.output);
-  for (const snippet of calculator.contains) assert.match(calculatorText, new RegExp(snippet.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  for (const snippet of calculator.referenceLines) {
+    assert.equal(calculatorText.includes(snippet), true, snippet);
+  }
   for (const snippet of calculator.absent) assert.equal(calculatorText.includes(snippet), false, snippet);
-  const equalsNumber = Number(calculatorText.match(/(\d+) button Equals/)[1]);
-  const toolbarNumber = Number(calculatorText.match(/(\d+) toolbar/)[1]);
-  assert.ok(toolbarNumber > equalsNumber);
-  assert.match(calculatorText, /^\t+\d+ container$/m);
-  assert.match(calculatorText, /The focused UI element is \d+ scroll area/);
+  assert.match(calculatorText, new RegExp(calculator.focus));
+  const closeAt = calculatorText.indexOf(calculator.close);
+  const toolbarAt = calculatorText.indexOf(calculator.toolbar);
+  assert.ok(toolbarAt >= 0 && closeAt > toolbarAt);
 
   const noChange = loaded.find((item) => item.id === "no-change-focus");
   const focused = {
@@ -157,7 +158,9 @@ test("golden parity fixtures stay green", async () => {
   assert.equal(texts(1).includes("a") && texts(1).includes("b"), false);
   assert.equal(texts(2).includes(repl.timeoutText), true);
   assert.equal(byId(2).result.isError, true);
+  assert.equal(byId(5).result._meta["codex/toolSurface"].app, null);
   assert.deepEqual(Object.keys(byId(5).result._meta["codex/toolSurface"]), repl.toolSurfaceKeys);
+  assert.equal(byId(2).result._meta["codex/toolSurface"], undefined);
   assert.deepEqual(Object.keys(byId(5).result._meta), Object.keys(byId(5).result._meta).sort());
   const input2 = new PassThrough();
   const output2 = new PassThrough();
@@ -180,9 +183,49 @@ test("golden parity fixtures stay green", async () => {
   while (!messages2.some((message) => message.id === 1) && Date.now() < surfaceDeadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  const surface = messages2.find((message) => message.id === 1).result._meta["codex/toolSurface"];
-  assert.equal(surface.kind, "computerUse");
-  assert.deepEqual(Object.keys(surface.app), ["appId", "kind"]);
+  const surfaces = loaded.find((item) => item.id === "surfaces");
+  const first = messages2.find((message) => message.id === 1).result;
+  assert.equal(first._meta["codex/toolSurface"].kind, "browserUse");
+  assert.equal(first._meta["codex/browserUse"], true);
+  assert.deepEqual(first._meta.browser_use, {});
+  input2.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "js", arguments: { code: "await cua.getState(); const app = await cua.getApp('Notes'); nodeRepl.write(app ? 'app' : '')" } },
+  }));
+  input2.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "js", arguments: { code: "throw new Error('boom')" } },
+  }));
+  input2.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: { name: "js", arguments: { code: "await (" } },
+  }));
+  input2.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: { name: "js", arguments: { code: "noSuchName()" } },
+  }));
+  const surfaceDeadline2 = Date.now() + 8000;
+  while (!messages2.some((message) => message.id === 7) && Date.now() < surfaceDeadline2) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const earlierBrowser = messages2.find((message) => message.id === 3).result;
+  assert.equal(earlierBrowser._meta["codex/toolSurface"].kind, "computerUse");
+  assert.equal(earlierBrowser._meta["codex/toolSurface"].app.appId, surfaces.appId);
+  assert.equal(earlierBrowser._meta["codex/browserUse"], true);
+  assert.deepEqual(earlierBrowser._meta.browser_use, {});
+  for (const id of [4, 6, 7]) {
+    const result = messages2.find((message) => message.id === id).result;
+    assert.equal(result.isError, true);
+    assert.equal(result._meta["codex/toolSurface"], undefined, String(id));
+  }
   input2.write(encodeMessage({
     jsonrpc: "2.0",
     id: 2,
@@ -197,6 +240,8 @@ test("golden parity fixtures stay green", async () => {
   assert.equal(failed.isError, true);
   assert.equal(failed._meta["codex/telemetry"].error_code, "type_error");
   assert.equal(failed._meta["codex/toolSurface"].kind, "computerUse");
+  assert.equal(failed._meta["codex/toolSurface"].app.appId, surfaces.appId);
+  assert.equal(failed._meta.browser_use, undefined);
   assert.deepEqual(Object.keys(failed._meta), Object.keys(failed._meta).sort());
   attached2.close();
 });

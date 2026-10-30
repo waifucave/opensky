@@ -110,6 +110,7 @@ export class Sky {
     const query = required(args?.app, "app");
     const app = await this.backend.ensureApp(query, { background: true });
     this.lastResolvedAppId = app.id;
+    this.touchAppId = app.id;
     await this.#settle(app.id);
     const raw = await this.backend.tree(app);
     const previous = this.previousTextRead.get(app.id);
@@ -366,6 +367,7 @@ export class Sky {
   async #app(query) {
     const app = await this.backend.ensureApp(required(query, "app"), { background: true });
     this.lastResolvedAppId = app.id;
+    this.touchAppId = app.id;
     if (!this.trees.has(app.id)) {
       this.trees.set(app.id, assignStableIds(await this.backend.tree(app), this.#idTable(app.id)));
     }

@@ -159,6 +159,7 @@ export function createDispatch(sky, hooks = {}) {
 
   async function appState(app, options = {}) {
     if (options.approve !== false) await approve(app, options.action || "get_app_state");
+    sky.touchAppId = null;
     try {
       const state = await sky.get_app_state({
         app,
@@ -166,9 +167,10 @@ export function createDispatch(sky, hooks = {}) {
         showBounds: Boolean(options.showBounds),
         capture: options.capture,
       });
-      noteApp(sky.lastResolvedAppId || app);
+      noteApp(sky.touchAppId || sky.lastResolvedAppId || app);
       return state;
     } catch (error) {
+      if (sky.touchAppId) noteApp(sky.touchAppId);
       throw plainError(error, app);
     }
   }
@@ -181,11 +183,13 @@ export function createDispatch(sky, hooks = {}) {
 
   async function callSky(method, args, query, approved = false) {
     if (args?.app && !approved) await approve(args.app, method);
+    sky.touchAppId = null;
     try {
       const value = await sky[method](args);
-      if (args?.app) noteApp(sky.lastResolvedAppId || args.app);
+      if (args?.app) noteApp(sky.touchAppId || sky.lastResolvedAppId || args.app);
       return value;
     } catch (error) {
+      if (sky.touchAppId) noteApp(sky.touchAppId);
       throw plainError(error, query ?? args?.app);
     }
   }
@@ -197,6 +201,7 @@ export function createDispatch(sky, hooks = {}) {
       if (name === "getState") {
         const apps = await listApps();
         const listed = [...browsers.values()].map((browser) => publicBrowser(browser, true));
+        for (const browser of listed) noteBrowser(browser.id);
         return { value: { apps, browsers: listed } };
       }
       if (name === "getApp") {
@@ -243,7 +248,8 @@ export function createDispatch(sky, hooks = {}) {
     const method = args.method;
     const payload = args.payload ?? {};
     if (method === "approve") {
-      await approve(app, payload.action || "click");
+      const found = await approve(app, payload.action || "click");
+      noteApp(found.id);
       return { value: null };
     }
     if (method === "getAXState") {

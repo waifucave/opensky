@@ -316,20 +316,24 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       const meta = {};
       const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
       if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;
-      if (evaluated.touched.apps.length) {
-        meta["codex/toolSurface"] = {
-          app: { appId: evaluated.touched.apps[0], kind: "appId" },
-          kind: "computerUse",
-        };
-      } else if (evaluated.invalidApp || evaluated.isError) {
-        meta["codex/toolSurface"] = { app: null, kind: "computerUse" };
-      } else if (evaluated.touched.browsers.length) {
+      const sequence = evaluated.touched.sequence ?? [];
+      const last = sequence[sequence.length - 1];
+      if (last?.kind === "browser") {
         meta["codex/toolSurface"] = {
           backend: "chrome",
           browserFamily: "chrome",
-          browserId: evaluated.touched.browsers[0],
+          browserId: last.id,
           kind: "browserUse",
         };
+      } else if (last?.kind === "app") {
+        meta["codex/toolSurface"] = {
+          app: { appId: last.id, kind: "appId" },
+          kind: "computerUse",
+        };
+      } else if (evaluated.invalidApp) {
+        meta["codex/toolSurface"] = { app: null, kind: "computerUse" };
+      }
+      if (evaluated.touched.browsers.length) {
         meta["codex/browserUse"] = true;
         meta.browser_use = {};
       }

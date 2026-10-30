@@ -217,7 +217,44 @@ function simplifyNodes(nodes) {
       }
     }
   }
+  // The reference never prints a container around the split group, and it keeps
+  // only one unlabeled container between that split group and the keypad.
+  changed = true;
+  while (changed) {
+    changed = false;
+    for (const node of nodes) {
+      if (dropped.has(node) || !isUnlabeledStructural(node)) continue;
+      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+      if (kids.length !== 1) continue;
+      const child = kids[0];
+      if (humanRole(child.role) === "split group") {
+        liftChildren(nodes, node);
+        dropped.add(node);
+        changed = true;
+        break;
+      }
+      if (isUnlabeledStructural(child)) {
+        liftChildren(nodes, child);
+        dropped.add(child);
+        changed = true;
+        break;
+      }
+    }
+  }
   return nodes.filter((node) => !dropped.has(node));
+}
+
+function isUnlabeledStructural(node) {
+  const role = humanRole(node?.role);
+  if (role !== "container" && role !== "group") return false;
+  return blank(node.name) && blank(node.value) && blank(node.description) && blank(node.help) && blank(node.identifier) && blank(node.url);
+}
+
+function liftChildren(nodes, node) {
+  const id = nodeId(node);
+  for (const child of nodes) {
+    if (child.parentIndex === id) child.parentIndex = node.parentIndex;
+  }
 }
 
 function wouldPrint(node, parent) {
@@ -325,14 +362,16 @@ function contentRank(node, nodes, frame, inWeb = false, windowTitle = "") {
   const visible = inWeb || onScreenNode(node, frame) ? 0 : 20;
   let rank = 3;
   const chrome = role === "close button" || role === "minimize button" || role === "zoom button" || role === "full screen button";
+  const toolbar = role === "toolbar";
   if (role === "text" && windowTitle && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle)) rank = 8;
+  else if (toolbar) rank = 4;
   else if (chrome) rank = 6;
-  else if (role === "toolbar") rank = 5;
   else if (role === "heading") rank = 0;
   else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
   else if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") rank = 1;
   else if (linkHeavy(node, nodes) || role === "link" || role === "table") rank = 8;
   else if (role.includes("navigation") || role === "menu bar" || name.includes("table of contents") || name === "navigation") rank = 9;
+  if (toolbar || chrome) return rank;
   return rank + visible;
 }
 
@@ -356,7 +395,8 @@ function visibleRole(node) {
 
 function formatLine(node, depth, showBounds, parent) {
   const pad = "\t".repeat(depth);
-  const role = visibleRole(node);
+  let role = visibleRole(node);
+  if (role === "toolbar button") role = "button";
   if (role === "menu bar item" && node.name === "Apple") return "";
   if (role === "menu bar item") return `${pad}${node.index} ${node.name ?? ""}`.trimEnd();
   const flags = [];

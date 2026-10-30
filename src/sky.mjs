@@ -108,7 +108,7 @@ export class Sky {
         return (b.useCount ?? -Infinity) - (a.useCount ?? -Infinity)
           || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""));
       });
-    return sortedApps(listed);
+    return listed;
   }
 
   async get_app_state(args) {
@@ -538,21 +538,6 @@ function normalizeTree(text) {
   return String(text ?? "")
     .replace(/\n+The focused UI element is[\s\S]*$/, "")
     .replace(/(^|\n)(\t*)\d+\s/g, "$1$2");
-}
-
-function sortedApps(apps) {
-  const running = apps.filter((app) => app.isRunning);
-  const dated = apps.filter((app) => !app.isRunning && app.lastUsedDate != null).slice(0, 4);
-  const idle = dated.length ? dated : apps.filter((app) => !app.isRunning);
-  const newest = running.reduce((max, app) => (
-    typeof app.lastUsedDate === "number" ? Math.max(max, app.lastUsedDate) : max
-  ), 0);
-  const stale = 120 * 86400;
-  return [...running, ...idle].map((app) => {
-    if (!app.isRunning || newest === 0 || typeof app.lastUsedDate !== "number") return app;
-    if (newest - app.lastUsedDate <= stale) return app;
-    return { ...app, useCount: null, lastUsedDate: null };
-  });
 }
 
 function cocoaDay(value) {

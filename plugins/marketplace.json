@@ -5,7 +5,7 @@
       "name": "opensky",
       "source": {
         "source": "local",
-        "path": "./codex"
+        "path": "../build/codex-plugin"
       },
       "description": "Computer use through the cua_repl JavaScript runtime."
     }

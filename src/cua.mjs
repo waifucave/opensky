@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { readChromeProfileName } from "./browser/chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
@@ -25,6 +26,7 @@ async function readShot(screenshot) {
 
 export function createDispatch(sky, hooks = {}) {
   const extensionInstanceId = randomUUID();
+  const discoveredProfile = readChromeProfileName();
   const tabs = new Map();
   let tabSeq = 0;
   const browsers = new Map();
@@ -77,7 +79,7 @@ export function createDispatch(sky, hooks = {}) {
       id: browser.id,
       metadata: { extensionInstanceId: browser.metadata?.extensionInstanceId },
       name: browser.name,
-      profileName: browser.profileName || "Your Chrome",
+      profileName: browser.profileName || discoveredProfile,
       type: browser.type,
     };
     if (withTabs) row.tabs = {};
@@ -117,7 +119,7 @@ export function createDispatch(sky, hooks = {}) {
       id: "1",
       family: "chrome",
       name: "Chrome",
-      profileName: "Your Chrome",
+      profileName: discoveredProfile,
       type: "extension",
       metadata: { extensionInstanceId },
       tabIds: [],

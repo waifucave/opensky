@@ -3290,6 +3290,48 @@ func spotlightApps() -> [[String: Any]] {
     return items
 }
 
+func suppressesUsage(_ bundle: Bundle?) -> Bool {
+    guard let info = bundle?.infoDictionary else { return false }
+    func flag(_ key: String) -> Bool {
+        if let value = info[key] as? Bool { return value }
+        if let value = info[key] as? NSNumber { return value.boolValue }
+        if let value = info[key] as? String {
+            let folded = value.lowercased()
+            return folded == "1" || folded == "true" || folded == "yes"
+        }
+        return false
+    }
+    return flag("LSUIElement") || flag("LSBackgroundOnly")
+}
+
+func recentApplicationPaths() -> [String] {
+    let services = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW)
+    guard let services else { return [] }
+    typealias CreateList = @convention(c) (CFAllocator?, CFString, UnsafeRawPointer?) -> Unmanaged<CFTypeRef>?
+    typealias CopySnapshot = @convention(c) (CFTypeRef, UnsafeMutablePointer<UInt32>?) -> Unmanaged<CFArray>?
+    typealias CopyURL = @convention(c) (CFTypeRef, UInt32, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+    guard
+        let createSym = dlsym(services, "LSSharedFileListCreate"),
+        let snapshotSym = dlsym(services, "LSSharedFileListCopySnapshot"),
+        let resolveSym = dlsym(services, "LSSharedFileListItemCopyResolvedURL")
+    else { return [] }
+    let create = unsafeBitCast(createSym, to: CreateList.self)
+    let snapshot = unsafeBitCast(snapshotSym, to: CopySnapshot.self)
+    let resolve = unsafeBitCast(resolveSym, to: CopyURL.self)
+    let listName = "com.apple.LSSharedFileList.RecentApplications" as CFString
+    guard let list = create(nil, listName, nil)?.takeRetainedValue() else { return [] }
+    var seed: UInt32 = 0
+    guard let items = snapshot(list, &seed)?.takeRetainedValue() else { return [] }
+    var paths: [String] = []
+    for index in 0..<CFArrayGetCount(items) {
+        guard let pointer = CFArrayGetValueAtIndex(items, index) else { continue }
+        let item = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
+        guard let url = resolve(item, 1, nil)?.takeRetainedValue() else { continue }
+        if url.isFileURL { paths.append(url.path) }
+    }
+    return paths
+}
+
 func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
     let recent = spotlightApps()
     var byPath: [String: [String: Any]] = [:]
@@ -3302,20 +3344,32 @@ func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
         let path = app.bundleURL?.path ?? ""
         if !path.isEmpty { seen.insert(path) }
         var entry = publicApp(app)
-        if let extra = byPath[path] {
+        if !suppressesUsage(app.bundleURL.flatMap { Bundle(url: $0) }), let extra = byPath[path] {
             if let count = extra["useCount"] { entry["useCount"] = count }
             if let date = extra["lastUsedDate"] { entry["lastUsedDate"] = date }
         }
         apps.append(entry)
     }
     if !runningOnly {
-        var extras = 0
-        for item in recent {
-            if extras >= 4 { break }
-            let path = item["path"] as? String ?? ""
-            if path.isEmpty || seen.contains(path) || item["lastUsedDate"] == nil { continue }
-            apps.append(item)
-            extras += 1
+        for path in recentApplicationPaths() where !path.isEmpty && !seen.contains(path) {
+            seen.insert(path)
+            let url = URL(fileURLWithPath: path)
+            let bundle = Bundle(url: url)
+            let id = bundle?.bundleIdentifier ?? path
+            if backgroundBundles.contains(id) { continue }
+            let name = (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? url.deletingPathExtension().lastPathComponent
+            var entry: [String: Any] = [
+                "id": id,
+                "displayName": name,
+                "path": path,
+                "isRunning": false,
+            ]
+            if !suppressesUsage(bundle), let extra = byPath[path] {
+                if let count = extra["useCount"] { entry["useCount"] = count }
+                if let date = extra["lastUsedDate"] { entry["lastUsedDate"] = date }
+            }
+            apps.append(entry)
         }
     }
     apps.sort { left, right in

@@ -142,7 +142,7 @@ export class Sky {
       snapshot.focusedIndex = previous.snapshot.focusedIndex;
     }
     this.trees.set(app.id, snapshot);
-    const full = formatTree(snapshot, { ...treeOptions, omitFocus: true });
+    const full = formatTree(snapshot, treeOptions);
     const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
     let rendered;
     if (!previous || args?.disableDiff || forceFull) {

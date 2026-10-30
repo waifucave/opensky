@@ -122,7 +122,7 @@ export async function runContract() {
     const state = await sky.get_app_state({ app: "com.opensky.Notes" });
     assert.match(state.text, /^Window:/);
     assert.match(state.text, /Body/);
-    assert.equal(state.text.includes("The focused UI element"), false);
+    assert.match(state.text, /The focused UI element is/);
     assert.equal(state.text.includes("Selected text:"), false);
     assert.equal(state.text.includes("bounds="), false);
     assert.match(state.screenshot.url, /^file:/);
@@ -149,7 +149,7 @@ export async function runContract() {
     const second = await sky.get_app_state({ app: "Notes" });
     assert.match(second.text, /Body/);
     assert.match(second.text, /changed/);
-    assert.equal(second.text.includes("The focused UI element"), false);
+    assert.match(second.text, /The focused UI element is/);
     assert.equal(second.text.includes("bounds="), false);
   });
 

@@ -246,7 +246,7 @@ test("a minimized window reports no accessibility change", async () => {
   const backend = createMemoryBackend();
   const local = new Sky(backend, { sleep: async () => {}, now: () => 0 });
   const first = await local.get_app_state({ app: "Notes", capture: false });
-  assert.equal(first.text.includes("The focused UI element"), false);
+  assert.match(first.text, /The focused UI element is/);
   const original = backend.tree.bind(backend);
   backend.tree = async (app) => ({ ...(await original(app)), minimized: true, focusedIndex: null, nodes: [] });
   const second = await local.get_app_state({ app: "Notes", capture: false });

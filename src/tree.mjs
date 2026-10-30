@@ -358,29 +358,33 @@ function inWebContent(node) {
   return role === "html content" || String(node?.role ?? "").includes("WebArea");
 }
 
-function contentRank(node, nodes, frame, inWeb = false, windowTitle = "") {
+function contentRank(node, nodes, frame, inWeb = false, windowTitle = "", parent = null) {
   const role = visibleRole(node);
+  const axRole = humanRole(node.role);
   const name = String(node.name ?? "").toLowerCase();
   const visible = inWeb || onScreenNode(node, frame) ? 0 : 20;
   let rank = 3;
   const chrome = role === "close button" || role === "minimize button" || role === "zoom button" || role === "full screen button";
-  const toolbar = role === "toolbar";
+  const realToolbar = axRole === "toolbar";
+  const parentIsWindow = parent && humanRole(parent.role) === "standard window";
+  const titleBar = parentIsWindow && !chrome && !realToolbar && (role === "menu button" || role === "image" || role === "button");
   if (role === "text" && windowTitle && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle)) rank = 8;
-  else if (toolbar) rank = 4;
+  else if (realToolbar) rank = 5;
   else if (chrome) rank = 6;
+  else if (titleBar) rank = 7;
   else if (role === "heading") rank = 0;
   else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
   else if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") rank = 1;
   else if (linkHeavy(node, nodes) || role === "link" || role === "table") rank = 8;
   else if (role.includes("navigation") || role === "menu bar" || name.includes("table of contents") || name === "navigation") rank = 9;
-  if (toolbar || chrome) return rank;
+  if (realToolbar || chrome || titleBar) return rank;
   return rank + visible;
 }
 
 function orderedChildren(nodes, parent, frame, inWeb = false, windowTitle = "") {
   const web = inWeb || inWebContent(parent);
   return childrenOf(nodes, parent)
-    .sort((a, b) => contentRank(a, nodes, frame, web, windowTitle) - contentRank(b, nodes, frame, web, windowTitle) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
+    .sort((a, b) => contentRank(a, nodes, frame, web, windowTitle, parent) - contentRank(b, nodes, frame, web, windowTitle, parent) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
 }
 
 const QUIET_ACTIONS = new Set(["press", "show menu", "scroll to visible"]);
@@ -490,9 +494,10 @@ export function formatTree(snapshot, options = {}) {
     const into = humanRole(node.role) === "menu bar" ? menuLines : windowLines;
     collect(node, 0, into);
   }
-  const focus = options.omitFocus ? "" : focusLine(snapshot);
+  const hasFocus = !options.omitFocus && Number.isInteger(snapshot?.focusedIndex);
+  const focus = hasFocus ? focusLine(snapshot) : "";
   const budget = options.budget ?? TREE_CHAR_BUDGET;
-  const fixed = options.omitFocus ? [header] : [header, focus];
+  const fixed = hasFocus ? [header, focus] : [header];
   let used = fixed.reduce((sum, line) => sum + line.length + 1, 0);
   const keptMenu = [];
   let reserved = 0;
@@ -532,7 +537,7 @@ export function formatTree(snapshot, options = {}) {
     }
     body.push(note);
   }
-  if (options.omitFocus) return `${[header, ...body].join("\n")}\n`;
+  if (!hasFocus) return `${[header, ...body].join("\n")}\n`;
   return [header, ...body, "", focus].join("\n");
 }
 
@@ -609,10 +614,10 @@ export function diffTrees(previous, next, options = {}) {
     const lead = `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.`;
     return {
       kind: "diff",
-      text: options.omitFocus ? lead : `${lead}\n${focusLine(next)}`,
+      text: options.omitFocus || !Number.isInteger(next.focusedIndex) ? lead : `${lead}\n${focusLine(next)}`,
     };
   }
-  return { kind: "full", text: formatTree(next, { ...options, omitFocus: true }) };
+  return { kind: "full", text: formatTree(next, options) };
 }
 
 export function findNode(snapshot, index) {

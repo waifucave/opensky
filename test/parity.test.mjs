@@ -20,6 +20,10 @@ async function fixtures() {
   return loaded;
 }
 
+function driverSourceHasMenuCap(source) {
+  return source.includes("menuCap") || source.includes("nodes.count < 64");
+}
+
 function renderFixture(fixture) {
   const snapshot = assignStableIds({
     appName: fixture.appName,
@@ -47,6 +51,26 @@ test("golden parity fixtures stay green", async () => {
   const calculatorText = renderFixture(calculator);
   const reference = await readFile(new URL(calculator.referenceFile, fixtureDir));
   assert.equal(Buffer.compare(Buffer.from(calculatorText), reference), 0);
+  assert.equal(calculatorText.includes("The focused UI element"), false);
+
+  const texteditOrder = loaded.find((item) => item.id === "textedit-order");
+  const orderedText = renderFixture(texteditOrder);
+  const chromeAt = texteditOrder.chrome.map((label) => orderedText.indexOf(label));
+  const afterAt = texteditOrder.afterChrome.map((label) => orderedText.indexOf(label));
+  assert.equal(chromeAt.every((index) => index >= 0), true);
+  assert.equal(afterAt.every((index) => index >= 0), true);
+  assert.deepEqual(chromeAt, [...chromeAt].sort((a, b) => a - b));
+  assert.ok(Math.max(...chromeAt) < Math.min(...afterAt));
+  assert.equal(orderedText.includes(texteditOrder.focus), true);
+
+  const chess = loaded.find((item) => item.id === "chess-menu");
+  const chessText = renderFixture(chess);
+  const menuAt = chess.menu.map((label) => chessText.search(new RegExp(`^\\t\\d+ ${label}$`, "m")));
+  assert.equal(menuAt.every((index) => index >= 0), true, chessText);
+  assert.deepEqual(menuAt, [...menuAt].sort((a, b) => a - b));
+  assert.ok(chessText.indexOf("minimize button") < chessText.indexOf("document actions"));
+  assert.equal(chessText.includes(chess.focus), true);
+  assert.equal(driverSourceHasMenuCap(await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8")), false);
 
   const noChange = loaded.find((item) => item.id === "no-change-focus");
   const focused = {
@@ -247,4 +271,32 @@ test("golden parity fixtures stay green", async () => {
   assert.equal(failed._meta.browser_use, undefined);
   assert.deepEqual(Object.keys(failed._meta), Object.keys(failed._meta).sort());
   attached2.close();
+});
+
+test("auto-emitted text in one cell is a single content item", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const messages = [];
+  const parser = createFrameParser((message) => messages.push(message));
+  output.on("data", (chunk) => parser(chunk));
+  const attached = await attachMcp({
+    input,
+    output,
+    sky: new Sky(createMemoryBackend(), { sleep: async () => {}, now: () => 0 }),
+    elicit: async () => true,
+  });
+  input.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "js", arguments: { code: "const app = await cua.getApp('Notes'); await app.getAXState()" } },
+  }));
+  const deadline = Date.now() + 8000;
+  while (!messages.some((message) => message.id === 1) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  attached.close();
+  const texts = messages.find((message) => message.id === 1).result.content.filter((item) => item.type === "text" && item.text.includes("Window:"));
+  assert.equal(texts.length, 1);
+  assert.match(texts[0].text, /There has been no change/);
 });

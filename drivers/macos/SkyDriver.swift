@@ -775,29 +775,26 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         }
     }
     walk(window, 0, nil, false)
-    let menuCap = min(64, maxNodes)
-    if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu) {
-        if nodes.count < menuCap {
-            let barIndex = add(bar, readSnapshot(bar), 0, nil)
-            func walkOpen(_ element: AXUIElement, _ depth: Int, _ parent: Int, _ cap: Int) {
-                if nodes.count >= cap { return }
-                let info = readSnapshot(element)
-                let index = add(element, info, depth, parent)
-                if info.role != "AXMenu" && !menuOpen(element) && !menuRemembered(element, app.processIdentifier) { return }
-                for child in info.children {
-                    walkOpen(child, depth + 1, index, cap)
-                }
+    if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu), nodes.count < maxNodes {
+        let barIndex = add(bar, readSnapshot(bar), 0, nil)
+        func walkOpen(_ element: AXUIElement, _ depth: Int, _ parent: Int, _ cap: Int) {
+            if nodes.count >= cap { return }
+            let info = readSnapshot(element)
+            let index = add(element, info, depth, parent)
+            if info.role != "AXMenu" && !menuOpen(element) && !menuRemembered(element, app.processIdentifier) { return }
+            for child in info.children {
+                walkOpen(child, depth + 1, index, cap)
             }
-            for item in children(bar) where roleName(item) == "AXMenuBarItem" {
-                if nodes.count >= menuCap { break }
-                if axString(item, AX.title) == "Apple" { continue }
-                let itemIndex = add(item, readSnapshot(item), 1, barIndex)
-                let open = menuOpen(item) || menuRemembered(item, app.processIdentifier)
-                if !open { continue }
-                let openCap = min(nodes.count + 200, maxNodes)
-                for child in children(item) {
-                    walkOpen(child, 2, itemIndex, openCap)
-                }
+        }
+        for item in children(bar) where roleName(item) == "AXMenuBarItem" {
+            if nodes.count >= maxNodes { break }
+            if axString(item, AX.title) == "Apple" { continue }
+            let itemIndex = add(item, readSnapshot(item), 1, barIndex)
+            let open = menuOpen(item) || menuRemembered(item, app.processIdentifier)
+            if !open { continue }
+            let openCap = min(nodes.count + 200, maxNodes)
+            for child in children(item) {
+                walkOpen(child, 2, itemIndex, openCap)
             }
         }
     }
@@ -805,14 +802,19 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
     var selected = ""
     if let rawFocused = axCopy(root, AX.focusedUIElement), var focusedElement = axElementValue(rawFocused) {
         selected = selectionText(focusedElement)
+        var original = true
         var guardCount = 0
         while guardCount < 12 {
-            if let match = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) }) {
-                focusedIndex = match
+            let inTree = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) })
+            let marked = boolAttr(focusedElement, "AXFocused") == true
+            let editable = original && isTextEntry(focusedElement) && valueIsSettable(focusedElement)
+            if let inTree {
+                if marked || editable { focusedIndex = inTree }
                 break
             }
             guard let parentRaw = axCopy(focusedElement, AX.parent), let parent = axElementValue(parentRaw) else { break }
             focusedElement = parent
+            original = false
             guardCount += 1
         }
     }
@@ -1165,31 +1167,59 @@ func cgWindowOnStage(_ wid: CGWindowID) -> Bool {
     return bounds.width >= 200 && bounds.height >= 200
 }
 
+func cgWindowSize(_ wid: CGWindowID) -> String {
+    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return "missing" }
+    return "\(Int(bounds.width.rounded()))x\(Int(bounds.height.rounded()))"
+}
+
+func axParent(_ element: AXUIElement) -> AXUIElement? {
+    guard let raw = axCopy(element, AX.parent), let parent = axElementValue(raw) else { return nil }
+    return parent
+}
+
+func waitOnStage(_ wid: CGWindowID, _ seconds: Double) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if cgWindowOnStage(wid) { return true }
+        pump(0.05)
+    }
+    return cgWindowOnStage(wid)
+}
+
+func orderWindowOnStage(_ wid: CGWindowID) -> String {
+    let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+    guard let connectionSymbol = dlsym(sky, "SLSMainConnectionID") ?? dlsym(dlopen(nil, RTLD_NOW), "SLSMainConnectionID") else {
+        return "SLSMainConnectionID symbol missing"
+    }
+    typealias ConnectionFn = @convention(c) () -> Int32
+    let connection = unsafeBitCast(connectionSymbol, to: ConnectionFn.self)()
+    guard let orderSymbol = dlsym(sky, "CGSOrderWindow") ?? dlsym(dlopen(nil, RTLD_NOW), "CGSOrderWindow") else {
+        return "CGSOrderWindow symbol missing \(cgWindowSize(wid))"
+    }
+    typealias OrderFn = @convention(c) (Int32, UInt32, Int32, UInt32) -> Int32
+    let order = unsafeBitCast(orderSymbol, to: OrderFn.self)
+    let status = order(connection, UInt32(wid), 1, 0)
+    return "CGSOrderWindow status \(status) \(cgWindowSize(wid))"
+}
+
 /// Pull a Stage Manager strip window back onto the stage at its accessibility size.
 /// Does not activate the owning app, and leaves the window on stage when it succeeds.
 func stageParkedWindow(_ window: AXUIElement, _ wid: CGWindowID, _ axFrame: CGRect) -> Bool {
-    captureNote("stage parked window without activating")
+    captureNote("stage parked window without activating \(cgWindowSize(wid))")
     raiseMinimized(window)
+    captureNote("AXMinimized=false \(cgWindowSize(wid))")
+    if waitOnStage(wid, 0.2) { captureNote("window on stage"); return true }
+    if let app = axParent(window) {
+        _ = AXUIElementSetAttributeValue(app, "AXMainWindow" as CFString, window)
+        captureNote("AXMain \(cgWindowSize(wid))")
+        if waitOnStage(wid, 0.3) { captureNote("window on stage"); return true }
+    }
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
-    if !cgWindowOnStage(wid) {
-        let screen = NSScreen.main?.visibleFrame ?? axFrame
-        let size = CGSize(width: max(axFrame.width, 1), height: max(axFrame.height, 1))
-        var origin = axFrame.origin
-        let placed = CGRect(origin: origin, size: size)
-        if !screen.intersects(placed) {
-            origin = CGPoint(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2)
-        }
-        setWindowFrame(window, CGRect(origin: origin, size: size))
-    }
-    let deadline = Date().addingTimeInterval(0.8)
-    while Date() < deadline {
-        if cgWindowOnStage(wid) {
-            captureNote("window on stage")
-            return true
-        }
-        pump(0.05)
-    }
-    captureNote("stage restore failed")
+    captureNote("AXRaise \(cgWindowSize(wid))")
+    if waitOnStage(wid, 0.3) { captureNote("window on stage"); return true }
+    captureNote(orderWindowOnStage(wid))
+    if waitOnStage(wid, 0.4) { captureNote("window on stage"); return true }
+    captureNote("stage restore failed \(cgWindowSize(wid))")
     return false
 }
 

@@ -274,7 +274,7 @@ export async function collectBackendSteps(sky) {
         if (!state.screenshot?.error) throw new Error(`screenshot url ${state.screenshot?.url}`);
       }
       if (!state.text.includes("Window:")) throw new Error("tree is missing the window header");
-      if (state.text.includes("The focused UI element")) throw new Error("a fresh tree includes a focus line");
+      if (!state.text.includes("The focused UI element")) throw new Error("tree is missing the focused element");
     });
     await record(results, "type_text", async () => {
       await sky.type_text({ app: appId, text: typed });

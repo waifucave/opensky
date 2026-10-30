@@ -308,8 +308,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
         } else if (item?.kind === "write") {
           pendingWrite += item.text ?? "";
         } else if (item?.text) {
-          flushWrite();
-          content.push({ type: "text", text: item.text });
+          if (pendingWrite && !pendingWrite.endsWith("\n")) pendingWrite += "\n";
+          pendingWrite += item.text;
         }
       }
       flushWrite();

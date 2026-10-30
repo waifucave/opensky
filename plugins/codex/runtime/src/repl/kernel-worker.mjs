@@ -1,0 +1,623 @@
+import { existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { inspect } from "node:util";
+import vm from "node:vm";
+import { parentPort } from "node:worker_threads";
+import { apiText, confirmationPolicy } from "./docs.mjs";
+
+const ALLOWED = new Set(["node:fs", "fs", "node:fs/promises", "node:child_process", "node:os", "node:path", "node:vm", "node:worker_threads"]);
+const EARLY_GLOBALS = ["DisposableStack", "AsyncDisposableStack", "SharedArrayBuffer", "WebAssembly"];
+const LATE_GLOBALS = [
+  "Buffer", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal",
+  "structuredClone", "fetch", "Headers", "Request", "Response", "performance", "crypto",
+  "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask",
+  "setImmediate", "clearImmediate", "atob", "btoa",
+];
+
+const state = {
+  meta: {},
+  target: "mac",
+  dirs: [],
+  chunks: [],
+  images: [],
+  emits: [],
+  rewrite: false,
+};
+const modules = new Map();
+let known = new Set();
+let prevUrl = null;
+let prevModule = null;
+let generation = 0;
+let hostSeq = 0;
+const hostPending = new Map();
+const nativeCache = new Map();
+
+const sandbox = {};
+sandbox.console = {};
+for (const name of EARLY_GLOBALS) {
+  if (globalThis[name] !== undefined) sandbox[name] = globalThis[name];
+}
+sandbox.__STATSIG__ = {};
+sandbox.agent = {};
+sandbox.cua = {};
+sandbox.global = {};
+for (const name of LATE_GLOBALS) {
+  if (globalThis[name] !== undefined) sandbox[name] = globalThis[name];
+}
+sandbox.nodeRepl = {};
+sandbox.tmpDir = "";
+const context = vm.createContext(sandbox, { codeGeneration: { strings: false } });
+
+function hostError(message) {
+  return new Error(message);
+}
+
+const MODIFIER_KEYS = new Set(["shift", "ctrl", "control", "alt", "option", "cmd", "command", "meta", "super"]);
+
+function modifierOnly(key) {
+  const parts = String(key ?? "").split("+").map((part) => part.trim().toLowerCase()).filter(Boolean);
+  return parts.length > 0 && parts.every((part) => MODIFIER_KEYS.has(part));
+}
+
+function hostCall(name, args) {
+  const id = ++hostSeq;
+  return new Promise((resolve, reject) => {
+    hostPending.set(id, { resolve, reject });
+    parentPort.postMessage({ op: "host", id, name, args });
+  });
+}
+
+function writeValue(value) {
+  state.chunks.push(typeof value === "string" ? value : inspect(value, {
+    colors: false,
+    depth: 6,
+    maxArrayLength: 100,
+    maxStringLength: 20_000,
+  }));
+}
+
+function pushEmits(emits) {
+  for (const item of emits ?? []) {
+    if (item?.type === "image") {
+      state.images.push({ bytes: item.bytes, mimeType: item.mimeType ?? "image/jpeg" });
+    } else if (item?.text != null) {
+      state.emits.push({ type: "text", text: String(item.text) });
+    }
+  }
+}
+
+async function callHost(name, args) {
+  const result = await hostCall(name, args);
+  if (result?.emits) pushEmits(result.emits);
+  if (!result || result.value == null) return undefined;
+  return result.value;
+}
+
+function formatArg(value) {
+  return typeof value === "string" ? value : inspect(value, { colors: false, depth: 4 });
+}
+
+context.console = {
+  log(...args) { writeValue(`${args.map(formatArg).join(" ")}\n`); },
+  info(...args) { this.log(...args); },
+  debug(...args) { this.log(...args); },
+  warn(...args) { this.log(...args); },
+  error(...args) { this.log(...args); },
+};
+
+function freezeMeta(meta) {
+  const source = meta && typeof meta === "object" ? meta : {};
+  const out = {};
+  for (const key of Object.keys(source).sort()) out[key] = freezeValue(source[key]);
+  return Object.freeze(out);
+}
+
+function freezeValue(value) {
+  if (Array.isArray(value)) return Object.freeze(value.map(freezeValue));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = freezeValue(value[key]);
+    return Object.freeze(out);
+  }
+  return value;
+}
+
+const env = Object.freeze({ CUA_REPL_ENABLED_SURFACES: "browser,computer" });
+
+function installNodeRepl() {
+  context.nodeRepl = Object.freeze({
+    cwd: process.cwd(),
+    homeDir: homedir(),
+    tmpDir: tmpdir(),
+    env,
+    requestMeta: freezeMeta(state.meta),
+    write(value, _itemId) { writeValue(value); },
+    emitImage(image) {
+      state.images.push({
+        bytes: image?.bytes ?? new Uint8Array(),
+        mimeType: image?.mimeType ?? "image/png",
+      });
+    },
+    rpc(service, request) {
+      return callHost("rpc", { service, request });
+    },
+  });
+  context.tmpDir = context.nodeRepl.tmpDir;
+}
+
+function makeApp(info) {
+  const appId = info.appId;
+  const gate = (action) => callHost("app", { appId, method: "approve", payload: { action } });
+  return {
+    getAXState(opts) {
+      return callHost("app", { appId, method: "getAXState", payload: opts ?? {} });
+    },
+    getScreenshot(opts) {
+      return callHost("app", { appId, method: "getScreenshot", payload: opts ?? {} }).then((image) => Buffer.from(image?.bytes ?? []));
+    },
+    getAXStateAndScreenshot(opts) {
+      return callHost("app", { appId, method: "getAXStateAndScreenshot", payload: opts ?? {} }).then((value) => ({
+        state: value?.state,
+        screenshot: Buffer.from(value?.screenshot?.bytes ?? []),
+      }));
+    },
+    paste(text, opts) {
+      return gate("paste").then(() => {
+        if (typeof text !== "string" || !["text", "md", "html"].includes(opts?.format)) throw hostError("Invalid params");
+        return callHost("app", { appId, method: "paste", payload: { text, format: opts.format } });
+      });
+    },
+    click(target, opts) {
+      return gate("click").then(() => callHost("app", { appId, method: "click", payload: clickPayload(target, opts ?? {}) }));
+    },
+    drag(from, to) {
+      return gate("drag").then(() => {
+        const start = pair(from, "from");
+        const end = pair(to, "to");
+        return callHost("app", {
+          appId,
+          method: "drag",
+          payload: { from_x: start.x, from_y: start.y, to_x: end.x, to_y: end.y },
+        });
+      });
+    },
+    pressKey(key, opts) {
+      return gate("press_key").then(() => {
+        checks.pressKey(key);
+        if (modifierOnly(key)) {
+          throw hostError(`Computer Use server error -10005: keyPressIncludedNoNonModifierKeys(${JSON.stringify(key)})`);
+        }
+        return callHost("app", { appId, method: "pressKey", payload: { key, duration: ((opts ?? {}).durationMs ?? 0) / 1000 } });
+      });
+    },
+    scroll(target, direction, pages) {
+      return gate("scroll").then(() => {
+      const payload = { direction, pages };
+      if (typeof target === "number") payload.element_index = target;
+      else if (Array.isArray(target)) {
+        payload.x = target[0];
+        payload.y = target[1];
+      }
+      return callHost("app", { appId, method: "scroll", payload });
+      });
+    },
+    selectText(elementIndex, text, opts) {
+      return gate("select_text").then(() => {
+      if (typeof text !== "string" || text.length === 0) throw hostError("Invalid params");
+      return callHost("app", {
+        appId,
+        method: "selectText",
+        payload: {
+          element_index: elementIndex,
+          text,
+          prefix: opts?.prefix,
+          suffix: opts?.suffix,
+          selection_type: opts?.selectionType ?? "text",
+        },
+      });
+      });
+    },
+    setValue(elementIndex, value) {
+      return gate("set_value").then(() => callHost("app", { appId, method: "setValue", payload: { element_index: elementIndex, value } }));
+    },
+    typeText(text, elementIndex) {
+      return gate("type_text").then(() => callHost("app", { appId, method: "typeText", payload: { text, element_index: elementIndex } }));
+    },
+    performSecondaryAction(elementIndex, action) {
+      return gate("perform_secondary_action").then(() => callHost("app", {
+        appId,
+        method: "performSecondaryAction",
+        payload: { element_index: elementIndex, action },
+      }));
+    },
+  };
+}
+
+function pair(value, label) {
+  if (!Array.isArray(value) || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) {
+    throw hostError(`${label} must include finite x and y coordinates`);
+  }
+  return { x: value[0], y: value[1] };
+}
+
+function clickPayload(target, opts) {
+  const payload = {
+    mouse_button: opts.mouseButton ?? "left",
+    click_count: opts.clickCount ?? 1,
+  };
+  if (opts.key) payload.key = opts.key;
+  if (opts.durationMs != null) payload.duration = opts.durationMs / 1000;
+  if (typeof target === "number" && Number.isInteger(target)) payload.element_index = target;
+  else if (typeof target === "string") throw hostError("elementIndex must be an integer");
+  else if (Array.isArray(target) && Number.isFinite(target[0]) && Number.isFinite(target[1])) {
+    payload.x = target[0];
+    payload.y = target[1];
+  } else throw hostError("coordinate must include finite x and y coordinates");
+  return payload;
+}
+
+function makeComputer() {
+  const computer = { target: state.target };
+  for (const method of [
+    "list_apps", "click", "drag", "paste", "perform_secondary_action", "press_key",
+    "scroll", "select_text", "set_value", "type_text",
+  ]) {
+    computer[method] = async (payload) => callHost("computer", { method, payload: payload ?? {} });
+  }
+  computer.get_app_state = async (payload) => {
+    checks.computerState(payload);
+    return callHost("computer", { method: "get_app_state", payload });
+  };
+  return computer;
+}
+
+class BrowserProvider {
+  list() { return callHost("listBrowsers", {}); }
+  get(id) { return callHost("getBrowser", { id }); }
+  getDefault() { return callHost("getBrowser", { id: "1" }); }
+  getForUrl(url) { return callHost("getBrowser", { id: "1", url }); }
+}
+
+class Documentation {
+  get(name) {
+    if (name == null || name === "api") return apiText();
+    if (name === "confirmation" || name === "confirmation-policy") return confirmationPolicy();
+    throw new Error(`No document named ${name}`);
+  }
+}
+
+function makeBrowsers() {
+  return new BrowserProvider();
+}
+
+function makeCua() {
+  async function getState(_opts) {
+    return callHost("getState", {});
+  }
+  return {
+    getState,
+    initialize: getState,
+    async getApp(target) {
+      checks.getApp(target);
+      const info = await callHost("getApp", { target });
+      return makeApp(info ?? { appId: target });
+    },
+    async listApps(_opts) { return callHost("listApps", {}); },
+    async getBrowser(opts) {
+      const id = typeof opts === "string" ? opts : opts?.id;
+      return callHost("getBrowser", { id });
+    },
+    async createBrowserTab(browserId, url, _opts) {
+      const info = await callHost("createBrowserTab", { browserId, url });
+      return makeTab(info);
+    },
+    async getTab(ref, _opts) {
+      checks.getTab(ref);
+      const info = await callHost("getTab", { ref });
+      return makeTab(info);
+    },
+    async listBrowsers(_opts) { return callHost("listBrowsers", {}); },
+    async listTabs(_opts) { return callHost("listTabs", {}); },
+    rewriteDocumentation() { state.rewrite = true; },
+    browsers: null,
+    computer: null,
+  };
+}
+
+function makeTab(info) {
+  const tabId = info?.id;
+  return {
+    id: tabId,
+    async paste(elementIndex, text, opts = {}) {
+      await callHost("tab", { tabId, method: "paste", payload: { elementIndex, text, format: opts.format } });
+    },
+    async pressKey(elementIndex, key, opts = {}) {
+      context.__checkPressKey(key);
+      await callHost("tab", { tabId, method: "pressKey", payload: { elementIndex, key, durationMs: opts.durationMs } });
+    },
+    async typeText(elementIndex, text) {
+      await callHost("tab", { tabId, method: "typeText", payload: { elementIndex, text } });
+    },
+    async goto(url) { await callHost("tab", { tabId, method: "goto", payload: { url } }); },
+    async back() { await callHost("tab", { tabId, method: "back", payload: {} }); },
+    async forward() { await callHost("tab", { tabId, method: "forward", payload: {} }); },
+    async reload() { await callHost("tab", { tabId, method: "reload", payload: {} }); },
+    async close() { await callHost("tab", { tabId, method: "close", payload: {} }); },
+    markDeliverable() { return callHost("tab", { tabId, method: "markDeliverable", payload: {} }); },
+    markHandoff() { return callHost("tab", { tabId, method: "markHandoff", payload: {} }); },
+  };
+}
+
+const cua = makeCua();
+cua.computer = makeComputer();
+cua.browsers = makeBrowsers();
+const importedCua = makeCua();
+importedCua.computer = makeComputer();
+importedCua.browsers = cua.browsers;
+
+context.cua = cua;
+context.agent = {
+  documentation: new Documentation(),
+  browsers: cua.browsers,
+};
+installNodeRepl();
+context.global = context;
+context[Symbol("kPerContextModuleId")] = 1;
+
+const checks = vm.runInContext(`({
+  getApp(target) {
+    if (typeof target !== "string" || target.trim() === "") {
+      throw new Error("macOS getApp requires an app name, path, or bundle ID.");
+    }
+  },
+  pressKey(key) {
+    if (typeof key !== "string") throw new Error("Cannot read properties of undefined (reading 'trim')");
+  },
+  computerState(args) {
+    if (args == null || typeof args !== "object" || Array.isArray(args) || typeof args.app !== "string") {
+      throw new Error("Computer Use app approval requires app to be a plain data property");
+    }
+  },
+  getTab(ref) {
+    if (ref == null || ref === "" || (typeof ref === "object" && ref.id == null && ref.tabId == null)) {
+      throw new Error("Tab not found in browser 1.");
+    }
+  },
+})`, context);
+
+function synthetic(identifier, names, assign) {
+  const exported = [...names];
+  return new vm.SyntheticModule(exported, function assignExports() {
+    assign(this);
+  }, { context, identifier });
+}
+
+function skyProxy() {
+  const target = {
+    get target() { return state.target; },
+  };
+  return new Proxy(target, {
+    get(obj, prop) {
+      if (prop === "target" || prop === "then") return obj[prop];
+      if (typeof prop !== "string") return undefined;
+      return async (payload) => callHost("computer", { method: prop, payload: payload ?? {} });
+    },
+  });
+}
+
+const skyObject = skyProxy();
+
+function moduleFor(identifier, build) {
+  if (modules.has(identifier)) return modules.get(identifier);
+  const created = build();
+  modules.set(identifier, created);
+  return created;
+}
+
+async function nativeModule(specifier) {
+  const identifier = `node-repl:${specifier}`;
+  if (nativeCache.has(identifier)) return nativeCache.get(identifier);
+  const ns = await import(specifier);
+  const names = [...new Set(["default", ...Object.keys(ns)])];
+  const mod = synthetic(identifier, names, (module) => {
+    for (const name of names) {
+      if (name === "default") module.setExport("default", ns.default ?? ns);
+      else module.setExport(name, ns[name]);
+    }
+  });
+  nativeCache.set(identifier, mod);
+  return mod;
+}
+
+function resolvePackage(specifier) {
+  if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.includes(":")) return null;
+  for (const dir of state.dirs) {
+    const candidates = [
+      path.join(dir, specifier),
+      path.join(dir, `${specifier}.mjs`),
+      path.join(dir, specifier, "index.mjs"),
+    ];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) return pathToFileURL(candidate).href;
+    }
+  }
+  return null;
+}
+
+async function dynamicLinker(specifier) {
+  const mod = await linker(specifier);
+  if (mod.status === "unlinked") await mod.link(dynamicLinker);
+  if (mod.status === "linked") await mod.evaluate();
+  return mod;
+}
+
+async function linker(specifier) {
+  if (specifier === "node:process" || specifier === "process") {
+    throw new Error('Importing module "node:process" is not allowed in node_repl');
+  }
+  if (specifier === prevUrl && prevModule) return prevModule;
+  if (specifier === "@oai/sky" || specifier === "@oai/sky/service") {
+    return moduleFor(specifier, () => synthetic(specifier, specifier.endsWith("/service") ? ["handleRpc"] : ["sky", "default"], (module) => {
+      if (specifier.endsWith("/service")) {
+        module.setExport("handleRpc", (request) => callHost("rpc", { service: "sky", request }));
+      } else {
+        module.setExport("sky", skyObject);
+        module.setExport("default", { sky: skyObject });
+      }
+    }));
+  }
+  if (specifier === "@oai/cua") {
+    return moduleFor(specifier, () => synthetic(specifier, ["cua", "default"], (module) => {
+      module.setExport("cua", importedCua);
+      module.setExport("default", { cua: importedCua });
+    }));
+  }
+  if (ALLOWED.has(specifier)) return nativeModule(specifier);
+  const packaged = resolvePackage(specifier);
+  if (packaged) return nativeModule(packaged);
+  throw new Error(`Importing module ${JSON.stringify(specifier)} is not allowed in node_repl`);
+}
+
+function declaredNames(code) {
+  const names = [];
+  for (const line of code.split("\n")) {
+    const match = /^(?:export\s+)?(?:async\s+function|function|class|const|let|var)\s+([A-Za-z_$][\w$]*)/.exec(line);
+    if (match) names.push(match[1]);
+  }
+  return names;
+}
+
+function exportTop(code) {
+  return code.replace(/^(async\s+function|function|class|const|let|var)\s+/gm, "export $1 ");
+}
+
+function formatSyntax(error, code) {
+  let message = String(error.message).replace(/^Unexpected token (?!:)/, "Unexpected token: ");
+  const marked = /Unexpected token: (?:'([^']*)'|"([^"]*)"|(\S+))/.exec(message);
+  const token = marked ? (marked[1] ?? marked[2] ?? marked[3] ?? ";") : ";";
+  const at = Math.max(0, code.indexOf(token));
+  const before = code.slice(0, at);
+  const line = before.split("\n").length;
+  const col = at - (before.lastIndexOf("\n") + 1);
+  return `[${line}:${col}-${line}:${col + Math.max(token.length, 1)}]: ${message}`;
+}
+
+function errorText(error, code) {
+  const name = error?.name;
+  if (name === "SyntaxError") return formatSyntax(error, code);
+  if (error && typeof error.message === "string" && (name === "Error" || name === "EvalError" || name === "TypeError" || name === "ReferenceError" || name === "RangeError")) {
+    return error.message;
+  }
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+async function runCell(code) {
+  const source = String(code ?? "");
+  const declared = declaredNames(source);
+  const imports = [...known].filter((name) => !declared.includes(name));
+  const header = imports.length && prevUrl
+    ? `import { ${imports.join(", ")} } from ${JSON.stringify(prevUrl)};\n`
+    : "";
+  const body = source.trim() ? exportTop(source) : "export {}";
+  const reexport = imports.map((name) => `export { ${name} };`).join("\n");
+  const reorder = `const __openskyOrder = { __STATSIG__: globalThis.__STATSIG__, agent: globalThis.agent, cua: globalThis.cua };
+delete globalThis.__STATSIG__;
+delete globalThis.agent;
+delete globalThis.cua;
+globalThis.__STATSIG__ = __openskyOrder.__STATSIG__;
+globalThis.agent = __openskyOrder.agent;
+globalThis.cua = __openskyOrder.cua;
+`;
+  const text = `${header}${reorder}${body}\n${reexport}\n`;
+  generation += 1;
+  const url = pathToFileURL(path.join(tmpdir(), `opensky-cell-${process.pid}-${generation}.mjs`)).href;
+  let mod;
+  try {
+    mod = new vm.SourceTextModule(text, {
+      context,
+      identifier: url,
+      importModuleDynamically: dynamicLinker,
+    });
+  } catch (error) {
+    throw Object.assign(error, { syntax: true });
+  }
+  await mod.link(linker);
+  await mod.evaluate();
+  for (const name of declared) known.add(name);
+  if (imports.length) {
+    for (const name of imports) known.add(name);
+  }
+  prevUrl = url;
+  prevModule = mod;
+  modules.set(url, mod);
+}
+
+function resetKernel() {
+  known = new Set();
+  prevUrl = null;
+  prevModule = null;
+  modules.clear();
+  generation = 0;
+}
+
+parentPort.on("message", async (msg) => {
+  if (msg.op === "init") {
+    state.target = msg.target ?? state.target;
+    state.dirs = msg.dirs ?? [];
+    cua.computer.target = state.target;
+    importedCua.computer.target = state.target;
+    parentPort.postMessage({ op: "ready" });
+    return;
+  }
+  if (msg.op === "dirs") {
+    state.dirs = msg.dirs ?? [];
+    return;
+  }
+  if (msg.op === "reset") {
+    resetKernel();
+    parentPort.postMessage({ op: "reset-done", id: msg.id });
+    return;
+  }
+  if (msg.op === "host-result") {
+    const pending = hostPending.get(msg.id);
+    if (!pending) return;
+    hostPending.delete(msg.id);
+    if (msg.ok) pending.resolve(msg.value);
+    else pending.reject(hostError(msg.error ?? "Error"));
+    return;
+  }
+  if (msg.op !== "eval") return;
+  state.chunks = [];
+  state.images = [];
+  state.emits = [];
+  state.rewrite = false;
+  state.meta = msg.meta ?? {};
+  installNodeRepl();
+  try {
+    await runCell(msg.code);
+    parentPort.postMessage({
+      op: "result",
+      id: msg.id,
+      text: state.chunks.join(""),
+      images: state.images,
+      emits: state.emits,
+      isError: false,
+      rewrite: state.rewrite,
+    });
+  } catch (error) {
+    parentPort.postMessage({
+      op: "result",
+      id: msg.id,
+      text: errorText(error, String(msg.code ?? "")),
+      images: [],
+      emits: state.emits,
+      isError: true,
+      errorKind: /not allowed in node_repl/.test(String(error?.message ?? "")) ? "import_error" : error?.name === "SyntaxError" ? "syntax_error" : error?.name === "TypeError" ? "type_error" : error?.name === "ReferenceError" ? "reference_error" : "unknown",
+      invalidApp: String(error?.message ?? "").startsWith("Invalid app:"),
+      rewrite: state.rewrite,
+    });
+  }
+});

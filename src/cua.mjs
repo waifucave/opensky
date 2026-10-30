@@ -71,14 +71,17 @@ export function createDispatch(sky, hooks = {}) {
     return [...browsers.values()].map(publicBrowser);
   }
 
-  function publicBrowser(browser) {
-    return {
+  function publicBrowser(browser, withTabs = false) {
+    const row = {
       family: browser.family,
       id: browser.id,
       metadata: { extensionInstanceId: browser.metadata?.extensionInstanceId },
       name: browser.name,
+      profileName: browser.profileName || "Your Chrome",
       type: browser.type,
     };
+    if (withTabs) row.tabs = {};
+    return row;
   }
 
   function publicTab(tab) {
@@ -114,7 +117,7 @@ export function createDispatch(sky, hooks = {}) {
       id: "1",
       family: "chrome",
       name: "Chrome",
-      profileName: "",
+      profileName: "Your Chrome",
       type: "extension",
       metadata: { extensionInstanceId },
       tabIds: [],
@@ -191,7 +194,7 @@ export function createDispatch(sky, hooks = {}) {
       if (name === "listApps" || name === "list_apps") return { value: await listApps() };
       if (name === "getState") {
         const apps = await listApps();
-        const listed = await listBrowsers();
+        const listed = [...browsers.values()].map((browser) => publicBrowser(browser, true));
         if (listed.length) noteBrowser(listed[0].id);
         return { value: { apps, browsers: listed } };
       }
@@ -243,17 +246,17 @@ export function createDispatch(sky, hooks = {}) {
       return { value: null };
     }
     if (method === "getAXState") {
-      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false });
+      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, action: "get_app_state" });
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
       return { value: state.text, emits };
     }
     if (method === "getScreenshot") {
-      const { image } = await shotFor(app, false);
+      const { image } = await shotFor(app, true);
       const emits = payload.emit === false ? [] : [{ type: "image", ...image }];
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
-      const { state, image } = await shotFor(app, false);
+      const { state, image } = await shotFor(app, true);
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
       return { value: { state: state.text, screenshot: image }, emits };
     }

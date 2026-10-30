@@ -1,0 +1,349 @@
+import { register } from "node:module";
+import { createReplSession } from "./session.mjs";
+import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
+import { JS_TOOL_DESCRIPTION } from "./js-description.mjs";
+import { InvalidParams, validateToolArgs } from "./validate.mjs";
+
+if (!globalThis.__openskyLoaderRegistered) {
+  globalThis.__openskyLoaderRegistered = true;
+  register("./loader.mjs", import.meta.url);
+}
+
+const OUTPUT_TOKEN_LIMIT = 25_000;
+
+export function encodeMessage(message, framing = "content-length") {
+  const body = Buffer.from(JSON.stringify(message));
+  if (framing === "ndjson") return Buffer.concat([body, Buffer.from("\n")]);
+  return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
+}
+
+function headerStarts(buf) {
+  const head = buf.slice(0, 24).toString("utf8").trimStart().toLowerCase();
+  return head.startsWith("content-length") || head.startsWith("content-type");
+}
+
+/**
+ * Codex speaks newline-delimited JSON. The LSP Content-Length framing still works.
+ * The second argument tells the caller which framing the message used.
+ */
+export function createFrameParser(onMessage) {
+  let buf = Buffer.alloc(0);
+  return function push(chunk) {
+    buf = Buffer.concat([buf, Buffer.from(chunk)]);
+    while (buf.length) {
+      let skip = 0;
+      while (skip < buf.length && (buf[skip] === 10 || buf[skip] === 13)) skip += 1;
+      if (skip) buf = buf.slice(skip);
+      if (!buf.length) return;
+      if (buf[0] === 0x7b || buf[0] === 0x5b) {
+        const nl = buf.indexOf(0x0a);
+        if (nl < 0) return;
+        const line = buf.slice(0, nl).toString("utf8").replace(/\r$/, "");
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        onMessage(JSON.parse(line), { framing: "ndjson" });
+        continue;
+      }
+      if (!headerStarts(buf) && buf.includes(0x0a)) {
+        throw new Error("MCP frame is missing Content-Length");
+      }
+      const sep = buf.indexOf("\r\n\r\n");
+      if (sep < 0) return;
+      const header = buf.slice(0, sep).toString("utf8");
+      const match = /Content-Length:\s*(\d+)/i.exec(header);
+      if (!match) throw new Error("MCP frame is missing Content-Length");
+      const length = Number(match[1]);
+      const start = sep + 4;
+      if (buf.length < start + length) return;
+      const body = buf.slice(start, start + length).toString("utf8");
+      buf = buf.slice(start + length);
+      onMessage(JSON.parse(body), { framing: "content-length" });
+    }
+  };
+}
+
+const TOOLS = [
+  {
+    name: "js",
+    description: JS_TOOL_DESCRIPTION,
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["code"],
+      properties: {
+        code: { type: "string", description: "Source for one cell in the persistent cua_repl kernel." },
+        timeout_ms: {
+          type: "integer",
+          minimum: 1,
+          description: "How many milliseconds the cell may run. Omitted calls stop at 30000.",
+        },
+        title: { type: "string", minLength: 1, maxLength: 80, description: "A short label, for the user, of what this cell does." },
+      },
+    },
+  },
+  {
+    name: "js_add_node_module_dir",
+    description: "Register a node_modules directory so later cells can import its packages. The registration survives js_reset.",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["path"],
+      properties: {
+        path: {
+          type: "string",
+          minLength: 1,
+          description: "Absolute filesystem path of the node_modules directory to register.",
+        },
+      },
+    },
+  },
+  {
+    name: "js_reset",
+    description: "Drop every binding in the persistent JavaScript session. The next js call starts a fresh runtime for the enabled surfaces. Open browser tabs and native apps stay open, and their contents stay as they are.",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "turn_ended",
+    description: "Tell trusted libraries that this Codex turn is over. A second notice for the same session and turn is ignored.",
+    annotations: { idempotentHint: true },
+    _meta: { ui: { visibility: [] } },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["hook_event_name", "session_id", "turn_id"],
+      properties: {
+        hook_event_name: { type: "string", minLength: 1 },
+        session_id: { type: "string", minLength: 1 },
+        turn_id: { type: "string", minLength: 1 },
+      },
+    },
+  },
+];
+
+export function listedTools() {
+  return TOOLS;
+}
+
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit } = {}) {
+  let elicitSupported = false;
+  let elicitSeq = 0;
+  const elicitWaiters = new Map();
+  let ask = async () => {
+    throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
+  };
+  const session = await createReplSession(sky, {
+    outputCharLimit,
+    tokenLimit: OUTPUT_TOKEN_LIMIT,
+    elicit: elicit ?? ((params) => ask(params)),
+  });
+  let framing = "content-length";
+  const finishedTurns = new Set();
+  const claims = new Map();
+  sky.overlay = sky.overlay ?? { active: false };
+  const send = (message) => output.write(encodeMessage(message, framing));
+  ask = async (params) => {
+    if (!elicitSupported) {
+      throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
+    }
+    const id = elicitSeq++;
+    const response = await new Promise((resolve) => {
+      elicitWaiters.set(id, resolve);
+      send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
+    });
+    const failure = elicitationOutcome(response, params?._meta?.tool_params_display?.[0]?.value);
+    if (failure) throw failure;
+    return true;
+  };
+  const parser = createFrameParser(async (message, meta) => {
+    if (meta?.framing) framing = meta.framing;
+    try {
+      await handle(message);
+    } catch (error) {
+      if (message.id != null) {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32000, message: error instanceof Error ? error.message : String(error) },
+        });
+      }
+    }
+  });
+  input.on("data", (chunk) => parser(chunk));
+
+  async function handle(message) {
+    if (message.id != null && message.method == null && elicitWaiters.has(message.id)) {
+      const resolve = elicitWaiters.get(message.id);
+      elicitWaiters.delete(message.id);
+      resolve(message);
+      return;
+    }
+    if (message.method === "notifications/initialized" || message.method === "notifications/cancelled") return;
+    if (message.method === "initialize") {
+      elicitSupported = Boolean(message.params?.capabilities?.elicitation);
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          protocolVersion: "2025-06-18",
+          capabilities: { experimental: { "codex/sandbox-state-meta": {} }, tools: { listChanged: true } },
+          serverInfo: { name: "rmcp", version: "1.5.0" },
+          instructions: "UI automation through cua_repl using the initialized cua API.",
+        },
+      });
+      return;
+    }
+    if (message.method === "tools/list") {
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools() } });
+      return;
+    }
+    if (message.method === "ping") {
+      send({ jsonrpc: "2.0", id: message.id, result: {} });
+      return;
+    }
+    if (message.method === "resources/list") {
+      send({ jsonrpc: "2.0", id: message.id, result: { resources: [] } });
+      return;
+    }
+    if (message.method === "prompts/list") {
+      send({ jsonrpc: "2.0", id: message.id, result: { prompts: [] } });
+      return;
+    }
+    if (message.method === "tools/call") {
+      const name = message.params?.name;
+      const args = message.params?.arguments ?? {};
+      try {
+        if (name === "js" || name === "js_reset" || name === "turn_ended" || name === "js_add_node_module_dir") {
+          validateToolArgs(name, args);
+        }
+        const result = await callTool(name, args, message);
+        send({ jsonrpc: "2.0", id: message.id, result });
+      } catch (error) {
+        if (error instanceof InvalidParams || error?.rpcCode === -32602) {
+          send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error.message } });
+          return;
+        }
+        throw error;
+      }
+      return;
+    }
+    if (message.id != null) {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: -32601, message: String(message.method ?? "") },
+      });
+    }
+  }
+
+  async function callTool(name, args, message) {
+    if (name === "js") {
+      if (args.code === "") {
+        return {
+          content: [{ type: "text", text: "js expects non-empty JavaScript source" }],
+          isError: true,
+          _meta: { "codex/telemetry": { error_code: "execution_rejected" } },
+        };
+      }
+      const callMeta = message.params?._meta ?? {};
+      if (elicitSupported) {
+        await ask(jsElicitation({
+          code: args.code,
+          title: args.title,
+          timeout_ms: args.timeout_ms,
+          description: JS_TOOL_DESCRIPTION,
+          meta: callMeta,
+        }));
+      }
+      sky.currentCallMeta = callMeta;
+      const evaluated = await session.eval(args.code, {
+        timeoutMs: args.timeout_ms,
+        meta: callMeta,
+      });
+      sky.currentCallMeta = null;
+      if (evaluated.touched.apps.length || evaluated.touched.browsers.length) {
+        await sky.setOverlay?.(true);
+        const meta = message.params?._meta ?? {};
+        const sessionId = meta.sessionId ?? meta["x-codex-turn-metadata"]?.session_id ?? null;
+        if (sessionId) {
+          const claim = claims.get(sessionId) ?? { apps: new Set(), tabs: new Set() };
+          for (const app of evaluated.touched.apps) claim.apps.add(app);
+          for (const browser of evaluated.touched.browsers) claim.tabs.add(browser);
+          claims.set(sessionId, claim);
+        }
+      }
+      const content = [];
+      if (evaluated.intro) content.push({ type: "text", text: evaluated.intro });
+      if (evaluated.text) content.push({ type: "text", text: evaluated.text });
+      for (const item of evaluated.emits ?? []) {
+        if (item.type === "text") content.push({ type: "text", text: item.text });
+      }
+      for (const image of [...(evaluated.emits ?? []).filter((item) => item.type === "image"), ...(evaluated.images ?? [])]) {
+        content.push({
+          type: "image",
+          data: Buffer.from(image.bytes ?? []).toString("base64"),
+          mimeType: image.mimeType ?? "image/jpeg",
+        });
+      }
+      const meta = {};
+      const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
+      if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;
+      if (evaluated.invalidApp) {
+        meta["codex/toolSurface"] = { kind: "computerUse", app: null };
+      } else if (evaluated.touched.browsers.length) {
+        meta["codex/toolSurface"] = {
+          kind: "browserUse",
+          backend: "chrome",
+          browserFamily: "chrome",
+          browserId: evaluated.touched.browsers[0],
+        };
+        meta["codex/browserUse"] = true;
+        meta.browser_use = {};
+      } else if (evaluated.touched.apps.length) {
+        meta["codex/toolSurface"] = {
+          kind: "computerUse",
+          app: { kind: "appId", appId: evaluated.touched.apps[0] },
+        };
+      }
+      if (evaluated.isError) {
+        meta["codex/telemetry"] = { error_code: evaluated.errorKind || evaluated.errorCode || "unknown" };
+      }
+      if (!content.length) content.push({ type: "text", text: "" });
+      return { content, isError: evaluated.isError, _meta: meta };
+    }
+    if (name === "js_reset") {
+      await session.reset();
+      return { content: [{ type: "text", text: "js kernel reset" }], isError: false };
+    }
+    if (name === "turn_ended") {
+      const key = `${args.session_id}\0${args.turn_id}`;
+      if (!finishedTurns.has(key)) {
+        finishedTurns.add(key);
+        claims.delete(args.session_id);
+        await sky.setOverlay?.(false);
+        await sky.turnEnded(args);
+      }
+      return { content: [{ type: "text", text: "{}" }], isError: false };
+    }
+    if (name === "js_add_node_module_dir") {
+      await session.addModuleDir(args.path);
+      return { content: [{ type: "text", text: "true" }], isError: false };
+    }
+    return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
+  }
+
+  return {
+    session,
+    close() {
+      session.close();
+    },
+  };
+}
+
+export async function serveStdio(sky) {
+  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky });
+  process.stdin.resume();
+  return attached;
+}

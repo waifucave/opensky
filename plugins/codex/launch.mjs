@@ -1,14 +1,51 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const cli = fileURLToPath(new URL("../../src/cli.mjs", import.meta.url));
-const child = spawn(process.execPath, [cli, "repl"], { stdio: "inherit" });
-for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.on(signal, () => {
-    if (!child.killed) child.kill(signal);
-  });
+const root = path.dirname(fileURLToPath(import.meta.url));
+const cli = path.join(root, "runtime", "src", "cli.mjs");
+const driverSource = path.join(root, "runtime", "drivers", "macos", "SkyDriver.swift");
+const driverBinary = path.join(root, "runtime", "drivers", "macos", "opensky-sky-driver");
+
+if (!existsSync(cli)) {
+  console.error(`opensky plugin is missing its runtime at ${cli}. Run node scripts/bundle-codex-plugin.mjs from the repo.`);
+  process.exit(1);
 }
+
+if (process.platform === "darwin" && existsSync(driverSource) && !existsSync(driverBinary)) {
+  const compiled = spawnSync("swiftc", [
+    "-o", driverBinary,
+    driverSource,
+    "-framework", "Cocoa",
+    "-framework", "ApplicationServices",
+    "-framework", "Carbon",
+    "-framework", "CoreVideo",
+    "-framework", "ScreenCaptureKit",
+  ], { stdio: "inherit" });
+  if (compiled.status !== 0) process.exit(compiled.status ?? 1);
+}
+
+const child = spawn(process.execPath, [cli, "repl"], { stdio: "inherit" });
+
+function onSignal(signal) {
+  process.removeListener("SIGTERM", onTerm);
+  process.removeListener("SIGINT", onInt);
+  if (!child.killed) child.kill(signal);
+}
+
+function onTerm() { onSignal("SIGTERM"); }
+function onInt() { onSignal("SIGINT"); }
+
+process.on("SIGTERM", onTerm);
+process.on("SIGINT", onInt);
+
 child.on("exit", (code, signal) => {
-  if (signal) process.kill(process.pid, signal);
+  process.removeListener("SIGTERM", onTerm);
+  process.removeListener("SIGINT", onInt);
+  if (signal) {
+    process.kill(process.pid, signal);
+    return;
+  }
   process.exit(code ?? 1);
 });

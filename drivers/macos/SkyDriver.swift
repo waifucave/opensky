@@ -548,7 +548,7 @@ func wantsActions(_ role: String) -> Bool {
     switch role {
     case "AXButton", "AXMenuItem", "AXMenuBarItem", "AXTextField", "AXTextArea", "AXCheckBox",
          "AXPopUpButton", "AXRadioButton", "AXSlider", "AXComboBox", "AXSearchField", "AXMenu",
-         "AXIncrementor":
+         "AXIncrementor", "AXColorWell":
         return true
     default:
         return false
@@ -708,8 +708,10 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
     func rank(_ element: AXUIElement) -> Int {
         let role = roleName(element)
         let name = axString(element, AX.title)
-        if !titleText.isEmpty && name == titleText && (role == "AXStaticText" || role == "AXImage") {
-            return 9
+        let value = axString(element, AX.value)
+        if !titleText.isEmpty && (name == titleText || value == titleText) {
+            if role == "AXStaticText" { return 10 }
+            if role == "AXImage" { return 9 }
         }
         return childPriority(element)
     }
@@ -814,6 +816,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         "focusedIndex": focusedIndex,
         "selectedText": selected,
         "minimized": minimizedFlag(window),
+        "parked": windowIsParked(window),
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),
@@ -1123,6 +1126,18 @@ func minimizedFlag(_ window: AXUIElement) -> Bool {
     if let flag = value as? Bool { return flag }
     if let number = value as? NSNumber { return number.boolValue }
     return false
+}
+
+func windowIsParked(_ window: AXUIElement) -> Bool {
+    if minimizedFlag(window) { return true }
+    guard let wid = axWindowID(window), let frame = axFrame(window) else { return false }
+    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return false }
+    return stripThumbnail(
+        max(Int(bounds.width.rounded()), 1),
+        max(Int(bounds.height.rounded()), 1),
+        max(Int(frame.width.rounded()), 1),
+        max(Int(frame.height.rounded()), 1)
+    )
 }
 
 func raiseMinimized(_ window: AXUIElement) {
@@ -2721,6 +2736,71 @@ func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pix
     }
 }
 
+typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+
+func captureWindowBacking(_ wid: CGWindowID) -> CGImage? {
+    guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage") else { return nil }
+    let create = unsafeBitCast(symbol, to: WindowImageFn.self)
+    let list: UInt32 = 1 << 3
+    let imageOptions: UInt32 = (1 << 0) | (1 << 3)
+    return create(.null, list, UInt32(wid), imageOptions)?.takeRetainedValue()
+}
+
+func contentRect(_ image: CGImage) -> CGRect {
+    let width = image.width
+    let height = image.height
+    let full = CGRect(x: 0, y: 0, width: width, height: height)
+    if width < 2 || height < 2 { return full }
+    let step = max(1, max(width, height) / 160)
+    let sampleW = max(1, (width + step - 1) / step)
+    let sampleH = max(1, (height + step - 1) / step)
+    var pixels = [UInt8](repeating: 255, count: sampleW * sampleH * 4)
+    let rect: CGRect? = pixels.withUnsafeMutableBytes { raw in
+        guard let context = CGContext(
+            data: raw.baseAddress,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+        var minX = sampleW
+        var minY = sampleH
+        var maxX = 0
+        var maxY = 0
+        var index = 0
+        var pixel = 0
+        while index + 2 < raw.count {
+            let red = Int(raw[index])
+            let green = Int(raw[index + 1])
+            let blue = Int(raw[index + 2])
+            if red < 248 || green < 248 || blue < 248 {
+                let x = pixel % sampleW
+                let y = pixel / sampleW
+                minX = min(minX, x)
+                minY = min(minY, y)
+                maxX = max(maxX, x + 1)
+                maxY = max(maxY, y + 1)
+            }
+            index += 4
+            pixel += 1
+        }
+        if maxX <= minX || maxY <= minY { return full }
+        return CGRect(x: minX * step, y: minY * step, width: (maxX - minX) * step, height: (maxY - minY) * step).intersection(full)
+    }
+    return rect ?? full
+}
+
+func croppedContent(_ image: CGImage) -> CGImage {
+    let rect = contentRect(image)
+    let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    if rect.width >= full.width * 0.9 && rect.height >= full.height * 0.9 { return image }
+    return image.cropping(to: rect) ?? image
+}
+
 func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
     connectWindowServer()
     let box = CapturedShot()
@@ -2783,19 +2863,13 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
             }
-            if parked && window.frame.width < 200 && window.frame.height < 200 {
-                let axScale = backingScale(axFrame)
-                let axPixW = max(Int((axFrame.width * axScale).rounded()), 1)
-                let axPixH = max(Int((axFrame.height * axScale).rounded()), 1)
-                // Same window id, not raised and not unminimized. Scaling stays off. A small result is the strip, not a full window.
-                let direct = await captureOne(window, axPixW, axPixH, nil, false, false, true, facts, false)
-                if let failure = direct.1 { box.message = appendCaptureError(box.message, failure) }
-                if let image = direct.0, image.width >= 200, image.height >= 200, keep(image, axW, axH) { return }
-                if box.message?.lowercased().contains("invalid parameter") == true {
-                    let retried = await captureOne(window, axPixW, axPixH, nil, false, false, false, facts, false)
-                    if let failure = retried.1 { box.message = appendCaptureError(box.message, failure) }
-                    if let image = retried.0, image.width >= 200, image.height >= 200, keep(image, axW, axH) { return }
-                }
+            if parked, let backing = captureWindowBacking(window.windowID) {
+                let image = croppedContent(backing)
+                let pointW = max(Int(image.width), 1)
+                let pointH = max(Int(image.height), 1)
+                if image.width >= 200 && image.height >= 200 {
+                    if keep(image, axW, axH) { return }
+                } else if keep(image, pointW, pointH) { return }
             }
             let pointW = max(Int(basis.width.rounded()), 1)
             let pointH = max(Int(basis.height.rounded()), 1)
@@ -3235,10 +3309,13 @@ func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
         apps.append(entry)
     }
     if !runningOnly {
+        var extras = 0
         for item in recent {
+            if extras >= 4 { break }
             let path = item["path"] as? String ?? ""
-            if path.isEmpty || seen.contains(path) { continue }
+            if path.isEmpty || seen.contains(path) || item["lastUsedDate"] == nil { continue }
             apps.append(item)
+            extras += 1
         }
     }
     apps.sort { left, right in

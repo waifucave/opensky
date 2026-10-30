@@ -23,6 +23,24 @@ export function trimCellError(text) {
   return kept.join("\n").trim();
 }
 
+const REDACT_KEYWORDS = new Set("await async new return const let var function if else for while do switch case break continue try catch finally throw typeof instanceof in of class extends super this yield import export from default delete void true false null undefined".split(" "));
+
+function redactSource(code) {
+  const stripped = String(code).replace(/(['"`])(?:\\.|(?!\1).)*\1/g, "$1$1");
+  const names = new Map();
+  const renamed = stripped.replace(/[A-Za-z_$][\w$]*/g, (name) => {
+    if (REDACT_KEYWORDS.has(name)) return name;
+    if (!names.has(name)) names.set(name, `id${names.size}`);
+    return names.get(name);
+  });
+  return renamed.replace(/\s+/g, " ").replace(/\s*([(){}[\].,;:+\-*/%=<>!&|?])\s*/g, "$1").trim();
+}
+
+function timestampMicros(date = new Date()) {
+  const extra = String(Number(process.hrtime.bigint() % 1000n)).padStart(3, "0");
+  return date.toISOString().replace(/(\.\d{3})Z$/, `$1${extra}Z`);
+}
+
 function capOutput(text, { charLimit } = {}) {
   const value = String(text ?? "");
   if (charLimit != null && value.length > charLimit) {
@@ -152,8 +170,8 @@ export async function createReplSession(sky, options = {}) {
         needsDocs = true;
         const osName = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
         const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : process.arch;
-        const redacted = String(code).replace(/(['"`])(?:\\.|(?!\1).)*\1/g, "$1$1");
-        console.error(`${new Date().toISOString()} ERROR node_repl::diagnostics: node_repl js execution timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
+        const redacted = redactSource(code);
+        console.error(`${timestampMicros()} ERROR node_repl::diagnostics: node_repl js execution timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
         resolve({ timeout: true });
       }, timeoutMs);
       pending.set(id, {

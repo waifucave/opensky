@@ -1,0 +1,13 @@
+{
+  "name": "opensky",
+  "plugins": [
+    {
+      "name": "opensky",
+      "source": {
+        "source": "local",
+        "path": "./codex"
+      },
+      "description": "Computer use through the cua_repl JavaScript runtime."
+    }
+  ]
+}

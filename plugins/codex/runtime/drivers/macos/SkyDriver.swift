@@ -1,0 +1,3518 @@
+import Cocoa
+import ApplicationServices
+import Carbon
+import Carbon.HIToolbox
+import CoreGraphics
+import CoreVideo
+import ScreenCaptureKit
+
+let maxNodes = 1600
+let treeBudgetSeconds = 3.5
+let rowCap = 40
+
+// These are the CFString values of the kAX* globals. Swift 6 imports those
+// globals as mutable, so naming them is a concurrency error on the macOS 26 SDK.
+private enum AX {
+    static let position = "AXPosition"
+    static let size = "AXSize"
+    static let focusedWindow = "AXFocusedWindow"
+    static let windows = "AXWindows"
+    static let children = "AXChildren"
+    static let role = "AXRole"
+    static let title = "AXTitle"
+    static let description = "AXDescription"
+    static let value = "AXValue"
+    static let selectedText = "AXSelectedText"
+    static let selectedTextRange = "AXSelectedTextRange"
+    static let trustedPrompt = "AXTrustedCheckOptionPrompt"
+    static let menuBar = "AXMenuBar"
+    static let focusedUIElement = "AXFocusedUIElement"
+    static let help = "AXHelp"
+    static let identifier = "AXIdentifier"
+    static let url = "AXURL"
+    static let enabled = "AXEnabled"
+    static let expanded = "AXExpanded"
+    static let selected = "AXSelected"
+    static let verticalScrollBar = "AXVerticalScrollBar"
+    static let horizontalScrollBar = "AXHorizontalScrollBar"
+    static let orientation = "AXOrientation"
+    static let parent = "AXParent"
+}
+
+func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = nil) {
+    var payload: [String: Any] = ["ok": ok]
+    if let id { payload["id"] = id }
+    if ok { payload["result"] = result ?? [:] }
+    if let error { payload["error"] = error }
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    FileHandle.standardOutput.write(data)
+    FileHandle.standardOutput.write(Data([0x0A]))
+}
+
+func fail(_ code: String, _ message: String) throws -> Never {
+    throw DriverError(code: code, message: message)
+}
+
+struct DriverError: Error {
+    let code: String
+    let message: String
+}
+
+func number(_ value: Any?) -> Double? {
+    if let value = value as? Double { return value }
+    if let value = value as? Int { return Double(value) }
+    if let value = value as? NSNumber { return value.doubleValue }
+    return nil
+}
+
+func text(_ value: Any?) -> String? {
+    if let value = value as? String { return value }
+    return nil
+}
+
+func axCopy(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    if error != .success { return nil }
+    return value
+}
+
+func axElementValue(_ raw: CFTypeRef) -> AXUIElement? {
+    guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(raw, to: AXUIElement.self)
+}
+
+func axString(_ element: AXUIElement, _ attribute: String) -> String {
+    axCopy(element, attribute) as? String ?? ""
+}
+
+func selectionText(_ element: AXUIElement) -> String {
+    let direct = axString(element, AX.selectedText)
+    if !direct.isEmpty { return direct }
+    guard let raw = axCopy(element, AX.selectedTextRange) else { return "" }
+    var range = CFRange(location: 0, length: 0)
+    guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.length > 0 else { return "" }
+    guard let value = axCopy(element, AX.value) as? String else { return "" }
+    let ns = value as NSString
+    let location = max(0, range.location)
+    if location >= ns.length { return "" }
+    let length = min(range.length, ns.length - location)
+    return ns.substring(with: NSRange(location: location, length: length))
+}
+
+func axFrame(_ element: AXUIElement) -> CGRect? {
+    guard
+        let position = axCopy(element, AX.position),
+        let size = axCopy(element, AX.size)
+    else { return nil }
+    var point = CGPoint.zero
+    var box = CGSize.zero
+    guard
+        AXValueGetValue(position as! AXValue, .cgPoint, &point),
+        AXValueGetValue(size as! AXValue, .cgSize, &box)
+    else { return nil }
+    return CGRect(origin: point, size: box)
+}
+
+let backgroundBundles: Set<String> = [
+    "com.apple.loginwindow",
+    "com.apple.WindowManager",
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.SystemUIServer",
+]
+
+func running() -> [NSRunningApplication] {
+    NSWorkspace.shared.runningApplications.filter { app in
+        app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
+    }
+}
+
+func publicApp(_ app: NSRunningApplication) -> [String: Any] {
+    [
+        "id": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "displayName": app.localizedName ?? "",
+        "path": app.bundleURL?.path ?? "",
+        "isRunning": !app.isTerminated,
+        "pid": Int(app.processIdentifier),
+    ]
+}
+
+func match(_ app: NSRunningApplication, _ query: String) -> Bool {
+    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    let values = [app.bundleIdentifier ?? "", app.localizedName ?? "", app.bundleURL?.path ?? ""]
+    return values.contains { value in
+        value == query || value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) == folded
+    }
+}
+
+func applicationRoots() -> [String] {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return [
+        "/System/Applications",
+        "/System/Applications/Utilities",
+        "/Applications",
+        "/Applications/Utilities",
+        (home as NSString).appendingPathComponent("Applications"),
+    ]
+}
+
+func applicationURL(_ query: String) -> URL? {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return nil }
+    if trimmed.hasPrefix("/") {
+        if FileManager.default.fileExists(atPath: trimmed) { return URL(fileURLWithPath: trimmed) }
+        if !trimmed.hasSuffix(".app"), FileManager.default.fileExists(atPath: trimmed + ".app") {
+            return URL(fileURLWithPath: trimmed + ".app")
+        }
+        return nil
+    }
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) { return url }
+    let fileName = trimmed.hasSuffix(".app") ? trimmed : trimmed + ".app"
+    for root in applicationRoots() {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { continue }
+        guard let found = names.first(where: { $0.caseInsensitiveCompare(fileName) == .orderedSame }) else { continue }
+        return URL(fileURLWithPath: (root as NSString).appendingPathComponent(found))
+    }
+    return nil
+}
+
+func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
+    if let app = running().first(where: { match($0, query) }) { return app }
+    guard launch else { try fail("app_not_found", "No running app matches \(query)") }
+    guard let url = applicationURL(query) else { try fail("app_not_found", "No app matches \(query)") }
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = false
+    config.addsToRecentItems = false
+    let box = LaunchBox()
+    let deadline = Date().addingTimeInterval(5)
+    NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
+        box.app = app
+        box.error = error
+        box.done = true
+        box.semaphore.signal()
+    }
+    waitForCallback(box, deadline)
+    if let openError = box.error { try fail("launch_failed", openError.localizedDescription) }
+    guard let opened = box.app else { try fail("launch_failed", "\(query) did not launch") }
+    return waitUntilReady(opened, query, deadline)
+}
+
+// The open callback is delivered on the main queue. A semaphore wait on this
+// thread would block that queue, so the main thread pumps the run loop instead.
+private func waitForCallback(_ box: LaunchBox, _ deadline: Date) {
+    if Thread.isMainThread {
+        while !box.done && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        return
+    }
+    let remaining = deadline.timeIntervalSinceNow
+    if remaining > 0 { _ = box.semaphore.wait(timeout: .now() + remaining) }
+}
+
+func waitUntilReady(_ app: NSRunningApplication, _ query: String, _ deadline: Date) -> NSRunningApplication {
+    var current = app
+    while Date() < deadline {
+        if let refreshed = running().first(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
+            current = refreshed
+        }
+        if let built = try? buildTree(current), !isLoading(built) { return current }
+        if Thread.isMainThread {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
+        } else {
+            usleep(200_000)
+        }
+    }
+    return current
+}
+
+private final class LaunchBox: @unchecked Sendable {
+    var app: NSRunningApplication?
+    var error: (any Error)?
+    var done = false
+    let semaphore = DispatchSemaphore(value: 0)
+}
+
+func elementApp(_ app: NSRunningApplication) -> AXUIElement {
+    AXUIElementCreateApplication(app.processIdentifier)
+}
+
+func isDesktopWindow(_ window: AXUIElement) -> Bool {
+    let subrole = axString(window, "AXSubrole")
+    if subrole == "AXStandardWindow" || subrole == "AXDialog" || subrole == "AXSystemDialog" || subrole == "AXFloatingWindow" || subrole == "AXSheet" {
+        return false
+    }
+    let title = axString(window, AX.title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let described = axString(window, "AXRoleDescription").lowercased()
+    if title == "desktop" || described.contains("desktop") || subrole == "AXDesktopWindow" { return true }
+    return false
+}
+
+func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
+    let windows = cfChildren(axCopy(app, AX.windows))
+    if let raw = axCopy(app, AX.focusedWindow), let window = axElementValue(raw), !isDesktopWindow(window) {
+        return window
+    }
+    if let browser = windows.first(where: { !isDesktopWindow($0) }) { return browser }
+    if let raw = axCopy(app, AX.focusedWindow), let window = axElementValue(raw) { return window }
+    return windows.first
+}
+
+func children(_ element: AXUIElement) -> [AXUIElement] {
+    cfChildren(axCopy(element, AX.children))
+}
+
+func roleName(_ element: AXUIElement) -> String {
+    axString(element, AX.role)
+}
+
+func rawActions(_ element: AXUIElement) -> [String] {
+    var names: CFArray?
+    let error = AXUIElementCopyActionNames(element, &names)
+    if error != .success { return [] }
+    return names as? [String] ?? []
+}
+
+func cleanAction(_ name: String) -> String {
+    if let range = name.range(of: "Name:") {
+        let rest = name[range.upperBound...]
+        let line = rest.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first.map(String.init) ?? ""
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty { return trimmed }
+    }
+    let first = name.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first.map(String.init) ?? name
+    return first.trimmingCharacters(in: .whitespaces)
+}
+
+func friendlyAction(_ name: String) -> String {
+    let folded = cleanAction(name).lowercased()
+    switch folded {
+    case "axraise", "raise": return "raise"
+    case "axpress", "press": return "press"
+    case "axshowmenu", "show menu": return "show menu"
+    case "axconfirm", "confirm": return "confirm"
+    case "axcancel", "cancel": return "cancel"
+    case "axincrement", "increment": return "increment"
+    case "axdecrement", "decrement": return "decrement"
+    case "axshowalternateui", "show alternate ui": return "show alternate ui"
+    case "axshowdefaultui", "show default ui": return "show default ui"
+    case "axpick", "pick": return "pick"
+    case "axscrolltovisible", "scroll to visible": return "scroll to visible"
+    case "axzoomwindow", "zoom": return "zoom"
+    case "axopen", "open": return "open"
+    case "axdelete", "delete": return "delete"
+    case "axminimize", "minimize": return "minimize"
+    case "axclose", "close": return "close"
+    default: return cleanAction(name)
+    }
+}
+
+func axActionName(_ name: String) -> String {
+    switch friendlyAction(name) {
+    case "raise": return "AXRaise"
+    case "press": return "AXPress"
+    case "show menu": return "AXShowMenu"
+    case "confirm": return "AXConfirm"
+    case "cancel": return "AXCancel"
+    case "increment": return "AXIncrement"
+    case "decrement": return "AXDecrement"
+    case "show alternate ui": return "AXShowAlternateUI"
+    case "show default ui": return "AXShowDefaultUI"
+    case "pick": return "AXPick"
+    case "scroll to visible": return "AXScrollToVisible"
+    case "zoom": return "AXZoomWindow"
+    case "open": return "AXOpen"
+    case "delete": return "AXDelete"
+    case "minimize": return "AXMinimize"
+    case "close": return "AXClose"
+    default: return cleanAction(name)
+    }
+}
+
+func actions(_ element: AXUIElement) -> [String] {
+    var seen = Set<String>()
+    var cleaned: [String] = []
+    for name in rawActions(element) {
+        let nice = friendlyAction(name)
+        if nice.isEmpty || seen.contains(nice) { continue }
+        seen.insert(nice)
+        cleaned.append(nice)
+    }
+    return cleaned
+}
+
+func displayValue(_ element: AXUIElement) -> Any {
+    guard let raw = axCopy(element, AX.value) else { return NSNull() }
+    if let value = raw as? String { return value }
+    if let value = raw as? NSNumber { return value.stringValue }
+    return NSNull()
+}
+
+func urlString(_ element: AXUIElement) -> String {
+    if let value = axCopy(element, AX.url) as? String { return value }
+    if let value = axCopy(element, AX.url) as? URL { return value.absoluteString }
+    if let document = axCopy(element, "AXDocument") as? String, !document.isEmpty { return document }
+    if let document = axCopy(element, "AXDocument") as? URL { return document.absoluteString }
+    return ""
+}
+
+func boolAttr(_ element: AXUIElement, _ attribute: String) -> Bool? {
+    guard let raw = axCopy(element, attribute) else { return nil }
+    if let value = raw as? Bool { return value }
+    if let value = raw as? NSNumber { return value.boolValue }
+    return nil
+}
+
+func states(_ element: AXUIElement) -> [String] {
+    var list: [String] = []
+    if boolAttr(element, AX.enabled) == false { list.append("disabled") }
+    if boolAttr(element, AX.expanded) == true { list.append("expanded") }
+    if boolAttr(element, AX.selected) == true { list.append("selected") }
+    var settable = DarwinBoolean(false)
+    if AXUIElementIsAttributeSettable(element, AX.value as CFString, &settable) == .success && settable.boolValue {
+        list.append("settable")
+    }
+    let role = roleName(element)
+    if role == "AXRow" || role == "AXCell" || role == "AXRadioButton" || role == "AXCheckBox" {
+        list.append("selectable")
+    }
+    return list
+}
+
+func menuOpen(_ element: AXUIElement) -> Bool {
+    if boolAttr(element, AX.selected) == true || boolAttr(element, AX.expanded) == true { return true }
+    for child in children(element) {
+        let role = roleName(child)
+        if role == "AXMenuItem" && boolAttr(child, AX.selected) == true { return true }
+        if role == "AXMenu" && (boolAttr(child, AX.selected) == true || boolAttr(child, AX.expanded) == true) { return true }
+    }
+    return false
+}
+
+func forgetMenus(_ pid: pid_t) {
+    recentMenus.removeAll { $0.pid == pid }
+}
+
+struct RecentMenu {
+    var pid: pid_t
+    var name: String
+    var until: Date
+}
+
+var recentMenus: [RecentMenu] = []
+
+func rememberMenu(_ element: AXUIElement, _ pid: pid_t) {
+    let name = axString(element, AX.title)
+    if name.isEmpty { return }
+    let now = Date()
+    recentMenus.removeAll { $0.until < now }
+    recentMenus.append(RecentMenu(pid: pid, name: name, until: now.addingTimeInterval(2)))
+}
+
+func menuRemembered(_ element: AXUIElement, _ pid: pid_t) -> Bool {
+    let name = axString(element, AX.title)
+    let now = Date()
+    return recentMenus.contains { $0.until >= now && $0.pid == pid && $0.name == name }
+}
+
+func waitForMenu(_ element: AXUIElement) {
+    let deadline = Date().addingTimeInterval(0.45)
+    while Date() < deadline {
+        if menuOpen(element) { return }
+        pump(0.03)
+    }
+}
+
+struct AxSnapshot {
+    var role = ""
+    var title = ""
+    var detail = ""
+    var help = ""
+    var identifier = ""
+    var url = ""
+    var value: Any = NSNull()
+    var frame: CGRect?
+    var enabled: Bool?
+    var expanded: Bool?
+    var selected: Bool?
+    var disclosed: Bool?
+    var subrole = ""
+    var orientation = ""
+    var children: [AXUIElement] = []
+}
+
+let batchedAttributes = [
+    AX.role, AX.title, AX.description, AX.value, AX.help, AX.identifier, AX.url,
+    AX.position, AX.size, AX.enabled, AX.expanded, AX.selected, "AXDisclosed", AX.children,
+    "AXSubrole", AX.orientation,
+]
+
+func cfBool(_ raw: CFTypeRef?) -> Bool? {
+    guard let raw else { return nil }
+    if let value = raw as? Bool { return value }
+    if let value = raw as? NSNumber { return value.boolValue }
+    return nil
+}
+
+func cfChildren(_ raw: CFTypeRef?) -> [AXUIElement] {
+    guard let raw else { return [] }
+    if CFGetTypeID(raw) != CFArrayGetTypeID() { return [] }
+    let array = unsafeBitCast(raw, to: CFArray.self)
+    let count = CFArrayGetCount(array)
+    if count <= 0 { return [] }
+    var elements: [AXUIElement] = []
+    elements.reserveCapacity(count)
+    let elementType = AXUIElementGetTypeID()
+    for index in 0..<count {
+        guard let pointer = CFArrayGetValueAtIndex(array, index) else { continue }
+        let value = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
+        if CFGetTypeID(value) != elementType { continue }
+        elements.append(unsafeBitCast(value, to: AXUIElement.self))
+    }
+    return elements
+}
+
+func cfFrame(_ position: CFTypeRef?, _ size: CFTypeRef?) -> CGRect? {
+    guard let position, let size else { return nil }
+    var point = CGPoint.zero
+    var box = CGSize.zero
+    guard
+        AXValueGetValue(position as! AXValue, .cgPoint, &point),
+        AXValueGetValue(size as! AXValue, .cgSize, &box)
+    else { return nil }
+    return CGRect(origin: point, size: box)
+}
+
+func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
+    var values: CFArray?
+    let names = batchedAttributes as CFArray
+    _ = AXUIElementCopyMultipleAttributeValues(element, names, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+    let array = values.map { $0 as NSArray }
+    func item(_ index: Int) -> CFTypeRef? {
+        guard let array, index < array.count else { return nil }
+        let raw = array[index]
+        if raw is NSNull { return nil }
+        return raw as CFTypeRef
+    }
+    if array == nil {
+        return AxSnapshot(
+            role: roleName(element),
+            title: axString(element, AX.title),
+            detail: axString(element, AX.description),
+            help: axString(element, AX.help),
+            identifier: axString(element, AX.identifier),
+            url: urlString(element),
+            value: displayValue(element),
+            frame: axFrame(element),
+            enabled: boolAttr(element, AX.enabled),
+            expanded: boolAttr(element, AX.expanded),
+            selected: boolAttr(element, AX.selected),
+            disclosed: boolAttr(element, "AXDisclosed"),
+            subrole: axString(element, "AXSubrole"),
+            orientation: axString(element, AX.orientation),
+            children: children(element)
+        )
+    }
+    let valueRaw = item(3)
+    let value: Any
+    if let text = valueRaw as? String { value = text }
+    else if let number = valueRaw as? NSNumber { value = number.stringValue }
+    else { value = NSNull() }
+    let urlRaw = item(6)
+    let url: String
+    if let text = urlRaw as? String, !text.isEmpty { url = text }
+    else if let link = urlRaw as? URL { url = link.absoluteString }
+    else { url = urlString(element) }
+    return AxSnapshot(
+        role: item(0) as? String ?? "",
+        title: item(1) as? String ?? "",
+        detail: item(2) as? String ?? "",
+        help: item(4) as? String ?? "",
+        identifier: item(5) as? String ?? "",
+        url: url,
+        value: value,
+        frame: cfFrame(item(7), item(8)),
+        enabled: cfBool(item(9)),
+        expanded: cfBool(item(10)),
+        selected: cfBool(item(11)),
+        disclosed: cfBool(item(12)),
+        subrole: item(14) as? String ?? "",
+        orientation: item(15) as? String ?? "",
+        children: cfChildren(item(13))
+    )
+}
+
+func wantsActions(_ role: String) -> Bool {
+    switch role {
+    case "AXButton", "AXMenuItem", "AXMenuBarItem", "AXTextField", "AXTextArea", "AXCheckBox",
+         "AXPopUpButton", "AXRadioButton", "AXSlider", "AXComboBox", "AXSearchField", "AXMenu",
+         "AXIncrementor", "AXColorWell":
+        return true
+    default:
+        return false
+    }
+}
+
+func childPriority(_ element: AXUIElement) -> Int {
+    let role = roleName(element)
+    if role.contains("LandmarkNavigation") || role.contains("LandmarkBanner") { return 4 }
+    if role.contains("Landmark") { return 0 }
+    switch role {
+    case "AXHeading", "AXStaticText", "AXTextArea", "AXTextField", "AXToolbar", "AXWebArea":
+        return 0
+    case "AXLink":
+        return 5
+    case "AXTable", "AXOutline", "AXList":
+        return 4
+    case "AXGroup", "AXScrollArea", "AXSplitGroup":
+        let sample = children(element).prefix(8)
+        var links = 0
+        var prose = 0
+        for child in sample {
+            let childRole = roleName(child)
+            if childRole == "AXLink" || childRole == "AXTable" || childRole == "AXList" { links += 1 }
+            if childRole == "AXStaticText" || childRole == "AXHeading" || childRole == "AXTextArea" { prose += 1 }
+        }
+        if links >= 3 && links > prose { return 4 }
+        return 1
+    default:
+        return 1
+    }
+}
+
+func contentRank(_ role: String, _ name: String) -> Int {
+    let foldedRole = role.lowercased()
+    let foldedName = name.lowercased()
+    if foldedRole.contains("toolbar") || foldedRole.contains("heading") { return 0 }
+    if foldedRole.contains("landmarkmain") || foldedName == "main" || foldedName == "article" || foldedName.contains("main content") {
+        return 1
+    }
+    if foldedRole.contains("landmarknavigation") || foldedRole.contains("landmarkbanner")
+        || foldedName.contains("navigation") || foldedName.contains("table of contents") || foldedName.contains("appearance") {
+        return 4
+    }
+    if foldedRole == "axtable" || foldedRole == "axoutline" || foldedRole == "axlist" { return 5 }
+    if foldedRole == "axlink" { return 6 }
+    return 2
+}
+
+func onScreen(_ frame: CGRect?, _ window: CGRect) -> Bool {
+    guard let frame, frame.width > 0, frame.height > 0 else { return true }
+    return frame.intersects(window.insetBy(dx: -8, dy: -8))
+}
+
+struct BuiltTree {
+    var snapshot: [String: Any]
+    var elements: [AXUIElement]
+    var window: CGRect
+    var pid: pid_t
+    var windowElement: AXUIElement
+}
+
+func enableWebAccessibility(_ root: AXUIElement) {
+    _ = AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+}
+
+func looksLikeBrowser(_ app: NSRunningApplication) -> Bool {
+    let id = (app.bundleIdentifier ?? "").lowercased()
+    let name = (app.localizedName ?? "").lowercased()
+    if name == "safari" || name.contains("chrome") || name.contains("firefox") || name.contains("edge") { return true }
+    return ["safari", "chrome", "webkit", "firefox", "edge", "brave", "opera"].contains { id.contains($0) }
+}
+
+func hasWebArea(_ element: AXUIElement, _ depth: Int) -> Bool {
+    if depth > 14 { return false }
+    if roleName(element) == "AXWebArea" { return true }
+    for child in children(element).prefix(40) {
+        if hasWebArea(child, depth + 1) { return true }
+    }
+    return false
+}
+
+func webTreeEmpty(_ nodes: [[String: Any]]) -> Bool {
+    var sawWeb = false
+    var sawText = false
+    for node in nodes {
+        let role = text(node["role"]) ?? ""
+        if role == "AXWebArea" { sawWeb = true }
+        if role == "AXStaticText" || role == "AXHeading" {
+            let name = text(node["name"]) ?? ""
+            let value = node["value"] as? String ?? ""
+            if !name.isEmpty || !value.isEmpty { sawText = true }
+        }
+    }
+    return sawWeb && !sawText
+}
+
+func shouldRetryWeb(_ nodes: [[String: Any]], _ app: NSRunningApplication) -> Bool {
+    if webTreeEmpty(nodes) { return true }
+    let sawWeb = nodes.contains { (text($0["role"]) ?? "") == "AXWebArea" }
+    return looksLikeBrowser(app) && !sawWeb
+}
+
+func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws -> BuiltTree {
+    let root = elementApp(app)
+    enableWebAccessibility(root)
+    guard let window = focusedWindow(root), let frame = axFrame(window) else {
+        try fail("no_window", "No key window for \(app.localizedName ?? queryName(app))")
+    }
+    var nodes: [[String: Any]] = []
+    var elements: [AXUIElement] = []
+    let deadline = Date().addingTimeInterval(treeBudgetSeconds)
+    func add(_ element: AXUIElement, _ info: AxSnapshot, _ depth: Int, _ parent: Int?) -> Int {
+        let rect = info.frame ?? frame
+        let index = nodes.count
+        elements.append(element)
+        var nodeStates: [String] = []
+        if info.enabled == false { nodeStates.append("disabled") }
+        if info.expanded == true { nodeStates.append("expanded") }
+        if info.selected == true { nodeStates.append("selected") }
+        if info.role == "AXRow" || info.role == "AXCell" || info.role == "AXRadioButton" || info.role == "AXCheckBox" {
+            nodeStates.append("selectable")
+        }
+        let nodeActions = wantsActions(info.role) ? actions(element) : []
+        if info.role == "AXTextArea" || info.role == "AXTextField" || info.role == "AXSearchField" || info.role == "AXComboBox" {
+            var settable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(element, AX.value as CFString, &settable) == .success && settable.boolValue {
+                nodeStates.append("settable")
+            }
+        }
+        nodes.append([
+            "index": index,
+            "role": info.role,
+            "name": info.title.isEmpty ? info.detail : info.title,
+            "description": info.detail,
+            "help": info.help,
+            "identifier": info.identifier,
+            "subrole": info.subrole,
+            "orientation": info.orientation,
+            "url": info.url,
+            "value": info.value,
+            "bounds": [
+                "x": Int(rect.minX - frame.minX),
+                "y": Int(rect.minY - frame.minY),
+                "width": Int(rect.width),
+                "height": Int(rect.height),
+            ],
+            "actions": nodeActions,
+            "states": nodeStates,
+            "depth": depth,
+            "parentIndex": parent as Any,
+        ])
+        return index
+    }
+    let titleText = axString(window, AX.title)
+    func rank(_ element: AXUIElement) -> Int {
+        let role = roleName(element)
+        let name = axString(element, AX.title)
+        let value = axString(element, AX.value)
+        if !titleText.isEmpty && (name == titleText || value == titleText) {
+            if role == "AXStaticText" { return 10 }
+            if role == "AXImage" { return 9 }
+        }
+        return childPriority(element)
+    }
+    func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool) {
+        if nodes.count >= maxNodes || Date() >= deadline { return }
+        let info = readSnapshot(element)
+        let web = inWeb || info.role == "AXWebArea"
+        let listLike = info.role == "AXRow" || info.role == "AXCell" || info.role == "AXOutlineRow"
+        // Off-screen web content stays in the tree. Lists outside the page still keep on-screen rows.
+        if depth > 0 && listLike && !web && !onScreen(info.frame, frame) { return }
+        let index = add(element, info, depth, parent)
+        if info.role == "AXLink" && (!info.title.isEmpty || !info.detail.isEmpty) { return }
+        let collapsed = info.disclosed == false || (info.role == "AXRow" && info.expanded == false)
+        let kids = info.children
+        let hugeList = kids.count > rowCap && (
+            info.role == "AXOutline" || info.role == "AXTable" || info.role == "AXList"
+        )
+        if hugeList {
+            var seen = 0
+            var looked = 0
+            for child in kids {
+                if seen >= rowCap || looked >= 400 || nodes.count >= maxNodes || Date() >= deadline { break }
+                looked += 1
+                let childFrame = axFrame(child)
+                if !web && !onScreen(childFrame, frame) { continue }
+                seen += 1
+                walk(child, depth + 1, index, web)
+            }
+            return
+        }
+        let ordered: [AXUIElement]
+        if depth < 3 && kids.count > 1 && kids.count <= 40 {
+            let ranked = kids.enumerated().map { offset, element in
+                (offset, element, rank(element))
+            }
+            ordered = ranked.sorted { left, right in
+                if left.2 != right.2 { return left.2 < right.2 }
+                return left.0 < right.0
+            }.map { $0.1 }
+        } else {
+            ordered = kids
+        }
+        var rows = 0
+        var links = 0
+        for child in ordered {
+            if nodes.count >= maxNodes || Date() >= deadline { return }
+            let childRole = roleName(child)
+            if collapsed && (childRole == "AXRow" || childRole == "AXOutlineRow") { continue }
+            if childRole == "AXLink" {
+                links += 1
+                if links > 12 { continue }
+            }
+            if childRole == "AXRow" || childRole == "AXOutlineRow" {
+                rows += 1
+                if rows > rowCap && !web { continue }
+                if !web && !onScreen(axFrame(child), frame) { continue }
+            }
+            walk(child, depth + 1, index, web)
+        }
+    }
+    walk(window, 0, nil, false)
+    let menuCap = min(64, maxNodes)
+    if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu) {
+        if nodes.count < menuCap {
+            let barIndex = add(bar, readSnapshot(bar), 0, nil)
+            func walkOpen(_ element: AXUIElement, _ depth: Int, _ parent: Int, _ cap: Int) {
+                if nodes.count >= cap { return }
+                let info = readSnapshot(element)
+                let index = add(element, info, depth, parent)
+                if info.role != "AXMenu" && !menuOpen(element) && !menuRemembered(element, app.processIdentifier) { return }
+                for child in info.children {
+                    walkOpen(child, depth + 1, index, cap)
+                }
+            }
+            for item in children(bar) where roleName(item) == "AXMenuBarItem" {
+                if nodes.count >= menuCap { break }
+                if axString(item, AX.title) == "Apple" { continue }
+                let itemIndex = add(item, readSnapshot(item), 1, barIndex)
+                let open = menuOpen(item) || menuRemembered(item, app.processIdentifier)
+                if !open { continue }
+                let openCap = min(nodes.count + 200, maxNodes)
+                for child in children(item) {
+                    walkOpen(child, 2, itemIndex, openCap)
+                }
+            }
+        }
+    }
+    var focusedIndex: Any = NSNull()
+    var selected = ""
+    if let rawFocused = axCopy(root, AX.focusedUIElement), let focusedElement = axElementValue(rawFocused) {
+        selected = selectionText(focusedElement)
+        if let match = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) }) {
+            focusedIndex = match
+        }
+    }
+    if selected.isEmpty { selected = selectionText(window) }
+    let snapshot: [String: Any] = [
+        "app": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "appName": app.localizedName ?? "",
+        "windowTitle": axString(window, AX.title),
+        "pid": Int(app.processIdentifier),
+        "focusedIndex": focusedIndex,
+        "selectedText": selected,
+        "minimized": minimizedFlag(window),
+        "parked": windowIsParked(window),
+        "window": [
+            "screenX": Int(frame.minX),
+            "screenY": Int(frame.minY),
+            "width": Int(frame.width),
+            "height": Int(frame.height),
+        ],
+        "nodes": nodes,
+    ]
+    if allowRetry && shouldRetryWeb(nodes, app) {
+        let deadline = Date().addingTimeInterval(0.6)
+        while Date() < deadline {
+            enableWebAccessibility(root)
+            if let window = focusedWindow(root), hasWebArea(window, 0) { break }
+            pump(0.12)
+        }
+        if webTreeEmpty(nodes) { pump(0.2) }
+        return try buildTree(app, false)
+    }
+    return BuiltTree(snapshot: snapshot, elements: elements, window: frame, pid: app.processIdentifier, windowElement: window)
+}
+
+func queryName(_ app: NSRunningApplication) -> String {
+    app.localizedName ?? app.bundleIdentifier ?? "app"
+}
+
+struct PublishedElement {
+    var element: AXUIElement
+    var role: String
+    var name: String
+    var identifier: String
+    var subrole: String
+}
+
+var publishedByPid: [pid_t: [PublishedElement]] = [:]
+
+func publishTree(_ tree: BuiltTree) {
+    let nodes = tree.snapshot["nodes"] as? [[String: Any]] ?? []
+    var items: [PublishedElement] = []
+    for (index, element) in tree.elements.enumerated() {
+        let node = index < nodes.count ? nodes[index] : [:]
+        items.append(PublishedElement(
+            element: element,
+            role: text(node["role"]) ?? roleName(element),
+            name: text(node["name"]) ?? "",
+            identifier: text(node["identifier"]) ?? "",
+            subrole: text(node["subrole"]) ?? ""
+        ))
+    }
+    publishedByPid[tree.pid] = items
+}
+
+func elementAlive(_ element: AXUIElement) -> Bool {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, AX.role as CFString, &value) == .success && value != nil
+}
+
+func sameIdentity(_ element: AXUIElement, _ item: PublishedElement) -> Bool {
+    if roleName(element) != item.role { return false }
+    if !item.identifier.isEmpty { return axString(element, AX.identifier) == item.identifier }
+    if !item.name.isEmpty {
+        if axString(element, AX.title) != item.name { return false }
+        if !item.subrole.isEmpty && axString(element, "AXSubrole") != item.subrole { return false }
+        return true
+    }
+    return item.subrole.isEmpty || axString(element, "AXSubrole") == item.subrole
+}
+
+func elementAt(_ tree: BuiltTree, _ index: Int) throws -> AXUIElement {
+    if let published = publishedByPid[tree.pid], index >= 0, index < published.count {
+        let item = published[index]
+        if elementAlive(item.element), roleName(item.element) == item.role {
+            return item.element
+        }
+        var best: (AXUIElement, Int)?
+        for (offset, candidate) in tree.elements.enumerated() where sameIdentity(candidate, item) {
+            let distance = abs(offset - index)
+            if best == nil || distance < best!.1 {
+                best = (candidate, distance)
+            }
+        }
+        if let best { return best.0 }
+    }
+    if index >= 0 && index < tree.elements.count {
+        return tree.elements[index]
+    }
+    try fail("element_not_found", "No element_index \(index)")
+}
+
+func source() -> CGEventSource? {
+    CGEventSource(stateID: .hidSystemState)
+}
+
+func flags(from names: [String]) -> CGEventFlags {
+    var flags = CGEventFlags()
+    for name in names {
+        switch name {
+        case "maskCommand": flags.insert(.maskCommand)
+        case "maskShift": flags.insert(.maskShift)
+        case "maskAlternate": flags.insert(.maskAlternate)
+        case "maskControl": flags.insert(.maskControl)
+        default: break
+        }
+    }
+    return flags
+}
+
+func combo(from message: [String: Any]) -> (CGEventFlags, [(String, Int?)]) {
+    let raw = message["combo"] as? [String: Any] ?? [:]
+    let flagNames = raw["flags"] as? [String] ?? []
+    let keys = (raw["keys"] as? [[String: Any]] ?? []).map { key in
+        (text(key["name"]) ?? "", number(key["code"]).map { Int($0) })
+    }
+    return (flags(from: flagNames), keys)
+}
+
+var keyedPids = Set<pid_t>()
+
+func post(_ event: CGEvent?, _ pid: pid_t) {
+    guard let event else { return }
+    event.postToPid(pid)
+}
+
+func appIsFrontmost(_ app: NSRunningApplication) -> Bool {
+    NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+}
+
+func elementPid(_ element: AXUIElement) -> pid_t {
+    var pid: pid_t = 0
+    AXUIElementGetPid(element, &pid)
+    return pid
+}
+
+func focusedBelongsToApp(_ app: NSRunningApplication) -> AXUIElement? {
+    guard let focused = axElement(elementApp(app), AX.focusedUIElement) else { return nil }
+    if elementPid(focused) != app.processIdentifier { return nil }
+    return focused
+}
+
+func mayPostKeyEvents(_ app: NSRunningApplication) -> Bool {
+    appIsFrontmost(app) && focusedBelongsToApp(app) != nil
+}
+
+func postKeyEvent(_ event: CGEvent?, _ pid: pid_t) {
+    guard let event, pid > 0 else { return }
+    event.postToPid(pid)
+    keyedPids.insert(pid)
+}
+
+func postKey(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags, _ app: NSRunningApplication) throws {
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "Refusing to send keys to a background app")
+    }
+    let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: down)
+    event?.flags = flags
+    postKeyEvent(event, app.processIdentifier)
+}
+
+func postUnicode(_ text: String, _ app: NSRunningApplication) throws {
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "Refusing to send keys to a background app")
+    }
+    let pid = app.processIdentifier
+    let downs = CGEvent(keyboardEventSource: source(), virtualKey: 0, keyDown: true)
+    var units = Array(text.utf16)
+    downs?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+    postKeyEvent(downs, pid)
+    let ups = CGEvent(keyboardEventSource: source(), virtualKey: 0, keyDown: false)
+    ups?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+    postKeyEvent(ups, pid)
+}
+
+func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ pid: pid_t) {
+    let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
+    event?.location = point
+    post(event, pid)
+}
+
+func pump(_ seconds: Double) {
+    if seconds <= 0 { return }
+    if Thread.isMainThread {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(seconds))
+    } else {
+        usleep(useconds_t(min(seconds, 2) * 1_000_000))
+    }
+}
+
+func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    guard let raw = axCopy(element, attribute) else { return nil }
+    return axElementValue(raw)
+}
+
+func waitForFocused(_ root: AXUIElement, _ seconds: Double) -> AXUIElement? {
+    let deadline = Date().addingTimeInterval(seconds)
+    while true {
+        if let focused = axElement(root, AX.focusedUIElement) { return focused }
+        if Date() >= deadline { return nil }
+        pump(0.02)
+    }
+}
+
+func buttonKind(_ name: String) -> (CGMouseButton, CGEventType, CGEventType) {
+    switch name {
+    case "right", "r": return (.right, .rightMouseDown, .rightMouseUp)
+    case "middle", "m": return (.center, .otherMouseDown, .otherMouseUp)
+    default: return (.left, .leftMouseDown, .leftMouseUp)
+    }
+}
+
+func performedAccessibilityClick(_ message: [String: Any], _ tree: BuiltTree) throws -> Bool {
+    guard let rawIndex = number(message["elementIndex"]) else { return false }
+    let (eventFlags, keys) = combo(from: message)
+    if !eventFlags.isEmpty || !keys.isEmpty { return false }
+    let element = try elementAt(tree, Int(rawIndex))
+    let names = rawActions(element)
+    let button = text(message["button"]) ?? "left"
+    let count = max(Int(number(message["count"]) ?? 1), 1)
+    if (button == "left" || button == "l") && isTextEntry(element) {
+        let focused = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue) == .success
+        var pressed = false
+        if names.contains("AXPress") {
+            pressed = AXUIElementPerformAction(element, "AXPress" as CFString) == .success
+        }
+        if focused || pressed { return true }
+        return false
+    }
+    let action: String?
+    if button == "right" || button == "r" {
+        action = names.contains("AXShowMenu") ? "AXShowMenu" : nil
+    } else if button == "left" || button == "l" {
+        action = ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
+    } else {
+        action = nil
+    }
+    guard let action else { return false }
+    for _ in 0..<count {
+        let error = AXUIElementPerformAction(element, action as CFString)
+        if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
+    }
+    if roleName(element) == "AXMenuBarItem" {
+        rememberMenu(element, tree.pid)
+        waitForMenu(element)
+    }
+    return true
+}
+
+func clickAction(_ names: [String], _ button: String) -> String? {
+    if button == "right" || button == "r" {
+        return names.contains("AXShowMenu") ? "AXShowMenu" : nil
+    }
+    if button == "left" || button == "l" {
+        return ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
+    }
+    return nil
+}
+
+func elementAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String) -> (AXUIElement, String)? {
+    var matches: [(AXUIElement, CGFloat)] = []
+    for element in tree.elements {
+        guard let frame = axFrame(element), frame.width > 0, frame.height > 0, frame.contains(point) else { continue }
+        matches.append((element, frame.width * frame.height))
+    }
+    matches.sort { $0.1 < $1.1 }
+    for (element, _) in matches {
+        if let action = clickAction(rawActions(element), button) { return (element, action) }
+    }
+    return nil
+}
+
+func isTypingName(_ name: String) -> Bool {
+    if keyGlyph(name) != nil { return true }
+    return name.unicodeScalars.count == 1
+}
+
+func resolvedKeys(_ message: [String: Any]) throws -> (CGEventFlags, [CGKeyCode]) {
+    var (eventFlags, keys) = combo(from: message)
+    let chord = !eventFlags.intersection([.maskCommand, .maskControl]).isEmpty
+    let explicitModifiers = !eventFlags.intersection([.maskShift, .maskAlternate]).isEmpty
+    var codes: [CGKeyCode] = []
+    for key in keys {
+        if chord && explicitModifiers, let fallback = key.1 {
+            codes.append(CGKeyCode(fallback))
+            continue
+        }
+        if let mapped = resolveKey(key.0, key.1) {
+            if mapped.shift { eventFlags.insert(.maskShift) }
+            codes.append(CGKeyCode(mapped.code))
+            continue
+        }
+        if isTypingName(key.0) { continue }
+        try fail("key_not_found", "keyNotFound(\"\(key.0)\")")
+    }
+    return (eventFlags, codes)
+}
+
+func isNavigationKey(_ name: String) -> Bool {
+    switch name.lowercased() {
+    case "left", "right", "up", "down", "home", "end", "page_up", "page_down", "pageup", "pagedown", "tab":
+        return true
+    default:
+        return false
+    }
+}
+
+func minimizedFlag(_ window: AXUIElement) -> Bool {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return false }
+    if let flag = value as? Bool { return flag }
+    if let number = value as? NSNumber { return number.boolValue }
+    return false
+}
+
+func windowIsParked(_ window: AXUIElement) -> Bool {
+    if minimizedFlag(window) { return true }
+    guard let wid = axWindowID(window), let frame = axFrame(window) else { return false }
+    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return false }
+    return stripThumbnail(
+        max(Int(bounds.width.rounded()), 1),
+        max(Int(bounds.height.rounded()), 1),
+        max(Int(frame.width.rounded()), 1),
+        max(Int(frame.height.rounded()), 1)
+    )
+}
+
+func raiseMinimized(_ window: AXUIElement) {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return }
+    let minimized: Bool
+    if let flag = value as? Bool {
+        minimized = flag
+    } else if let number = value as? NSNumber {
+        minimized = number.boolValue
+    } else {
+        return
+    }
+    if minimized {
+        _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+    }
+}
+
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
+    raiseMinimized(tree.windowElement)
+    clearRecentCaret()
+    if try performedAccessibilityClick(message, tree) { return }
+    if message["accessibilityOnly"] as? Bool == true {
+        try fail("action_failed", "The element did not accept an accessibility press")
+    }
+    let x = number(message["x"]) ?? 0
+    let y = number(message["y"]) ?? 0
+    let point = CGPoint(x: x, y: y)
+    let name = text(message["button"]) ?? "left"
+    let count = max(Int(number(message["count"]) ?? 1), 1)
+    let duration = number(message["duration"]) ?? 0
+    let (eventFlags, codes) = try resolvedKeys(message)
+    let pid = app.processIdentifier
+    if eventFlags.isEmpty && codes.isEmpty {
+        if let (element, action) = elementAtPoint(tree, point, name) {
+            for _ in 0..<count {
+                let error = AXUIElementPerformAction(element, action as CFString)
+                if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
+            }
+            return
+        }
+    }
+    if !codes.isEmpty || !eventFlags.isEmpty {
+        guard mayPostKeyEvents(app) else {
+            try fail("no_focused_element", "Refusing to send keys to a background app")
+        }
+    }
+    for code in codes {
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = eventFlags
+        postKeyEvent(event, pid)
+    }
+    let mapped = buttonKind(name)
+    if duration > 0 {
+        mouse(mapped.1, point, mapped.0, pid)
+        pump(duration)
+        mouse(mapped.2, point, mapped.0, pid)
+        for _ in 1..<count {
+            mouse(mapped.1, point, mapped.0, pid)
+            mouse(mapped.2, point, mapped.0, pid)
+        }
+    } else {
+        for _ in 0..<count {
+            mouse(mapped.1, point, mapped.0, pid)
+            mouse(mapped.2, point, mapped.0, pid)
+        }
+    }
+    for code in codes.reversed() {
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
+        event?.flags = eventFlags
+        postKeyEvent(event, pid)
+    }
+}
+
+func valueIsSettable(_ element: AXUIElement) -> Bool {
+    var settable = DarwinBoolean(false)
+    return AXUIElementIsAttributeSettable(element, AX.value as CFString, &settable) == .success && settable.boolValue
+}
+
+func isTextEntry(_ element: AXUIElement) -> Bool {
+    let role = roleName(element)
+    return role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField"
+}
+
+func normalizedText(_ value: String) -> String {
+    value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+}
+
+func containsTyped(_ haystack: String, _ needle: String) -> Bool {
+    let left = normalizedText(haystack)
+    let right = normalizedText(needle)
+    return right.isEmpty || left.contains(right)
+}
+
+func selectedRange(_ element: AXUIElement, _ utf16Length: Int) -> (location: Int, length: Int, read: Bool) {
+    var location = utf16Length
+    var length = 0
+    var read = false
+    if let raw = axCopy(element, AX.selectedTextRange) {
+        var range = CFRange(location: utf16Length, length: 0)
+        if AXValueGetValue(raw as! AXValue, .cfRange, &range) {
+            location = range.location
+            length = range.length
+            read = true
+        }
+    }
+    if location < 0 || location > utf16Length { location = utf16Length }
+    if length < 0 { length = 0 }
+    if location + length > utf16Length { length = utf16Length - location }
+    return (location, length, read)
+}
+
+func attributeSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
+    var settable = DarwinBoolean(false)
+    return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
+}
+
+func valueLanded(_ element: AXUIElement, _ wanted: String, _ typed: String, _ allowContains: Bool) -> Bool {
+    guard let after = axCopy(element, AX.value) as? String else { return false }
+    let text = normalizedText(after)
+    if text == normalizedText(wanted) { return true }
+    let needle = normalizedText(typed).lowercased()
+    return allowContains && !needle.isEmpty && text.lowercased().contains(needle)
+}
+
+var recentCaret = -1
+var lastSelectedText: AXUIElement?
+
+func noteCaret(_ caret: Int) {
+    recentCaret = caret
+}
+
+func clearRecentCaret() {
+    recentCaret = -1
+}
+
+func resolvedInsertRange(_ reported: (location: Int, length: Int, read: Bool), _ utf16Length: Int) -> (location: Int, length: Int) {
+    if !reported.read, reported.length == 0, reported.location == 0, utf16Length > 0, recentCaret > 0, recentCaret <= utf16Length {
+        let caret = recentCaret
+        recentCaret = -1
+        return (caret, 0)
+    }
+    return (reported.location, reported.length)
+}
+
+func valueWithInsert(_ before: String, _ location: Int, _ length: Int, _ typed: String) -> String {
+    let ns = before as NSString
+    let loc = min(max(location, 0), ns.length)
+    let len = min(max(length, 0), ns.length - loc)
+    return ns.replacingCharacters(in: NSRange(location: loc, length: len), with: typed)
+}
+
+func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool = false) throws -> Bool {
+    guard valueIsSettable(element) else { return false }
+    let rawValue = axCopy(element, AX.value)
+    if !(rawValue is String || (rawValue == nil && isTextEntry(element))) { return false }
+    let current = (rawValue as? String) ?? ""
+    let ns = current as NSString
+    let rawRange = selectedRange(element, ns.length)
+    let range = resolvedInsertRange(rawRange, ns.length)
+    let replacesAll = ns.length == 0 || (range.location == 0 && range.length >= ns.length)
+    let updated = replacesAll ? value : valueWithInsert(current, range.location, range.length, value)
+    let atRead = valueWithInsert(current, rawRange.location, rawRange.length, value)
+    if replacesAll {
+        if AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString) != .success { return false }
+    } else if attributeSettable(element, AX.selectedText) {
+        if AXUIElementSetAttributeValue(element, AX.selectedText as CFString, value as CFString) != .success {
+            if AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString) != .success { return false }
+        }
+    } else if AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString) != .success {
+        return false
+    }
+    let allowContains = replacesAll && isAddressField(element)
+    let deadline = Date().addingTimeInterval(0.6)
+    while true {
+        let actual = (axCopy(element, AX.value) as? String) ?? ""
+        let changed = normalizedText(actual) != normalizedText(current)
+        let landed = actual == updated || actual == atRead || valueLanded(element, updated, value, allowContains) || (acceptAnyChange && changed)
+        if landed {
+            let caretLocation = actual == atRead
+                ? rawRange.location + (value as NSString).length
+                : (replacesAll ? (value as NSString).length : range.location + (value as NSString).length)
+            noteCaret(caretLocation)
+            var caret = CFRange(location: caretLocation, length: 0)
+            if let boxed = AXValueCreate(.cfRange, &caret) {
+                _ = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, boxed)
+            }
+            return true
+        }
+        if Date() >= deadline { break }
+        pump(0.05)
+    }
+    try fail("type_failed", "Typed text did not appear in the focused element")
+}
+
+func buttonLabels(_ element: AXUIElement) -> [String] {
+    var parts = [
+        axString(element, AX.title),
+        axString(element, AX.description),
+        axString(element, AX.identifier),
+        axString(element, AX.help),
+    ]
+    if let value = axCopy(element, AX.value) as? String { parts.append(value) }
+    for child in children(element) where roleName(child) == "AXStaticText" || roleName(child) == "AXButton" {
+        parts.append(axString(child, AX.title))
+        parts.append(axString(child, AX.description))
+        if let value = axCopy(child, AX.value) as? String { parts.append(value) }
+    }
+    return parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+}
+
+func buttonTokens(_ character: Character) -> [String] {
+    switch character {
+    case "+": return ["+", "add", "plus", "addition"]
+    case "-": return ["-", "−", "–", "subtract", "minus", "subtraction"]
+    case "*": return ["*", "×", "x", "multiply", "times", "multiplication"]
+    case "/": return ["/", "÷", "divide", "division"]
+    case "=": return ["=", "equals", "equal"]
+    case ".": return [".", "decimal", "point", "separator"]
+    case "%": return ["%", "percent", "percentage"]
+    case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9":
+        let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+        let index = Int(String(character)) ?? 0
+        return [String(character), words[index]]
+    default:
+        return [String(character).lowercased()]
+    }
+}
+
+func matchingButton(_ elements: [AXUIElement], _ character: Character) -> AXUIElement? {
+    let tokens = buttonTokens(character)
+    return elements.first { element in
+        roleName(element) == "AXButton"
+            && rawActions(element).contains("AXPress")
+            && buttonLabels(element).contains { tokens.contains($0) }
+    }
+}
+
+func looksLikeKeypad(_ elements: [AXUIElement]) -> Bool {
+    let digit = matchingButton(elements, "0") != nil || matchingButton(elements, "1") != nil
+    let op = matchingButton(elements, "+") != nil || matchingButton(elements, "=") != nil
+    return digit && op
+}
+
+func pressButtons(_ tree: BuiltTree, _ value: String) throws -> Bool {
+    if value.isEmpty || !looksLikeKeypad(tree.elements) { return false }
+    var presses: [AXUIElement] = []
+    for character in value {
+        let key: Character = character == "\n" || character == "\r" ? "=" : character
+        guard let element = matchingButton(tree.elements, key) else {
+            try fail("type_failed", "No button for \(character)")
+        }
+        presses.append(element)
+    }
+    for element in presses {
+        if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
+            try fail("action_failed", "Button press failed")
+        }
+        pump(0.02)
+    }
+    return true
+}
+
+func postChunks(_ value: String, _ app: NSRunningApplication) throws {
+    for character in value {
+        if character == "\n" || character == "\r" {
+            try postKey(36, true, [], app)
+            try postKey(36, false, [], app)
+        } else {
+            try postUnicode(String(character), app)
+        }
+        pump(0.012)
+    }
+}
+
+func ownedFocusedText(_ app: NSRunningApplication) -> AXUIElement? {
+    guard let focused = focusedBelongsToApp(app), isTextEntry(focused), valueIsSettable(focused) else { return nil }
+    return focused
+}
+
+func textProbe(_ app: NSRunningApplication) -> String {
+    guard let focused = focusedBelongsToApp(app) else { return "" }
+    let value = (axCopy(focused, AX.value) as? String) ?? ""
+    return normalizedText(value) + "\u{1e}" + selectionText(focused)
+}
+
+func requireTextChange(_ app: NSRunningApplication, _ before: String, _ expected: String) throws {
+    let needle = normalizedText(expected)
+    let deadline = Date().addingTimeInterval(0.6)
+    while true {
+        let after = textProbe(app)
+        if after != before && (needle.isEmpty || after.contains(needle)) { return }
+        if Date() >= deadline { break }
+        pump(0.05)
+    }
+    try fail("type_failed", "Typed text did not appear in the target app")
+}
+
+func stripTrailingBreaks(_ value: String) -> String {
+    var text = value
+    while text.hasSuffix("\n") || text.hasSuffix("\r") { text.removeLast() }
+    return text
+}
+
+func webAncestor(_ element: AXUIElement) -> AXUIElement? {
+    var current: AXUIElement? = element
+    var depth = 0
+    while let item = current, depth < 30 {
+        if roleName(item) == "AXWebArea" { return item }
+        current = axElement(item, AX.parent)
+        depth += 1
+    }
+    return nil
+}
+
+func isNativeTextView(_ element: AXUIElement) -> Bool {
+    let role = roleName(element)
+    if role != "AXTextArea" && role != "AXTextField" { return false }
+    return webAncestor(element) == nil
+}
+
+func elementIsFocused(_ element: AXUIElement, _ app: NSRunningApplication) -> Bool {
+    if boolAttr(element, "AXFocused") == true { return true }
+    if let focused = focusedBelongsToApp(app), CFEqual(focused, element) { return true }
+    return false
+}
+
+func focusWebText(_ element: AXUIElement, _ app: NSRunningApplication) {
+    if let web = webAncestor(element) {
+        _ = AXUIElementSetAttributeValue(web, "AXFocused" as CFString, kCFBooleanTrue)
+    }
+    _ = AXUIElementSetAttributeValue(elementApp(app), AX.focusedUIElement as CFString, element)
+    _ = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
+    if elementIsFocused(element, app) { return }
+    if let frame = axFrame(element), frame.width > 2, frame.height > 2 {
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        mouse(.leftMouseDown, point, .left, app.processIdentifier)
+        mouse(.leftMouseUp, point, .left, app.processIdentifier)
+        pump(0.05)
+    }
+}
+
+func focusElement(_ element: AXUIElement, _ app: NSRunningApplication) {
+    let root = elementApp(app)
+    _ = AXUIElementSetAttributeValue(root, AX.focusedUIElement as CFString, element)
+    _ = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
+    if let focused = focusedBelongsToApp(app), CFEqual(focused, element) { return }
+    if rawActions(element).contains("AXPress") {
+        _ = AXUIElementPerformAction(element, "AXPress" as CFString)
+    }
+    pump(0.05)
+    if let window = owningWindow(element) {
+        _ = AXUIElementSetAttributeValue(window, AX.focusedUIElement as CFString, element)
+    }
+}
+
+func isAddressField(_ element: AXUIElement) -> Bool {
+    let role = roleName(element)
+    guard role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField" else { return false }
+    let blob = [
+        axString(element, AX.title),
+        axString(element, AX.description),
+        axString(element, AX.identifier),
+        axString(element, AX.help),
+        axString(element, "AXPlaceholderValue"),
+    ].joined(separator: " ").lowercased()
+    return ["address", "url", "location", "omnibox", "smart search", "website"].contains { blob.contains($0) }
+}
+
+func addressField(in element: AXUIElement, _ depth: Int) -> AXUIElement? {
+    if depth > 8 { return nil }
+    if roleName(element) == "AXWebArea" { return nil }
+    if isAddressField(element) { return element }
+    for child in children(element).prefix(40) {
+        if let found = addressField(in: child, depth + 1) { return found }
+    }
+    return nil
+}
+
+func addressField(_ app: NSRunningApplication) -> AXUIElement? {
+    guard let window = focusedWindow(elementApp(app)) else { return nil }
+    return addressField(in: window, 0)
+}
+
+func webArea(in element: AXUIElement, _ depth: Int) -> AXUIElement? {
+    if depth > 8 { return nil }
+    if roleName(element) == "AXWebArea" { return element }
+    for child in children(element).prefix(40) {
+        if let found = webArea(in: child, depth + 1) { return found }
+    }
+    return nil
+}
+
+func navigationToken(_ app: NSRunningApplication) -> String {
+    guard let window = focusedWindow(elementApp(app)) else { return "" }
+    var parts = [axString(window, AX.title)]
+    if let web = webArea(in: window, 0) {
+        if let url = axCopy(web, AX.url) as? URL { parts.append(url.absoluteString) }
+        parts.append(axString(web, AX.title))
+    }
+    if let url = axCopy(window, AX.url) as? URL { parts.append(url.absoluteString) }
+    return parts.joined(separator: "\n")
+}
+
+func hostToken(_ value: String) -> String {
+    var text = normalizedText(value).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if text.hasPrefix("https://") { text.removeFirst(8) }
+    else if text.hasPrefix("http://") { text.removeFirst(7) }
+    return text.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == " " }).first.map(String.init) ?? ""
+}
+
+func navigationChanged(_ app: NSRunningApplication, _ before: String, _ expected: String) -> Bool {
+    let token = navigationToken(app)
+    if !token.isEmpty && token != before { return true }
+    let host = hostToken(expected)
+    return !host.isEmpty && token.lowercased().contains(host) && token != before
+}
+
+func waitForNavigation(_ app: NSRunningApplication, _ before: String, _ expected: String) -> Bool {
+    let deadline = Date().addingTimeInterval(1.2)
+    while true {
+        if navigationChanged(app, before, expected) { return true }
+        if Date() >= deadline { return false }
+        pump(0.05)
+    }
+}
+
+func confirmAddress(_ element: AXUIElement, _ app: NSRunningApplication, _ expected: String) throws {
+    let before = navigationToken(app)
+    if AXUIElementPerformAction(element, "AXConfirm" as CFString) == .success && waitForNavigation(app, before, expected) {
+        return
+    }
+    guard mayPostKeyEvents(app) else {
+        try fail("type_failed", "Return did not navigate")
+    }
+    try postKey(36, true, [], app)
+    try postKey(36, false, [], app)
+    if waitForNavigation(app, before, expected) { return }
+    try fail("type_failed", "Return did not navigate")
+}
+
+func typeAddress(_ element: AXUIElement, _ app: NSRunningApplication, _ value: String) throws {
+    focusElement(element, app)
+    let confirm = value.contains("\n") || value.contains("\r")
+    let body = confirm ? stripTrailingBreaks(value) : value
+    if try insertText(element, body) {
+        if confirm { try confirmAddress(element, app, body) }
+        return
+    }
+    try fail("type_failed", "Typed text did not appear in the focused element")
+}
+
+func endsWithBreak(_ value: String) -> Bool {
+    value.hasSuffix("\n") || value.hasSuffix("\r")
+}
+
+func looksLikeUrl(_ value: String) -> Bool {
+    let body = stripTrailingBreaks(value).trimmingCharacters(in: .whitespacesAndNewlines)
+    if body.isEmpty { return false }
+    if body.contains(where: { $0.isWhitespace || $0.isNewline }) { return false }
+    let lowered = body.lowercased()
+    if lowered.contains("://") { return true }
+    if lowered.hasPrefix("www.") { return true }
+    let host = String(lowered.prefix { $0 != "/" && $0 != "?" && $0 != "#" && $0 != ":" })
+    if host == "localhost" { return true }
+    let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard labels.count >= 2, let tld = labels.last, tld.count >= 2, tld.allSatisfy({ $0.isLetter }) else { return false }
+    for label in labels {
+        if label.isEmpty || label.count > 63 { return false }
+        if label.hasPrefix("-") || label.hasSuffix("-") { return false }
+        if !label.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) { return false }
+    }
+    return true
+}
+
+func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
+    let value = text(message["text"]) ?? ""
+    if value.isEmpty { return }
+    if try pressButtons(tree, value) { return }
+    var saved: AXUIElement?
+    if let candidate = lastSelectedText,
+       elementPid(candidate) == app.processIdentifier,
+       isTextEntry(candidate),
+       valueIsSettable(candidate) {
+        saved = candidate
+    }
+    if ownedFocusedText(app) == nil, let saved {
+        if webAncestor(saved) != nil {
+            focusWebText(saved, app)
+        } else if !elementIsFocused(saved, app) {
+            _ = AXUIElementSetAttributeValue(saved, "AXFocused" as CFString, kCFBooleanTrue)
+        }
+    }
+    let focusedTarget = ownedFocusedText(app) ?? saved
+    if let focused = focusedTarget, !isAddressField(focused) {
+        if webAncestor(focused) != nil { focusWebText(focused, app) }
+        if (try? insertText(focused, value)) == true { return }
+        let afterInsert = attributeText(axCopy(focused, AX.value)) ?? ""
+        if !value.isEmpty && afterInsert.contains(value) { return }
+        if webAncestor(focused) != nil, mayPostKeyEvents(app) {
+            let beforeKeys = afterInsert
+            try postChunks(value, app)
+            let deadline = Date().addingTimeInterval(0.6)
+            while Date() < deadline {
+                let after = attributeText(axCopy(focused, AX.value)) ?? ""
+                if after != beforeKeys && (value.isEmpty || after.contains(value)) { return }
+                pump(0.05)
+            }
+        }
+        try fail("type_failed", "Typed text did not appear in the focused element")
+    }
+    let addressFocused = ownedFocusedText(app).map(isAddressField) ?? false
+    let navigate = addressFocused || endsWithBreak(value) || looksLikeUrl(value)
+    if navigate, let field = addressFocused ? ownedFocusedText(app) : addressField(app) {
+        try typeAddress(field, app, value)
+        return
+    }
+    if addressField(app) != nil {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    let before = textProbe(app)
+    try postChunks(value, app)
+    try requireTextChange(app, before, value)
+}
+
+func keyGlyph(_ name: String) -> String? {
+    switch name.lowercased() {
+    case "minus", "-": return "-"
+    case "equal", "=": return "="
+    case "slash", "/": return "/"
+    case "backslash", "\\": return "\\"
+    case "comma", ",": return ","
+    case "period", ".": return "."
+    case "semicolon", ";": return ";"
+    case "quote", "'", "apostrophe": return "'"
+    case "grave", "`": return "`"
+    case "asciitilde": return "~"
+    case "leftbracket", "[": return "["
+    case "rightbracket", "]": return "]"
+    case "plus", "+": return "+"
+    case "question": return "?"
+    case "exclam", "exclamation": return "!"
+    case "colon": return ":"
+    case "at": return "@"
+    case "numbersign", "hash": return "#"
+    case "dollar": return "$"
+    case "percent": return "%"
+    case "asciicircum", "caret": return "^"
+    case "ampersand": return "&"
+    case "asterisk": return "*"
+    case "parenleft": return "("
+    case "parenright": return ")"
+    case "underscore": return "_"
+    case "braceleft": return "{"
+    case "braceright": return "}"
+    case "bar": return "|"
+    case "less": return "<"
+    case "greater": return ">"
+    case "quotedbl": return "\""
+    default:
+        if name.count == 1 { return name }
+        return nil
+    }
+}
+
+func translateKey(_ code: CGKeyCode, _ modifierState: UInt32) -> String? {
+    let unmanaged = TISCopyCurrentKeyboardLayoutInputSource()
+        ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
+    guard let unmanaged else { return nil }
+    let source = unmanaged.takeRetainedValue()
+    guard let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    let data = Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue()
+    guard let bytes = CFDataGetBytePtr(data) else { return nil }
+    return bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
+        var dead: UInt32 = 0
+        var chars = [UniChar](repeating: 0, count: 8)
+        var length = 0
+        let status = UCKeyTranslate(
+            layout,
+            UInt16(code),
+            UInt16(kUCKeyActionDisplay),
+            modifierState,
+            UInt32(LMGetKbdType()),
+            OptionBits(kUCKeyTranslateNoDeadKeysMask),
+            &dead,
+            chars.count,
+            &length,
+            &chars
+        )
+        if status != noErr || length <= 0 { return nil }
+        return String(utf16CodeUnits: chars, count: length)
+    }
+}
+
+func modifierState(_ flags: CGEventFlags) -> UInt32 {
+    var state: UInt32 = 0
+    if flags.contains(.maskShift) { state |= 2 }
+    if flags.contains(.maskAlternate) { state |= 8 }
+    return state
+}
+
+func layoutCode(for glyph: String) -> (code: Int, modifier: UInt32)? {
+    let unmanaged = TISCopyCurrentKeyboardLayoutInputSource()
+        ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
+    guard let unmanaged else { return nil }
+    let source = unmanaged.takeRetainedValue()
+    guard let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    let data = Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue()
+    guard let bytes = CFDataGetBytePtr(data) else { return nil }
+    let wanted = Array(glyph.utf16)
+    return bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
+        let states: [UInt32] = [0, 2, 8, 10]
+        for modifier in states {
+            for keyCode in 0..<128 {
+                var dead: UInt32 = 0
+                var chars = [UniChar](repeating: 0, count: 8)
+                var length = 0
+                let status = UCKeyTranslate(
+                    layout,
+                    UInt16(keyCode),
+                    UInt16(kUCKeyActionDisplay),
+                    modifier,
+                    UInt32(LMGetKbdType()),
+                    OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                    &dead,
+                    chars.count,
+                    &length,
+                    &chars
+                )
+                if status != noErr || Int(length) != wanted.count { continue }
+                if Array(chars.prefix(Int(length))) == wanted { return (code: keyCode, modifier: modifier) }
+            }
+        }
+        return nil
+    }
+}
+
+func explicitCharacter(_: String, _ glyph: String, _ code: Int?, _ flags: CGEventFlags) -> (text: String, code: Int, modifier: UInt32)? {
+    let state = modifierState(flags)
+    // shift+slash is the US slash key, not the key that currently produces "/".
+    if let code {
+        guard let produced = translateKey(CGKeyCode(code), state), !produced.isEmpty else { return nil }
+        return (produced, code, state)
+    }
+    if let hit = layoutCode(for: glyph) {
+        guard let produced = translateKey(CGKeyCode(hit.code), state), !produced.isEmpty else { return nil }
+        return (produced, hit.code, state)
+    }
+    return nil
+}
+
+func postLayoutKey(_ code: Int, _ modifier: UInt32, _ app: NSRunningApplication) throws {
+    var postFlags = CGEventFlags()
+    if modifier & 2 != 0 { postFlags.insert(.maskShift) }
+    if modifier & 8 != 0 { postFlags.insert(.maskAlternate) }
+    let key = CGKeyCode(code)
+    try postKey(key, true, postFlags, app)
+    try postKey(key, false, postFlags, app)
+}
+
+func resolveKey(_ name: String, _ fallback: Int?) -> (code: Int, shift: Bool)? {
+    switch name.lowercased() {
+    case "keypad_enter", "keypadenter", "kp_enter":
+        return (76, false)
+    default:
+        break
+    }
+    if let glyph = keyGlyph(name), let mapped = layoutCode(for: glyph) {
+        return (mapped.code, (mapped.modifier & 2) != 0)
+    }
+    if let fallback { return (fallback, false) }
+    return nil
+}
+
+func isReturnKey(_ name: String, _ code: CGKeyCode) -> Bool {
+    let folded = name.lowercased()
+    return code == 36 || code == 76 || folded == "return" || folded == "enter" || folded == "kp_enter" || folded == "keypad_enter" || folded == "keypadenter"
+}
+
+func findPressable(_ root: AXUIElement, _ character: Character, _ limit: Int) -> AXUIElement? {
+    var seen = 0
+    func visit(_ element: AXUIElement) -> AXUIElement? {
+        if seen >= limit { return nil }
+        seen += 1
+        if roleName(element) == "AXButton", matchingButton([element], character) != nil { return element }
+        for child in children(element) {
+            if let found = visit(child) { return found }
+        }
+        return nil
+    }
+    return visit(root)
+}
+
+func defaultButton(_ root: AXUIElement, _ limit: Int) -> AXUIElement? {
+    var seen = 0
+    func visit(_ element: AXUIElement) -> AXUIElement? {
+        if seen >= limit { return nil }
+        seen += 1
+        if roleName(element) == "AXButton" && axString(element, "AXSubrole") == "AXDefaultButton" && rawActions(element).contains("AXPress") {
+            return element
+        }
+        for child in children(element) {
+            if let found = visit(child) { return found }
+        }
+        return nil
+    }
+    return visit(root)
+}
+
+func labelMatches(_ labels: [String], _ tokens: [String]) -> Bool {
+    labels.contains { label in
+        tokens.contains { token in
+            if token.count <= 2 { return label == token }
+            return label == token || label.contains(token)
+        }
+    }
+}
+
+func isAllClearLabel(_ label: String) -> Bool {
+    label == "ac" || label == "allclear" || label == "all clear" || label.contains("all clear") || label.contains("allclear")
+}
+
+func isEntryClearLabel(_ label: String) -> Bool {
+    label == "c" || label == "clear"
+}
+
+func clearButton(_ buttons: [AXUIElement], _ allClear: Bool) -> AXUIElement? {
+    buttons.first { element in
+        rawActions(element).contains("AXPress") && buttonLabels(element).contains { label in
+            allClear ? isAllClearLabel(label) : isEntryClearLabel(label)
+        }
+    }
+}
+
+func pressOne(_ element: AXUIElement) throws {
+    if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
+        try fail("action_failed", "Button press failed")
+    }
+    pump(0.05)
+}
+
+func pressAllClear(_ app: NSRunningApplication) throws -> Bool {
+    guard let window = focusedWindow(elementApp(app)) else { return false }
+    let buttons = windowButtons(window, 400)
+    if !looksLikeKeypad(buttons) { return false }
+    if let all = clearButton(buttons, true) {
+        try pressOne(all)
+        return true
+    }
+    guard let entry = clearButton(buttons, false) else { return false }
+    try pressOne(entry)
+    let again = windowButtons(window, 400)
+    if let next = clearButton(again, true) ?? clearButton(again, false) {
+        try pressOne(next)
+    }
+    return true
+}
+
+func keypadCharacter(_ name: String) -> String? {
+    let folded = name.lowercased()
+    if folded.count == 4, folded.hasPrefix("kp_"), let digit = folded.last, digit.isNumber {
+        return String(digit)
+    }
+    switch folded {
+    case "kp_add", "kp_plus": return "+"
+    case "kp_subtract", "kp_minus": return "-"
+    case "kp_multiply": return "*"
+    case "kp_divide": return "/"
+    case "kp_decimal": return "."
+    case "kp_equal", "kp_equals": return "="
+    default: return nil
+    }
+}
+
+func keypadTokens(_ name: String) -> [String]? {
+    switch name.lowercased() {
+    case "delete", "del", "backspace", "bksp":
+        return ["delete", "backspace", "del"]
+    default:
+        if let glyph = keypadCharacter(name), let character = glyph.first {
+            return buttonTokens(character)
+        }
+        guard let glyph = keyGlyph(name), glyph.count == 1, let character = glyph.first else { return nil }
+        return buttonTokens(character)
+    }
+}
+
+func looksLikeKeypadWindow(_ app: NSRunningApplication) -> Bool {
+    guard let window = focusedWindow(elementApp(app)) else { return false }
+    return looksLikeKeypad(windowButtons(window, 400))
+}
+
+func pressProducedOnKeypad(_ app: NSRunningApplication, _ produced: String) throws -> Bool {
+    guard produced.count == 1, let character = produced.first, looksLikeKeypadWindow(app) else { return false }
+    guard let window = focusedWindow(elementApp(app)) else { return false }
+    guard let element = matchingButton(windowButtons(window, 400), character) else { return false }
+    try pressOne(element)
+    return true
+}
+
+func windowButtons(_ root: AXUIElement, _ limit: Int) -> [AXUIElement] {
+    var buttons: [AXUIElement] = []
+    func visit(_ element: AXUIElement) {
+        if buttons.count >= limit { return }
+        if roleName(element) == "AXButton" { buttons.append(element) }
+        for child in children(element) {
+            if buttons.count >= limit { return }
+            visit(child)
+        }
+    }
+    visit(root)
+    return buttons
+}
+
+func pressKeypadKey(_ app: NSRunningApplication, _ name: String) throws -> Bool {
+    let folded = name.lowercased()
+    if folded == "escape" || folded == "esc" { return try pressAllClear(app) }
+    guard let tokens = keypadTokens(name), let window = focusedWindow(elementApp(app)) else { return false }
+    let buttons = windowButtons(window, 400)
+    if !looksLikeKeypad(buttons) { return false }
+    guard let element = buttons.first(where: { rawActions($0).contains("AXPress") && labelMatches(buttonLabels($0), tokens) }) else {
+        return false
+    }
+    if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
+        try fail("action_failed", "Button press failed")
+    }
+    pump(0.02)
+    return true
+}
+
+func deliverReturn(_ app: NSRunningApplication) throws {
+    // Calculator Return presses Equals. TextEdit inserts the newline after the digit.
+    if looksLikeKeypadWindow(app), let window = focusedWindow(elementApp(app)) {
+        if let equals = findPressable(window, "=", 240),
+           AXUIElementPerformAction(equals, "AXPress" as CFString) == .success { return }
+    }
+    if let focused = ownedFocusedText(app) {
+        if isAddressField(focused) {
+            try confirmAddress(focused, app, (axCopy(focused, AX.value) as? String) ?? "")
+            return
+        }
+        if try insertText(focused, "\n") { return }
+        try fail("type_failed", "Return did not change the text")
+    }
+    if let window = focusedWindow(elementApp(app)) {
+        if let equals = findPressable(window, "=", 240),
+           AXUIElementPerformAction(equals, "AXPress" as CFString) == .success { return }
+        if let button = defaultButton(window, 240),
+           AXUIElementPerformAction(button, "AXPress" as CFString) == .success { return }
+    }
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    let focused = focusedBelongsToApp(app)
+    let before = textProbe(app)
+    try postKey(36, true, [], app)
+    try postKey(36, false, [], app)
+    if let focused, isTextEntry(focused) {
+        try requireTextChange(app, before, "\n")
+    }
+}
+
+func isEscapeKey(_ name: String, _ code: CGKeyCode) -> Bool {
+    let folded = name.lowercased()
+    return code == 53 || folded == "escape" || folded == "esc"
+}
+
+func cancelElement(_ element: AXUIElement) -> Bool {
+    guard rawActions(element).contains("AXCancel") else { return false }
+    return AXUIElementPerformAction(element, "AXCancel" as CFString) == .success
+}
+
+func closeOpenMenu(_ app: NSRunningApplication) -> Bool {
+    let root = elementApp(app)
+    var closed = false
+    if let focused = axElement(root, AX.focusedUIElement) {
+        var current: AXUIElement? = focused
+        var depth = 0
+        while let item = current, depth < 8 {
+            let role = roleName(item)
+            if role == "AXMenu" || role == "AXMenuBarItem" || role == "AXMenuItem" {
+                if cancelElement(item) { closed = true }
+            }
+            current = axElement(item, AX.parent)
+            depth += 1
+        }
+    }
+    if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu) {
+        for item in children(bar) where roleName(item) == "AXMenuBarItem" {
+            let showing = menuOpen(item) || menuRemembered(item, app.processIdentifier)
+            if !showing { continue }
+            if cancelElement(item) { closed = true }
+            for child in children(item) where roleName(child) == "AXMenu" {
+                if cancelElement(child) { closed = true }
+            }
+        }
+    }
+    forgetMenus(app.processIdentifier)
+    return closed
+}
+
+func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ flags: CGEventFlags) throws -> Bool {
+    if keys.count != 1 { return false }
+    if !flags.intersection([.maskCommand, .maskControl]).isEmpty { return false }
+    let name = keys[0].0
+    guard let glyph = keyGlyph(name) else { return false }
+    let explicit = !flags.intersection([.maskShift, .maskAlternate]).isEmpty
+    let produced: String
+    let send: () throws -> Void
+    if explicit {
+        guard let mapped = explicitCharacter(name, glyph, keys[0].1, flags) else {
+            try fail("type_failed", "The layout did not produce a character")
+        }
+        produced = mapped.text
+        send = { try postLayoutKey(mapped.code, mapped.modifier, app) }
+    } else {
+        produced = glyph
+        send = {
+            if let mapped = layoutCode(for: glyph) {
+                try postLayoutKey(mapped.code, mapped.modifier, app)
+            } else {
+                try postUnicode(glyph, app)
+            }
+        }
+    }
+    if looksLikeKeypadWindow(app) {
+        let before = textProbe(app)
+        if try pressProducedOnKeypad(app, produced) { return true }
+        if let focused = ownedFocusedText(app) {
+            if try insertText(focused, produced, true) { return true }
+        }
+        if textProbe(app) != before { return true }
+        guard mayPostKeyEvents(app) else {
+            try fail("no_focused_element", "No focused text element in the target app")
+        }
+        try send()
+        if textProbe(app) != before || ownedFocusedText(app) == nil { return true }
+        try fail("type_failed", "Typed text did not appear in the focused element")
+    }
+    if let focused = ownedFocusedText(app) {
+        if try insertText(focused, produced) { return true }
+        try fail("type_failed", "Typed text did not appear in the focused element")
+    }
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    let before = textProbe(app)
+    try send()
+    try requireTextChange(app, before, produced)
+    return true
+}
+
+func pasteboardHTML() -> String {
+    NSPasteboard.general.string(forType: .html) ?? ""
+}
+
+func postCommandV(_ app: NSRunningApplication) throws {
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    try postKey(9, true, .maskCommand, app)
+    try postKey(9, false, .maskCommand, app)
+}
+
+func deliverPaste(_ app: NSRunningApplication) throws {
+    let rich = pasteboardHTML()
+    if !rich.isEmpty {
+        guard let focused = ownedFocusedText(app) else {
+            try fail("no_focused_element", "No focused text element in the target app")
+        }
+        focusElement(focused, app)
+        let before = (axCopy(focused, AX.value) as? String) ?? ""
+        try postCommandV(app)
+        let deadline = Date().addingTimeInterval(0.6)
+        while Date() < deadline {
+            let after = (axCopy(focused, AX.value) as? String) ?? ""
+            if after != before { return }
+            pump(0.05)
+        }
+        return
+    }
+    let value = NSPasteboard.general.string(forType: .string) ?? ""
+    if value.isEmpty { try fail("type_failed", "The clipboard is empty") }
+    guard let focused = ownedFocusedText(app) else {
+        try fail("no_focused_element", "No focused text element in the target app")
+    }
+    if try insertText(focused, value) { return }
+    try fail("type_failed", "Paste did not appear in the focused element")
+}
+
+func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
+    let (eventFlags, keys) = combo(from: message)
+    let names = keys.map { $0.0 }
+    if names.contains(where: isNavigationKey) { clearRecentCaret() }
+    let (resolvedFlags, codes) = try resolvedKeys(message)
+    if codes.isEmpty && eventFlags.isEmpty && !names.contains(where: isTypingName) {
+        try fail("key_not_found", "keyNotFound(\"\")")
+    }
+    let paired = !codes.isEmpty && codes.count == names.count
+    let returning = paired && eventFlags.isEmpty && zip(names, codes).allSatisfy { isReturnKey($0.0, $0.1) }
+    if returning {
+        try deliverReturn(app)
+        return
+    }
+    let escaping = paired && eventFlags.isEmpty && zip(names, codes).allSatisfy { isEscapeKey($0.0, $0.1) }
+    if escaping && closeOpenMenu(app) { return }
+    let pasting = eventFlags.contains(.maskCommand)
+        && !eventFlags.contains(.maskShift)
+        && !eventFlags.contains(.maskControl)
+        && !eventFlags.contains(.maskAlternate)
+        && names.count == 1
+        && names[0].lowercased() == "v"
+    if pasting {
+        try deliverPaste(app)
+        return
+    }
+    if names.count == 1 && eventFlags.intersection([.maskCommand, .maskControl]).isEmpty {
+        if eventFlags.isEmpty, try pressKeypadKey(app, names[0]) { return }
+        if let glyph = keypadCharacter(names[0]), try deliverCharacter(app, [(glyph, nil)], eventFlags) { return }
+    }
+    if try deliverCharacter(app, keys, eventFlags) { return }
+    if codes.isEmpty && resolvedFlags.isEmpty { return }
+    guard mayPostKeyEvents(app) else {
+        try fail("no_focused_element", "No focused element in the target app")
+    }
+    let duration = number(message["duration"]) ?? 0
+    let pid = app.processIdentifier
+    for code in codes {
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = resolvedFlags
+        postKeyEvent(event, pid)
+    }
+    if duration > 0 { pump(min(duration, 10)) }
+    for code in codes.reversed() {
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
+        event?.flags = resolvedFlags
+        postKeyEvent(event, pid)
+    }
+}
+
+func attributeText(_ raw: CFTypeRef?) -> String? {
+    if let value = raw as? String { return value }
+    if let value = raw as? NSNumber { return value.stringValue }
+    return nil
+}
+
+func setValue(_ message: [String: Any], _ tree: BuiltTree) throws {
+    clearRecentCaret()
+    let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
+    let value = text(message["value"]) ?? ""
+    guard valueIsSettable(element) else {
+        try fail("not_editable", "Element value is not settable")
+    }
+    let app = NSRunningApplication(processIdentifier: tree.pid)
+    if webAncestor(element) != nil, let app {
+        focusWebText(element, app)
+    }
+    _ = AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString)
+    if attributeText(axCopy(element, AX.value)) == value { return }
+    pump(0.05)
+    if attributeText(axCopy(element, AX.value)) == value { return }
+    if webAncestor(element) != nil, let app {
+        let current = attributeText(axCopy(element, AX.value)) ?? ""
+        var all = CFRange(location: 0, length: (current as NSString).length)
+        if let boxed = AXValueCreate(.cfRange, &all) {
+            _ = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, boxed)
+        }
+        if (try? insertText(element, value, true)) == true { return }
+        if attributeText(axCopy(element, AX.value)) == value { return }
+        if mayPostKeyEvents(app) {
+            try postKey(0, true, .maskCommand, app)
+            try postKey(0, false, .maskCommand, app)
+            try postChunks(value, app)
+            pump(0.05)
+            if attributeText(axCopy(element, AX.value)) == value { return }
+        }
+    }
+    try fail("not_editable", "Element value did not change")
+}
+
+func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: Any] {
+    clearRecentCaret()
+    let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
+    let needle = text(message["text"]) ?? ""
+    let prefix = text(message["prefix"])
+    let suffix = text(message["suffix"])
+    let mode = text(message["selectionType"]) ?? "text"
+    let haystack = axCopy(element, AX.value) as? String ?? ""
+    var matches: [Int] = []
+    var search = haystack.startIndex
+    while search <= haystack.endIndex {
+        guard let range = haystack.range(of: needle, range: search..<haystack.endIndex) else { break }
+        let before = haystack[..<range.lowerBound]
+        let after = haystack[range.upperBound...]
+        let prefixOk = prefix == nil || before.hasSuffix(prefix!)
+        let suffixOk = suffix == nil || after.hasPrefix(suffix!)
+        if prefixOk && suffixOk {
+            matches.append(haystack.distance(from: haystack.startIndex, to: range.lowerBound))
+        }
+        search = haystack.index(after: range.lowerBound)
+        if needle.isEmpty { break }
+    }
+    if matches.isEmpty { try fail("text_not_found", "No match for \(needle)") }
+    if matches.count > 1 { try fail("ambiguous_match", "More than one match for \(needle)") }
+    let start = matches[0]
+    let end = mode == "cursor_before" ? start : start + needle.utf16.count
+    let caret = mode == "cursor_before" ? start : end
+    var range = CFRange(location: mode == "text" ? start : caret, length: mode == "text" ? needle.utf16.count : 0)
+    if let value = AXValueCreate(.cfRange, &range) {
+        let error = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, value)
+        if error != .success { try fail("select_failed", "Could not set the selection (\(error.rawValue))") }
+    }
+    lastSelectedText = element
+    if let app = NSRunningApplication(processIdentifier: tree.pid), !elementIsFocused(element, app) || webAncestor(element) != nil {
+        if isNativeTextView(element) {
+            _ = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
+        } else {
+            focusWebText(element, app)
+            if let again = AXValueCreate(.cfRange, &range) {
+                _ = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, again)
+            }
+        }
+    }
+    noteCaret(caret)
+    return ["start": start, "end": end, "caret": caret]
+}
+
+func secondary(_ message: [String: Any], _ tree: BuiltTree) throws {
+    let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
+    let action = text(message["action"]) ?? ""
+    let wanted = friendlyAction(action)
+    let rawWanted = axActionName(wanted)
+    let raw = rawActions(element)
+    guard let actual = raw.first(where: { $0 == action || $0 == rawWanted || friendlyAction($0) == wanted }) else {
+        try fail("unknown_action", "Element exposes \(actions(element)), not \(action)")
+    }
+    let hostWindow = owningWindow(element)
+    let beforeFrame = hostWindow.flatMap(axFrame)
+    let error = AXUIElementPerformAction(element, actual as CFString)
+    if error != .success {
+        var happened = false
+        if wanted == "zoom" {
+            pump(0.08)
+            if framesDiffer(beforeFrame, hostWindow.flatMap(axFrame)) {
+                happened = true
+            } else if let hostWindow, let button = zoomButton(hostWindow) {
+                let pressed = AXUIElementPerformAction(button, "AXPress" as CFString)
+                pump(0.08)
+                happened = pressed == .success || framesDiffer(beforeFrame, axFrame(hostWindow))
+            }
+        }
+        if !happened { try fail("action_failed", "Action \(wanted) failed (\(error.rawValue))") }
+    }
+    if roleName(element) == "AXMenuBarItem" && (wanted == "press" || actual == "AXPress" || actual == "AXShowMenu") {
+        rememberMenu(element, tree.pid)
+        waitForMenu(element)
+    }
+}
+
+func clipboardGet() -> [String: Any] {
+    let board = NSPasteboard.general
+    return [
+        "text": board.string(forType: .string) ?? "",
+        "html": board.string(forType: .html) ?? "",
+        "markdown": board.string(forType: .string) ?? "",
+        "format": "text",
+    ]
+}
+
+func edgeSpaceSpan(_ spaces: String) -> String {
+    "<span style=\"white-space:pre\">" + spaces + "</span>"
+}
+
+func preserveEdgeSpaces(_ fragment: String) -> String {
+    var start = fragment.startIndex
+    while start < fragment.endIndex && fragment[start] == " " {
+        start = fragment.index(after: start)
+    }
+    var end = fragment.endIndex
+    while end > start {
+        let previous = fragment.index(before: end)
+        if fragment[previous] != " " { break }
+        end = previous
+    }
+    if start == fragment.startIndex && end == fragment.endIndex { return fragment }
+    let lead = String(fragment[..<start])
+    let trail = String(fragment[end...])
+    let core = String(fragment[start..<end])
+    return (lead.isEmpty ? "" : edgeSpaceSpan(lead)) + core + (trail.isEmpty ? "" : edgeSpaceSpan(trail))
+}
+
+func htmlPasteboard(_ fragment: String) -> String {
+    let kept = preserveEdgeSpaces(fragment)
+    let body = kept.contains("<html") ? kept : """
+    <!DOCTYPE html><html><head><meta charset="utf-8"></head><body><!--StartFragment-->\(kept)<!--EndFragment--></body></html>
+    """
+    return body
+}
+
+func clipboardSet(_ message: [String: Any]) {
+    let board = NSPasteboard.general
+    board.clearContents()
+    let format = text(message["format"]) ?? "text"
+    let value = text(message["text"]) ?? ""
+    let html = text(message["html"]) ?? ""
+    if (format == "html" || format == "md"), !html.isEmpty {
+        board.setString(htmlPasteboard(html), forType: .html)
+        board.setString(value, forType: .string)
+        return
+    }
+    if format == "html" {
+        board.setString(htmlPasteboard(value), forType: .html)
+    }
+    board.setString(value, forType: .string)
+}
+
+func axWindowID(_ element: AXUIElement) -> CGWindowID? {
+    typealias Getter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+    let getter = unsafeBitCast(symbol, to: Getter.self)
+    var wid: CGWindowID = 0
+    if getter(element, &wid) != .success || wid == 0 { return nil }
+    return wid
+}
+
+func cgWindowRecord(_ wid: CGWindowID) -> [String: Any]? {
+    guard let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    return info.first { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == wid }
+}
+
+func imageIsBlank(_ image: CGImage) -> Bool {
+    let sampleW = min(max(image.width, 1), 24)
+    let sampleH = min(max(image.height, 1), 24)
+    var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+    let blank = pixels.withUnsafeMutableBytes { raw -> Bool in
+        guard let context = CGContext(
+            data: raw.baseAddress,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+        var low = 255
+        var high = 0
+        var index = 0
+        while index + 2 < raw.count {
+            let red = Int(raw[index])
+            let green = Int(raw[index + 1])
+            let blue = Int(raw[index + 2])
+            low = min(low, min(red, min(green, blue)))
+            high = max(high, max(red, max(green, blue)))
+            index += 4
+        }
+        return high - low <= 14
+    }
+    return blank
+}
+
+func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
+    let targetW = max(width, 1)
+    let targetH = max(height, 1)
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    if let context = CGContext(
+        data: nil,
+        width: targetW,
+        height: targetH,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: bitmapInfo
+    ) {
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
+        if let copy = context.makeImage(),
+           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+            return data
+        }
+    }
+    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+}
+
+final class CapturedShot: @unchecked Sendable {
+    var data: Data?
+    var message: String?
+    var width = 0
+    var height = 0
+    var done = false
+}
+
+func connectWindowServer() {
+    let app = NSApplication.shared
+    if app.activationPolicy() != .accessory {
+        _ = app.setActivationPolicy(.accessory)
+    }
+    _ = CGMainDisplayID()
+    _ = CGSessionCopyCurrentDictionary()
+    _ = CGEvent(source: nil)?.location
+}
+
+func backingScale(_ frame: CGRect) -> CGFloat {
+    let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main
+    let scale = screen?.backingScaleFactor ?? 2
+    return scale > 0 ? scale : 2
+}
+
+func singleFault(_ message: String) -> String {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "Could not capture the window." }
+    if trimmed.contains("CGS_REQUIRE_INIT") {
+        return "CoreGraphics was not initialized (CGS_REQUIRE_INIT)."
+    }
+    let line = trimmed.split(whereSeparator: \.isNewline).first.map(String.init) ?? trimmed
+    if line.count > 300 { return String(line.prefix(300)) }
+    return line
+}
+
+func captureFailure(_ error: Error) -> String {
+    let text = error.localizedDescription
+    let folded = text.lowercased()
+    if folded.contains("invalid parameter") || folded.contains("invalid argument") {
+        return "Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter)."
+    }
+    return singleFault(text)
+}
+
+func oneCaptureLine(_ value: String) -> String {
+    value.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func appendCaptureError(_ existing: String?, _ next: String) -> String {
+    let addition = oneCaptureLine(next)
+    let current = oneCaptureLine(existing ?? "")
+    if current.isEmpty { return addition }
+    if addition.isEmpty || current.contains(addition) { return current }
+    let marker = " Fallback: "
+    let suffix = marker + addition
+    if let range = current.range(of: marker) {
+        let prior = String(current[..<range.lowerBound])
+        let ending = String(current[range.lowerBound...]) + suffix
+        let room = max(0, 300 - ending.count)
+        return String(prior.prefix(room)) + ending
+    }
+    let room = max(0, 300 - suffix.count)
+    return String(current.prefix(room)) + suffix
+}
+
+func windowFacts(_ window: SCWindow, _ record: [String: Any]?) -> String {
+    let layer = (record?[kCGWindowLayer as String] as? NSNumber)?.intValue ?? window.windowLayer
+    let sharing = (record?[kCGWindowSharingState as String] as? NSNumber)?.intValue
+    let width = Int(window.frame.width.rounded())
+    let height = Int(window.frame.height.rounded())
+    var parts = ["layer \(layer)", window.isOnScreen ? "on-screen" : "off-screen", "frame \(width)x\(height)"]
+    if let sharing {
+        let name: String
+        switch sharing {
+        case 0: name = "none"
+        case 1: name = "read-only"
+        case 2: name = "read-write"
+        default: name = "\(sharing)"
+        }
+        parts.append("sharing \(name)")
+    }
+    return parts.joined(separator: ", ")
+}
+
+func withWindowFacts(_ message: String, _ facts: String) -> String {
+    guard !facts.isEmpty, message.lowercased().contains("invalid parameter"), !message.contains(facts) else { return message }
+    return message + " Window: " + facts + "."
+}
+
+func displayCropRect(_ window: SCWindow, _ axFrame: CGRect, _ display: SCDisplay?) -> CGRect? {
+    guard window.isOnScreen, let display else { return nil }
+    let sc = window.frame
+    let rect = (sc.width >= 2 && sc.height >= 2) ? sc : axFrame
+    if rect.width < 2 || rect.height < 2 { return nil }
+    if !display.frame.intersects(rect) { return nil }
+    return rect
+}
+
+func cgWindowList() -> [[String: Any]] {
+    CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+}
+
+func cgBounds(_ value: Any?) -> CGRect? {
+    guard let dict = value as? [String: Any] else { return nil }
+    func number(_ key: String) -> Double? {
+        (dict[key] as? NSNumber)?.doubleValue
+    }
+    guard let x = number("X"), let y = number("Y"), let width = number("Width"), let height = number("Height") else {
+        return nil
+    }
+    return CGRect(x: x, y: y, width: width, height: height)
+}
+
+func cgOnScreen(_ record: [String: Any]) -> Bool {
+    let value = record[kCGWindowIsOnscreen as String]
+    if let number = value as? NSNumber { return number.boolValue }
+    if let flag = value as? Bool { return flag }
+    return false
+}
+
+func cgLayer(_ record: [String: Any]) -> Int? {
+    (record[kCGWindowLayer as String] as? NSNumber)?.intValue
+}
+
+func cgWindowID(_ record: [String: Any]) -> CGWindowID {
+    (record[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+}
+
+func cgOwnerName(_ record: [String: Any]) -> String {
+    (record[kCGWindowOwnerName as String] as? String) ?? ""
+}
+
+func cgWindowTitle(_ record: [String: Any]) -> String {
+    (record[kCGWindowName as String] as? String) ?? ""
+}
+
+func isIgnoredCover(_ record: [String: Any], _ frame: CGRect) -> Bool {
+    let owner = cgOwnerName(record).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let name = cgWindowTitle(record).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if owner == "dock" || name == "dock" { return true }
+    if owner == "notification center" || name == "notification center" { return true }
+    if owner == "control center" || owner == "controlcenter" { return true }
+    if owner == "systemuiserver" { return true }
+    if owner == "window server" && (name.contains("menu") || name == "cursor" || name == "menubar") { return true }
+    if owner == "windowmanager" || owner == "window manager" { return true }
+    if owner == "chatgpt computer use" && name == "software cursor" { return true }
+    let layer = cgLayer(record) ?? 0
+    let systemOwner = owner.isEmpty || owner == "window server" || owner == "dock"
+        || owner == "notification center" || owner == "control center" || owner == "systemuiserver"
+        || owner == "windowmanager" || owner == "window manager"
+    if layer >= 20, systemOwner, let bounds = cgBounds(record[kCGWindowBounds as String]),
+       bounds.width >= frame.width, bounds.height >= frame.height, frame.intersects(bounds) {
+        return true
+    }
+    return false
+}
+
+func overlapCovers(_ frame: CGRect, _ record: [String: Any]) -> String? {
+    if isIgnoredCover(record, frame) { return nil }
+    guard let bounds = cgBounds(record[kCGWindowBounds as String]) else { return "unknown" }
+    if bounds.isEmpty || frame.isEmpty { return nil }
+    if frame.intersects(bounds) { return "covered" }
+    return nil
+}
+
+func windowCoverage(_ wid: CGWindowID, _ frame: CGRect) -> String {
+    guard let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], wid) as? [[String: Any]] else {
+        return "unknown"
+    }
+    for record in above {
+        if cgWindowID(record) == wid { continue }
+        if let verdict = overlapCovers(frame, record) { return verdict }
+    }
+    guard let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        return "unknown"
+    }
+    guard let target = onScreen.first(where: { cgWindowID($0) == wid }), let targetLayer = cgLayer(target) else {
+        return "unknown"
+    }
+    for record in onScreen {
+        if cgWindowID(record) == wid { continue }
+        if isIgnoredCover(record, frame) { continue }
+        guard let bounds = cgBounds(record[kCGWindowBounds as String]) else { return "unknown" }
+        if bounds.isEmpty || frame.isEmpty || !frame.intersects(bounds) { continue }
+        guard let layer = cgLayer(record) else { return "unknown" }
+        if layer > targetLayer { return "covered" }
+    }
+    return "clear"
+}
+
+func stripThumbnail(_ onScreenW: Int, _ onScreenH: Int, _ reportedW: Int, _ reportedH: Int) -> Bool {
+    reportedW >= 200 && reportedH >= 200 && onScreenW <= 140 && onScreenH <= 140
+}
+
+func onScreenStrip(_ window: SCWindow, _ record: [String: Any]?, _ reportedW: Int, _ reportedH: Int) -> Bool {
+    let scW = max(Int(window.frame.width.rounded()), 1)
+    let scH = max(Int(window.frame.height.rounded()), 1)
+    if stripThumbnail(scW, scH, reportedW, reportedH) { return true }
+    if let bounds = record.flatMap({ cgBounds($0[kCGWindowBounds as String]) }) {
+        let cgW = max(Int(bounds.width.rounded()), 1)
+        let cgH = max(Int(bounds.height.rounded()), 1)
+        if stripThumbnail(cgW, cgH, reportedW, reportedH) { return true }
+    }
+    return false
+}
+
+func captureSaysNotVisible(_ message: String?) -> Bool {
+    message?.contains("The window is not visible.") == true
+}
+
+func windowIsCovered(_ wid: CGWindowID, _ frame: CGRect) -> Bool {
+    windowCoverage(wid, frame) != "clear"
+}
+
+func coveredCropMessage(_ coverage: String) -> String? {
+    switch coverage {
+    case "covered":
+        return "The window is covered by another window."
+    case "unknown":
+        return "Could not determine whether the window is covered."
+    default:
+        return nil
+    }
+}
+
+@MainActor
+func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true, _ scaleToFit: Bool = true) async throws -> CGImage {
+    let filter: SCContentFilter
+    let config = SCStreamConfiguration()
+    config.width = max(pixelW, 1)
+    config.height = max(pixelH, 1)
+    config.preservesAspectRatio = true
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.scalesToFit = scaleToFit
+    if thumbnail, let display {
+        filter = SCContentFilter(display: display, including: [window])
+        let width = max(window.frame.width, 1)
+        let height = max(window.frame.height, 1)
+        let x = window.frame.minX - display.frame.minX
+        let y = flipY ? display.frame.maxY - window.frame.maxY : window.frame.minY - display.frame.minY
+        let bounds = CGRect(x: 0, y: 0, width: max(display.frame.width, 1), height: max(display.frame.height, 1))
+        let clipped = CGRect(x: x, y: y, width: width, height: height).intersection(bounds)
+        if clipped.width < 1 || clipped.height < 1 {
+            throw NSError(domain: "opensky.capture", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter).",
+            ])
+        }
+        config.sourceRect = clipped
+        config.width = max(Int((CGFloat(pixelW) * clipped.width / width).rounded()), 1)
+        config.height = max(Int((CGFloat(pixelH) * clipped.height / height).rounded()), 1)
+    } else {
+        filter = SCContentFilter(desktopIndependentWindow: window)
+        config.ignoreShadowsSingleWindow = ignoreShadows
+    }
+    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
+@MainActor
+func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ windowOnly: Bool) async throws -> CGImage {
+    let filter: SCContentFilter
+    if windowOnly {
+        filter = SCContentFilter(display: display, including: [window])
+    } else {
+        filter = SCContentFilter(display: display, excludingWindows: [])
+    }
+    let config = SCStreamConfiguration()
+    config.preservesAspectRatio = true
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.scalesToFit = true
+    let width = max(rect.width, 1)
+    let height = max(rect.height, 1)
+    let x = rect.minX - display.frame.minX
+    let y = flipY ? display.frame.maxY - rect.maxY : rect.minY - display.frame.minY
+    let bounds = CGRect(x: 0, y: 0, width: max(display.frame.width, 1), height: max(display.frame.height, 1))
+    let clipped = CGRect(x: x, y: y, width: width, height: height).intersection(bounds)
+    if clipped.width < 1 || clipped.height < 1 {
+        throw NSError(domain: "opensky.capture", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter).",
+        ])
+    }
+    config.sourceRect = clipped
+    config.width = max(Int((CGFloat(pixelW) * clipped.width / width).rounded()), 1)
+    config.height = max(Int((CGFloat(pixelH) * clipped.height / height).rounded()), 1)
+    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
+@MainActor
+func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "", _ scaleToFit: Bool = true) async -> (CGImage?, String?) {
+    do {
+        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows, scaleToFit), nil)
+    } catch {
+        return (nil, withWindowFacts(captureFailure(error), facts))
+    }
+}
+
+@MainActor
+func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ facts: String, _ windowOnly: Bool) async -> (CGImage?, String?) {
+    do {
+        return (try await captureDisplayCrop(display, window, rect, pixelW, pixelH, flipY, windowOnly), nil)
+    } catch {
+        return (nil, withWindowFacts(captureFailure(error), facts))
+    }
+}
+
+typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+
+func captureWindowBacking(_ wid: CGWindowID) -> CGImage? {
+    guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage") else { return nil }
+    let create = unsafeBitCast(symbol, to: WindowImageFn.self)
+    let list: UInt32 = 1 << 3
+    let imageOptions: UInt32 = (1 << 0) | (1 << 3)
+    return create(.null, list, UInt32(wid), imageOptions)?.takeRetainedValue()
+}
+
+func contentRect(_ image: CGImage) -> CGRect {
+    let width = image.width
+    let height = image.height
+    let full = CGRect(x: 0, y: 0, width: width, height: height)
+    if width < 2 || height < 2 { return full }
+    let step = max(1, max(width, height) / 160)
+    let sampleW = max(1, (width + step - 1) / step)
+    let sampleH = max(1, (height + step - 1) / step)
+    var pixels = [UInt8](repeating: 255, count: sampleW * sampleH * 4)
+    let rect: CGRect? = pixels.withUnsafeMutableBytes { raw in
+        guard let context = CGContext(
+            data: raw.baseAddress,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+        var minX = sampleW
+        var minY = sampleH
+        var maxX = 0
+        var maxY = 0
+        var index = 0
+        var pixel = 0
+        while index + 2 < raw.count {
+            let red = Int(raw[index])
+            let green = Int(raw[index + 1])
+            let blue = Int(raw[index + 2])
+            if red < 248 || green < 248 || blue < 248 {
+                let x = pixel % sampleW
+                let y = pixel / sampleW
+                minX = min(minX, x)
+                minY = min(minY, y)
+                maxX = max(maxX, x + 1)
+                maxY = max(maxY, y + 1)
+            }
+            index += 4
+            pixel += 1
+        }
+        if maxX <= minX || maxY <= minY { return full }
+        return CGRect(x: minX * step, y: minY * step, width: (maxX - minX) * step, height: (maxY - minY) * step).intersection(full)
+    }
+    return rect ?? full
+}
+
+func croppedContent(_ image: CGImage) -> CGImage {
+    let rect = contentRect(image)
+    let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    if rect.width >= full.width * 0.9 && rect.height >= full.height * 0.9 { return image }
+    return image.cropping(to: rect) ?? image
+}
+
+func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
+    connectWindowServer()
+    let box = CapturedShot()
+    let axW = max(Int(axFrame.width), 1)
+    let axH = max(Int(axFrame.height), 1)
+    box.width = axW
+    box.height = axH
+    Task { @MainActor in
+        defer { box.done = true }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let window = content.windows.first(where: { $0.windowID == wid }) else {
+                box.message = "Window \(wid) is not in the shareable window list."
+                return
+            }
+            let record = cgWindowRecord(wid)
+            let layer = (record?[kCGWindowLayer as String] as? NSNumber)?.intValue ?? window.windowLayer
+            if layer != 0 || window.windowLayer != 0 {
+                box.message = "Window \(wid) is not a document window."
+                return
+            }
+            let title = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if title == "menu bar" || title == "menubar" {
+                box.message = "Window \(wid) is not a document window."
+                return
+            }
+            let parked = onScreenStrip(window, record, axW, axH)
+            let basis = parked ? window.frame : axFrame
+            let scale = backingScale(basis)
+            let fullW = max(Int((basis.width * scale).rounded()), 1)
+            let fullH = max(Int((basis.height * scale).rounded()), 1)
+            let shareArea = max(window.frame.width, 1) * max(window.frame.height, 1)
+            let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
+            let sidebar = axArea > 10_000 && shareArea < axArea * 0.75
+            let facts = windowFacts(window, record)
+            let screen = content.displays.first { $0.frame.intersects(window.frame.width >= 2 ? window.frame : axFrame) } ?? content.displays.first
+            let thumbScale = backingScale(window.frame)
+            let thumbW = max(Int((window.frame.width * thumbScale).rounded()), 1)
+            let thumbH = max(Int((window.frame.height * thumbScale).rounded()), 1)
+            let thumbPointW = max(Int(window.frame.width.rounded()), 1)
+            let thumbPointH = max(Int(window.frame.height.rounded()), 1)
+            func keep(_ image: CGImage, _ pointW: Int, _ pointH: Int) -> Bool {
+                if imageIsBlank(image) { return false }
+                box.data = jpegData(image, pointW, pointH)
+                if box.data == nil {
+                    box.message = "The window image could not be encoded."
+                } else {
+                    box.width = pointW
+                    box.height = pointH
+                    box.message = nil
+                }
+                return true
+            }
+            func kept(_ shot: (CGImage?, String?), _ pointW: Int, _ pointH: Int) -> Bool {
+                if let failure = shot.1 { box.message = appendCaptureError(box.message, failure) }
+                guard let image = shot.0 else { return false }
+                return keep(image, pointW, pointH)
+            }
+            if sidebar && !parked {
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
+            }
+            if parked, let backing = captureWindowBacking(window.windowID) {
+                let image = croppedContent(backing)
+                let pointW = max(Int(image.width), 1)
+                let pointH = max(Int(image.height), 1)
+                if image.width >= 200 && image.height >= 200 {
+                    if keep(image, axW, axH) { return }
+                } else if keep(image, pointW, pointH) { return }
+            }
+            let pointW = max(Int(basis.width.rounded()), 1)
+            let pointH = max(Int(basis.height.rounded()), 1)
+            if kept(await captureOne(window, fullW, fullH, nil, false, false, true, facts, !parked), pointW, pointH) { return }
+            if box.message?.lowercased().contains("invalid parameter") == true {
+                if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts, !parked), pointW, pointH) { return }
+            }
+            var blockedCrop: String?
+            let cropSource: CGRect? = parked ? window.frame : displayCropRect(window, axFrame, screen)
+            if let screen, let rect = cropSource {
+                let cropScale = backingScale(rect)
+                let cropW = max(Int((rect.width * cropScale).rounded()), 1)
+                let cropH = max(Int((rect.height * cropScale).rounded()), 1)
+                let cropPointW = max(Int(rect.width.rounded()), 1)
+                let cropPointH = max(Int(rect.height.rounded()), 1)
+                if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
+                if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, true), cropPointW, cropPointH) { return }
+                let coverage = parked ? "window-only" : windowCoverage(wid, rect)
+                if coverage == "clear" {
+                    if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, false), cropPointW, cropPointH) { return }
+                    if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, false), cropPointW, cropPointH) { return }
+                } else {
+                    blockedCrop = coveredCropMessage(coverage)
+                }
+            }
+            if !sidebar && !parked {
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
+                if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
+            }
+            box.data = nil
+            if let blockedCrop {
+                box.message = appendCaptureError(box.message, blockedCrop)
+            }
+            if box.message == nil { box.message = "The window image is blank." }
+        } catch {
+            box.message = appendCaptureError(box.message, captureFailure(error))
+        }
+    }
+    let deadline = Date().addingTimeInterval(12)
+    while !box.done && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    if !box.done { return (nil, "Screen capture timed out.", axW, axH) }
+    return (box.data, box.message, box.width, box.height)
+}
+
+func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String: Any] {
+    [
+        "error": message,
+        "width": width,
+        "height": height,
+        "fileWritten": false,
+        "mimeType": "image/jpeg",
+    ]
+}
+
+func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
+    connectWindowServer()
+    let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpg"
+    let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpg" : requested
+    let width = max(Int(tree.window.width), 1)
+    let height = max(Int(tree.window.height), 1)
+    let title = (tree.snapshot["windowTitle"] as? String) ?? ""
+    if message["forceError"] as? Bool == true {
+        return screenshotError(singleFault(text(message["forceMessage"]) ?? "Could not capture the window."), width, height)
+    }
+    guard let wid = axWindowID(tree.windowElement) else {
+        return screenshotError("Could not find window id \(title). The window is not in the window list.", width, height)
+    }
+    if !CGPreflightScreenCaptureAccess() {
+        return screenshotError("Screen Recording is not granted to this helper.", width, height)
+    }
+    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window)
+    guard let data else {
+        return screenshotError(singleFault(captureMessage ?? "Could not capture window \(wid)."), width, height)
+    }
+    do {
+        try data.write(to: URL(fileURLWithPath: path))
+    } catch {
+        return screenshotError("Could not write the screenshot.", width, height)
+    }
+    return ["path": path, "width": shotW, "height": shotH, "fileWritten": true, "mimeType": "image/jpeg"]
+}
+
+func framesDiffer(_ before: CGRect?, _ after: CGRect?) -> Bool {
+    guard let before, let after else { return false }
+    return abs(before.width - after.width) > 1
+        || abs(before.height - after.height) > 1
+        || abs(before.minX - after.minX) > 1
+        || abs(before.minY - after.minY) > 1
+}
+
+func owningWindow(_ element: AXUIElement) -> AXUIElement? {
+    var current: AXUIElement? = element
+    var depth = 0
+    while let item = current, depth < 40 {
+        if roleName(item) == "AXWindow" { return item }
+        current = axElement(item, AX.parent)
+        depth += 1
+    }
+    return nil
+}
+
+func zoomButton(_ window: AXUIElement) -> AXUIElement? {
+    var seen = 0
+    func visit(_ element: AXUIElement) -> AXUIElement? {
+        if seen >= 80 { return nil }
+        seen += 1
+        if roleName(element) == "AXButton" {
+            let subrole = axString(element, "AXSubrole")
+            if subrole == "AXZoomButton" || subrole == "AXFullScreenButton" { return element }
+        }
+        for child in children(element) {
+            if let found = visit(child) { return found }
+        }
+        return nil
+    }
+    return visit(window)
+}
+
+func scrollBar(_ area: AXUIElement, _ vertical: Bool) -> AXUIElement? {
+    let attribute = vertical ? AX.verticalScrollBar : AX.horizontalScrollBar
+    if let bar = axElement(area, attribute) { return bar }
+    for child in children(area) where roleName(child) == "AXScrollBar" {
+        let orientation = axString(child, AX.orientation)
+        if vertical && orientation != "AXHorizontalOrientation" { return child }
+        if !vertical && orientation == "AXHorizontalOrientation" { return child }
+    }
+    return nil
+}
+
+func scrollValue(_ element: AXUIElement) -> Double? {
+    guard let raw = axCopy(element, AX.value) else { return nil }
+    if let value = raw as? NSNumber { return value.doubleValue }
+    if let value = raw as? Double { return value }
+    if let value = raw as? Int { return Double(value) }
+    return nil
+}
+
+func knobFraction(_ bar: AXUIElement) -> Double? {
+    guard let barFrame = axFrame(bar) else { return nil }
+    let track = max(barFrame.width, barFrame.height)
+    if track <= 1 { return nil }
+    for child in children(bar) where roleName(child) == "AXValueIndicator" {
+        guard let knob = axFrame(child) else { continue }
+        let span = max(knob.width, knob.height)
+        if span <= 0 { continue }
+        let ratio = Double(span / track)
+        if ratio > 0 && ratio < 0.95 { return ratio }
+    }
+    return nil
+}
+
+func contentSpan(_ area: AXUIElement, _ vertical: Bool, _ viewport: Double) -> Double {
+    var best = viewport
+    var looked = 0
+    func visit(_ element: AXUIElement, _ depth: Int) {
+        if depth > 6 || looked > 80 { return }
+        looked += 1
+        let role = roleName(element)
+        if role == "AXScrollBar" || role == "AXLink" || role == "AXImage" { return }
+        if let frame = axFrame(element) {
+            let span = Double(vertical ? frame.height : frame.width)
+            if span > best { best = span }
+        }
+        if depth == 6 { return }
+        for child in children(element).prefix(12) {
+            visit(child, depth + 1)
+        }
+    }
+    for child in children(area).prefix(12) {
+        visit(child, 0)
+    }
+    return best
+}
+
+func textPageFraction(_ area: AXUIElement) -> Double? {
+    var looked = 0
+    func visit(_ element: AXUIElement, _ depth: Int) -> Double? {
+        if depth > 5 || looked > 30 { return nil }
+        looked += 1
+        let role = roleName(element)
+        if role == "AXTextArea" || role == "AXTextField" {
+            if let rawCount = axCopy(element, "AXNumberOfCharacters") as? NSNumber,
+               let rawRange = axCopy(element, "AXVisibleCharacterRange") {
+                var range = CFRange(location: 0, length: 0)
+                if AXValueGetValue(rawRange as! AXValue, .cfRange, &range) {
+                    let total = rawCount.doubleValue
+                    if total > 1 && range.length > 0 && Double(range.length) < total {
+                        return min(0.95, Double(range.length) / total)
+                    }
+                }
+            }
+        }
+        if depth == 5 { return nil }
+        for child in children(element).prefix(6) {
+            if let found = visit(child, depth + 1) { return found }
+        }
+        return nil
+    }
+    return visit(area, 0)
+}
+
+func pageFraction(_ area: AXUIElement, _ bar: AXUIElement, _ vertical: Bool, _ viewport: Double) -> Double? {
+    let content = contentSpan(area, vertical, viewport)
+    if content > viewport * 1.05 {
+        return min(0.95, viewport / content)
+    }
+    if let text = textPageFraction(area) { return text }
+    return knobFraction(bar)
+}
+
+func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+    var area: AXUIElement?
+    var best = CGFloat.greatestFiniteMagnitude
+    for element in tree.elements where roleName(element) == "AXScrollArea" {
+        guard let frame = axFrame(element), frame.contains(point) else { continue }
+        let size = max(frame.width, 1) * max(frame.height, 1)
+        if size < best {
+            best = size
+            area = element
+        }
+    }
+    guard let area, let areaFrame = axFrame(area) else { return false }
+    let vertical = direction == "up" || direction == "down"
+    guard let bar = scrollBar(area, vertical), let current = scrollValue(bar) else { return false }
+    let forward = direction == "down" || direction == "right"
+    let viewport = Double(max(vertical ? areaFrame.height : areaFrame.width, 1))
+    let fractional = current >= 0 && current <= 1
+    let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
+    if atEnd { return true }
+    let page: Double
+    if boolAttr(bar, AX.enabled) == false {
+        return false
+    }
+    if fractional {
+        guard let fraction = pageFraction(area, bar, vertical, viewport) else {
+            try fail("scroll_failed", "The scroll bar did not move")
+        }
+        page = fraction
+    } else {
+        page = viewport
+    }
+    var target = current + (forward ? pages * page : -pages * page)
+    if fractional { target = min(1, max(0, target)) }
+    if abs(target - current) >= 0.0001 {
+        let boxed = NSNumber(value: target)
+        if AXUIElementSetAttributeValue(bar, AX.value as CFString, boxed) != .success {
+            try fail("scroll_failed", "The scroll bar did not move")
+        }
+    }
+    let deadline = Date().addingTimeInterval(0.5)
+    var after = scrollValue(bar) ?? current
+    while abs(after - current) < 0.0001 && Date() < deadline {
+        pump(0.03)
+        after = scrollValue(bar) ?? after
+    }
+    if abs(after - current) < 0.0001 {
+        let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
+        if atEnd { return true }
+        try fail("scroll_failed", "The scroll bar did not move")
+    }
+    return true
+}
+
+func enclosingScrollArea(_ element: AXUIElement) -> AXUIElement? {
+    if roleName(element) == "AXScrollArea" { return element }
+    var current: AXUIElement? = element
+    var depth = 0
+    while let item = current, depth < 14 {
+        if roleName(item) == "AXScrollArea" { return item }
+        current = axElement(item, AX.parent)
+        depth += 1
+    }
+    if roleName(element) == "AXWebArea" {
+        for child in children(element).prefix(30) where roleName(child) == "AXScrollArea" {
+            return child
+        }
+    }
+    return nil
+}
+
+func visiblePoint(_ element: AXUIElement, _ window: CGRect, _ fallback: CGPoint) -> CGPoint {
+    guard let frame = axFrame(element) else { return fallback }
+    let visible = frame.intersection(window)
+    if visible.isNull || visible.isEmpty { return fallback }
+    return CGPoint(x: visible.midX, y: visible.midY)
+}
+
+func scrollViewport(_ tree: BuiltTree, _ message: [String: Any], _ vertical: Bool) -> CGFloat {
+    let point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
+    var best = CGFloat.greatestFiniteMagnitude
+    var span = vertical ? tree.window.height : tree.window.width
+    for element in tree.elements where roleName(element) == "AXScrollArea" {
+        guard let frame = axFrame(element), frame.contains(point) else { continue }
+        let size = max(frame.width, 1) * max(frame.height, 1)
+        if size < best {
+            best = size
+            span = vertical ? frame.height : frame.width
+        }
+    }
+    return max(span, 1)
+}
+
+func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) {
+    let direction = text(message["direction"]) ?? "down"
+    let pages = number(message["pages"]) ?? 1
+    let vertical = direction == "up" || direction == "down"
+    let viewport = scrollViewport(tree, message, vertical)
+    let pixels = Int32(max(1, Int((pages * Double(max(viewport, 1))).rounded())))
+    var wheel1: Int32 = 0
+    var wheel2: Int32 = 0
+    switch direction {
+    case "up": wheel1 = pixels
+    case "down": wheel1 = -pixels
+    case "left": wheel2 = pixels
+    case "right": wheel2 = -pixels
+    default: wheel1 = -pixels
+    }
+    let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0)
+    let x = number(message["x"]) ?? Double(tree.window.midX)
+    let y = number(message["y"]) ?? Double(tree.window.midY)
+    event?.location = CGPoint(x: x, y: y)
+    post(event, app.processIdentifier)
+    pump(0.08)
+}
+
+func looksLoading(_ element: AXUIElement) -> Bool {
+    let role = roleName(element).lowercased()
+    let name = (axString(element, AX.title) + " " + axString(element, AX.description)).lowercased()
+    if role.contains("progress") || role.contains("busy") { return true }
+    if name.contains("loading") || name.contains("spinner") { return true }
+    return false
+}
+
+func cheapLoading(_ app: NSRunningApplication) -> Bool {
+    let root = elementApp(app)
+    guard let window = focusedWindow(root) else { return false }
+    if looksLoading(window) { return true }
+    for child in children(window).prefix(40) {
+        if looksLoading(child) { return true }
+        for grand in children(child).prefix(8) where looksLoading(grand) { return true }
+    }
+    return false
+}
+
+func isLoading(_ tree: BuiltTree) -> Bool {
+    for node in tree.snapshot["nodes"] as? [[String: Any]] ?? [] {
+        let role = (text(node["role"]) ?? "").lowercased()
+        let name = (text(node["name"]) ?? "").lowercased()
+        if role.contains("progress") || name.contains("loading") || name.contains("spinner") { return true }
+    }
+    return false
+}
+
+func isoDate(_ date: Date) -> String {
+    ISO8601DateFormatter().string(from: date)
+}
+
+func spotlightApps() -> [[String: Any]] {
+    let query = NSMetadataQuery()
+    query.searchScopes = [NSMetadataQueryLocalComputerScope]
+    query.predicate = NSPredicate(format: "kMDItemContentTypeTree == %@", "com.apple.application-bundle")
+    query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
+    let box = LaunchBox()
+    let token = NotificationCenter.default.addObserver(
+        forName: .NSMetadataQueryDidFinishGathering,
+        object: query,
+        queue: .main
+    ) { _ in
+        query.disableUpdates()
+        box.done = true
+        box.semaphore.signal()
+    }
+    if !query.start() {
+        NotificationCenter.default.removeObserver(token)
+        return []
+    }
+    let deadline = Date().addingTimeInterval(1.5)
+    if Thread.isMainThread {
+        while !box.done && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+    } else {
+        _ = box.semaphore.wait(timeout: .now() + 1.5)
+    }
+    query.stop()
+    NotificationCenter.default.removeObserver(token)
+    if !box.done { return [] }
+    var items: [[String: Any]] = []
+    let limit = min(query.resultCount, 40)
+    for index in 0..<limit {
+        guard let item = query.result(at: index) as? NSMetadataItem else { continue }
+        let path = item.value(forAttribute: "kMDItemPath") as? String ?? ""
+        if !path.hasSuffix(".app") { continue }
+        let bundle = Bundle(url: URL(fileURLWithPath: path))
+        let id = bundle?.bundleIdentifier
+            ?? (item.value(forAttribute: "kMDItemCFBundleIdentifier") as? String)
+            ?? path
+        if backgroundBundles.contains(id) { continue }
+        let fallback = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        let name = (item.value(forAttribute: "kMDItemDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? fallback
+        let count = item.value(forAttribute: "kMDItemUseCount") as? NSNumber
+        var entry: [String: Any] = [
+            "id": id,
+            "displayName": name,
+            "path": path,
+            "isRunning": false,
+        ]
+        if let count { entry["useCount"] = count.intValue }
+        if let date = item.value(forAttribute: "kMDItemLastUsedDate") as? Date {
+            entry["lastUsedDate"] = isoDate(date)
+        }
+        items.append(entry)
+    }
+    return items
+}
+
+func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
+    let recent = spotlightApps()
+    var byPath: [String: [String: Any]] = [:]
+    for item in recent {
+        if let path = item["path"] as? String, !path.isEmpty { byPath[path] = item }
+    }
+    var seen = Set<String>()
+    var apps: [[String: Any]] = []
+    for app in running() {
+        let path = app.bundleURL?.path ?? ""
+        if !path.isEmpty { seen.insert(path) }
+        var entry = publicApp(app)
+        if let extra = byPath[path] {
+            if let count = extra["useCount"] { entry["useCount"] = count }
+            if let date = extra["lastUsedDate"] { entry["lastUsedDate"] = date }
+        }
+        apps.append(entry)
+    }
+    if !runningOnly {
+        var extras = 0
+        for item in recent {
+            if extras >= 4 { break }
+            let path = item["path"] as? String ?? ""
+            if path.isEmpty || seen.contains(path) || item["lastUsedDate"] == nil { continue }
+            apps.append(item)
+            extras += 1
+        }
+    }
+    apps.sort { left, right in
+        let leftRunning = (left["isRunning"] as? Bool ?? false) ? 1 : 0
+        let rightRunning = (right["isRunning"] as? Bool ?? false) ? 1 : 0
+        if leftRunning != rightRunning { return leftRunning > rightRunning }
+        let leftDate = left["lastUsedDate"] as? String
+        let rightDate = right["lastUsedDate"] as? String
+        if (leftDate == nil) != (rightDate == nil) { return leftDate != nil }
+        if let leftDate, let rightDate, leftDate != rightDate { return leftDate > rightDate }
+        let leftCount = left["useCount"] as? Int
+        let rightCount = right["useCount"] as? Int
+        if (leftCount == nil) != (rightCount == nil) { return leftCount != nil }
+        if let leftCount, let rightCount, leftCount != rightCount { return leftCount > rightCount }
+        return (left["displayName"] as? String ?? "") < (right["displayName"] as? String ?? "")
+    }
+    var seenIds = Set<String>()
+    var unique: [[String: Any]] = []
+    for app in apps {
+        let id = app["id"] as? String ?? ""
+        if !id.isEmpty {
+            if seenIds.contains(id) { continue }
+            seenIds.insert(id)
+        }
+        unique.append(app)
+    }
+    return unique
+}
+
+var overlayPanel: NSPanel?
+
+func setOverlay(_ active: Bool) {
+    DispatchQueue.main.async {
+        if !active {
+            overlayPanel?.orderOut(nil)
+            return
+        }
+        NSApplication.shared.setActivationPolicy(.accessory)
+        if overlayPanel == nil {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 80, y: 80, width: 66, height: 20),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.title = "Window"
+            panel.isFloatingPanel = true
+            panel.level = .statusBar
+            panel.backgroundColor = NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.86, alpha: 0.95)
+            panel.isOpaque = false
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+            overlayPanel = panel
+        }
+        overlayPanel?.orderFrontRegardless()
+    }
+}
+
+func handle(_ message: [String: Any]) throws -> [String: Any] {
+    let cmd = text(message["cmd"]) ?? ""
+    switch cmd {
+    case "overlay":
+        setOverlay(message["active"] as? Bool ?? false)
+        return ["ok": true]
+    case "ping":
+        let prompt = message["prompt"] as? Bool ?? false
+        let trusted: Bool
+        if prompt {
+            let options = [AX.trustedPrompt: true] as CFDictionary
+            trusted = AXIsProcessTrustedWithOptions(options)
+        } else {
+            trusted = AXIsProcessTrusted()
+        }
+        let screen: Bool
+        if #available(macOS 10.15, *) {
+            if prompt { screen = CGRequestScreenCaptureAccess() } else { screen = CGPreflightScreenCaptureAccess() }
+        } else {
+            screen = true
+        }
+        return ["platform": "macos", "accessibility": trusted, "screenRecording": screen]
+    case "list_apps":
+        let runningOnly = message["runningOnly"] as? Bool ?? true
+        return ["apps": listApps(runningOnly)]
+    case "ensure_app":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        return ["app": publicApp(app)]
+    case "tree":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let built = try buildTree(app)
+        publishTree(built)
+        return ["snapshot": built.snapshot]
+    case "screenshot":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        return screenshot(message, app, try buildTree(app))
+    case "click":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try click(message, app, try buildTree(app))
+        return ["ok": true]
+    case "drag":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let pid = app.processIdentifier
+        let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
+        let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
+        mouse(.leftMouseDown, from, .left, pid)
+        mouse(.leftMouseDragged, to, .left, pid)
+        mouse(.leftMouseUp, to, .left, pid)
+        return ["ok": true]
+    case "scroll":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let tree = try buildTree(app)
+        var point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
+        let direction = text(message["direction"]) ?? "down"
+        let pages = number(message["pages"]) ?? 1
+        if let rawIndex = number(message["elementIndex"]) {
+            let index = Int(rawIndex)
+            if index >= 0 && index < tree.elements.count {
+                let element = tree.elements[index]
+                point = visiblePoint(element, tree.window, point)
+                if let area = enclosingScrollArea(element) ?? (roleName(element) == "AXScrollArea" ? element : nil) {
+                    if try scrollByAccessibility(tree, CGPoint(x: point.x, y: point.y), direction, pages) {
+                        return ["ok": true]
+                    }
+                    if roleName(element) == "AXWebArea" || roleName(area) == "AXScrollArea" {
+                        var aimed = message
+                        aimed["x"] = point.x
+                        aimed["y"] = point.y
+                        scrollWheel(aimed, app, tree)
+                        return ["ok": true]
+                    }
+                }
+            }
+        }
+        if try scrollByAccessibility(tree, point, direction, pages) { return ["ok": true] }
+        scrollWheel(message, app, tree)
+        return ["ok": true]
+    case "type_text":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try typeText(message, app, try buildTree(app))
+        return ["ok": true]
+    case "press_key":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try pressKey(message, app)
+        return ["ok": true, "targeted": true]
+    case "set_value":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try setValue(message, try buildTree(app))
+        return ["ok": true]
+    case "select_text":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        return try selectText(message, try buildTree(app))
+    case "secondary":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try secondary(message, try buildTree(app))
+        return ["ok": true]
+    case "clipboard_get":
+        return clipboardGet()
+    case "clipboard_set":
+        clipboardSet(message)
+        return ["ok": true]
+    case "is_loading":
+        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        return ["loading": cheapLoading(app)]
+    case "release_keys":
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let pids = keyedPids
+        keyedPids.removeAll()
+        for pid in pids where pid == front {
+            for code: CGKeyCode in [55, 56, 58, 59, 63] {
+                let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
+                event?.postToPid(pid)
+            }
+        }
+        return ["ok": true]
+    case "cursor":
+        let point = CGEvent(source: nil)?.location ?? .zero
+        return ["X": Int(point.x), "Y": Int(point.y)]
+    default:
+        try fail("unknown_command", "Unknown command \(cmd)")
+    }
+}
+
+connectWindowServer()
+
+while let line = readLine() {
+    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { continue }
+    guard let data = trimmed.data(using: .utf8),
+          let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        emit(nil, false, error: ["code": "bad_json", "message": "Invalid JSON"])
+        continue
+    }
+    do {
+        emit(message["id"], true, result: try handle(message))
+    } catch let error as DriverError {
+        emit(message["id"], false, error: ["code": error.code, "message": error.message])
+    } catch {
+        emit(message["id"], false, error: ["code": "driver_error", "message": error.localizedDescription])
+    }
+}

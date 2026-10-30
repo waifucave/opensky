@@ -84,7 +84,7 @@ export class Sky {
 
   async list_apps() {
     const apps = await this.backend.listApps({ all: true });
-    return apps
+    const listed = apps
       .filter((app) => !HIDDEN_APPS.has(app.id))
       .map((app) => {
         const usage = this.usage.get(app.id) ?? {};
@@ -108,6 +108,7 @@ export class Sky {
         return (b.useCount ?? -Infinity) - (a.useCount ?? -Infinity)
           || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""));
       });
+    return sortedApps(listed);
   }
 
   async get_app_state(args) {
@@ -117,25 +118,31 @@ export class Sky {
     await this.#settle(app.id);
     const raw = await this.backend.tree(app);
     const previous = this.previousTextRead.get(app.id);
-    if (raw.minimized && previous?.snapshot) {
-      return this.#stateFrom(app, previous.snapshot, diffTrees(previous.snapshot, previous.snapshot, { showBounds: Boolean(args?.showBounds) }), args);
+    const treeOptions = { showBounds: Boolean(args?.showBounds) };
+    if ((raw.minimized || raw.parked) && previous?.snapshot && !args?.disableDiff) {
+      const rendered = diffTrees(previous.snapshot, previous.snapshot, treeOptions);
+      return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText);
     }
     const forceFull = previous ? !previous.read : false;
-    const renumber = Boolean(args?.disableDiff) || forceFull || !previous;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
     if (!Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
       snapshot.focusedIndex = previous.snapshot.focusedIndex;
     }
     this.trees.set(app.id, snapshot);
-    const treeOptions = { showBounds: Boolean(args?.showBounds) };
     const full = formatTree(snapshot, treeOptions);
-    const rendered = renumber
-      ? { kind: "full", text: full }
-      : diffTrees(previous.snapshot, snapshot, treeOptions);
-    return this.#stateFrom(app, snapshot, rendered, args);
+    const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
+    let rendered;
+    if (!previous || args?.disableDiff || forceFull) {
+      rendered = { kind: "full", text: full };
+    } else if (same) {
+      rendered = diffTrees(previous.snapshot, previous.snapshot, treeOptions);
+    } else {
+      rendered = diffTrees(previous.snapshot, snapshot, treeOptions);
+    }
+    return this.#stateFrom(app, snapshot, rendered, args, full);
   }
 
-  async #stateFrom(app, snapshot, rendered, args) {
+  async #stateFrom(app, snapshot, rendered, args, fullText) {
     const screenshot = args?.capture === false
       ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
       : await this.#screenshot(app, snapshot);
@@ -153,6 +160,7 @@ export class Sky {
     });
     this.previousTextRead.set(app.id, {
       snapshot,
+      fullText: fullText ?? rendered.text,
       get read() {
         return read;
       },
@@ -525,6 +533,27 @@ function freshScreenshotError(value) {
 }
 
 const COCOA_EPOCH_MS = Date.UTC(2001, 0, 1);
+
+function normalizeTree(text) {
+  return String(text ?? "")
+    .replace(/\n+The focused UI element is[\s\S]*$/, "")
+    .replace(/(^|\n)(\t*)\d+\s/g, "$1$2");
+}
+
+function sortedApps(apps) {
+  const running = apps.filter((app) => app.isRunning);
+  const dated = apps.filter((app) => !app.isRunning && app.lastUsedDate != null).slice(0, 4);
+  const idle = dated.length ? dated : apps.filter((app) => !app.isRunning);
+  const newest = running.reduce((max, app) => (
+    typeof app.lastUsedDate === "number" ? Math.max(max, app.lastUsedDate) : max
+  ), 0);
+  const stale = 120 * 86400;
+  return [...running, ...idle].map((app) => {
+    if (!app.isRunning || newest === 0 || typeof app.lastUsedDate !== "number") return app;
+    if (newest - app.lastUsedDate <= stale) return app;
+    return { ...app, useCount: null, lastUsedDate: null };
+  });
+}
 
 function cocoaDay(value) {
   if (value == null || value === "") return null;

@@ -47,7 +47,10 @@ test("the mac capture keeps the first ScreenCaptureKit error and crops only that
   assert.match(source, /window\.isOnScreen/);
   assert.match(source, /func displayCropRect/);
   assert.match(source, /Could not capture this window\. ScreenCaptureKit rejected the capture \(invalid parameter\)/);
-  assert.equal(source.includes("CGWindowListCreateImage"), false);
+  assert.match(source, /dlsym\(dlopen\(nil, RTLD_NOW\), "CGWindowListCreateImage"\)/);
+  assert.match(source, /1 << 3/);
+  assert.match(source, /\(1 << 0\) \| \(1 << 3\)/);
+  assert.equal(source.includes("CGWindowListCreateImage("), false);
   const filter = source.slice(source.indexOf("func captureDisplayCrop"), source.indexOf("func captureOne"));
   assert.match(filter, /if windowOnly \{[\s\S]*including: \[window\][\s\S]*\} else \{[\s\S]*excludingWindows: \[\]/);
   assert.match(source, /optionOnScreenAboveWindow/);

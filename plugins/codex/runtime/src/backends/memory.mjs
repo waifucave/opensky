@@ -1,0 +1,248 @@
+import { SkyError } from "../errors.mjs";
+import { solidPng } from "../png.mjs";
+import { canonicalAction } from "../tree.mjs";
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function buildSnapshot(app) {
+  const nodes = app.nodes.map((node, index) => ({ ...node, index }));
+  const selected = app.selection && app.nodes[app.focusedIndex]
+    ? String(app.nodes[app.focusedIndex].value ?? "").slice(app.selection.start, app.selection.end)
+    : "";
+  return {
+    app: app.id,
+    appName: app.displayName,
+    pid: app.pid,
+    window: { ...app.window },
+    windowTitle: app.nodes[0]?.name ?? app.displayName,
+    focusedIndex: app.focusedIndex,
+    selectedText: selected,
+    nodes,
+  };
+}
+
+export function createMemoryBackend() {
+  const events = [];
+  let clipboard = { text: "original-clipboard", html: "", markdown: "", format: "text" };
+  let loading = false;
+  const apps = new Map();
+
+  function seed() {
+    apps.set("com.opensky.Notes", {
+      id: "com.opensky.Notes",
+      displayName: "Notes",
+      path: "/Applications/Notes.app",
+      isRunning: false,
+      pid: 400,
+      focused: false,
+      focusedIndex: 1,
+      window: { screenX: 100, screenY: 80, width: 320, height: 200 },
+      nodes: [
+        { role: "window", name: "Notes", value: null, bounds: { x: 0, y: 0, width: 320, height: 200 }, actions: ["raise"], states: ["showing"], depth: 0, parentIndex: null },
+        { role: "text", name: "Body", value: "alpha beta alpha", bounds: { x: 20, y: 40, width: 280, height: 120 }, actions: [], states: ["showing", "editable"], depth: 1, parentIndex: 0, editable: true },
+        { role: "button", name: "Save", value: null, bounds: { x: 20, y: 170, width: 80, height: 24 }, actions: ["press", "show menu"], states: ["showing"], depth: 1, parentIndex: 0 },
+      ],
+      selection: null,
+      caret: 0,
+      scroll: { x: 0, y: 0 },
+    });
+  }
+  seed();
+
+  function record(type, detail) {
+    events.push({ type, ...detail });
+  }
+
+  function resolve(query) {
+    const needle = String(query);
+    for (const app of apps.values()) {
+      if (app.id === needle || app.displayName === needle || app.path === needle) return app;
+      if (app.displayName.toLowerCase() === needle.toLowerCase()) return app;
+    }
+    return null;
+  }
+
+  function requireApp(query) {
+    const app = resolve(query?.id ?? query);
+    if (!app || !app.isRunning) throw new SkyError("app_not_found", `No running app matches ${query?.id ?? query}`);
+    return app;
+  }
+
+  function insertText(app, text) {
+    const node = app.nodes[app.focusedIndex];
+    if (!node?.editable) return;
+    let value = node.value ?? "";
+    for (const char of text) {
+      if (char === "\n" || char === "\r") {
+        record("key", { app: app.id, key: "Return", targeted: true });
+        value += "\n";
+      } else {
+        value += char;
+      }
+    }
+    node.value = value;
+  }
+
+  return {
+    platform: "linux",
+    events,
+    setLoading(value) {
+      loading = value;
+    },
+    async listApps() {
+      return [...apps.values()].map((app) => ({
+        id: app.id,
+        displayName: app.displayName,
+        path: app.path,
+        isRunning: app.isRunning,
+      }));
+    },
+    async ensureApp(query, options = {}) {
+      const app = resolve(query);
+      if (!app) throw new SkyError("app_not_found", `No app matches ${query}`);
+      if (!app.isRunning) {
+        app.isRunning = true;
+        record("launch", { app: app.id, background: options.background !== false, activate: false });
+      }
+      return {
+        id: app.id,
+        displayName: app.displayName,
+        path: app.path,
+        pid: app.pid,
+        isRunning: true,
+      };
+    },
+    async tree(appRef) {
+      const app = requireApp(appRef);
+      return buildSnapshot(app);
+    },
+    async screenshot({ snapshot }) {
+      const { width, height } = snapshot.window;
+      return { bytes: solidPng(width, height), width, height, fileWritten: false };
+    },
+    async unminimize(app) {
+      const found = requireApp(app);
+      found.minimized = false;
+      found.hidden = false;
+    },
+    async click({ app, x, y, button, count, key, duration, elementIndex }) {
+      const found = requireApp(app);
+      found.focused = true;
+      record("click", { app: found.id, x, y, button, count, key, duration, elementIndex, targeted: true });
+      const localX = x - found.window.screenX;
+      const localY = y - found.window.screenY;
+      const hit = found.nodes.find((node, index) => {
+        const b = node.bounds;
+        return index > 0 && localX >= b.x && localY >= b.y && localX < b.x + b.width && localY < b.y + b.height;
+      });
+      if (hit) found.focusedIndex = found.nodes.indexOf(hit);
+    },
+    async drag({ app, fromX, fromY, toX, toY }) {
+      const found = requireApp(app);
+      record("drag", { app: found.id, fromX, fromY, toX, toY, targeted: true });
+    },
+    async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
+      const found = requireApp(app);
+      const delta = direction === "up" || direction === "left" ? -clicks : clicks;
+      if (direction === "left" || direction === "right") found.scroll.x += delta;
+      else found.scroll.y += delta;
+      record("scroll", { app: found.id, x, y, direction, clicks, pages, elementIndex, scroll: { ...found.scroll } });
+    },
+    async typeText({ app, text }) {
+      const found = requireApp(app);
+      record("type", { app: found.id, text, targeted: true });
+      insertText(found, text);
+    },
+    async pressKey({ app, key, duration }) {
+      const found = requireApp(app);
+      record("key", { app: found.id, key, duration, targeted: true });
+      if (key === "ctrl+v" || key === "super+v") {
+        const pasted = clipboard.format === "html" ? clipboard.html || clipboard.text : clipboard.text;
+        insertText(found, pasted);
+      } else if (key === "BackSpace" || key === "Delete") {
+        const node = found.nodes[found.focusedIndex];
+        if (node?.editable && found.selection) {
+          const { start, end } = found.selection;
+          node.value = node.value.slice(0, start) + node.value.slice(end);
+          found.selection = null;
+          found.caret = start;
+        }
+      }
+    },
+    async setValue({ app, elementIndex, value }) {
+      const found = requireApp(app);
+      const node = found.nodes[elementIndex];
+      if (!node?.editable) throw new SkyError("not_editable", `Element ${elementIndex} is not editable`);
+      node.value = value;
+      record("set_value", { app: found.id, elementIndex, value });
+    },
+    async selectText({ app, elementIndex, text, prefix, suffix, selectionType }) {
+      const found = requireApp(app);
+      const node = found.nodes[elementIndex];
+      const hay = node?.value ?? "";
+      const matches = [];
+      let from = 0;
+      while (from <= hay.length) {
+        const at = hay.indexOf(text, from);
+        if (at < 0) break;
+        const before = hay.slice(0, at);
+        const after = hay.slice(at + text.length);
+        const prefixOk = prefix == null || before.endsWith(prefix);
+        const suffixOk = suffix == null || after.startsWith(suffix);
+        if (prefixOk && suffixOk) matches.push(at);
+        from = at + 1;
+      }
+      if (matches.length === 0) throw new SkyError("text_not_found", `No match for ${JSON.stringify(text)}`);
+      if (matches.length > 1) throw new SkyError("ambiguous_match", `More than one match for ${JSON.stringify(text)}`);
+      const start = matches[0];
+      const end = start + text.length;
+      if (selectionType === "cursor_before") {
+        found.selection = null;
+        found.caret = start;
+      } else if (selectionType === "cursor_after") {
+        found.selection = null;
+        found.caret = end;
+      } else {
+        found.selection = { start, end };
+        found.caret = end;
+      }
+      const result = { start, end, caret: found.caret };
+      record("select_text", { app: found.id, elementIndex, ...result, selectionType });
+      return result;
+    },
+    async secondary({ app, elementIndex, action }) {
+      const found = requireApp(app);
+      const node = found.nodes[elementIndex];
+      const names = (node.actions ?? []).map((name) => canonicalAction(name));
+      const wanted = canonicalAction(action);
+      if (!names.includes(wanted)) {
+        throw new SkyError("unknown_action", `Missing action ${action}`);
+      }
+      record("secondary", { app: found.id, elementIndex, action: wanted });
+    },
+    async clipboardGet() {
+      return clone(clipboard);
+    },
+    async clipboardSet(next) {
+      clipboard = {
+        text: next.text ?? "",
+        html: next.html ?? (next.format === "html" ? next.text : ""),
+        markdown: next.markdown ?? (next.format === "md" ? next.text : ""),
+        format: next.format ?? "text",
+      };
+      record("clipboard", { format: clipboard.format, text: clipboard.text, html: clipboard.html });
+    },
+    async isLoading() {
+      return loading;
+    },
+    async releaseKeys() {
+      record("release_keys", {});
+    },
+    snapshot(query) {
+      const app = resolve(query);
+      return app ? buildSnapshot(app) : null;
+    },
+  };
+}

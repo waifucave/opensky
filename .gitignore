@@ -7,6 +7,7 @@ parity-report.json
 parity-report.md
 parity-work/
 drivers/macos/opensky-sky-driver
+plugins/codex/runtime/drivers/macos/opensky-sky-driver
 .DS_Store
 __pycache__/
 *.pyc

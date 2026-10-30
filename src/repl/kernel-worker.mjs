@@ -100,7 +100,7 @@ function formatArg(value) {
 }
 
 context.console = {
-  log(...args) { writeValue(args.map(formatArg).join(" ")); },
+  log(...args) { writeValue(`${args.map(formatArg).join(" ")}\n`); },
   info(...args) { this.log(...args); },
   debug(...args) { this.log(...args); },
   warn(...args) { this.log(...args); },
@@ -523,7 +523,15 @@ async function runCell(code) {
     : "";
   const body = source.trim() ? exportTop(source) : "export {}";
   const reexport = imports.map((name) => `export { ${name} };`).join("\n");
-  const text = `${header}${body}\n${reexport}\n`;
+  const reorder = `const __openskyOrder = { __STATSIG__: globalThis.__STATSIG__, agent: globalThis.agent, cua: globalThis.cua };
+delete globalThis.__STATSIG__;
+delete globalThis.agent;
+delete globalThis.cua;
+globalThis.__STATSIG__ = __openskyOrder.__STATSIG__;
+globalThis.agent = __openskyOrder.agent;
+globalThis.cua = __openskyOrder.cua;
+`;
+  const text = `${header}${reorder}${body}\n${reexport}\n`;
   generation += 1;
   const url = pathToFileURL(path.join(tmpdir(), `opensky-cell-${process.pid}-${generation}.mjs`)).href;
   let mod;

@@ -46,7 +46,7 @@ const ROLE_NAMES = new Map([
   ["AXApplication", "application"],
 ]);
 
-const COLLAPSED_ROLES = new Set(["group", "split group"]);
+const COLLAPSED_ROLES = new Set(["group", "split group", "container"]);
 
 export function humanRole(role) {
   const text = String(role ?? "");
@@ -69,6 +69,8 @@ const FRIENDLY_ACTIONS = new Map([
   ["AXPick", "pick"],
   ["AXScrollToVisible", "scroll to visible"],
   ["AXZoomWindow", "zoom the window"],
+  ["AXZoom", "zoom the window"],
+  ["zoom", "zoom the window"],
   ["AXOpen", "open"],
   ["AXDelete", "delete"],
   ["AXMinimize", "minimize"],
@@ -231,7 +233,7 @@ function contentRank(node, nodes, frame, inWeb = false, windowTitle = "") {
   const name = String(node.name ?? "").toLowerCase();
   const visible = inWeb || onScreenNode(node, frame) ? 0 : 20;
   let rank = 3;
-  if (role === "text" && windowTitle && String(node.name ?? "") === windowTitle) rank = 7;
+  if (role === "text" && windowTitle && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle)) rank = 7;
   else if (role.includes("toolbar") || role === "heading") rank = 0;
   else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
   else if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") rank = 1;
@@ -271,11 +273,12 @@ function formatLine(node, depth, showBounds) {
   if (states.includes("expanded")) flags.push("expanded");
   if ((role === "scroll bar" || role === "ruler marker") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
-  const described = ["checkbox", "color well", "pop up button", "combo box", "menu button"].includes(role);
-  const description = node.description || (described ? node.name : "");
+  const described = ["checkbox", "color well", "pop up button", "combo box"].includes(role);
+  const label = node.description || node.name || "";
   const name = described || !node.name ? "" : ` ${node.name}`;
   const extras = [];
-  if (!blank(description)) extras.push(`Description: ${description}`);
+  if (described && !blank(label)) extras.push(`Description: ${label}`);
+  else if (!described && !blank(node.description) && node.description !== node.name) extras.push(`Description: ${node.description}`);
   if (!blank(node.identifier) && !String(node.identifier).includes("_NS:")) extras.push(`ID: ${node.identifier}`);
   if (!blank(node.help)) extras.push(`Help: ${node.help}`);
   if (!blank(node.url)) extras.push(`URL: ${node.url}`);
@@ -369,7 +372,7 @@ export function formatTree(snapshot, options = {}) {
     }
     body.push(note);
   }
-  return [header, ...body, focus].join("\n");
+  return [header, ...body, "", focus].join("\n");
 }
 
 function focusLine(snapshot) {

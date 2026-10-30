@@ -135,7 +135,8 @@ test("a timeout resets the kernel and the next cell shows the docs again", async
   assert.equal(timed.errorCode, "execution_timeout");
   const next = await session.eval("nodeRepl.write(String(typeof marker))");
   assert.equal(next.text, "undefined");
-  assert.match(next.intro, /opensky cua_repl/);
+  assert.match(next.intro, /## API/);
+  assert.equal(next.intro.includes("opensky cua_repl"), false);
   } finally {
     await session.close();
   }
@@ -182,7 +183,7 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     assert.match(intro.intro, /POLICY-FROM-CLIENT/);
     assert.equal(intro.intro.includes("Example 1"), false);
     const printed = await session.eval("nodeRepl.write('a'); nodeRepl.write('b'); console.log('c')");
-    assert.equal(printed.text, "abc");
+    assert.equal(printed.text, "abc\n");
     const own = await session.eval("const error = new Error('x'); nodeRepl.write(Object.getOwnPropertyNames(error).filter((key) => key === 'stack' || key === 'message').sort().join(','))");
     assert.equal(own.text, "message,stack");
     const click = await session.eval("const app = await cua.getApp('Notes'); nodeRepl.write(String(await app.click(2)))");
@@ -195,6 +196,8 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     const blocked = await session.eval("await import('node:process')");
     assert.equal(blocked.errorKind, "import_error");
     const names = await session.eval("nodeRepl.write(Object.getOwnPropertyNames(globalThis).join(','))");
+    const placed = await session.eval("globalThis.__sig = 1; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write(String(names.indexOf('cua') < names.indexOf('__sig')))");
+    assert.equal(placed.text, "true");
     const order = ["console", "SharedArrayBuffer", "WebAssembly", "__STATSIG__", "agent", "cua", "global", "Buffer", "URL", "atob", "btoa", "nodeRepl", "tmpDir"];
     const positions = order.map((name) => names.text.split(",").indexOf(name));
     assert.equal(positions.every((index) => index >= 0), true);

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { appElicitation, elicitationOutcome, jsElicitation } from "../src/repl/elicit.mjs";
 import { defaultBackendName } from "../src/backends/index.mjs";
 import { JS_TOOL_DESCRIPTION } from "../src/repl/js-description.mjs";
@@ -81,4 +82,14 @@ test("tools/list keeps all four tools and hides two from the model", () => {
   const launch = readFileSync(new URL("../plugins/codex/launch.mjs", import.meta.url), "utf8");
   assert.match(launch, /SIGTERM/);
   assert.match(launch, /SIGINT/);
+  assert.match(launch, /removeListener/);
+  assert.match(launch, /runtime", "src", "cli\.mjs"/);
+  assert.equal(launch.includes("../../src/cli.mjs"), false);
+  assert.equal(manifest.mcpServers.cua_repl.enabled, true);
+  assert.equal(manifest.mcpServers.cua_repl.tools.js.output_token_limit, 25000);
+  assert.equal(typeof plugin.description, "string");
+  const market = JSON.parse(readFileSync(new URL("../plugins/marketplace.json", import.meta.url), "utf8"));
+  assert.equal(market.plugins[0].source.path, "./codex");
+  const bundled = spawnSync(process.execPath, ["scripts/bundle-codex-plugin.mjs", "--check"], { encoding: "utf8" });
+  assert.equal(bundled.status, 0, bundled.stderr);
 });

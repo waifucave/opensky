@@ -61,7 +61,17 @@ test("tools/list keeps all four tools and hides two from the model", () => {
   assert.deepEqual(listedTools().find((tool) => tool.name === "turn_ended")._meta.ui.visibility, []);
   assert.equal(listedTools().find((tool) => tool.name === "js_reset").annotations.readOnlyHint, true);
   assert.equal(listedTools().find((tool) => tool.name === "js").description, JS_TOOL_DESCRIPTION);
-  assert.equal(JS_TOOL_DESCRIPTION.length, 3237);
+  assert.equal(JS_TOOL_DESCRIPTION.length > 2800 && JS_TOOL_DESCRIPTION.length < 3600, true);
+  assert.equal(JS_TOOL_DESCRIPTION.includes("Control native apps or browsers on the user’s computer"), false);
+  const topics = ["cua.getState", "mention=tab-v1", "cua.getTab({ url }", "cua.getTab(tabId", "createBrowserTab(\"iab\"", "createBrowserTab(browserName", "cua.getBrowser({ url })", "cua.getApp", "nodeRepl.write", "emitImage", "rewriteDocumentation"];
+  const positions = topics.map((topic) => JS_TOOL_DESCRIPTION.indexOf(topic));
+  assert.equal(positions.every((index) => index >= 0), true);
+  assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
+  const browsers = JS_TOOL_DESCRIPTION.slice(JS_TOOL_DESCRIPTION.indexOf("Browser ids"));
+  const ids = ["mcpapps", "\"iab\"", "\"dot\"", "@Chrome", "@Edge"];
+  const idPositions = ids.map((topic) => browsers.indexOf(topic));
+  assert.equal(idPositions.every((index) => index >= 0), true);
+  assert.deepEqual(idPositions, [...idPositions].sort((a, b) => a - b));
   const plugin = JSON.parse(readFileSync(new URL("../plugins/codex/.codex-plugin/plugin.json", import.meta.url), "utf8"));
   assert.equal(plugin.hooks.hooks.Stop[0].hooks[0].type, "mcp_tool");
   assert.equal(plugin.hooks.hooks.Interrupt[0].hooks[0].tool, "turn_ended");

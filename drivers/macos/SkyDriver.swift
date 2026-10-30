@@ -1125,14 +1125,6 @@ func minimizedFlag(_ window: AXUIElement) -> Bool {
     return false
 }
 
-func setMinimized(_ window: AXUIElement, _ flag: Bool) {
-    _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, flag ? kCFBooleanTrue : kCFBooleanFalse)
-}
-
-func performRaise(_ window: AXUIElement) {
-    _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
-}
-
 func raiseMinimized(_ window: AXUIElement) {
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return }
@@ -2647,7 +2639,7 @@ func coveredCropMessage(_ coverage: String) -> String? {
 }
 
 @MainActor
-func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true) async throws -> CGImage {
+func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true, _ scaleToFit: Bool = true) async throws -> CGImage {
     let filter: SCContentFilter
     let config = SCStreamConfiguration()
     config.width = max(pixelW, 1)
@@ -2656,7 +2648,7 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
     config.showsCursor = false
     config.capturesAudio = false
     config.pixelFormat = kCVPixelFormatType_32BGRA
-    config.scalesToFit = true
+    config.scalesToFit = scaleToFit
     if thumbnail, let display {
         filter = SCContentFilter(display: display, including: [window])
         let width = max(window.frame.width, 1)
@@ -2712,9 +2704,9 @@ func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect
 }
 
 @MainActor
-func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "") async -> (CGImage?, String?) {
+func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "", _ scaleToFit: Bool = true) async -> (CGImage?, String?) {
     do {
-        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows), nil)
+        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows, scaleToFit), nil)
     } catch {
         return (nil, withWindowFacts(captureFailure(error), facts))
     }
@@ -2729,7 +2721,7 @@ func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pix
     }
 }
 
-func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect, _ isolated: Bool = false) -> (Data?, String?, Int, Int) {
+func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
     connectWindowServer()
     let box = CapturedShot()
     let axW = max(Int(axFrame.width), 1)
@@ -2740,7 +2732,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect, _ isolated: 
         defer { box.done = true }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard var window = content.windows.first(where: { $0.windowID == wid }) else {
+            guard let window = content.windows.first(where: { $0.windowID == wid }) else {
                 box.message = "Window \(wid) is not in the shareable window list."
                 return
             }
@@ -2756,23 +2748,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect, _ isolated: 
                 return
             }
             let parked = onScreenStrip(window, record, axW, axH)
-            if parked, let pid = window.owningApplication?.processIdentifier {
-                let owned = content.windows.filter {
-                    $0.owningApplication?.processIdentifier == pid && $0.frame.width >= 200 && $0.frame.height >= 200
-                }
-                let currentTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let titled = owned.filter { candidate in
-                    let title = (candidate.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    return !currentTitle.isEmpty && title == currentTitle
-                }
-                if let match = titled.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
-                    ?? owned.first(where: { $0.windowID == window.windowID })
-                    ?? owned.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
-                    window = match
-                }
-            }
-            let live = window.frame.width >= 200 && window.frame.height >= 200
-            let basis = live ? window.frame : (isolated ? window.frame : axFrame)
+            let basis = parked ? window.frame : axFrame
             let scale = backingScale(basis)
             let fullW = max(Int((basis.width * scale).rounded()), 1)
             let fullH = max(Int((basis.height * scale).rounded()), 1)
@@ -2807,14 +2783,28 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect, _ isolated: 
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
             }
+            if parked && window.frame.width < 200 && window.frame.height < 200 {
+                let axScale = backingScale(axFrame)
+                let axPixW = max(Int((axFrame.width * axScale).rounded()), 1)
+                let axPixH = max(Int((axFrame.height * axScale).rounded()), 1)
+                // Same window id, not raised and not unminimized. Scaling stays off. A small result is the strip, not a full window.
+                let direct = await captureOne(window, axPixW, axPixH, nil, false, false, true, facts, false)
+                if let failure = direct.1 { box.message = appendCaptureError(box.message, failure) }
+                if let image = direct.0, image.width >= 200, image.height >= 200, keep(image, axW, axH) { return }
+                if box.message?.lowercased().contains("invalid parameter") == true {
+                    let retried = await captureOne(window, axPixW, axPixH, nil, false, false, false, facts, false)
+                    if let failure = retried.1 { box.message = appendCaptureError(box.message, failure) }
+                    if let image = retried.0, image.width >= 200, image.height >= 200, keep(image, axW, axH) { return }
+                }
+            }
             let pointW = max(Int(basis.width.rounded()), 1)
             let pointH = max(Int(basis.height.rounded()), 1)
-            if kept(await captureOne(window, fullW, fullH, nil, false, false, true, facts), pointW, pointH) { return }
+            if kept(await captureOne(window, fullW, fullH, nil, false, false, true, facts, !parked), pointW, pointH) { return }
             if box.message?.lowercased().contains("invalid parameter") == true {
-                if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts), pointW, pointH) { return }
+                if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts, !parked), pointW, pointH) { return }
             }
             var blockedCrop: String?
-            let cropSource: CGRect? = parked ? axFrame : displayCropRect(window, axFrame, screen)
+            let cropSource: CGRect? = parked ? window.frame : displayCropRect(window, axFrame, screen)
             if let screen, let rect = cropSource {
                 let cropScale = backingScale(rect)
                 let cropW = max(Int((rect.width * cropScale).rounded()), 1)
@@ -2823,7 +2813,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect, _ isolated: 
                 let cropPointH = max(Int(rect.height.rounded()), 1)
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, true), cropPointW, cropPointH) { return }
-                let coverage = (parked || isolated) ? "window-only" : windowCoverage(wid, rect)
+                let coverage = parked ? "window-only" : windowCoverage(wid, rect)
                 if coverage == "clear" {
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, false), cropPointW, cropPointH) { return }
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, false), cropPointW, cropPointH) { return }
@@ -2878,21 +2868,7 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     if !CGPreflightScreenCaptureAccess() {
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
-    let mini = minimizedFlag(tree.windowElement)
-    let record = cgWindowRecord(wid)
-    let bounds = record.flatMap { cgBounds($0[kCGWindowBounds as String]) }
-    let cgW = bounds.map { max(Int($0.width.rounded()), 1) } ?? width
-    let cgH = bounds.map { max(Int($0.height.rounded()), 1) } ?? height
-    let reveal = mini || width <= 140 || height <= 140 || stripThumbnail(cgW, cgH, width, height)
-    if reveal {
-        setMinimized(tree.windowElement, false)
-        performRaise(tree.windowElement)
-        pump(0.35)
-    }
-    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window, reveal)
-    if mini {
-        setMinimized(tree.windowElement, true)
-    }
+    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window)
     guard let data else {
         return screenshotError(singleFault(captureMessage ?? "Could not capture window \(wid)."), width, height)
     }

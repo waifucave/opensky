@@ -72,19 +72,19 @@ const TOOLS = [
       additionalProperties: false,
       required: ["code"],
       properties: {
-        code: { type: "string", description: "JavaScript to execute using the initialized cua_repl runtime." },
+        code: { type: "string", description: "Source for one cell in the persistent cua_repl kernel." },
         timeout_ms: {
           type: "integer",
           minimum: 1,
-          description: "Optional execution timeout in milliseconds. Defaults to 30000 (30 seconds) when omitted.",
+          description: "How many milliseconds the cell may run. Omitted calls stop at 30000.",
         },
-        title: { type: "string", minLength: 1, maxLength: 80, description: "Short user-facing description of what the code does." },
+        title: { type: "string", minLength: 1, maxLength: 80, description: "A short label, for the user, of what this cell does." },
       },
     },
   },
   {
     name: "js_add_node_module_dir",
-    description: "Add an absolute `node_modules` directory for package imports. The directory remains available after `js_reset`.",
+    description: "Register a node_modules directory so later cells can import its packages. The registration survives js_reset.",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -94,20 +94,20 @@ const TOOLS = [
         path: {
           type: "string",
           minLength: 1,
-          description: "Absolute path to a node_modules directory to add to Node package resolution.",
+          description: "Absolute filesystem path of the node_modules directory to register.",
         },
       },
     },
   },
   {
     name: "js_reset",
-    description: "Reset the persistent cua_repl JavaScript session. All JavaScript bindings are discarded. The next cua_repl.js call initializes a fresh runtime for the enabled surfaces. This does not close browser tabs or native apps, or erase their state.",
+    description: "Drop every binding in the persistent JavaScript session. The next js call starts a fresh runtime for the enabled surfaces. Open browser tabs and native apps stay open, and their contents stay as they are.",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "turn_ended",
-    description: "Notify trusted libraries that a Codex turn ended. Repeated notifications for the same session and turn are ignored.",
+    description: "Tell trusted libraries that this Codex turn is over. A second notice for the same session and turn is ignored.",
     annotations: { idempotentHint: true },
     _meta: { ui: { visibility: [] } },
     inputSchema: {

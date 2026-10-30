@@ -66,7 +66,7 @@ test("tools/list hides turn_ended and js_add_node_module_dir", async () => {
   assert.deepEqual(tools.map((tool) => tool.name), ["js", "js_add_node_module_dir", "js_reset", "turn_ended"]);
   assert.deepEqual(tools.find((tool) => tool.name === "turn_ended")._meta.ui.visibility, []);
   assert.equal(tools.find((tool) => tool.name === "js_add_node_module_dir")._meta, undefined);
-  assert.equal(tools.find((tool) => tool.name === "js_add_node_module_dir").inputSchema.properties.path.description, "Absolute path to a node_modules directory to add to Node package resolution.");
+  assert.equal(tools.find((tool) => tool.name === "js_add_node_module_dir").inputSchema.properties.path.description, "Absolute filesystem path of the node_modules directory to register.");
   assert.deepEqual(tools.find((tool) => tool.name === "js_reset").annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
   assert.deepEqual(tools[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
   const init = await call(sky(), "nope_tool", {});

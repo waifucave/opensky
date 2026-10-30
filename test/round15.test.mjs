@@ -34,7 +34,7 @@ test("newline-delimited JSON is accepted and answered in the same framing", asyn
   assert.equal(messages[0].result.serverInfo.name, "rmcp");
   assert.equal(messages[0].result.protocolVersion, "2025-06-18");
   const js = messages.find((message) => message.id === 2).result.tools.find((tool) => tool.name === "js");
-  assert.match(js.description, /Control native apps or browsers/);
+  assert.match(js.description, /Read or drive native applications/);
   assert.equal(js.inputSchema.properties.timeout_ms.type, "integer");
   assert.equal(js.inputSchema.additionalProperties, false);
   assert.equal(raw.includes("Content-Length"), false);

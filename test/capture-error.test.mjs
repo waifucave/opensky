@@ -67,6 +67,11 @@ test("the mac capture keeps the first ScreenCaptureKit error and crops only that
   assert.match(source, /white-space:pre/);
   const capture = source.slice(source.indexOf("func captureIndependentWindow"), source.indexOf("func screenshotError"));
   assert.equal(capture.includes("The window is not visible."), false);
+  assert.match(capture, /desktopIndependentWindow|captureOne\(window/);
+  const shot = source.slice(source.indexOf("func screenshot("), source.indexOf("func framesDiffer"));
+  assert.equal(shot.includes("setMinimized"), false);
+  assert.equal(shot.includes("AXRaise"), false);
+  assert.equal(shot.includes("AXMinimized"), false);
   assert.match(capture, /let parked = onScreenStrip/);
   assert.match(capture, /if sidebar && !parked/);
   const coveredAppend = capture.indexOf("appendCaptureError(box.message, blockedCrop)");

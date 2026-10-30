@@ -77,7 +77,12 @@ export class Sky {
     const apps = await this.backend.listApps?.({ all: true }) ?? [];
     const needle = String(query ?? "");
     const folded = needle.toLowerCase();
-    return apps.find((app) => app.id === needle || app.path === needle || String(app.displayName ?? "").toLowerCase() === folded) ?? null;
+    const found = apps.find((app) => app.id === needle || app.path === needle || String(app.displayName ?? "").toLowerCase() === folded);
+    if (found) return found;
+    if (needle.startsWith("/") || /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(needle)) {
+      return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false };
+    }
+    return null;
   }
 
   async setOverlay(active) {
@@ -137,7 +142,7 @@ export class Sky {
       snapshot.focusedIndex = previous.snapshot.focusedIndex;
     }
     this.trees.set(app.id, snapshot);
-    const full = formatTree(snapshot, treeOptions);
+    const full = formatTree(snapshot, { ...treeOptions, omitFocus: true });
     const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
     let rendered;
     if (!previous || args?.disableDiff || forceFull) {

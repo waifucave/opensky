@@ -227,7 +227,9 @@ function simplifyNodes(nodes) {
       const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
       if (kids.length !== 1) continue;
       const child = kids[0];
-      if (humanRole(child.role) === "split group") {
+      const childRole = humanRole(child.role);
+      const namedContainer = (childRole === "container" || childRole === "group") && !isUnlabeledStructural(child);
+      if (childRole === "split group" || namedContainer) {
         liftChildren(nodes, node);
         dropped.add(node);
         changed = true;
@@ -357,7 +359,7 @@ function inWebContent(node) {
 }
 
 function contentRank(node, nodes, frame, inWeb = false, windowTitle = "") {
-  const role = humanRole(node.role);
+  const role = visibleRole(node);
   const name = String(node.name ?? "").toLowerCase();
   const visible = inWeb || onScreenNode(node, frame) ? 0 : 20;
   let rank = 3;
@@ -488,9 +490,9 @@ export function formatTree(snapshot, options = {}) {
     const into = humanRole(node.role) === "menu bar" ? menuLines : windowLines;
     collect(node, 0, into);
   }
-  const focus = focusLine(snapshot);
+  const focus = options.omitFocus ? "" : focusLine(snapshot);
   const budget = options.budget ?? TREE_CHAR_BUDGET;
-  const fixed = [header, focus];
+  const fixed = options.omitFocus ? [header] : [header, focus];
   let used = fixed.reduce((sum, line) => sum + line.length + 1, 0);
   const keptMenu = [];
   let reserved = 0;
@@ -530,6 +532,7 @@ export function formatTree(snapshot, options = {}) {
     }
     body.push(note);
   }
+  if (options.omitFocus) return `${[header, ...body].join("\n")}\n`;
   return [header, ...body, "", focus].join("\n");
 }
 
@@ -609,7 +612,7 @@ export function diffTrees(previous, next, options = {}) {
       text: options.omitFocus ? lead : `${lead}\n${focusLine(next)}`,
     };
   }
-  return { kind: "full", text: formatTree(next, options) };
+  return { kind: "full", text: formatTree(next, { ...options, omitFocus: true }) };
 }
 
 export function findNode(snapshot, index) {

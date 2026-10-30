@@ -720,7 +720,6 @@ test("structural containers collapse and unnamed controls keep their labels", ()
   const toolbarAt = text.search(/^\t\d+ toolbar$/m);
   assert.ok(equalsAt >= 0 && toolbarAt > equalsAt);
   assert.equal(text.includes("hosting view"), false);
-  assert.match(text, /^\t+\d+ container$/m);
   assert.match(text, /split group main, SidebarNavigationSplitView/);
   assert.equal(text.includes("ID: main"), false);
   assert.match(text, /container CalculatorKeypadView/);

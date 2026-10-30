@@ -1149,6 +1149,50 @@ func windowIsParked(_ window: AXUIElement) -> Bool {
     )
 }
 
+func setWindowFrame(_ window: AXUIElement, _ frame: CGRect) {
+    var origin = frame.origin
+    var size = frame.size
+    if let point = AXValueCreate(.cgPoint, &origin) {
+        _ = AXUIElementSetAttributeValue(window, AX.position as CFString, point)
+    }
+    if let box = AXValueCreate(.cgSize, &size) {
+        _ = AXUIElementSetAttributeValue(window, AX.size as CFString, box)
+    }
+}
+
+func cgWindowOnStage(_ wid: CGWindowID) -> Bool {
+    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return false }
+    return bounds.width >= 200 && bounds.height >= 200
+}
+
+/// Pull a Stage Manager strip window back onto the stage at its accessibility size.
+/// Does not activate the owning app, and leaves the window on stage when it succeeds.
+func stageParkedWindow(_ window: AXUIElement, _ wid: CGWindowID, _ axFrame: CGRect) -> Bool {
+    captureNote("stage parked window without activating")
+    raiseMinimized(window)
+    _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
+    if !cgWindowOnStage(wid) {
+        let screen = NSScreen.main?.visibleFrame ?? axFrame
+        let size = CGSize(width: max(axFrame.width, 1), height: max(axFrame.height, 1))
+        var origin = axFrame.origin
+        let placed = CGRect(origin: origin, size: size)
+        if !screen.intersects(placed) {
+            origin = CGPoint(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2)
+        }
+        setWindowFrame(window, CGRect(origin: origin, size: size))
+    }
+    let deadline = Date().addingTimeInterval(0.8)
+    while Date() < deadline {
+        if cgWindowOnStage(wid) {
+            captureNote("window on stage")
+            return true
+        }
+        pump(0.05)
+    }
+    captureNote("stage restore failed")
+    return false
+}
+
 func raiseMinimized(_ window: AXUIElement) {
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return }
@@ -2114,10 +2158,36 @@ func postCommandV(_ app: NSRunningApplication) throws {
     try postKey(9, false, .maskCommand, app)
 }
 
+func firstTextArea(_ element: AXUIElement, _ depth: Int) -> AXUIElement? {
+    if depth > 6 { return nil }
+    if roleName(element) == "AXTextArea" && valueIsSettable(element) { return element }
+    for child in children(element).prefix(30) {
+        if let found = firstTextArea(child, depth + 1) { return found }
+    }
+    return nil
+}
+
+func waitForOwnedText(_ app: NSRunningApplication) -> AXUIElement? {
+    let first = Date().addingTimeInterval(0.4)
+    while Date() < first {
+        if let focused = ownedFocusedText(app) { return focused }
+        pump(0.05)
+    }
+    if let window = focusedWindow(elementApp(app)), let area = firstTextArea(window, 0) {
+        focusElement(area, app)
+    }
+    let second = Date().addingTimeInterval(0.3)
+    while Date() < second {
+        if let focused = ownedFocusedText(app) { return focused }
+        pump(0.05)
+    }
+    return ownedFocusedText(app)
+}
+
 func deliverPaste(_ app: NSRunningApplication) throws {
     let rich = pasteboardHTML()
     if !rich.isEmpty {
-        guard let focused = ownedFocusedText(app) else {
+        guard let focused = waitForOwnedText(app) else {
             try fail("no_focused_element", "No focused text element in the target app")
         }
         focusElement(focused, app)
@@ -2663,7 +2733,7 @@ func coveredCropMessage(_ coverage: String) -> String? {
 }
 
 @MainActor
-func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true, _ scaleToFit: Bool = true, _ best: Bool = false) async throws -> CGImage {
+func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true, _ scaleToFit: Bool = true) async throws -> CGImage {
     let filter: SCContentFilter
     let config = SCStreamConfiguration()
     config.width = max(pixelW, 1)
@@ -2692,10 +2762,6 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
     } else {
         filter = SCContentFilter(desktopIndependentWindow: window)
         config.ignoreShadowsSingleWindow = ignoreShadows
-        if best {
-            config.captureResolution = .best
-            config.sourceRect = CGRect(x: 0, y: 0, width: CGFloat(pixelW), height: CGFloat(pixelH))
-        }
     }
     return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
 }
@@ -2732,9 +2798,9 @@ func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect
 }
 
 @MainActor
-func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "", _ scaleToFit: Bool = true, _ best: Bool = false) async -> (CGImage?, String?) {
+func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "", _ scaleToFit: Bool = true) async -> (CGImage?, String?) {
     do {
-        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows, scaleToFit, best), nil)
+        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows, scaleToFit), nil)
     } catch {
         return (nil, withWindowFacts(captureFailure(error), facts))
     }
@@ -2750,32 +2816,6 @@ func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pix
 }
 
 typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
-
-/// Window-server capture of the full backing store. `fullSize` (1<<19) is the bit that
-/// asks Stage Manager for the real window instead of the strip. Nothing here orders the window front.
-func captureHardwareWindow(_ wid: CGWindowID) -> (CGImage?, String) {
-    let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
-    guard
-        let connectionSymbol = dlsym(sky, "SLSMainConnectionID") ?? dlsym(dlopen(nil, RTLD_NOW), "SLSMainConnectionID"),
-        let captureSymbol = dlsym(sky, "CGSHWCaptureWindowList") ?? dlsym(dlopen(nil, RTLD_NOW), "CGSHWCaptureWindowList")
-    else { return (nil, "symbol missing") }
-    typealias ConnectionFn = @convention(c) () -> Int32
-    typealias CaptureFn = @convention(c) (Int32, UnsafeMutablePointer<UInt32>, UInt32, UInt32) -> Unmanaged<CFArray>?
-    let connection = unsafeBitCast(connectionSymbol, to: ConnectionFn.self)()
-    let capture = unsafeBitCast(captureSymbol, to: CaptureFn.self)
-    var window = UInt32(wid)
-    // ignoreGlobalClipShape | bestResolution | fullSize
-    let options: UInt32 = (1 << 11) | (1 << 8) | (1 << 19)
-    guard let list = capture(connection, &window, 1, options)?.takeRetainedValue() else {
-        return (nil, "returned nil")
-    }
-    guard CFArrayGetCount(list) > 0, let pointer = CFArrayGetValueAtIndex(list, 0) else {
-        return (nil, "returned nil")
-    }
-    let candidate = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
-    guard CFGetTypeID(candidate) == CGImage.typeID else { return (nil, "returned nil") }
-    return (unsafeDowncast(candidate, to: CGImage.self), "")
-}
 
 func captureWindowBacking(_ wid: CGWindowID, nominal: Bool = false) -> CGImage? {
     guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage") else { return nil }
@@ -2840,15 +2880,6 @@ func croppedContent(_ image: CGImage) -> CGImage {
     let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
     if rect.width >= full.width * 0.9 && rect.height >= full.height * 0.9 { return image }
     return image.cropping(to: rect) ?? image
-}
-
-/// A Stage Manager strip is about 64×127. Reject that, including when it has been
-/// drawn into the accessibility frame, and keep only content at least 200px on both sides.
-func fullWindowImage(_ image: CGImage) -> CGImage? {
-    if imageIsBlank(image) { return nil }
-    let cropped = croppedContent(image)
-    if cropped.width < 200 || cropped.height < 200 { return nil }
-    return cropped
 }
 
 func captureNote(_ message: String) {
@@ -2917,48 +2948,6 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             if sidebar && !parked {
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
-            }
-            if parked {
-                let axPointW = max(axW, 1)
-                let axPointH = max(axH, 1)
-                let axScale = backingScale(axFrame)
-                let axPixelW = max(Int((CGFloat(axW) * axScale).rounded()), 1)
-                let axPixelH = max(Int((CGFloat(axH) * axScale).rounded()), 1)
-                // The window stays parked. These two attempts ask for its real frame;
-                // a 64×127 strip drawn into that frame is rejected.
-                let independent = await captureOne(window, axPixelW, axPixelH, nil, false, false, true, facts, false)
-                if let image = independent.0 {
-                    let content = croppedContent(image)
-                    captureNote("desktopIndependentWindow \(image.width)x\(image.height) content \(content.width)x\(content.height) scaleToFit=false")
-                    if let full = fullWindowImage(image), keep(full, axPointW, axPointH) { return }
-                } else {
-                    captureNote("desktopIndependentWindow failed: \(independent.1 ?? "no image")")
-                }
-                box.data = nil
-                let bestShot = await captureOne(window, axPixelW, axPixelH, nil, false, false, true, facts, false, true)
-                if let image = bestShot.0 {
-                    let content = croppedContent(image)
-                    captureNote("desktopIndependentWindow captureResolution=best sourceRect=\(axPixelW)x\(axPixelH) \(image.width)x\(image.height) content \(content.width)x\(content.height)")
-                    if let full = fullWindowImage(image), keep(full, axPointW, axPointH) { return }
-                } else {
-                    captureNote("desktopIndependentWindow captureResolution=best failed: \(bestShot.1 ?? "no image")")
-                }
-                box.data = nil
-                let hardware = captureHardwareWindow(window.windowID)
-                if let image = hardware.0 {
-                    let content = croppedContent(image)
-                    captureNote("CGSHWCaptureWindowList fullSize|bestResolution|ignoreGlobalClipShape \(image.width)x\(image.height) content \(content.width)x\(content.height)")
-                    if let full = fullWindowImage(image), keep(full, axPointW, axPointH) { return }
-                } else {
-                    captureNote("CGSHWCaptureWindowList fullSize|bestResolution|ignoreGlobalClipShape \(hardware.1)")
-                }
-                if let nominal = captureWindowBacking(window.windowID, nominal: true) {
-                    let content = croppedContent(nominal)
-                    captureNote("CGWindowListCreateImage nominalResolution \(nominal.width)x\(nominal.height) content \(content.width)x\(content.height)")
-                    if let full = fullWindowImage(nominal), keep(full, axPointW, axPointH) { return }
-                } else {
-                    captureNote("CGWindowListCreateImage nominalResolution returned nil")
-                }
             }
             if parked, let backing = captureWindowBacking(window.windowID) {
                 let image = croppedContent(backing)
@@ -3039,6 +3028,9 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     }
     if !CGPreflightScreenCaptureAccess() {
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
+    }
+    if windowIsParked(tree.windowElement) {
+        _ = stageParkedWindow(tree.windowElement, wid, tree.window)
     }
     let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window)
     guard let data else {

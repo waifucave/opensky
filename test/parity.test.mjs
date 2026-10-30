@@ -28,7 +28,7 @@ function renderFixture(fixture) {
     focusedIndex: fixture.focusedDriverIndex ?? fixture.focusedIndex,
     nodes: fixture.nodes,
   }, null);
-  return formatTree(snapshot);
+  return formatTree(snapshot, { omitFocus: fixture.omitFocus === true });
 }
 
 test("golden parity fixtures stay green", async () => {
@@ -45,14 +45,8 @@ test("golden parity fixtures stay green", async () => {
 
   const calculator = loaded.find((item) => item.id === "calculator-tree");
   const calculatorText = renderFixture(calculator);
-  for (const snippet of calculator.referenceLines) {
-    assert.equal(calculatorText.includes(snippet), true, snippet);
-  }
-  for (const snippet of calculator.absent) assert.equal(calculatorText.includes(snippet), false, snippet);
-  assert.match(calculatorText, new RegExp(calculator.focus));
-  const closeAt = calculatorText.indexOf(calculator.close);
-  const toolbarAt = calculatorText.indexOf(calculator.toolbar);
-  assert.ok(toolbarAt >= 0 && closeAt > toolbarAt);
+  const reference = await readFile(new URL(calculator.referenceFile, fixtureDir));
+  assert.equal(Buffer.compare(Buffer.from(calculatorText), reference), 0);
 
   const noChange = loaded.find((item) => item.id === "no-change-focus");
   const focused = {
@@ -92,6 +86,11 @@ test("golden parity fixtures stay green", async () => {
   assert.match(driver, /fromMetadataQueryString/);
   assert.equal(driver.includes("applicationDirectories"), false);
   assert.match(driver, /for index in 0\.\.<query\.resultCount/);
+  const parked = loaded.find((item) => item.id === "parked-capture");
+  for (const snippet of parked.required) assert.equal(driver.includes(snippet), true, snippet);
+  for (const snippet of parked.absent) assert.equal(driver.includes(snippet), false, snippet);
+  const stageFn = driver.slice(driver.indexOf("func stageParkedWindow"), driver.indexOf("func raiseMinimized"));
+  assert.equal(stageFn.includes(".activate("), false);
 
   const gap = loaded.find((item) => item.id === "index-gap");
   const gapText = renderFixture(gap);
@@ -121,6 +120,10 @@ test("golden parity fixtures stay green", async () => {
   );
 
   const sky = new Sky(createMemoryBackend(), { sleep: async () => {}, now: () => 0 });
+  const relaunched = await sky.lookupApp("com.apple.calculator");
+  assert.equal(relaunched.id, "com.apple.calculator");
+  assert.equal(relaunched.isRunning, false);
+  assert.equal(await sky.lookupApp("Not A Real App"), null);
   const input = new PassThrough();
   const output = new PassThrough();
   const messages = [];

@@ -14,6 +14,7 @@ import { pngSize } from "../src/png.mjs";
 import { evaluateConfirmation } from "../src/policy.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
+import { undoStripFocusSteal } from "../src/capture-error.mjs";
 import { diffTrees } from "../src/tree.mjs";
 
 export const BEHAVIORS = [
@@ -26,6 +27,7 @@ export const BEHAVIORS = [
   "sky.get_app_state.minimized_omits_focus",
   "sky.get_app_state.minimized_restores_focus",
   "sky.get_app_state.restore_defers_focus",
+  "sky.get_app_state.strip_unpark",
   "sky.get_app_state.parked_restores_focus",
   "sky.get_app_state.background_launch",
   "sky.get_app_state.app_path",
@@ -239,6 +241,42 @@ export async function runContract() {
       after.text,
       'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
     );
+  });
+
+  await check(results, "sky.get_app_state.strip_unpark", async () => {
+    assert.equal(undoStripFocusSteal({ minimized: true, targetIsFront: false }), false);
+    assert.equal(undoStripFocusSteal({ minimized: false, targetIsFront: true }), false);
+    assert.equal(undoStripFocusSteal({ minimized: false, targetIsFront: false }), true);
+    const driver = await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8");
+    const restore = driver.slice(driver.indexOf("func restoreMinimizedWindow"), driver.indexOf("func windowIdentifierList"));
+    assert.match(restore, /AXRaise/);
+    assert.match(restore, /AXAddToStage/);
+    assert.equal(restore.includes("AXPress"), false);
+    assert.equal(restore.includes("kCFBooleanTrue"), false);
+    assert.match(restore, /previous\.processIdentifier != ownerPid/);
+    assert.match(driver, /AXWindowsIDs/);
+    assert.match(driver, /activateIgnoringOtherApps/);
+    assert.match(driver, /pump\(0\.004\)/);
+    const backend = createMemoryBackend();
+    const local = skyWith(backend, { shotDir });
+    backend.configure("Notes", {
+      focusedIndex: 2,
+      window: { screenX: 234, screenY: 77, width: 610, height: 860 },
+      nodes: [
+        { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
+        { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+      ],
+    });
+    const first = await local.get_app_state({ app: "Notes" });
+    void first.text;
+    backend.configure("Notes", { minimized: false, parked: true, focusedIndex: null });
+    const during = await local.get_app_state({ app: "Notes" });
+    assert.equal(during.text, 'There has been no change in the accessibility tree for Window: "te.rtf".');
+    assert.equal(during.screenshot.width, 610);
+    assert.equal(during.screenshot.height, 860);
+    const next = await local.get_app_state({ app: "Notes" });
+    assert.match(next.text, /The focused UI element is 2 text entry area \(settable\) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two/);
   });
 
   await check(results, "sky.get_app_state.parked_restores_focus", async () => {

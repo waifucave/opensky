@@ -118,9 +118,10 @@ export class Sky {
     this.touchAppId = app.id;
     await this.#settle(app.id);
     let raw = await this.backend.tree(app);
-    // Stage Manager puts a minimised window in the strip with AXMinimized false.
     // A strip window is restored before the read. The text of that read stays the
     // pre-restore tree; the next read is the one that includes the focus line.
+    // Minimised-into-strip leaves that app front. Parked by switching apps puts the
+    // previous app back in front after AXAddToStage.
     let restoredNow = false;
     if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
       await this.backend.restoreMinimized(app);

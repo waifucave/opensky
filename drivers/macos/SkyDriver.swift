@@ -1274,13 +1274,14 @@ func minimizedFlag(_ window: AXUIElement) -> Bool {
 func windowIsParked(_ window: AXUIElement) -> Bool {
     if minimizedFlag(window) { return true }
     guard let wid = axWindowID(window), let frame = axFrame(window) else { return false }
-    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return false }
-    return stripThumbnail(
-        max(Int(bounds.width.rounded()), 1),
-        max(Int(bounds.height.rounded()), 1),
-        max(Int(frame.width.rounded()), 1),
-        max(Int(frame.height.rounded()), 1)
-    )
+    let reportedW = max(Int(frame.width.rounded()), 1)
+    let reportedH = max(Int(frame.height.rounded()), 1)
+    guard reportedW >= 200, reportedH >= 200 else { return false }
+    guard let size = stagePointSize(wid) else { return false }
+    if abs(size.0 - reportedW) <= 2 && abs(size.1 - reportedH) <= 2 { return false }
+    // A strip thumbnail is far smaller than the accessibility frame. 76×159 is one;
+    // the old both-sides-under-140 check missed it.
+    return size.0 <= 200 || size.1 <= 200
 }
 
 func setWindowFrame(_ window: AXUIElement, _ frame: CGRect) {
@@ -1360,39 +1361,92 @@ func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
     return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
 }
 
-/// A Stage Manager strip reports AXMinimized false. Toggling it true, then false, puts the window
-/// on stage and lets its app come front. AXMinimized, onscreen, layer, and alpha do not say whether
-/// the window was minimised or parked by switching apps. Wait until the frame is at least 400×400 and stable.
+/// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
+/// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
+/// is unminimised with AXMinimized=false.
 func restoreMinimizedWindow(_ window: AXUIElement) {
     let minimized = minimizedFlag(window)
     if !minimized && !windowIsParked(window) { return }
-    if !minimized {
-        _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanTrue)
-        pump(0.15)
-    }
-    _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
     guard let wid = axWindowID(window) else {
-        pump(1.0)
+        if minimized {
+            _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+        }
         return
     }
-    let deadline = Date().addingTimeInterval(1.5)
-    var lastWidth = 0
-    var lastHeight = 0
-    var stable = 0
+    let previous = NSWorkspace.shared.frontmostApplication
+    var ownerPid: pid_t = 0
+    AXUIElementGetPid(window, &ownerPid)
+    // The reference raises first. On a parked window this orders it below the active app and changes nothing visible.
+    _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
+    if let button = stripButton(containing: wid) {
+        _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
+        // Minimised into the strip: that app is already front, so this does not run and it stays front.
+        // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
+        if !minimized, let previous, previous.processIdentifier != ownerPid {
+            undoStripFocusSteal(previous, ownerPid)
+        }
+        waitUntilCGMatchesAX(window, wid)
+        return
+    }
+    if minimized {
+        _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+        waitUntilCGMatchesAX(window, wid)
+    }
+}
+
+func windowIdentifierList(_ element: AXUIElement) -> [Int] {
+    guard let raw = axCopy(element, "AXWindowsIDs") else { return [] }
+    if let values = raw as? [Int] { return values }
+    if let values = raw as? [NSNumber] { return values.map { $0.intValue } }
+    guard let values = raw as? NSArray else { return [] }
+    return values.compactMap { item in (item as? NSNumber)?.intValue }
+}
+
+/// WindowManager: application, AXGroup, AXList, AXButton. The button's AXWindowsIDs holds CG window ids.
+func stripButton(containing wid: CGWindowID) -> AXUIElement? {
+    let target = Int(wid)
+    guard target != 0,
+          let manager = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.WindowManager").first
+    else { return nil }
+    let application = AXUIElementCreateApplication(manager.processIdentifier)
+    for group in children(application) where roleName(group) == "AXGroup" {
+        for list in children(group) where roleName(list) == "AXList" {
+            for button in children(list) where roleName(button) == "AXButton" {
+                if windowIdentifierList(button).contains(target) { return button }
+            }
+        }
+    }
+    return nil
+}
+
+func reactivatePrevious(_ app: NSRunningApplication) {
+    // activateIgnoringOtherApps. The named option is deprecated and warns under swiftc;
+    // NSApplicationActivateIgnoringOtherApps is 1 << 1, which is what the measured trial called.
+    _ = app.activate(options: NSApplication.ActivationOptions(rawValue: 2))
+}
+
+func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t) {
+    let deadline = Date().addingTimeInterval(1)
     while Date() < deadline {
-        pump(0.05)
-        guard let size = stagePointSize(wid), size.0 >= 400, size.1 >= 400, !minimizedFlag(window) else {
-            stable = 0
+        pump(0.004)
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPid {
+            reactivatePrevious(previous)
+            return
+        }
+    }
+}
+
+func waitUntilCGMatchesAX(_ window: AXUIElement, _ wid: CGWindowID) {
+    let deadline = Date().addingTimeInterval(1.5)
+    while Date() < deadline {
+        guard let frame = axFrame(window), let size = stagePointSize(wid) else {
+            pump(0.02)
             continue
         }
-        if size.0 == lastWidth && size.1 == lastHeight {
-            stable += 1
-            if stable >= 4 { return }
-        } else {
-            stable = 0
-            lastWidth = size.0
-            lastHeight = size.1
-        }
+        let width = Int(frame.width.rounded())
+        let height = Int(frame.height.rounded())
+        if abs(size.0 - width) <= 2 && abs(size.1 - height) <= 2 { return }
+        pump(0.02)
     }
 }
 

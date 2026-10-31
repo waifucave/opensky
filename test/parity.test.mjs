@@ -186,7 +186,7 @@ test("golden parity fixtures stay green", async () => {
   const parked = loaded.find((item) => item.id === "parked-capture");
   for (const snippet of parked.required) assert.equal(driver.includes(snippet), true, snippet);
   for (const snippet of parked.absent) assert.equal(driver.includes(snippet), false, snippet);
-  const stageFn = driver.slice(driver.indexOf("func stageParkedWindow"), driver.indexOf("func raiseMinimized"));
+  const stageFn = driver.slice(driver.indexOf("func stageParkedWindow"), driver.indexOf("func stagePointSize"));
   assert.equal(stageFn.includes(".activate("), false);
 
   const gap = loaded.find((item) => item.id === "index-gap");

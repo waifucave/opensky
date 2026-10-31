@@ -2999,6 +2999,33 @@ func imageIsBlank(_ image: CGImage) -> Bool {
     return blank
 }
 
+/// Retag pixels with the main display profile. ImageIO then writes that profile into an APP2 ICC segment.
+/// The profile's description is "Display". The samples themselves are unchanged.
+func imageTaggedWithDisplayProfile(_ image: CGImage) -> CGImage {
+    guard let space = CGDisplayCopyColorSpace(CGMainDisplayID()),
+          let data = image.dataProvider?.data,
+          let provider = CGDataProvider(data: data) else { return image }
+    let info = CGBitmapInfo(rawValue: image.bitmapInfo.rawValue | image.alphaInfo.rawValue)
+    return CGImage(
+        width: image.width,
+        height: image.height,
+        bitsPerComponent: image.bitsPerComponent,
+        bitsPerPixel: image.bitsPerPixel,
+        bytesPerRow: image.bytesPerRow,
+        space: space,
+        bitmapInfo: info,
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: image.shouldInterpolate,
+        intent: image.renderingIntent
+    ) ?? image
+}
+
+func jpegEncoded(_ image: CGImage) -> Data? {
+    let tagged = imageTaggedWithDisplayProfile(image)
+    return NSBitmapImageRep(cgImage: tagged).representation(using: .jpeg, properties: [.compressionFactor: 0.80])
+}
+
 func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     let targetW = max(width, 1)
     let targetH = max(height, 1)
@@ -3014,12 +3041,11 @@ func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     ) {
         context.interpolationQuality = .medium
         context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
-        if let copy = context.makeImage(),
-           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.80]) {
+        if let copy = context.makeImage(), let data = jpegEncoded(copy) {
             return data
         }
     }
-    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.80])
+    return jpegEncoded(image)
 }
 
 final class CapturedShot: @unchecked Sendable {
@@ -3640,101 +3666,41 @@ func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
     return LiveFrame(image: cropped, pointW: pointW, pointH: pointH)
 }
 
-struct InflightShot {
-    var box: CapturedShot
-    var generation: Int
-    var startedAt: TimeInterval
-}
-
-var inflightShot: InflightShot?
-var inputGeneration = 0
-/// A getScreenshot with no input in this window reuses the capture getApp already started.
-let inflightLifetime: TimeInterval = 0.75
-
-func noteInput() {
-    inputGeneration += 1
-    inflightShot = nil
-}
-
-func claimInflight() -> CapturedShot? {
-    guard let flight = inflightShot else { return nil }
-    inflightShot = nil
-    let age = ProcessInfo.processInfo.systemUptime - flight.startedAt
-    if flight.generation != inputGeneration || age > inflightLifetime {
-        trace("captureDrop", String(format: "age=%.0f", age * 1000) + msSinceAddToStage())
-        return nil
-    }
-    trace("captureJoin", String(format: "age=%.0f", age * 1000) + msSinceAddToStage())
-    return flight.box
-}
-
-@MainActor
-func waitForShot(_ box: CapturedShot) async -> (Data, Int, Int)? {
-    let deadline = Date().addingTimeInterval(8)
-    while !box.done && Date() < deadline {
-        await Task.yield()
-        if box.done { break }
-        try? await Task.sleep(nanoseconds: 4_000_000)
-    }
-    guard let data = box.data else { return nil }
-    return (data, box.width, box.height)
-}
-
-/// Starts the capture and returns immediately. The main run loop, not this call, runs it.
-func beginLiveCapture(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) -> CapturedShot {
-    armUndo()
-    trace("handoff", "wid=\(wid)" + msSinceAddToStage())
-    let box = CapturedShot()
-    inflightShot = InflightShot(box: box, generation: inputGeneration, startedAt: ProcessInfo.processInfo.systemUptime)
-    trace("captureKick", msSinceAddToStage())
-    Task { @MainActor in
-        defer { box.done = true }
-        func store(_ frame: LiveFrame) -> Bool {
-            guard let encoded = jpegData(frame.image, frame.pointW, frame.pointH) else {
-                trace("captureEnd", "encodeFailed image=\(frame.image.width)x\(frame.image.height)")
-                return false
-            }
-            box.data = encoded
-            box.width = frame.pointW
-            box.height = frame.pointH
-            box.message = nil
-            trace("captureEnd", "reported=\(frame.pointW)x\(frame.pointH) image=\(frame.image.width)x\(frame.image.height)" + msSinceAddToStage())
-            return true
-        }
-        var retried = false
-        do {
-            var frame = try await captureLiveConfigured(window, element, wid)
-            if isStripTile((frame.pointW, frame.pointH)) {
-                retried = true
-                trace("captureRetry", "cg=\(frame.pointW)x\(frame.pointH)" + msSinceAddToStage())
-                if let again = try? await captureLiveConfigured(window, element, wid) {
-                    frame = again
-                }
-            }
-            _ = store(frame)
-        } catch {
-            let message = captureFailure(error)
-            box.message = message
-            trace("captureEnd", "error=\(message)")
-            if !retried {
-                trace("captureRetry", "error=1" + msSinceAddToStage())
-                if let frame = try? await captureLiveConfigured(window, element, wid) {
-                    _ = store(frame)
-                }
-            }
-        }
-    }
-    return box
-}
-
-/// ScreenCaptureKit capture of a window resolved before AXAddToStage.
+/// One-shot ScreenCaptureKit capture. getScreenshot always starts this when it is called.
 /// A result that is still a strip tile is retried once and still returned.
 @MainActor
 func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) async -> (Data, Int, Int)? {
-    let box = beginLiveCapture(window, element, wid)
-    let shot = await waitForShot(box)
-    if inflightShot?.box === box { inflightShot = nil }
-    return shot
+    func store(_ frame: LiveFrame) -> (Data, Int, Int)? {
+        guard let encoded = jpegData(frame.image, frame.pointW, frame.pointH) else {
+            trace("captureEnd", "encodeFailed image=\(frame.image.width)x\(frame.image.height)")
+            return nil
+        }
+        trace("captureEnd", "reported=\(frame.pointW)x\(frame.pointH) image=\(frame.image.width)x\(frame.image.height)" + msSinceAddToStage())
+        return (encoded, frame.pointW, frame.pointH)
+    }
+    trace("handoff", "wid=\(wid)" + msSinceAddToStage())
+    var retried = false
+    do {
+        var frame = try await captureLiveConfigured(window, element, wid)
+        if isStripTile((frame.pointW, frame.pointH)) {
+            retried = true
+            trace("captureRetry", "cg=\(frame.pointW)x\(frame.pointH)" + msSinceAddToStage())
+            if let again = try? await captureLiveConfigured(window, element, wid) {
+                frame = again
+            }
+        }
+        return store(frame)
+    } catch {
+        let message = captureFailure(error)
+        trace("captureEnd", "error=\(message)")
+        if !retried {
+            trace("captureRetry", "error=1" + msSinceAddToStage())
+            if let frame = try? await captureLiveConfigured(window, element, wid) {
+                return store(frame)
+            }
+        }
+        return nil
+    }
 }
 
 @MainActor
@@ -4240,9 +4206,6 @@ func setOverlay(_ active: Bool) {
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
-    if ["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "clipboard_set"].contains(cmd) {
-        noteInput()
-    }
     switch cmd {
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
@@ -4308,9 +4271,6 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             decision = restoreMinimizedWindow(window, settle)
             if let scWindow, let wid {
                 stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
-                _ = beginLiveCapture(scWindow, window, wid)
-                // Let the capture task reach its first await before this command returns.
-                await Task.yield()
             }
         }
         trace("getAppReturn", "driver" + msSinceAddToStage())
@@ -4320,15 +4280,6 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         trace("shotReceived", msSinceAddToStage())
         let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
-        if let box = claimInflight(), let shot = await waitForShot(box) {
-            stagedCapture = nil
-            do {
-                try shot.0.write(to: URL(fileURLWithPath: path))
-                return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
-            } catch {
-                return screenshotError("Could not write the screenshot.", shot.1, shot.2)
-            }
-        }
         if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
             let stagedWindow = staged.window
             let stagedElement = staged.element

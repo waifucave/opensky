@@ -109,6 +109,60 @@ async function check(results, id, fn) {
   }
 }
 
+function iccProfile(description) {
+  const ascii = Buffer.from(`${description}\0`, "ascii");
+  const desc = Buffer.alloc(12 + ascii.length + 8);
+  desc.write("desc", 0);
+  desc.writeUInt32BE(ascii.length, 8);
+  ascii.copy(desc, 12);
+  const header = Buffer.alloc(128);
+  header.writeUInt32BE(128 + 4 + 12 + desc.length, 0);
+  header.write("acsp", 36);
+  const count = Buffer.alloc(4);
+  count.writeUInt32BE(1, 0);
+  const tag = Buffer.alloc(12);
+  tag.write("desc", 0);
+  tag.writeUInt32BE(128 + 4 + 12, 4);
+  tag.writeUInt32BE(desc.length, 8);
+  return Buffer.concat([header, count, tag, desc]);
+}
+
+function jpegWithApp2(profile) {
+  const prefix = Buffer.from("ICC_PROFILE\0", "ascii");
+  const payload = Buffer.concat([prefix, Buffer.from([1, 1]), profile]);
+  const marker = Buffer.alloc(4 + payload.length);
+  marker[0] = 0xff;
+  marker[1] = 0xe2;
+  marker.writeUInt16BE(payload.length + 2, 2);
+  payload.copy(marker, 4);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), marker, Buffer.from([0xff, 0xd9])]);
+}
+
+function app2IccDescription(jpeg) {
+  if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 4 < jpeg.length) {
+    if (jpeg[offset] !== 0xff) return null;
+    const marker = jpeg[offset + 1];
+    if (marker === 0xd9 || marker === 0xda) return null;
+    const length = jpeg.readUInt16BE(offset + 2);
+    const data = jpeg.subarray(offset + 4, offset + 2 + length);
+    offset += 2 + length;
+    if (marker !== 0xe2 || !data.subarray(0, 12).equals(Buffer.from("ICC_PROFILE\0"))) continue;
+    const profile = data.subarray(14);
+    if (profile.length < 132) return null;
+    const tags = profile.readUInt32BE(128);
+    for (let index = 0; index < tags; index += 1) {
+      const entry = 132 + index * 12;
+      if (profile.subarray(entry, entry + 4).toString() !== "desc") continue;
+      const start = profile.readUInt32BE(entry + 4);
+      const ascii = profile.readUInt32BE(start + 8);
+      return profile.subarray(start + 12, start + 12 + ascii - 1).toString();
+    }
+  }
+  return null;
+}
+
 export async function runContract() {
   const results = [];
   const shotDir = await mkdtemp(path.join(tmpdir(), "opensky-contract-"));
@@ -280,10 +334,21 @@ export async function runContract() {
     assert.match(driver, /DispatchQueue\.global/);
     assert.match(driver, /asyncAfter/);
     assert.match(driver, /cropOpaque/);
-    assert.match(driver, /captureKick/);
-    assert.match(driver, /captureJoin/);
-    assert.match(driver, /inflightLifetime: TimeInterval = 0\.75/);
-    assert.match(driver, /noteInput\(\)/);
+    assert.equal(driver.includes("captureKick"), false);
+    assert.equal(driver.includes("captureJoin"), false);
+    assert.equal(driver.includes("beginLiveCapture"), false);
+    assert.equal(driver.includes("claimInflight"), false);
+    assert.equal(driver.includes("inflightLifetime"), false);
+    assert.equal(driver.includes("noteInput"), false);
+    assert.match(driver, /SCScreenshotManager\.captureImage/);
+    const jpegFn = driver.slice(driver.indexOf("func imageTaggedWithDisplayProfile"), driver.indexOf("final class CapturedShot"));
+    assert.match(jpegFn, /CGDisplayCopyColorSpace\(CGMainDisplayID\(\)\)/);
+    assert.match(jpegFn, /imageTaggedWithDisplayProfile\(image\)/);
+    assert.match(jpegFn, /jpegEncoded\(copy\)/);
+    assert.match(jpegFn, /compressionFactor: 0\.80/);
+    assert.match(jpegFn, /CGColorSpaceCreateDeviceRGB\(\)/);
+    assert.equal(app2IccDescription(jpegWithApp2(iccProfile("Display"))), "Display");
+    assert.equal(app2IccDescription(Buffer.from([0xff, 0xd8, 0xff, 0xd9])), null);
     assert.match(driver, /CFRunLoopRun\(\)/);
     assert.match(driver, /CFRunLoopPerformBlock/);
     assert.equal(driver.includes("dispatchMain()"), false);

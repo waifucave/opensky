@@ -976,20 +976,36 @@ export async function runContract() {
   await check(results, "sky.capture_frame_scale", async () => {
     const driver = await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8");
     const fn = driver.slice(driver.indexOf("func captureLiveConfigured"), driver.indexOf("func captureLiveWindow"));
+    assert.match(fn, /chooseCapturePoints\(ax, cg\)/);
+    assert.match(fn, /axPointSize\(element\)/);
+    assert.match(fn, /stagePointSize\(wid\)/);
     assert.match(fn, /let pixels = liveCapturePixels\(live, scale\)/);
     assert.match(fn, /config\.width = pixels\.0/);
     assert.match(fn, /config\.height = pixels\.1/);
     assert.match(fn, /pointW: live\.0/);
     assert.match(fn, /pointH: live\.1/);
+    assert.equal(fn.includes("window.frame"), false);
     assert.equal(fn.includes("explicit"), false);
+    assert.equal(driver.includes("CGWindowListCreateDescriptionFromArray"), false);
     assert.equal(/1920|1080/.test(fn), false);
+    const staged = driver.slice(driver.indexOf("case \"screenshot\""), driver.indexOf("case \"settle_window\""));
+    assert.equal(staged.includes("shareableWindow"), false);
+    const tile = (width, height) => width <= 200 && height <= 200;
+    const choose = (ax, cg) => {
+      if (cg && !tile(cg[0], cg[1])) return cg;
+      if (ax && !tile(ax[0], ax[1])) return ax;
+      return ax || cg;
+    };
+    assert.deepEqual(choose([573, 812], [76, 159]), [573, 812]);
+    assert.deepEqual(choose([610, 860], [354, 589]), [354, 589]);
+    assert.notDeepEqual(choose([573, 812], [76, 159]), [76, 159]);
     const pixels = (width, height, scale) => [
       Math.max(Math.round(width * scale), 1),
       Math.max(Math.round(height * scale), 1),
     ];
     assert.deepEqual(pixels(573, 812, 2), [1146, 1624]);
     assert.deepEqual(pixels(272, 487, 2), [544, 974]);
-    assert.notDeepEqual(pixels(573, 812, 2), [1920, 1080]);
+    assert.notDeepEqual(pixels(76, 159, 2), [1920, 1080]);
   });
 
   await check(results, "repl.app_state_proto", async () => {

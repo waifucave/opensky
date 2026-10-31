@@ -1407,13 +1407,20 @@ func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
     return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
 }
 
-/// One window, not the full on-screen list. The full list is what made the gap after addToStage.
-func livePointSize(_ wid: CGWindowID) -> (Int, Int)? {
-    let ids = [NSNumber(value: UInt32(wid))] as CFArray
-    guard let info = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]],
-          let record = info.first,
-          let bounds = cgBounds(record[kCGWindowBounds as String]) else { return nil }
-    return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
+func axPointSize(_ element: AXUIElement) -> (Int, Int)? {
+    guard let frame = axFrame(element) else { return nil }
+    let width = Int(frame.width.rounded())
+    let height = Int(frame.height.rounded())
+    if width < 1 || height < 1 { return nil }
+    return (width, height)
+}
+
+/// Fresh CG list wins when it has left the strip. A stale tile falls through to the AX size
+/// read at this moment. The prefetched SCWindow frame is never a candidate.
+func chooseCapturePoints(_ ax: (Int, Int)?, _ cg: (Int, Int)?) -> (Int, Int)? {
+    if let cg, !isStripTile(cg) { return cg }
+    if let ax, !isStripTile(ax) { return ax }
+    return ax ?? cg
 }
 
 func liveCapturePixels(_ points: (Int, Int), _ scale: CGFloat) -> (Int, Int) {
@@ -1436,9 +1443,9 @@ let undoDelay: TimeInterval = 0.06
 var undoDue: TimeInterval = 0
 
 struct StagedCapture {
-    var content: SCShareableContent
+    var window: SCWindow
+    var element: AXUIElement
     var wid: CGWindowID
-    var frame: CGRect
     var at: Date
 }
 
@@ -1475,7 +1482,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [St
         // Minimised into the strip: that app is already front, so this does not run and it stays front.
         // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
         addToStageAt = ProcessInfo.processInfo.systemUptime
-        traceCG("addToStage", wid)
+        trace("addToStage", "wid=\(wid)")
         if !minimized, let previous, previous.processIdentifier != ownerPid {
             pendingUndo = PendingUndo(app: previous, ownerPid: ownerPid, wid: wid)
             // Arm the undo now. It fires on a short delay, not when the capture returns.
@@ -1542,13 +1549,11 @@ func armUndo() {
     undoDue = origin + undoDelay
     let app = pending.app
     let ownerPid = pending.ownerPid
-    let wid = pending.wid
     trace("undoBegin", "pid=\(ownerPid)" + msSinceAddToStage())
     // Not the capture run loop. A blocked main thread was holding this until captureStart.
     DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + undoDelay) {
         reactivatePrevious(app)
-        let cg = livePointSize(wid).map { "cg=\($0.0)x\($0.1)" } ?? "cg=missing"
-        trace("undoEnd", "pid=\(ownerPid) " + cg + msSinceAddToStage())
+        trace("undoEnd", "pid=\(ownerPid)" + msSinceAddToStage())
         DispatchQueue.main.async {
             if pendingUndo?.ownerPid == ownerPid {
                 pendingUndo = nil
@@ -1587,7 +1592,7 @@ func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ 
 /// - `scWindow hit=<bool> n=<count>` after the prefetched list is searched, before AXAddToStage.
 /// - `handoff dt=<ms>` immediately after AXAddToStage, before any capture work.
 /// - `undoBegin dt=<ms>` when the focus undo is armed. A global queue fires it `undoDelay` later, not the capture loop.
-/// - `liveFrame cg=<w>x<h> dt=<ms>` the single-window size used for the config.
+/// - `liveFrame ax=<w>x<h> cg=<w>x<h> dt=<ms>` AX size and a fresh CGWindowListCopyWindowInfo read at capture time.
 /// - `filter px=<w>x<h> dt=<ms>` after the content filter is built. `px` is points × backing scale.
 /// - `captureStart cg=<w>x<h> px=<w>x<h> dt=<ms>` immediately before SCScreenshotManager.captureImage.
 /// - `captureRetry cg=<w>x<h>` when that frame is still a strip tile. One retry, then the image is returned.
@@ -3496,14 +3501,21 @@ func shareableWindow(_ content: SCShareableContent, _ wid: CGWindowID) -> SCWind
     content.windows.first { $0.windowID == wid }
 }
 
-/// Config pixels are the live window frame times the backing scale. Leaving them unset
-/// makes ScreenCaptureKit use its 1920×1080 default and letterbox the window.
+func pointText(_ size: (Int, Int)?) -> String {
+    guard let size else { return "missing" }
+    return "\(size.0)x\(size.1)"
+}
+
+/// Config pixels are the window size read at capture time, times the backing scale.
+/// A prefetched SCWindow frame stays at the strip tile and must not be used.
 @MainActor
-func captureLiveConfigured(_ window: SCWindow, _ wid: CGWindowID, _ axFrame: CGRect) async throws -> LiveFrame {
-    let fallback = (max(Int(window.frame.width.rounded()), 1), max(Int(window.frame.height.rounded()), 1))
-    let live = livePointSize(wid) ?? fallback
-    trace("liveFrame", "cg=\(live.0)x\(live.1)" + msSinceAddToStage())
-    let scale = backingScale(axFrame)
+func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) async throws -> LiveFrame {
+    let ax = axPointSize(element)
+    let cg = stagePointSize(wid)
+    let live = chooseCapturePoints(ax, cg) ?? (1, 1)
+    trace("liveFrame", "ax=\(pointText(ax)) cg=\(pointText(cg))" + msSinceAddToStage())
+    let rect = axFrame(element) ?? CGRect(x: 0, y: 0, width: CGFloat(live.0), height: CGFloat(live.1))
+    let scale = backingScale(rect)
     let pixels = liveCapturePixels(live, scale)
     let filter = SCContentFilter(desktopIndependentWindow: window)
     trace("filter", "px=\(pixels.0)x\(pixels.1)" + msSinceAddToStage())
@@ -3523,7 +3535,7 @@ func captureLiveConfigured(_ window: SCWindow, _ wid: CGWindowID, _ axFrame: CGR
 
 /// ScreenCaptureKit capture of a window resolved before AXAddToStage.
 /// A result that is still a strip tile is retried once and still returned.
-func captureLiveWindow(_ window: SCWindow, _ wid: CGWindowID, _ axFrame: CGRect) -> (Data, Int, Int)? {
+func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) -> (Data, Int, Int)? {
     armUndo()
     trace("handoff", "wid=\(wid)" + msSinceAddToStage())
     let box = CapturedShot()
@@ -3543,11 +3555,11 @@ func captureLiveWindow(_ window: SCWindow, _ wid: CGWindowID, _ axFrame: CGRect)
         }
         var retried = false
         do {
-            var frame = try await captureLiveConfigured(window, wid, axFrame)
+            var frame = try await captureLiveConfigured(window, element, wid)
             if isStripTile((frame.pointW, frame.pointH)) {
                 retried = true
                 trace("captureRetry", "cg=\(frame.pointW)x\(frame.pointH)" + msSinceAddToStage())
-                if let again = try? await captureLiveConfigured(window, wid, axFrame) {
+                if let again = try? await captureLiveConfigured(window, element, wid) {
                     frame = again
                 }
             }
@@ -3558,7 +3570,7 @@ func captureLiveWindow(_ window: SCWindow, _ wid: CGWindowID, _ axFrame: CGRect)
             trace("captureEnd", "error=\(message)")
             if !retried {
                 trace("captureRetry", "error=1" + msSinceAddToStage())
-                if let frame = try? await captureLiveConfigured(window, wid, axFrame) {
+                if let frame = try? await captureLiveConfigured(window, element, wid) {
                     _ = store(frame)
                 }
             }
@@ -3597,7 +3609,7 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
         let scWindow = listed.flatMap { shareableWindow($0, wid) }
         trace("scWindow", "hit=\(scWindow != nil) n=\(listed?.windows.count ?? 0)")
         _ = restoreMinimizedWindow(tree.windowElement, false)
-        if let scWindow, let shot = captureLiveWindow(scWindow, wid, frame) {
+        if let scWindow, let shot = captureLiveWindow(scWindow, tree.windowElement, wid) {
             do {
                 try shot.0.write(to: URL(fileURLWithPath: path))
             } catch {
@@ -4119,9 +4131,15 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         if let window = focusedWindow(elementApp(app)) {
             let listed = prefetchShareableWindows()
             trace("windowList", "ready=\(listed != nil)")
+            let wid = axWindowID(window)
+            let scWindow: SCWindow? = {
+                guard let listed, let wid else { return nil }
+                return shareableWindow(listed, wid)
+            }()
+            trace("scWindow", "hit=\(scWindow != nil)")
             decision = restoreMinimizedWindow(window, settle)
-            if let listed, let wid = axWindowID(window), let frame = axFrame(window) {
-                stagedCapture = StagedCapture(content: listed, wid: wid, frame: frame, at: Date())
+            if let scWindow, let wid {
+                stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
             }
         }
         decision["ok"] = true
@@ -4130,10 +4148,12 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
         if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
+            let stagedWindow = staged.window
+            let stagedElement = staged.element
+            let stagedWid = staged.wid
             stagedCapture = nil
-            let scWindow = shareableWindow(staged.content, staged.wid)
-            trace("scWindow", "hit=\(scWindow != nil) staged=1")
-            if let scWindow, let shot = captureLiveWindow(scWindow, staged.wid, staged.frame) {
+            trace("handoff", "staged=1" + msSinceAddToStage())
+            if let shot = captureLiveWindow(stagedWindow, stagedElement, stagedWid) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
                     return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]

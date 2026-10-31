@@ -85,8 +85,7 @@ test("golden parity fixtures stay green", async () => {
   assert.deepEqual(previewAt, [...previewAt].sort((a, b) => a - b));
   for (const snippet of preview.absent) assert.equal(previewText.includes(snippet), false, previewText);
   assert.equal((previewText.match(/scroll area/g) ?? []).length, 1, previewText);
-  assert.match(previewText, /button Description: Zoom In/);
-  assert.match(previewText, /pop up button Description: Zoom/);
+  for (const snippet of preview.contains) assert.equal(previewText.includes(snippet), true, previewText);
 
   const stickies = loaded.find((item) => item.id === "stickies-tree");
   const stickiesText = renderFixture(stickies);
@@ -370,10 +369,16 @@ test("a write that runs before the tree is still the second content item", async
   assert.ok(writeAt > treeAt, JSON.stringify(texts));
 });
 
-test("getAXState returns the tree without the focus line that the emit keeps", async () => {
+test("an unchanged tree keeps the focus line on the returned state", async () => {
   const sky = new Sky(createMemoryBackend(), { sleep: async () => {}, now: () => 0 });
   const dispatch = createDispatch(sky, { elicit: async () => true });
-  const result = await dispatch.dispatch("app", { appId: "Notes", method: "getAXState", payload: {} });
-  assert.match(result.emits[0].text, /The focused UI element is/);
-  assert.equal(String(result.value).includes("The focused UI element is"), false);
+  const first = await dispatch.dispatch("app", { appId: "Notes", method: "getAXState", payload: {} });
+  const second = await dispatch.dispatch("app", { appId: "Notes", method: "getAXState", payload: { emit: false } });
+  assert.match(first.emits[0].text, /The focused UI element is/);
+  assert.match(String(first.value), /The focused UI element is/);
+  assert.match(String(second.value), /There has been no change/);
+  assert.match(String(second.value), /The focused UI element is/);
+  const shot = await dispatch.dispatch("app", { appId: "Notes", method: "getAXStateAndScreenshot", payload: { emit: false } });
+  assert.match(shot.value.state, /There has been no change/);
+  assert.match(shot.value.state, /The focused UI element is/);
 });

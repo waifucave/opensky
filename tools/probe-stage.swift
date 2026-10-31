@@ -31,8 +31,8 @@ func frame(of info: [String: Any]?) -> CGRect? {
 
 func describe(_ wid: CGWindowID) -> String {
     guard let rect = frame(of: record(for: wid)) else { return "missing" }
-    let strip = rect.width < 200 && rect.height < 200
-    return String(format: "%.0fx%.0f at %.0f,%.0f %@", rect.width, rect.height, rect.minX, rect.minY, strip ? "strip" : "on-stage")
+    let onStage = rect.width >= 400 && rect.height >= 400
+    return String(format: "%.0fx%.0f at %.0f,%.0f %@", rect.width, rect.height, rect.minX, rect.minY, onStage ? "on-stage" : "strip")
 }
 
 func pump(_ seconds: Double) {
@@ -149,10 +149,10 @@ func step(_ title: String, _ body: () -> String) {
     if let onlyStep, title != onlyStep { return }
     let beforeFront = frontPid()
     let detail = body()
-    pump(0.35)
+    pump(1.0)
     let afterFront = frontPid()
     let same = beforeFront == afterFront
-    fputs("\(title): \(detail); frame \(describe(wid)); front \(beforeFront)->\(afterFront); front-unchanged \(same)\n", stderr)
+    fputs("\(title): \(detail); settled \(describe(wid)); front \(beforeFront)->\(afterFront); front-unchanged \(same)\n", stderr)
 }
 
 step("AXMinimized=false") {
@@ -221,30 +221,165 @@ step("minimise unminimise then restore front") {
 
 step("AXMinimized toggle with activation prohibited") {
     let cid = mainConnection()
-    var previousPolicy: Int32 = -1
+    let setters = [
+        "SLSSetApplicationActivationPolicy",
+        "_SLSSetApplicationActivationPolicy",
+        "CGSSetApplicationActivationPolicy",
+        "_CGSSetApplicationActivationPolicy",
+    ]
+    let getters = ["SLSGetApplicationActivationPolicy", "_SLSGetApplicationActivationPolicy", "CGSGetApplicationActivationPolicy"]
     var note = "cid \(cid)"
-    if let getSymbol = symbol("SLSGetApplicationActivationPolicy"), let setSymbol = symbol("SLSSetApplicationActivationPolicy") {
+    let setSymbol = setters.compactMap { name -> (String, UnsafeMutableRawPointer)? in
+        guard let pointer = symbol(name) else { return nil }
+        return (name, pointer)
+    }.first
+    let getSymbol = getters.compactMap { name -> (String, UnsafeMutableRawPointer)? in
+        guard let pointer = symbol(name) else { return nil }
+        return (name, pointer)
+    }.first
+    note += " getter \(getSymbol?.0 ?? "missing") setter \(setSymbol?.0 ?? "missing")"
+    var previousPolicy: Int32 = 0
+    if let getSymbol {
         typealias GetFn = @convention(c) (Int32, pid_t, UnsafeMutablePointer<Int32>) -> Int32
+        let read = unsafeBitCast(getSymbol.1, to: GetFn.self)(cid, pid, &previousPolicy)
+        note += " policy \(previousPolicy) read \(read)"
+    }
+    if let setSymbol {
         typealias SetFn = @convention(c) (Int32, pid_t, Int32) -> Int32
-        let get = unsafeBitCast(getSymbol, to: GetFn.self)
-        let set = unsafeBitCast(setSymbol, to: SetFn.self)
-        var policy: Int32 = 0
-        let read = get(cid, pid, &policy)
-        previousPolicy = policy
+        let set = unsafeBitCast(setSymbol.1, to: SetFn.self)
         let wrote = set(cid, pid, 2)
-        note += " policy \(policy) read \(read) set-prohibited \(wrote)"
+        note += " set-prohibited \(wrote)"
         _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
         pump(0.15)
         let status = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         pump(0.25)
-        let restored = previousPolicy >= 0 ? set(cid, pid, previousPolicy) : -1
-        note += " toggle \(status.rawValue) restored \(restored)"
+        let restored = set(cid, pid, previousPolicy)
+        note += " toggle \(status.rawValue) restored \(restored) mid \(describe(wid))"
     } else {
-        note += " SLSSetApplicationActivationPolicy missing"
-        _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
-        pump(0.15)
-        let status = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        note += " toggle \(status.rawValue)"
+        note += " no activation-policy symbol"
+    }
+    return note
+}
+
+func elementCenter(_ element: AXUIElement) -> CGPoint? {
+    guard
+        let positionRaw = copyAttribute(element, kAXPositionAttribute as String),
+        let sizeRaw = copyAttribute(element, kAXSizeAttribute as String),
+        CFGetTypeID(positionRaw) == AXValueGetTypeID(),
+        CFGetTypeID(sizeRaw) == AXValueGetTypeID()
+    else { return nil }
+    var point = CGPoint.zero
+    var size = CGSize.zero
+    guard
+        AXValueGetValue(positionRaw as! AXValue, .cgPoint, &point),
+        AXValueGetValue(sizeRaw as! AXValue, .cgSize, &size)
+    else { return nil }
+    return CGPoint(x: point.x + size.width / 2, y: point.y + size.height / 2)
+}
+
+func shiftClick(_ point: CGPoint) {
+    let source = CGEventSource(stateID: .combinedSessionState)
+    let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)
+    let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
+    down?.flags = .maskShift
+    up?.flags = .maskShift
+    down?.post(tap: .cghidEventTap)
+    up?.post(tap: .cghidEventTap)
+}
+
+struct StripHit {
+    var element: AXUIElement
+    var line: String
+    var point: CGPoint?
+}
+
+func collectStrip(_ element: AXUIElement, _ depth: Int, _ hits: inout [StripHit], _ lines: inout [String]) {
+    if depth > 12 || lines.count > 500 { return }
+    let role = axString(element, kAXRoleAttribute as String)
+    let title = axString(element, kAXTitleAttribute as String)
+    let detail = axString(element, kAXDescriptionAttribute as String)
+    let value = axString(element, kAXValueAttribute as String)
+    let ident = axString(element, "AXIdentifier")
+    let blob = "\(title) \(detail) \(value) \(ident)"
+    let point = elementCenter(element)
+    let whereText = point.map { String(format: "%.0f,%.0f", $0.x, $0.y) } ?? "?"
+    let line = String(repeating: " ", count: depth) + "\(role) title=\(title) desc=\(detail) value=\(value) id=\(ident) @\(whereText)"
+    if depth <= 8 { lines.append(line) }
+    let interesting = blob.localizedCaseInsensitiveContains(windowTitle)
+        || blob.localizedCaseInsensitiveContains("TextEdit")
+        || blob.contains(String(wid))
+        || blob.localizedCaseInsensitiveContains("te.rtf")
+    if interesting {
+        hits.append(StripHit(element: element, line: line, point: point))
+    }
+    guard let raw = copyAttribute(element, kAXChildrenAttribute as String) as? [AXUIElement] else { return }
+    for child in raw.prefix(60) {
+        collectStrip(child, depth + 1, &hits, &lines)
+    }
+}
+
+step("dump window manager") {
+    var lines: [String] = []
+    var hits: [StripHit] = []
+    let bundles = ["com.apple.WindowManager", "com.apple.dock", "com.apple.controlcenter", "com.apple.SystemUIServer"]
+    for running in NSWorkspace.shared.runningApplications {
+        let bundle = running.bundleIdentifier ?? ""
+        let name = running.localizedName ?? ""
+        if !bundles.contains(bundle) && name != "WindowManager" { continue }
+        lines.append("process \(name) \(bundle) pid \(running.processIdentifier)")
+        collectStrip(AXUIElementCreateApplication(running.processIdentifier), 0, &hits, &lines)
+    }
+    let body = lines.prefix(400).joined(separator: "\n")
+    fputs(body + "\n", stderr)
+    return "lines \(lines.count) hits \(hits.count)"
+}
+
+step("shift press strip") {
+    var lines: [String] = []
+    var hits: [StripHit] = []
+    let bundles = ["com.apple.WindowManager", "com.apple.dock", "com.apple.controlcenter", "com.apple.SystemUIServer"]
+    for running in NSWorkspace.shared.runningApplications {
+        let bundle = running.bundleIdentifier ?? ""
+        let name = running.localizedName ?? ""
+        if !bundles.contains(bundle) && name != "WindowManager" { continue }
+        collectStrip(AXUIElementCreateApplication(running.processIdentifier), 0, &hits, &lines)
+    }
+    guard let hit = hits.first(where: { $0.point != nil }) ?? hits.first else {
+        return "no strip item among \(lines.count) nodes"
+    }
+    let source = CGEventSource(stateID: .combinedSessionState)
+    let shiftDown = CGEvent(keyboardEventSource: source, virtualKey: 0x38, keyDown: true)
+    let shiftUp = CGEvent(keyboardEventSource: source, virtualKey: 0x38, keyDown: false)
+    shiftDown?.flags = .maskShift
+    shiftDown?.post(tap: .cghidEventTap)
+    let pressed = AXUIElementPerformAction(hit.element, kAXPressAction as CFString)
+    shiftUp?.post(tap: .cghidEventTap)
+    pump(1.0)
+    let afterPress = describe(wid)
+    var clickNote = "no point"
+    if let point = hit.point {
+        shiftClick(point)
+        pump(1.0)
+        clickNote = String(format: "shift-click %.0f,%.0f %@", point.x, point.y, describe(wid))
+    }
+    return "\(hit.line); AXPress \(pressed.rawValue) \(afterPress); \(clickNote)"
+}
+
+step("window stage state") {
+    let cid = mainConnection()
+    var note = "cid \(cid) \(describe(wid))"
+    if let info = record(for: wid) {
+        let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+        let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+        let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? -1
+        note += " layer \(layer) owner \(owner) alpha \(alpha)"
+    }
+    for name in ["SLSWindowIsOrderedIn", "_SLSWindowIsOrderedIn"] {
+        guard let pointer = symbol(name) else { continue }
+        typealias Fn = @convention(c) (Int32, UInt32) -> Int32
+        let ordered = unsafeBitCast(pointer, to: Fn.self)(cid, UInt32(wid))
+        note += " \(name) \(ordered)"
+        break
     }
     return note
 }

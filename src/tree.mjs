@@ -284,6 +284,13 @@ function collapseScrollAreas(nodes, dropped) {
       if (dropped.has(node) || humanRole(node.role) !== "scroll area") continue;
       const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
       const content = kids.filter((child) => !isScrollChrome(child));
+      const parent = nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
+      if (parent && humanRole(parent.role) === "image") {
+        for (const kid of kids) dropped.add(kid);
+        dropped.add(node);
+        changed = true;
+        break;
+      }
       if (kids.length > 0 && content.length === 0) {
         for (const kid of kids) dropped.add(kid);
         dropped.add(node);
@@ -511,10 +518,76 @@ function hasChromeChild(nodes, node) {
   return childrenOf(nodes, node).some((child) => isChromeNode(child));
 }
 
+function ancestorOf(nodes, node) {
+  return nodes.find((item) => nodeId(item) === node.parentIndex) ?? null;
+}
+
+function insideToolbar(nodes, node) {
+  const seen = new Set();
+  let current = node;
+  while (current && !seen.has(nodeId(current))) {
+    seen.add(nodeId(current));
+    if (humanRole(current.role) === "toolbar") return true;
+    current = ancestorOf(nodes, current);
+  }
+  return false;
+}
+
+function hasRoleDescendant(nodes, node, roles) {
+  const pending = [...childrenOf(nodes, node)];
+  const seen = new Set();
+  while (pending.length) {
+    const child = pending.pop();
+    const id = nodeId(child);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (roles.has(humanRole(child.role))) return true;
+    pending.push(...childrenOf(nodes, child));
+  }
+  return false;
+}
+
+function contentLeaves(nodes, node) {
+  const leaves = [];
+  const pending = [...childrenOf(nodes, node)];
+  const seen = new Set();
+  while (pending.length) {
+    const child = pending.pop();
+    const id = nodeId(child);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const role = humanRole(child.role);
+    if (role === "container" || role === "group" || role === "radio group" || isScrollChrome(child)) {
+      pending.push(...childrenOf(nodes, child));
+      continue;
+    }
+    leaves.push(child);
+  }
+  return leaves;
+}
+
 function formatLine(node, depth, showBounds, parent, nodes = []) {
   const pad = "\t".repeat(depth);
+  const sourceRole = humanRole(node.role);
+  const sourceSub = humanRole(node.subrole);
+  const toolbar = insideToolbar(nodes, node);
   let role = visibleRole(node, parent);
   if (role === "toolbar button") role = "button";
+  if (toolbar && (sourceRole === "checkbox" || sourceSub === "segment" || sourceRole === "search field")) role = "button";
+  if (toolbar && (role === "container" || role === "group") && !blank(node.name) && hasRoleDescendant(nodes, node, new Set(["radio button", "radio group"]))) {
+    role = "button";
+  }
+  if (toolbar && role === "radio group") return "";
+  if (toolbar && (role === "container" || role === "group" || sourceRole === "container" || sourceRole === "group")) {
+    const leaves = contentLeaves(nodes, node);
+    if (leaves.length > 0 && leaves.every((leaf) => humanRole(leaf.role) === "search field")) return "";
+  }
+  if (toolbar && sourceRole === "checkbox" && parent) {
+    const parentRole = humanRole(parent.role);
+    const siblings = childrenOf(nodes, parent);
+    const besideRadio = parentRole === "radio group" || siblings.some((item) => humanRole(item.role) === "radio button");
+    if (besideRadio) return "";
+  }
   if (role === "menu bar item" && node.name === "Apple") return "";
   if (role === "menu bar item") return `${pad}${node.index} ${node.name ?? ""}`.trimEnd();
   const flags = [];
@@ -525,7 +598,7 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   if (states.includes("expanded")) flags.push("expanded");
   if ((role === "scroll bar" || role === "ruler marker") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
-  const described = ["checkbox", "color well", "pop up button", "combo box"].includes(role);
+  const described = ["checkbox", "color well", "combo box"].includes(role);
   const structural = role === "container" || role === "split group" || role === "group";
   const ident = !blank(node.identifier) && !String(node.identifier).includes("_NS:") ? String(node.identifier) : "";
   const richText = node.rich === true && (role === "text entry area" || role === "text") && !blank(node.value);
@@ -545,17 +618,29 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   const helpText = blank(node.help) ? "" : String(node.help);
   const sameId = ident && (ident === node.name || ident === node.description || (structural && name.includes(ident)));
   const identity = [];
-  if (ident && !structural && !sameId) identity.push(`ID: ${ident}`);
-  if (role === "scroll bar" && numeric) identity.push(String(node.value));
-  else if (!hideValue && !blank(node.value)) identity.push(`Value: ${node.value}`);
+  const idField = ident && !structural && !sameId ? `ID: ${ident}` : "";
+  let valueField = "";
+  if (role === "scroll bar" && numeric) valueField = String(node.value);
+  else if (!hideValue && !blank(node.value)) valueField = `Value: ${node.value}`;
+  if (/[\r\n]/.test(String(node.value ?? ""))) {
+    if (idField) identity.push(idField);
+    if (valueField) identity.push(valueField);
+  } else {
+    if (valueField) identity.push(valueField);
+    if (idField) identity.push(idField);
+  }
   const urlFollower = !blank(node.url) ? `URL: ${node.url}` : "";
   const descText = !blank(node.description) ? String(node.description) : (described && !blank(node.name) ? String(node.name) : "");
-  const inToolbar = (parent && humanRole(parent.role) === "toolbar") || humanRole(node.subrole) === "toolbar button";
-  const wantsDescription = !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
+  const inToolbar = toolbar || humanRole(node.subrole) === "toolbar button";
+  const usesDetails = toolbar && role === "button" && (sourceRole === "checkbox" || sourceSub === "segment");
+  const popup = role === "pop up button";
+  if (popup && blank(node.name) && descText) name = ` ${descText}`;
+  const wantsDescription = !popup && sourceRole !== "search field" && !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
   const leading = [];
   const showHelp = helpText && helpText !== String(node.name ?? "") && helpText !== descText;
+  const fieldLabel = usesDetails ? "Details" : "Description";
   if (wantsDescription && (showHelp || identity.length || inToolbar || described || !blank(node.name))) {
-    leading.push(`Description: ${descText}`);
+    leading.push(`${fieldLabel}: ${descText}`);
     if (name === ` ${descText}`) name = "";
   } else if (wantsDescription && blank(name)) name = ` ${descText}`;
   if (showHelp) leading.push(`Help: ${helpText}`);

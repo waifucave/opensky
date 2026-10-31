@@ -360,6 +360,12 @@ func emphasis(of attrs: [NSAttributedString.Key: Any]) -> (bold: Bool, italic: B
         let traits = NSFontManager.shared.traits(of: font)
         if traits.contains(.boldFontMask) { bold = true }
         if traits.contains(.italicFontMask) { italic = true }
+        let symbolic = font.fontDescriptor.symbolicTraits
+        if symbolic.contains(.bold) { bold = true }
+        if symbolic.contains(.italic) { italic = true }
+        let folded = font.fontName.lowercased()
+        if folded.contains("bold") { bold = true }
+        if folded.contains("italic") || folded.contains("oblique") { italic = true }
     }
     if let intent = attrs[NSAttributedString.Key("NSInlinePresentationIntent")] as? NSNumber {
         let bits = intent.intValue
@@ -369,26 +375,67 @@ func emphasis(of attrs: [NSAttributedString.Key: Any]) -> (bold: Bool, italic: B
     return (bold, italic)
 }
 
+func asAttributedString(_ raw: CFTypeRef?) -> NSAttributedString? {
+    guard let raw else { return nil }
+    if let value = raw as? NSAttributedString { return value }
+    return nil
+}
+
+func parameterizedValue(_ element: AXUIElement, _ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyParameterizedAttributeValue(element, name as CFString, parameter, &value) == .success else { return nil }
+    return value
+}
+
+func rangeValue(_ range: CFRange) -> AXValue? {
+    var copy = range
+    return AXValueCreate(.cfRange, &copy)
+}
+
+/// Stickies exposes bold as font traits on AXAttributedStringForRange, not as AXAttributedString.
+func attributedText(_ element: AXUIElement) -> NSAttributedString? {
+    if let direct = asAttributedString(axCopy(element, "AXAttributedString")) { return direct }
+    if let value = asAttributedString(axCopy(element, AX.value)) { return value }
+    let plain = axString(element, AX.value) as NSString
+    let spans: [CFRange]
+    if plain.length > 0 {
+        spans = [CFRange(location: 0, length: plain.length)]
+    } else if let visible = axCopy(element, "AXVisibleCharacterRange"), CFGetTypeID(visible) == AXValueGetTypeID() {
+        var range = CFRange()
+        if AXValueGetValue(visible as! AXValue, .cfRange, &range), range.length > 0 {
+            spans = [range]
+        } else {
+            spans = []
+        }
+    } else {
+        spans = []
+    }
+    for span in spans {
+        guard let parameter = rangeValue(span) else { continue }
+        for name in ["AXAttributedStringForRange", "AXStringForRange"] {
+            if let found = asAttributedString(parameterizedValue(element, name, parameter)) { return found }
+        }
+    }
+    return nil
+}
+
 /// Rich text (Stickies) becomes markdown. A plain string (TextEdit) stays a Value.
 func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
-    guard let raw = axCopy(element, "AXAttributedString"), let attributed = raw as? NSAttributedString, attributed.length > 0 else {
-        return nil
-    }
+    guard let attributed = attributedText(element), attributed.length > 0 else { return nil }
     var rich = false
     var out = ""
     attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
         let piece = attributed.attributedSubstring(from: range).string
         let style = emphasis(of: attrs)
         if style.bold || style.italic { rich = true }
-        if piece.isEmpty {
-            return
-        }
+        if piece.isEmpty { return }
         if style.bold && style.italic { out += "***\(piece)***" }
         else if style.bold { out += "**\(piece)**" }
         else if style.italic { out += "*\(piece)*" }
         else { out += piece }
     }
-    return (out, rich)
+    if !rich { return nil }
+    return (out, true)
 }
 
 func urlString(_ element: AXUIElement) -> String {

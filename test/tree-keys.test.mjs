@@ -685,7 +685,7 @@ test("document trees keep containers, descriptions, and menu names", () => {
   assert.equal(text.includes("menu bar item"), false);
   assert.equal(text.includes("Selected text:"), false);
   assert.match(text, /^\t\d+ File$/m);
-  assert.match(text, /The focused UI element is 2 text entry area \(settable\) ID: First Text View, Value: hello/);
+  assert.match(text, /The focused UI element is 2 text entry area \(settable\) Value: hello, ID: First Text View/);
   assert.ok(text.indexOf("scroll area") < text.indexOf("text te.rtf"));
 });
 

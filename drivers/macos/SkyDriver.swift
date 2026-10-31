@@ -2937,28 +2937,24 @@ func imageIsBlank(_ image: CGImage) -> Bool {
 func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     let targetW = max(width, 1)
     let targetH = max(height, 1)
-    let source = (image.width == targetW && image.height == targetH) ? image : resized(image, targetW, targetH)
-    guard let source else {
-        return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
-    }
-    return NSBitmapImageRep(cgImage: source).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
-}
-
-func resized(_ image: CGImage, _ width: Int, _ height: Int) -> CGImage? {
-    let space = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
     let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-    guard let context = CGContext(
+    if let context = CGContext(
         data: nil,
-        width: width,
-        height: height,
+        width: targetW,
+        height: targetH,
         bitsPerComponent: 8,
         bytesPerRow: 0,
-        space: space,
+        space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: bitmapInfo
-    ) else { return nil }
-    context.interpolationQuality = .high
-    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-    return context.makeImage()
+    ) {
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
+        if let copy = context.makeImage(),
+           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+            return data
+        }
+    }
+    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
 }
 
 final class CapturedShot: @unchecked Sendable {
@@ -3583,12 +3579,50 @@ func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
     return LiveFrame(image: cropped, pointW: pointW, pointH: pointH)
 }
 
-/// ScreenCaptureKit capture of a window resolved before AXAddToStage.
-/// A result that is still a strip tile is retried once and still returned.
-func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) -> (Data, Int, Int)? {
+struct InflightShot {
+    var box: CapturedShot
+    var generation: Int
+    var startedAt: TimeInterval
+}
+
+var inflightShot: InflightShot?
+var inputGeneration = 0
+/// A getScreenshot with no input in this window reuses the capture getApp already started.
+let inflightLifetime: TimeInterval = 0.75
+
+func noteInput() {
+    inputGeneration += 1
+    inflightShot = nil
+}
+
+func claimInflight() -> CapturedShot? {
+    guard let flight = inflightShot else { return nil }
+    inflightShot = nil
+    let age = ProcessInfo.processInfo.systemUptime - flight.startedAt
+    if flight.generation != inputGeneration || age > inflightLifetime {
+        trace("captureDrop", String(format: "age=%.0f", age * 1000) + msSinceAddToStage())
+        return nil
+    }
+    trace("captureJoin", String(format: "age=%.0f", age * 1000) + msSinceAddToStage())
+    return flight.box
+}
+
+func waitForShot(_ box: CapturedShot) -> (Data, Int, Int)? {
+    let deadline = Date().addingTimeInterval(8)
+    while !box.done && Date() < deadline {
+        pump(0.004)
+    }
+    guard let data = box.data else { return nil }
+    return (data, box.width, box.height)
+}
+
+/// Starts the capture and returns immediately. The main run loop, not this call, runs it.
+func beginLiveCapture(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) -> CapturedShot {
     armUndo()
     trace("handoff", "wid=\(wid)" + msSinceAddToStage())
     let box = CapturedShot()
+    inflightShot = InflightShot(box: box, generation: inputGeneration, startedAt: ProcessInfo.processInfo.systemUptime)
+    trace("captureKick", msSinceAddToStage())
     Task { @MainActor in
         defer { box.done = true }
         func store(_ frame: LiveFrame) -> Bool {
@@ -3626,12 +3660,16 @@ func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWind
             }
         }
     }
-    let deadline = Date().addingTimeInterval(8)
-    while !box.done && Date() < deadline {
-        pump(0.004)
-    }
-    guard let data = box.data else { return nil }
-    return (data, box.width, box.height)
+    return box
+}
+
+/// ScreenCaptureKit capture of a window resolved before AXAddToStage.
+/// A result that is still a strip tile is retried once and still returned.
+func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) -> (Data, Int, Int)? {
+    let box = beginLiveCapture(window, element, wid)
+    let shot = waitForShot(box)
+    if inflightShot?.box === box { inflightShot = nil }
+    return shot
 }
 
 func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
@@ -4142,6 +4180,9 @@ func setOverlay(_ active: Bool) {
 
 func handle(_ message: [String: Any]) throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
+    if ["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "clipboard_set"].contains(cmd) {
+        noteInput()
+    }
     switch cmd {
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
@@ -4190,6 +4231,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
             decision = restoreMinimizedWindow(window, settle)
             if let scWindow, let wid {
                 stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
+                _ = beginLiveCapture(scWindow, window, wid)
             }
         }
         trace("getAppReturn", "driver" + msSinceAddToStage())
@@ -4199,6 +4241,15 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         trace("shotReceived", msSinceAddToStage())
         let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
+        if let box = claimInflight(), let shot = waitForShot(box) {
+            stagedCapture = nil
+            do {
+                try shot.0.write(to: URL(fileURLWithPath: path))
+                return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+            } catch {
+                return screenshotError("Could not write the screenshot.", shot.1, shot.2)
+            }
+        }
         if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
             let stagedWindow = staged.window
             let stagedElement = staged.element
@@ -4311,13 +4362,16 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
 
 connectWindowServer()
 
-while let line = readLine() {
+var commandLines: [String] = []
+var drainingCommands = false
+
+func processCommandLine(_ line: String) {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty { continue }
+    if trimmed.isEmpty { return }
     guard let data = trimmed.data(using: .utf8),
           let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         emit(nil, false, error: ["code": "bad_json", "message": "Invalid JSON"])
-        continue
+        return
     }
     do {
         emit(message["id"], true, result: try handle(message))
@@ -4327,3 +4381,26 @@ while let line = readLine() {
         emit(message["id"], false, error: ["code": "driver_error", "message": error.localizedDescription])
     }
 }
+
+func drainCommands() {
+    if drainingCommands { return }
+    drainingCommands = true
+    while !commandLines.isEmpty {
+        let line = commandLines.removeFirst()
+        processCommandLine(line)
+    }
+    drainingCommands = false
+    if !commandLines.isEmpty { drainCommands() }
+}
+
+DispatchQueue.global(qos: .userInitiated).async {
+    while let line = readLine() {
+        let copy = line
+        DispatchQueue.main.async {
+            commandLines.append(copy)
+            drainCommands()
+        }
+    }
+    DispatchQueue.main.async { exit(0) }
+}
+dispatchMain()

@@ -120,12 +120,26 @@ export class Sky {
     this.heldKeys = [];
   }
 
+  remembersApp(query) {
+    const cached = this.resolvedApp;
+    if (!cached) return null;
+    const needle = String(query ?? "");
+    const folded = needle.toLowerCase();
+    if (cached.id === needle || cached.path === needle || String(cached.displayName ?? "").toLowerCase() === folded) return cached;
+    return null;
+  }
+
   async lookupApp(query) {
+    const cached = this.remembersApp(query);
+    if (cached) return cached;
     const apps = await this.backend.listApps?.({ all: true }) ?? [];
     const needle = String(query ?? "");
     const folded = needle.toLowerCase();
     const found = apps.find((app) => app.id === needle || app.path === needle || String(app.displayName ?? "").toLowerCase() === folded);
-    if (found) return found;
+    if (found) {
+      this.resolvedApp = found;
+      return found;
+    }
     if (needle.startsWith("/") || /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(needle)) {
       return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false };
     }
@@ -161,6 +175,7 @@ export class Sky {
   async get_app_state(args) {
     const query = required(args?.app, "app");
     const app = await this.backend.ensureApp(query, { background: true });
+    this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
     await this.#settle(app.id);
@@ -570,7 +585,9 @@ export class Sky {
   }
 
   async captureFresh(query, options = {}) {
-    const app = await this.backend.ensureApp(query, { background: true });
+    traceJs("captureFresh");
+    const app = this.remembersApp(query) ?? await this.backend.ensureApp(query, { background: true });
+    this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
     if (this.backend.platform !== "macos") {

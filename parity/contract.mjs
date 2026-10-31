@@ -280,6 +280,11 @@ export async function runContract() {
     assert.match(driver, /DispatchQueue\.global/);
     assert.match(driver, /asyncAfter/);
     assert.match(driver, /cropOpaque/);
+    assert.match(driver, /captureKick/);
+    assert.match(driver, /captureJoin/);
+    assert.match(driver, /inflightLifetime: TimeInterval = 0\.75/);
+    assert.match(driver, /noteInput\(\)/);
+    assert.match(driver, /dispatchMain\(\)/);
     assert.match(driver, /captureRetry/);
     assert.match(driver, /splitStyledAtNewlines/);
     assert.match(driver, /com\.apple\.TextEdit/);

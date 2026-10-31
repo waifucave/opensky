@@ -136,7 +136,7 @@ export function createMemoryBackend() {
       const found = requireApp(app);
       const wasMain = found.main === true;
       const wasFront = found.frontmost === true;
-      const omitFocus = !(wasMain && !wasFront);
+      const omitFocus = !wasMain;
       found.minimized = false;
       found.parked = false;
       found.hidden = false;

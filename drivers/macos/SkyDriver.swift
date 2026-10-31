@@ -963,7 +963,6 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         "hidden": app.isHidden,
         "frontmost": app.isActive,
         "main": boolAttr(window, "AXMain") == true,
-        "omitFocus": pendingOmitFocus.removeValue(forKey: app.processIdentifier) ?? false,
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),
@@ -1365,7 +1364,14 @@ func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
     return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
 }
 
-var pendingOmitFocus: [pid_t: Bool] = [:]
+struct PendingUndo {
+    var app: NSRunningApplication
+    var ownerPid: pid_t
+    var wid: CGWindowID
+}
+
+var pendingUndo: PendingUndo?
+var captureMinimumWidth = 250
 
 struct StagedCapture {
     var content: SCShareableContent
@@ -1379,8 +1385,9 @@ var stagedCapture: StagedCapture?
 /// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
 /// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
 /// is unminimised with AXMinimized=false.
-/// The focus decision is taken from this pre-restore snapshot: omit unless the window is AXMain
-/// and another app is front. `pendingOmitFocus` carries it to the next tree read.
+/// The focus decision is taken from this pre-restore snapshot. Only a getApp read omits the
+/// focus line, and only when AXMain was false. The focus undo is deferred so it does not
+/// delay captureStart.
 func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [String: Any] {
     let minimized = minimizedFlag(window)
     let unchanged = ["omitFocus": false, "main": false, "front": false] as [String: Any]
@@ -1396,11 +1403,10 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [St
     AXUIElementGetPid(window, &ownerPid)
     let isMain = boolAttr(window, "AXMain") == true
     let targetFront = previous?.processIdentifier == ownerPid
-    // main=false is a minimised window (s-minpre, f-min). main=true with another app front is parked-by-switching.
-    let omitFocus = !(isMain && !targetFront)
+    let omitFocus = !isMain
+    captureMinimumWidth = isMain ? 540 : 250
     trace("shelved", "min=\(minimized) main=\(isMain)")
     trace("focus", "omit=\(omitFocus) main=\(isMain) front=\(targetFront)")
-    pendingOmitFocus[ownerPid] = omitFocus
     // The reference raises first. On a parked window this orders it below the active app and changes nothing visible.
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
     if let button = stripButton(containing: wid) {
@@ -1409,7 +1415,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [St
         // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
         traceCG("addToStage", wid)
         if !minimized, let previous, previous.processIdentifier != ownerPid {
-            undoStripFocusSteal(previous, ownerPid, wid)
+            pendingUndo = PendingUndo(app: previous, ownerPid: ownerPid, wid: wid)
         }
         if settle {
             waitUntilCGMatchesAX(window, wid)
@@ -1454,6 +1460,39 @@ func reactivatePrevious(_ app: NSRunningApplication) {
     _ = app.activate(options: NSApplication.ActivationOptions(rawValue: 2))
 }
 
+func finishPendingUndo() {
+    guard let pending = pendingUndo else { return }
+    pendingUndo = nil
+    trace("undoBegin", "pid=\(pending.ownerPid)")
+    undoStripFocusSteal(pending.app, pending.ownerPid, pending.wid)
+    trace("undoEnd", "pid=\(pending.ownerPid)")
+}
+
+/// Poll until the window has left the Stage Manager tile. A minimised restore (main=false)
+/// captures once the live width is about 250 points (the reference's early frame, around
+/// 272–330). A parked restore (main=true) waits until about 540, near the reference's
+/// late frame in the ~450 ms grow to 610.
+func waitForCaptureSize(_ wid: CGWindowID) -> (Int, Int) {
+    let floor = captureMinimumWidth
+    let deadline = Date().addingTimeInterval(0.45)
+    var latest = stagePointSize(wid) ?? (1, 1)
+    while Date() < deadline {
+        guard let size = stagePointSize(wid) else {
+            pump(0.016)
+            continue
+        }
+        latest = size
+        let tile = size.0 <= 200 || size.1 <= 160
+        if !tile && size.0 >= floor {
+            trace("leftStrip", "cg=\(size.0)x\(size.1)")
+            return size
+        }
+        pump(0.016)
+    }
+    trace("leftStrip", "timeout cg=\(latest.0)x\(latest.1)")
+    return latest
+}
+
 func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ wid: CGWindowID) {
     let deadline = Date().addingTimeInterval(1)
     while Date() < deadline {
@@ -1472,9 +1511,11 @@ func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ 
 /// `OPENSKY_TRACE=1` prints them on stderr. `OPENSKY_TRACE_FILE=<path>` appends the same lines.
 /// Events:
 /// - `shelved min=<bool> main=<bool>` before AXRaise. Minimised windows are `main=false`. Parked-by-switching is `main=true`.
-/// - `focus omit=<bool> main=<bool> front=<bool>` from that same pre-restore snapshot. The next tree read keeps this omit flag.
+/// - `focus omit=<bool> main=<bool> front=<bool>` from that same pre-restore snapshot. Only the getApp read that restored a `main=false` window omits the focus line.
 /// - `windowList ready=<bool>` when the ScreenCaptureKit list returns, before AXAddToStage.
 /// - `addToStage cg=<w>x<h>`
+/// - `leftStrip cg=<w>x<h>` when the live frame has left the strip tile and reached the capture size.
+/// - `undoBegin` / `undoEnd` around the focus undo. That poll is what used to sit between addToStage and captureStart.
 /// - `targetFront cg=<w>x<h>`
 /// - `undo cg=<w>x<h>`
 /// - `undoTimeout pid=<pid>`
@@ -3377,7 +3418,7 @@ func captureLiveWindow(_ content: SCShareableContent, _ wid: CGWindowID, _ axFra
         trace("captureMiss", "wid=\(wid)")
         return nil
     }
-    let size = stagePointSize(wid) ?? (max(Int(axFrame.width.rounded()), 1), max(Int(axFrame.height.rounded()), 1))
+    let size = waitForCaptureSize(wid)
     trace("captureStart", "cg=\(size.0)x\(size.1)")
     let scale = backingScale(CGRect(x: axFrame.minX, y: axFrame.minY, width: CGFloat(size.0), height: CGFloat(size.1)))
     let pixelW = max(Int((CGFloat(size.0) * scale).rounded()), 1)
@@ -3412,6 +3453,7 @@ func captureLiveWindow(_ content: SCShareableContent, _ wid: CGWindowID, _ axFra
             trace("captureEnd", "error=\(message)")
         }
     }
+    finishPendingUndo()
     let deadline = Date().addingTimeInterval(8)
     while !box.done && Date() < deadline {
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
@@ -3953,6 +3995,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return ["app": publicApp(app)]
     case "tree":
+        finishPendingUndo()
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         let built = try buildTree(app)
         publishTree(built)
@@ -3965,8 +4008,6 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
             let listed = prefetchShareableWindows()
             trace("windowList", "ready=\(listed != nil)")
             decision = restoreMinimizedWindow(window, settle)
-            // This call renders the tree itself, so the following read must not omit again.
-            pendingOmitFocus[app.processIdentifier] = nil
             if let listed, let wid = axWindowID(window), let frame = axFrame(window) {
                 stagedCapture = StagedCapture(content: listed, wid: wid, frame: frame, at: Date())
             }

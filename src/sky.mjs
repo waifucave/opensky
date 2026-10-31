@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,6 +10,20 @@ import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
 import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
 import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole } from "./tree.mjs";
+
+let captureSessions = 0;
+
+function screenshotStamp(ms) {
+  const date = new Date(ms);
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  let hours = date.getHours();
+  const suffix = hours >= 12 ? "PM" : "AM";
+  hours = hours % 12 || 12;
+  const minute = String(date.getMinutes()).padStart(2, "0");
+  const second = String(date.getSeconds()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day} at ${hours}.${minute}.${second} ${suffix}`;
+}
 
 const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
 const HIDDEN_APPS = new Set([
@@ -45,7 +60,8 @@ export class Sky {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.policyHook = options.policyHook ?? null;
     this.preapproved = options.preapproved ?? [];
-    this.shotDir = options.shotDir ?? path.join(tmpdir(), "opensky-shots");
+    this.captureSession = options.captureSession ?? (++captureSessions);
+    this.shotDir = options.shotDir ?? path.join(tmpdir(), "com.opensky.cua", String(this.captureSession));
     this.usage = new Map();
     this.trees = new Map();
     this.idTables = new Map();
@@ -118,29 +134,21 @@ export class Sky {
     this.touchAppId = app.id;
     await this.#settle(app.id);
     let raw = await this.backend.tree(app);
-    // Omit the focus line unless this pre-restore snapshot is AXMain with another
-    // app in front. main=false (minimised, including s-minpre) omits. The driver
-    // also stamps omitFocus onto the next tree read when the restore happened
-    // inside a screenshot, so that read does not treat the window as it was before.
-    let deferFocus = raw.omitFocus === true;
+    // Only this restoring read omits the focus line, and only when AXMain was false
+    // before the restore. A later getAXState keeps the line. getScreenshot does not
+    // stamp a flag onto that later read.
+    let deferFocus = false;
     let shotAhead = null;
     const capture = args?.capture !== false;
     if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
       const wasMain = raw.main === true;
-      const targetWasFront = raw.frontmost === true;
-      let omitFocus = !(wasMain && !targetWasFront);
-      if (this.backend.platform === "macos") {
-        if (capture) {
-          shotAhead = await this.#screenshot(app, raw);
-          raw = await this.backend.tree(app);
-          if (raw.omitFocus === true) omitFocus = true;
-        } else {
-          // getApp restores and returns. The accessibility tree is already final,
-          // so this call does not walk it again. The window list was taken before
-          // AXAddToStage; the following getScreenshot captures from that list.
-          const decision = await this.backend.restoreMinimized(app, { settle: false });
-          if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
-        }
+      let omitFocus = !wasMain;
+      if (this.backend.platform === "macos" && !capture) {
+        const decision = await this.backend.restoreMinimized(app, { settle: false });
+        if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
+      } else if (this.backend.platform === "macos") {
+        shotAhead = await this.#screenshot(app, raw);
+        raw = await this.backend.tree(app);
       } else if (capture) {
         const decision = await this.backend.restoreMinimized(app, { settle: false });
         if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
@@ -152,7 +160,7 @@ export class Sky {
         if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
         raw = await this.backend.tree(app);
       }
-      deferFocus = omitFocus || raw.omitFocus === true;
+      deferFocus = omitFocus;
     }
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus };
@@ -553,7 +561,10 @@ export class Sky {
     }
     await mkdir(this.shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpg" : "png";
-    const file = path.join(this.shotDir, `${app.id.replace(/[^\w.-]+/g, "_")}-${this.now()}.${ext}`);
+    const label = String(app.displayName || app.appName || "Window").replace(/[\\/:]/g, "-");
+    const stamp = screenshotStamp(this.now());
+    let file = path.join(this.shotDir, `${label} Screenshot ${stamp}.${ext}`);
+    if (existsSync(file)) file = path.join(this.shotDir, `${label} Screenshot ${stamp} ${this.now()}.${ext}`);
     let image;
     try {
       image = await this.backend.screenshot({ app, snapshot, path: file });

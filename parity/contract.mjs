@@ -235,7 +235,7 @@ export async function runContract() {
     });
     const first = await local.get_app_state({ app: "Notes" });
     void first.text;
-    backend.configure("Notes", { minimized: false, parked: true, frontmost: true, main: true, focusedIndex: null });
+    backend.configure("Notes", { minimized: false, parked: true, frontmost: true, main: false, focusedIndex: null });
     const during = await local.get_app_state({ app: "Notes" });
     assert.equal(during.text, 'There has been no change in the accessibility tree for Window: "te.rtf".');
     assert.equal(backend.snapshot("Notes").minimized, false);
@@ -269,6 +269,9 @@ export async function runContract() {
     const listAt = shotFn.indexOf("prefetchShareableWindows()");
     assert.equal(listAt > 0 && restoreAt > listAt, true);
     assert.match(driver, /focus omit=/);
+    assert.match(driver, /leftStrip/);
+    assert.match(driver, /undoBegin/);
+    assert.equal(driver.includes("pendingOmitFocus"), false);
     assert.match(shotFn, /restoreMinimizedWindow\(tree\.windowElement, false\)/);
     assert.match(driver, /SCContentFilter\(desktopIndependentWindow:/);
     assert.match(driver, /OPENSKY_TRACE/);

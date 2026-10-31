@@ -329,6 +329,33 @@ function clickPayload(target, opts) {
   return payload;
 }
 
+const decorateState = vm.runInContext(`(function () {
+  const proto = Object.prototype;
+  const names = Object.getOwnPropertyNames(proto).filter((name) => name !== "constructor" && typeof proto[name] === "function");
+  const marker = Symbol.for("nodejs.util.inspect.custom");
+  function attach(obj) {
+    if (!obj || typeof obj !== "object" || obj[marker]) return obj;
+    obj[marker] = function (depth, options, inspectFn) {
+      const parts = Object.keys(this).map((key) => {
+        const child = this[key];
+        const shown = child && typeof child === "object"
+          ? inspectFn(child, { ...options, customInspect: true, colors: false, depth: options.depth })
+          : inspectFn(child, { colors: false });
+        return key + ": " + shown;
+      });
+      const fns = names.map((name) => name + ": " + inspectFn(proto[name], { colors: false })).join(", ");
+      return "{\\n  " + parts.join(",\\n  ") + ",\\n  proto0: Object { " + fns + " }\\n}";
+    };
+    return obj;
+  }
+  return function decorateState(value) {
+    if (!value || typeof value !== "object") return value;
+    attach(value);
+    if (value.screenshot && typeof value.screenshot === "object") attach(value.screenshot);
+    return value;
+  };
+})()`, context);
+
 function makeComputer() {
   const computer = { target: state.target };
   for (const method of [
@@ -339,7 +366,8 @@ function makeComputer() {
   }
   computer.get_app_state = async (payload) => {
     checks.computerState(payload);
-    return callHost("computer", { method: "get_app_state", payload });
+    const value = await callHost("computer", { method: "get_app_state", payload });
+    return decorateState(value);
   };
   return publish(computer);
 }
@@ -537,29 +565,56 @@ function moduleURL(mod) {
   return mod?.url || mod?.identifier || null;
 }
 
+function packageType(pathname) {
+  let dir = path.dirname(pathname);
+  for (let depth = 0; depth < 8; depth += 1) {
+    const spec = path.join(dir, "package.json");
+    if (existsSync(spec)) {
+      try {
+        const parsed = JSON.parse(readFileSync(spec, "utf8"));
+        return parsed?.type === "module" ? "module" : "commonjs";
+      } catch {
+        return "commonjs";
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return "commonjs";
+}
+
+function isCommonJS(pathname) {
+  if (pathname.endsWith(".cjs")) return true;
+  if (pathname.endsWith(".mjs")) return false;
+  if (pathname.endsWith(".js")) return packageType(pathname) !== "module";
+  return false;
+}
+
+function loadCommonJS(pathname) {
+  const href = pathToFileURL(pathname).href;
+  const exported = createRequire(href)(pathname);
+  const names = exported && typeof exported === "object" ? Object.keys(exported) : [];
+  const mod = synthetic(href, [...new Set(["default", ...names])], (module) => {
+    module.setExport("default", exported);
+    for (const name of names) module.setExport(name, exported[name]);
+  });
+  modules.set(href, mod);
+  return mod;
+}
+
 function loadUserFile(pathname) {
   const href = pathToFileURL(pathname).href;
   if (modules.has(href)) return modules.get(href);
+  if (isCommonJS(pathname)) return loadCommonJS(pathname);
   const code = readFileSync(pathname, "utf8");
-  try {
-    const mod = new vm.SourceTextModule(code, {
-      context,
-      identifier: href,
-      importModuleDynamically: dynamicLinker,
-    });
-    modules.set(href, mod);
-    return mod;
-  } catch (error) {
-    if (error?.name !== "SyntaxError") throw error;
-    const exported = createRequire(href)(pathname);
-    const names = exported && typeof exported === "object" ? Object.keys(exported) : [];
-    const mod = synthetic(href, [...new Set(["default", ...names])], (module) => {
-      module.setExport("default", exported);
-      for (const name of names) module.setExport(name, exported[name]);
-    });
-    modules.set(href, mod);
-    return mod;
-  }
+  const mod = new vm.SourceTextModule(code, {
+    context,
+    identifier: href,
+    importModuleDynamically: dynamicLinker,
+  });
+  modules.set(href, mod);
+  return mod;
 }
 
 function builtinImport(specifier) {
@@ -620,12 +675,12 @@ async function linker(specifier, referencingModule) {
     return loadUserFile(pathname);
   }
   if (specifier.startsWith("/")) {
-    if (!scriptFile(specifier)) unsupportedSpecifier(specifier);
+    if (!scriptFile(specifier)) unsupportedFile(specifier);
     if (!existsSync(specifier)) missingModule(specifier);
     return loadUserFile(specifier);
   }
   if (specifier.startsWith(".")) {
-    if (!scriptFile(specifier)) unsupportedSpecifier(specifier);
+    if (!scriptFile(specifier)) unsupportedFile(specifier);
     const base = moduleURL(referencingModule);
     if (!base) missingModule(specifier);
     const pathname = fileURLToPath(new URL(specifier, base));
@@ -688,7 +743,7 @@ async function runCell(code) {
   const declared = bindings.map((binding) => binding.name);
   for (const binding of bindings) {
     if (binding.kind === "const" && constNames.has(binding.name)) {
-      writeValue(`Warning: ${binding.name} was declared with const; use let for reassignable variables.`);
+      writeValue(`Warning: ${binding.name} was declared with const; use let for reassignable variables.\n`);
     }
   }
   const imports = [...known].filter((name) => !declared.includes(name));

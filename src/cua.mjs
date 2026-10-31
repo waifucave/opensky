@@ -332,8 +332,6 @@ export function createDispatch(sky, hooks = {}) {
           app: state.app,
           screenshot: {
             url: image?.url ?? state.screenshot?.url ?? null,
-            width: state.screenshot?.width ?? null,
-            height: state.screenshot?.height ?? null,
           },
           text: state.text,
         },

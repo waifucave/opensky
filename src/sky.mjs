@@ -11,8 +11,6 @@ import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from
 import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
 import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole } from "./tree.mjs";
 
-let captureSessions = 0;
-
 function screenshotStamp(ms) {
   const date = new Date(ms);
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -60,8 +58,13 @@ export class Sky {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.policyHook = options.policyHook ?? null;
     this.preapproved = options.preapproved ?? [];
-    this.captureSession = options.captureSession ?? (++captureSessions);
-    this.shotDir = options.shotDir ?? path.join(tmpdir(), "com.opensky.cua", String(this.captureSession));
+    // Tests pin a directory. The default follows the reference layout: the first
+    // screenshot of a cell sits directly in the service directory (15-returns has
+    // no `<n>/`), and a later screenshot in that same cell uses `/2/`, `/3/`, …
+    // (12-notvisible's second capture). The counter resets at each cell.
+    this.fixedShotDir = options.shotDir ?? null;
+    this.captureRoot = options.captureRoot ?? path.join(tmpdir(), "com.opensky.cua");
+    this.captureOrdinal = 0;
     this.usage = new Map();
     this.trees = new Map();
     this.idTables = new Map();
@@ -77,6 +80,17 @@ export class Sky {
 
   setPolicyHook(hook) {
     this.policyHook = hook;
+  }
+
+  resetCaptureOrdinal() {
+    this.captureOrdinal = 0;
+  }
+
+  #captureDir() {
+    if (this.fixedShotDir) return this.fixedShotDir;
+    this.captureOrdinal += 1;
+    if (this.captureOrdinal <= 1) return this.captureRoot;
+    return path.join(this.captureRoot, String(this.captureOrdinal));
   }
 
   resetSession() {
@@ -559,12 +573,13 @@ export class Sky {
         error: freshScreenshotError(raw),
       };
     }
-    await mkdir(this.shotDir, { recursive: true });
-    const ext = this.target === "mac" ? "jpg" : "png";
+    const shotDir = this.#captureDir();
+    await mkdir(shotDir, { recursive: true });
+    const ext = this.target === "mac" ? "jpeg" : "png";
     const label = String(app.displayName || app.appName || "Window").replace(/[\\/:]/g, "-");
     const stamp = screenshotStamp(this.now());
-    let file = path.join(this.shotDir, `${label} Screenshot ${stamp}.${ext}`);
-    if (existsSync(file)) file = path.join(this.shotDir, `${label} Screenshot ${stamp} ${this.now()}.${ext}`);
+    let file = path.join(shotDir, `${label} Screenshot ${stamp}.${ext}`);
+    if (existsSync(file)) file = path.join(shotDir, `${label} Screenshot ${stamp} ${this.now()}.${ext}`);
     let image;
     try {
       image = await this.backend.screenshot({ app, snapshot, path: file });

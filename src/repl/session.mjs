@@ -180,6 +180,7 @@ export async function createReplSession(sky, options = {}) {
   }
 
   async function evaluate(code, evalOptions = {}) {
+    sky.resetCaptureOrdinal?.();
     const id = ++seq;
     const timeoutMs = evalOptions.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     touched.sequence.length = 0;

@@ -17,6 +17,7 @@ import { createDispatch } from "../src/cua.mjs";
 import { Sky } from "../src/sky.mjs";
 import { undoStripFocusSteal } from "../src/capture-error.mjs";
 import { diffTrees } from "../src/tree.mjs";
+import { proto0Clause, renderValue } from "../src/repl/render-value.mjs";
 
 export const BEHAVIORS = [
   "sky.list_apps",
@@ -80,6 +81,8 @@ export const BEHAVIORS = [
   "keys.aliases",
   "tree.diff_uses_current_index",
   "policy.modes",
+  "repl.app_state_proto",
+  "sky.capture_jpeg_dir",
 ];
 
 function skyWith(backend, extras = {}) {
@@ -271,7 +274,11 @@ export async function runContract() {
     assert.match(driver, /focus omit=/);
     assert.match(driver, /leftStrip/);
     assert.match(driver, /undoBegin/);
+    assert.match(driver, /undoEnd/);
+    assert.match(driver, /captureStart cg=/);
     assert.equal(driver.includes("pendingOmitFocus"), false);
+    assert.equal(driver.includes("waitForCaptureSize"), false);
+    assert.equal(driver.includes("captureMinimumWidth"), false);
     assert.match(shotFn, /restoreMinimizedWindow\(tree\.windowElement, false\)/);
     assert.match(driver, /SCContentFilter\(desktopIndependentWindow:/);
     assert.match(driver, /OPENSKY_TRACE/);
@@ -954,6 +961,50 @@ export async function runContract() {
     assert.equal(second.url(), "about:blank");
     await browser.close();
     await assert.rejects(() => browser.tabs.new(), (error) => error.code === "browser_disconnected");
+  });
+
+  await check(results, "repl.app_state_proto", async () => {
+    const sample = {
+      app: "/Applications/TextEdit.app",
+      screenshot: { url: "file:///tmp/com.opensky.cua/TextEdit%20Screenshot%202026-10-31%20at%205.14.02%20PM.jpeg" },
+      text: "There has been no change in the accessibility tree for Window: \"te.rtf\".",
+    };
+    const rendered = renderValue(sample);
+    const fixture = await readFile(new URL("../test/parity/app-state-inspect.txt", import.meta.url), "utf8");
+    assert.equal(rendered, fixture);
+    const blocks = rendered.match(/proto0: Object \{[^}]*\}\n/g);
+    assert.equal(blocks?.length, 2);
+    assert.equal(blocks[0], blocks[1]);
+    assert.equal(blocks[0].length, 358);
+    assert.equal(blocks[0].startsWith(proto0Clause()), true);
+    assert.equal(rendered.includes("Symbol(nodejs.util.inspect.custom)"), false);
+    assert.equal(/\bwidth:/.test(rendered), false);
+    assert.equal(/\bheight:/.test(rendered), false);
+    assert.equal(Object.getOwnPropertySymbols(sample).length, 0);
+    assert.equal(Object.getOwnPropertySymbols(sample.screenshot).length, 0);
+  });
+
+  await check(results, "sky.capture_jpeg_dir", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "opensky-shots-"));
+    const backend = createMemoryBackend();
+    backend.platform = "macos";
+    const local = new Sky(backend, {
+      captureRoot: root,
+      now: () => Date.parse("2026-10-31T17:14:02Z"),
+      sleep: async () => {},
+    });
+    const first = await local.get_app_state({ app: "Notes" });
+    const second = await local.get_app_state({ app: "Notes" });
+    assert.match(first.screenshot.url, new RegExp(`${path.basename(root)}/Notes%20Screenshot%20`));
+    assert.equal(first.screenshot.url.includes("/2/"), false);
+    assert.match(first.screenshot.url, /\.jpeg$/);
+    assert.match(second.screenshot.url, /\/2\/Notes%20Screenshot%20/);
+    assert.match(second.screenshot.url, /\.jpeg$/);
+    local.resetCaptureOrdinal();
+    const third = await local.get_app_state({ app: "Notes" });
+    assert.equal(third.screenshot.url.includes("/2/"), false);
+    assert.match(third.screenshot.url, /\.jpeg$/);
+    assert.equal(new URL(third.screenshot.url).pathname.includes(`${path.basename(root)}/3/`), false);
   });
 
   const seen = new Set(results.map((result) => result.id));

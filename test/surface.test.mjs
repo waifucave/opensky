@@ -161,8 +161,8 @@ test("the kernel sandbox drops sky and process and blocks code generation", asyn
   await mkdir(cjsDir);
   await writeFile(path.join(cjsDir, "package.json"), JSON.stringify({ name: "oskcjs", main: "index.js" }));
   await writeFile(path.join(cjsDir, "index.js"), "module.exports = { v: 'pkg-cjs' };\n");
-  const cjs = await session.eval("const cjsPkg = await import('oskcjs'); nodeRepl.write(cjsPkg.default.v)");
-  assert.equal(cjs.text, "pkg-cjs");
+  const cjs = await session.eval("const cjsPkg = await import('oskcjs'); nodeRepl.write(['v' in cjsPkg, cjsPkg.default.v].join('|'))");
+  assert.equal(cjs.text, "false|pkg-cjs");
   const cjsFile = path.join(absDir, "m3.cjs");
   const jsonFile = path.join(absDir, "data.json");
   await writeFile(cjsFile, "module.exports = 1;\n");
@@ -223,6 +223,10 @@ test("cua errors are plain messages and a bad getApp is in realm", async () => {
   assert.equal(listed.text, "number");
   const state = await session.eval("const s = await cua.computer.get_app_state({ app: 'Notes' }); nodeRepl.write([typeof s.app, typeof s.screenshot.url, typeof s.text, Object.keys(s).sort().join(',')].join('|'))");
   assert.equal(state.text, "string|string|string|app,screenshot,text");
+  const printed = await session.eval("const shown = await cua.computer.get_app_state({ app: 'Notes' }); const marks = Object.getOwnPropertySymbols(shown).concat(Object.getOwnPropertySymbols(shown.screenshot)).map(String).join(','); nodeRepl.write('MARKS=' + marks + '\\n'); nodeRepl.write(shown)");
+  assert.match(printed.text, /^MARKS=\n/);
+  assert.equal((printed.text.match(/proto0: Object \{/g) || []).length, 2);
+  assert.equal(printed.text.includes("Symbol(nodejs.util.inspect.custom)"), false);
   } finally {
     await session.close();
   }

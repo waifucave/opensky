@@ -3,7 +3,7 @@ import { builtinModules, createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { inspect } from "node:util";
+import { renderValue } from "./render-value.mjs";
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
 import { apiText, confirmationPolicy } from "./docs.mjs";
@@ -127,12 +127,7 @@ function hostCall(name, args) {
 }
 
 function writeValue(value) {
-  const text = typeof value === "string" ? value : inspect(value, {
-    colors: false,
-    depth: 6,
-    maxArrayLength: 100,
-    maxStringLength: 20_000,
-  });
+  const text = typeof value === "string" ? value : renderValue(value);
   state.chunks.push(text);
   state.output.push({ type: "text", text, kind: "write" });
 }
@@ -159,7 +154,7 @@ async function callHost(name, args) {
 }
 
 function formatArg(value) {
-  return typeof value === "string" ? value : inspect(value, { colors: false, depth: 4 });
+  return typeof value === "string" ? value : renderValue(value, 4);
 }
 
 context.console = {
@@ -329,33 +324,6 @@ function clickPayload(target, opts) {
   return payload;
 }
 
-const decorateState = vm.runInContext(`(function () {
-  const proto = Object.prototype;
-  const names = Object.getOwnPropertyNames(proto).filter((name) => name !== "constructor" && typeof proto[name] === "function");
-  const marker = Symbol.for("nodejs.util.inspect.custom");
-  function attach(obj) {
-    if (!obj || typeof obj !== "object" || obj[marker]) return obj;
-    obj[marker] = function (depth, options, inspectFn) {
-      const parts = Object.keys(this).map((key) => {
-        const child = this[key];
-        const shown = child && typeof child === "object"
-          ? inspectFn(child, { ...options, customInspect: true, colors: false, depth: options.depth })
-          : inspectFn(child, { colors: false });
-        return key + ": " + shown;
-      });
-      const fns = names.map((name) => name + ": " + inspectFn(proto[name], { colors: false })).join(", ");
-      return "{\\n  " + parts.join(",\\n  ") + ",\\n  proto0: Object { " + fns + " }\\n}";
-    };
-    return obj;
-  }
-  return function decorateState(value) {
-    if (!value || typeof value !== "object") return value;
-    attach(value);
-    if (value.screenshot && typeof value.screenshot === "object") attach(value.screenshot);
-    return value;
-  };
-})()`, context);
-
 function makeComputer() {
   const computer = { target: state.target };
   for (const method of [
@@ -366,8 +334,12 @@ function makeComputer() {
   }
   computer.get_app_state = async (payload) => {
     checks.computerState(payload);
-    const value = await callHost("computer", { method: "get_app_state", payload });
-    return decorateState(value);
+    const result = await hostCall("computer", { method: "get_app_state", payload });
+    if (result?.emits) pushEmits(result.emits);
+    if (!result || result.value == null) return undefined;
+    // The host object stays plain. Copying it into this realm would hide proto0,
+    // and a custom inspect symbol is printed instead of the prototype line.
+    return result.value;
   };
   return publish(computer);
 }
@@ -594,10 +566,10 @@ function isCommonJS(pathname) {
 function loadCommonJS(pathname) {
   const href = pathToFileURL(pathname).href;
   const exported = createRequire(href)(pathname);
-  const names = exported && typeof exported === "object" ? Object.keys(exported) : [];
-  const mod = synthetic(href, [...new Set(["default", ...names])], (module) => {
+  // Node's ESM→CJS interop exposes module.exports as `default` only.
+  // `module.exports = { v }` does not hoist `v` onto the namespace.
+  const mod = synthetic(href, ["default"], (module) => {
     module.setExport("default", exported);
-    for (const name of names) module.setExport(name, exported[name]);
   });
   modules.set(href, mod);
   return mod;

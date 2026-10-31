@@ -119,16 +119,18 @@ export class Sky {
     await this.#settle(app.id);
     let raw = await this.backend.tree(app);
     // Stage Manager puts a minimised window in the strip with AXMinimized false.
-    // Nothing in the AX or CGWindow fields separates that from a window parked by
-    // switching apps, so a strip window is restored before the read either way.
+    // A strip window is restored before the read. The text of that read stays the
+    // pre-restore tree; the next read is the one that includes the focus line.
+    let restoredNow = false;
     if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
       await this.backend.restoreMinimized(app);
       raw = await this.backend.tree(app);
+      restoredNow = !(raw.minimized || raw.parked);
     }
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
     const shelved = raw.minimized || raw.parked;
-    if (shelved && previous?.snapshot && !args?.disableDiff) {
+    if ((shelved || restoredNow) && previous?.snapshot && !args?.disableDiff) {
       const rendered = diffTrees(
         { ...previous.snapshot, focusedIndex: null },
         { ...previous.snapshot, focusedIndex: null },

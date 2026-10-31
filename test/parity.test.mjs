@@ -207,8 +207,10 @@ test("golden parity fixtures stay green", async () => {
   backend.configure("Notes", { minimized: true, focusedIndex: null });
   const afterClick = await clicked.get_app_state({ app: "Notes", capture: false });
   assert.match(afterClick.text, /There has been no change/);
-  assert.match(afterClick.text, /The focused UI element is/);
+  assert.equal(afterClick.text.includes("The focused UI element is"), false);
   assert.equal(backend.snapshot("Notes").minimized, false);
+  const afterRestore = await clicked.get_app_state({ app: "Notes", capture: false });
+  assert.match(afterRestore.text, /The focused UI element is/);
 
   const imports = loaded.find((item) => item.id === "imports");
 

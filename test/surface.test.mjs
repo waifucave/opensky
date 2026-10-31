@@ -163,6 +163,10 @@ test("the kernel sandbox drops sky and process and blocks code generation", asyn
   await writeFile(path.join(cjsDir, "index.js"), "module.exports = { v: 'pkg-cjs' };\n");
   const cjs = await session.eval("const cjsPkg = await import('oskcjs'); nodeRepl.write(['v' in cjsPkg, cjsPkg.default.v].join('|'))");
   assert.equal(cjs.text, "false|pkg-cjs");
+  const esmFile = path.join(absDir, "m2.js");
+  await writeFile(esmFile, "export const v = 'file-js';\n");
+  const esmJs = await session.eval(`const m2mod = await import(${JSON.stringify(esmFile)}); nodeRepl.write(['v' in m2mod, m2mod.v].join('|'))`);
+  assert.equal(esmJs.text, "true|file-js");
   const cjsFile = path.join(absDir, "m3.cjs");
   const jsonFile = path.join(absDir, "data.json");
   await writeFile(cjsFile, "module.exports = 1;\n");

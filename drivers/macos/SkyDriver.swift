@@ -444,20 +444,63 @@ func styledPiece(_ piece: String, _ style: (bold: Bool, italic: Bool)) -> String
     let marker = style.bold && style.italic ? "***" : (style.bold ? "**" : "*")
     let (body, trailing) = splitTrailingNewlines(piece)
     if trailing.isEmpty { return marker + body + marker }
+    // Stickies keeps the first newline inside the markers and the extra one outside.
     let inside = trailing.hasPrefix("\r\n") ? "\r\n" : String(trailing.prefix(1))
     let outside = String(trailing.dropFirst(inside.count))
     return marker + body + inside + marker + outside
 }
 
+/// TextEdit splits a styled run at each newline, so the break sits outside the markers.
+func splitStyledAtNewlines(_ piece: String, _ marker: String) -> String {
+    var out = ""
+    var body = ""
+    func flush() {
+        if body.isEmpty { return }
+        out += marker + body + marker
+        body = ""
+    }
+    var index = piece.startIndex
+    while index < piece.endIndex {
+        let ch = piece[index]
+        if ch == "\r" || ch == "\n" {
+            flush()
+            let next = piece.index(after: index)
+            if ch == "\r", next < piece.endIndex, piece[next] == "\n" {
+                out += "\r\n"
+                index = piece.index(after: next)
+                continue
+            }
+            out.append(ch)
+        } else {
+            body.append(ch)
+        }
+        index = piece.index(after: index)
+    }
+    flush()
+    return out
+}
+
+func owningBundleIdentifier(_ element: AXUIElement) -> String {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(element, &pid) == .success else { return "" }
+    return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+}
+
 func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
     guard let attributed = attributedText(element), attributed.length > 0 else { return nil }
+    let splitNewlines = owningBundleIdentifier(element) == "com.apple.TextEdit"
     var rich = false
     var out = ""
     attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
         let piece = attributed.attributedSubstring(from: range).string
         let style = emphasis(of: attrs)
         if style.bold || style.italic { rich = true }
-        out += styledPiece(piece, style)
+        if splitNewlines && (style.bold || style.italic) {
+            let marker = style.bold && style.italic ? "***" : (style.bold ? "**" : "*")
+            out += splitStyledAtNewlines(piece, marker)
+        } else {
+            out += styledPiece(piece, style)
+        }
     }
     if !rich { return nil }
     return (out, true)
@@ -1373,6 +1416,9 @@ struct PendingUndo {
 var pendingUndo: PendingUndo?
 var addToStageAt: TimeInterval = 0
 var undoArmed = false
+/// Reactivate the previous app this long after AXAddToStage. The reference lands at ~54–77 ms.
+let undoDelay: TimeInterval = 0.06
+var undoDue: TimeInterval = 0
 
 struct StagedCapture {
     var content: SCShareableContent
@@ -1417,7 +1463,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [St
         traceCG("addToStage", wid)
         if !minimized, let previous, previous.processIdentifier != ownerPid {
             pendingUndo = PendingUndo(app: previous, ownerPid: ownerPid, wid: wid)
-            // Begin the focus undo now. It is polled on the capture run loop, not after the image returns.
+            // Arm the undo now. It fires on a short delay, not when the capture returns.
             armUndo()
         }
         if settle {
@@ -1468,19 +1514,23 @@ func msSinceAddToStage() -> String {
     return String(format: " dt=%.0f", (ProcessInfo.processInfo.systemUptime - addToStageAt) * 1000)
 }
 
+/// A Stage Manager thumbnail, such as 64×129. A window that is already leaving the strip
+/// (111×312) is not one: one side has opened up.
 func isStripTile(_ size: (Int, Int)) -> Bool {
-    size.0 <= 200 || size.1 <= 160
+    size.0 <= 200 && size.1 <= 200
 }
 
 func armUndo() {
     guard pendingUndo != nil, !undoArmed else { return }
     undoArmed = true
+    let origin = addToStageAt > 0 ? addToStageAt : ProcessInfo.processInfo.systemUptime
+    undoDue = origin + undoDelay
     trace("undoBegin", "pid=\(pendingUndo!.ownerPid)" + msSinceAddToStage())
 }
 
-func pollUndo() {
-    guard let pending = pendingUndo else { return }
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pending.ownerPid else { return }
+func fireUndoIfDue() {
+    guard let pending = pendingUndo, undoDue > 0 else { return }
+    if ProcessInfo.processInfo.systemUptime + 0.0005 < undoDue { return }
     traceCG("targetFront", pending.wid)
     reactivatePrevious(pending.app)
     let cg = stagePointSize(pending.wid).map { "cg=\($0.0)x\($0.1)" } ?? "cg=missing"
@@ -1488,37 +1538,21 @@ func pollUndo() {
     trace("undoEnd", "pid=\(pending.ownerPid) " + cg + msSinceAddToStage())
     pendingUndo = nil
     undoArmed = false
+    undoDue = 0
 }
 
 func finishPendingUndo() {
     guard pendingUndo != nil else { return }
     armUndo()
-    let deadline = Date().addingTimeInterval(1)
+    let deadline = Date().addingTimeInterval(undoDelay + 0.05)
     while pendingUndo != nil && Date() < deadline {
         pump(0.004)
-        pollUndo()
+        fireUndoIfDue()
     }
     if pendingUndo != nil {
-        trace("undoTimeout", "pid=\(pendingUndo!.ownerPid)" + msSinceAddToStage())
-        pendingUndo = nil
-        undoArmed = false
+        undoDue = ProcessInfo.processInfo.systemUptime
+        fireUndoIfDue()
     }
-}
-
-/// A short check that the window has left the strip tile. Not a target width.
-/// Exits as soon as either side is no longer a thumbnail. Still a tile after that
-/// check means there is nothing to capture yet.
-/// The focus undo is not pumped here, so captureStart stays ahead of undoEnd.
-func sizeAfterLeavingStrip(_ wid: CGWindowID) -> (Int, Int)? {
-    var size = stagePointSize(wid) ?? (1, 1)
-    let deadline = Date().addingTimeInterval(0.06)
-    while isStripTile(size) && Date() < deadline {
-        pump(0.008)
-        if let live = stagePointSize(wid) { size = live }
-    }
-    trace("leftStrip", "cg=\(size.0)x\(size.1) tile=\(isStripTile(size))" + msSinceAddToStage())
-    if isStripTile(size) { return nil }
-    return size
 }
 
 func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ wid: CGWindowID) {
@@ -1542,10 +1576,10 @@ func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ 
 /// - `focus omit=<bool> main=<bool> front=<bool>` from that same pre-restore snapshot. Only the getApp read that restored a `main=false` window omits the focus line.
 /// - `windowList ready=<bool>` when the ScreenCaptureKit list returns, before AXAddToStage.
 /// - `addToStage cg=<w>x<h>` is the origin for the `dt=<ms>` fields below.
-/// - `undoBegin dt=<ms>` as soon as the focus undo is armed, in the same turn as addToStage.
-/// - `leftStrip cg=<w>x<h> dt=<ms>` after the short check that the window has left the strip tile. Not a width target.
-/// - `captureStart cg=<w>x<h> dt=<ms>` milliseconds after addToStage, once the frame is no longer a strip tile.
-/// - `undoEnd pid=<pid> cg=<w>x<h> dt=<ms>` when the previous app is front again. Polled during the capture, not after it.
+/// - `undoBegin dt=<ms>` as soon as the focus undo is armed, in the same turn as addToStage. It fires `undoDelay` later.
+/// - `captureStart cg=<w>x<h> dt=<ms>` milliseconds after addToStage. There is no size gate; ScreenCaptureKit samples the frame later.
+/// - `captureRetry cg=<w>x<h>` when that frame is still a strip tile. One retry, then the image is returned.
+/// - `undoEnd pid=<pid> cg=<w>x<h> dt=<ms>` when the previous app is reactivated, about 60 ms after addToStage, not after the JPEG.
 /// - `targetFront cg=<w>x<h>`
 /// - `undo cg=<w>x<h> dt=<ms>`
 /// - `undoTimeout pid=<pid>`
@@ -3440,58 +3474,99 @@ func prefetchShareableWindows() -> SCShareableContent? {
     return box.content
 }
 
-/// ScreenCaptureKit capture of the live window. Starts just after AXAddToStage, once the
-/// frame is no longer a strip tile. The focus undo is polled on this run loop, not after the capture.
+struct LiveFrame {
+    var image: CGImage
+    var pointW: Int
+    var pointH: Int
+}
+
+/// Width and height stay 0 so ScreenCaptureKit sizes the image to the window when it
+/// takes the frame, which is later than this call, mid-grow. `explicit` pins the live
+/// point size for the one retry.
+@MainActor
+func captureLiveConfigured(_ window: SCWindow, _ scale: CGFloat, _ explicit: (Int, Int)?) async throws -> LiveFrame {
+    let config = SCStreamConfiguration()
+    if let explicit {
+        config.width = max(Int((CGFloat(explicit.0) * scale).rounded()), 1)
+        config.height = max(Int((CGFloat(explicit.1) * scale).rounded()), 1)
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+    }
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.ignoreShadowsSingleWindow = true
+    let filter = SCContentFilter(desktopIndependentWindow: window)
+    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    let pointW = max(Int((CGFloat(image.width) / scale).rounded()), 1)
+    let pointH = max(Int((CGFloat(image.height) / scale).rounded()), 1)
+    return LiveFrame(image: image, pointW: pointW, pointH: pointH)
+}
+
+/// ScreenCaptureKit capture of the live window. Starts immediately after AXAddToStage.
+/// The delivered frame is the one ScreenCaptureKit takes while the window is growing.
+/// A result that is still a strip tile is retried once. It is not reported as an error.
 func captureLiveWindow(_ content: SCShareableContent, _ wid: CGWindowID, _ axFrame: CGRect) -> (Data, Int, Int)? {
     guard let scWindow = content.windows.first(where: { $0.windowID == wid }) else {
         trace("captureMiss", "wid=\(wid)")
         return nil
     }
     armUndo()
-    guard let size = sizeAfterLeavingStrip(wid) else {
-        trace("captureMiss", "wid=\(wid) tile=true" + msSinceAddToStage())
-        return nil
-    }
-    trace("captureStart", "cg=\(size.0)x\(size.1)" + msSinceAddToStage())
-    let scale = backingScale(CGRect(x: axFrame.minX, y: axFrame.minY, width: CGFloat(size.0), height: CGFloat(size.1)))
-    let pixelW = max(Int((CGFloat(size.0) * scale).rounded()), 1)
-    let pixelH = max(Int((CGFloat(size.1) * scale).rounded()), 1)
+    let started = stagePointSize(wid) ?? (Int(axFrame.width.rounded()), Int(axFrame.height.rounded()))
+    trace("captureStart", "cg=\(started.0)x\(started.1)" + msSinceAddToStage())
+    let scale = backingScale(axFrame)
     let box = CapturedShot()
     Task { @MainActor in
         defer { box.done = true }
-        do {
-            let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-            let config = SCStreamConfiguration()
-            config.width = pixelW
-            config.height = pixelH
-            config.scalesToFit = true
-            config.preservesAspectRatio = true
-            config.showsCursor = false
-            config.capturesAudio = false
-            config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.ignoreShadowsSingleWindow = true
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            guard let encoded = jpegData(image, size.0, size.1) else {
-                trace("captureEnd", "encodeFailed image=\(image.width)x\(image.height)")
-                return
+        func store(_ frame: LiveFrame) -> Bool {
+            guard let encoded = jpegData(frame.image, frame.pointW, frame.pointH) else {
+                trace("captureEnd", "encodeFailed image=\(frame.image.width)x\(frame.image.height)")
+                return false
             }
             box.data = encoded
-            box.width = size.0
-            box.height = size.1
+            box.width = frame.pointW
+            box.height = frame.pointH
+            box.message = nil
             let now = stagePointSize(wid).map { "\($0.0)x\($0.1)" } ?? "missing"
-            trace("captureEnd", "cg=\(now) image=\(image.width)x\(image.height) reported=\(size.0)x\(size.1)" + msSinceAddToStage())
+            trace("captureEnd", "cg=\(now) image=\(frame.image.width)x\(frame.image.height) reported=\(frame.pointW)x\(frame.pointH)" + msSinceAddToStage())
+            return true
+        }
+        var retried = false
+        do {
+            var frame = try await captureLiveConfigured(scWindow, scale, nil)
+            if isStripTile((frame.pointW, frame.pointH)) {
+                retried = true
+                let live = stagePointSize(wid) ?? started
+                trace("captureRetry", "cg=\(live.0)x\(live.1) image=\(frame.pointW)x\(frame.pointH)" + msSinceAddToStage())
+                if let again = try? await captureLiveConfigured(scWindow, scale, live), !isStripTile((again.pointW, again.pointH)) {
+                    frame = again
+                }
+            }
+            _ = store(frame)
         } catch {
             let message = captureFailure(error)
             box.message = message
             trace("captureEnd", "error=\(message)")
+            if !retried {
+                let live = stagePointSize(wid) ?? started
+                trace("captureRetry", "cg=\(live.0)x\(live.1) error=1" + msSinceAddToStage())
+                if let frame = try? await captureLiveConfigured(scWindow, scale, live) {
+                    _ = store(frame)
+                }
+            }
         }
     }
     let deadline = Date().addingTimeInterval(8)
     while !box.done && Date() < deadline {
         pump(0.004)
-        pollUndo()
+        fireUndoIfDue()
     }
-    if pendingUndo != nil { finishPendingUndo() }
+    while pendingUndo != nil {
+        pump(0.004)
+        fireUndoIfDue()
+        if ProcessInfo.processInfo.systemUptime > undoDue + 0.02 { break }
+    }
+    fireUndoIfDue()
     guard let data = box.data else { return nil }
     return (data, box.width, box.height)
 }
@@ -3526,9 +3601,6 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
                 return screenshotError("Could not write the screenshot.", shot.1, shot.2)
             }
             return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
-        }
-        if let live = stagePointSize(wid), isStripTile(live) {
-            return screenshotError("Could not capture window \(wid).", width, height)
         }
     }
     let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, frame)

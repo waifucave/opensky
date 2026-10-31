@@ -556,11 +556,24 @@ function packageType(pathname) {
   return "commonjs";
 }
 
+function hasEsmSyntax(code) {
+  const source = String(code)
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/(^|[^\\])\/\/.*$/gm, "$1")
+    .replace(/'(?:\\.|[^'\n])*'/g, "''")
+    .replace(/"(?:\\.|[^"\n])*"/g, '""')
+    .replace(/`(?:\\.|[^`])*`/g, "``");
+  // `module.exports` contains the letters "export" but is not an export keyword.
+  return /(?:^|[^\w$])(?:import|export)(?![\w$])/m.test(source);
+}
+
 function isCommonJS(pathname) {
   if (pathname.endsWith(".cjs")) return true;
   if (pathname.endsWith(".mjs")) return false;
-  if (pathname.endsWith(".js")) return packageType(pathname) !== "module";
-  return false;
+  if (!pathname.endsWith(".js")) return false;
+  if (packageType(pathname) === "module") return false;
+  // Node treats a .js file with no package type as ESM when the source has import/export.
+  return !hasEsmSyntax(readFileSync(pathname, "utf8"));
 }
 
 function loadCommonJS(pathname) {

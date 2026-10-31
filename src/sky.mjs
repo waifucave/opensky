@@ -86,8 +86,15 @@ export class Sky {
     this.captureOrdinal = 0;
   }
 
-  #captureDir() {
+  #captureDir(options = {}) {
     if (this.fixedShotDir) return this.fixedShotDir;
+    // getScreenshot does not consume the ordinal. 12-notvisible's get_app_state
+    // is /2/ because only the later captures are counted; 15-returns is the first.
+    if (options.count === false) {
+      const next = this.captureOrdinal + 1;
+      if (next <= 1) return this.captureRoot;
+      return path.join(this.captureRoot, String(next));
+    }
     this.captureOrdinal += 1;
     if (this.captureOrdinal <= 1) return this.captureRoot;
     return path.join(this.captureRoot, String(this.captureOrdinal));
@@ -551,7 +558,7 @@ export class Sky {
     return table;
   }
 
-  async captureFresh(query) {
+  async captureFresh(query, options = {}) {
     const app = await this.backend.ensureApp(query, { background: true });
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
@@ -559,10 +566,10 @@ export class Sky {
       const state = await this.get_app_state({ app: app.id, capture: true });
       return state.screenshot;
     }
-    return this.#screenshot(app, { window: { width: 1, height: 1 } });
+    return this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
   }
 
-  async #screenshot(app, snapshot) {
+  async #screenshot(app, snapshot, options = {}) {
     if (this.forceScreenshotError) {
       this.captureFailures += 1;
       const raw = String(this.forceScreenshotError);
@@ -573,7 +580,7 @@ export class Sky {
         error: freshScreenshotError(raw),
       };
     }
-    const shotDir = this.#captureDir();
+    const shotDir = this.#captureDir(options);
     await mkdir(shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpeg" : "png";
     const label = String(app.displayName || app.appName || "Window").replace(/[\\/:]/g, "-");

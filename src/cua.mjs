@@ -259,7 +259,7 @@ export function createDispatch(sky, hooks = {}) {
     }
     if (method === "getScreenshot") {
       await approve(app, "get_app_state");
-      const shot = await sky.captureFresh(app);
+      const shot = await sky.captureFresh(app, { count: false });
       noteApp(sky.lastResolvedAppId || app);
       const image = await readShot(shot);
       const emits = payload.emit === false ? [] : [{ type: "image", ...image }];

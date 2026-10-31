@@ -272,10 +272,16 @@ export async function runContract() {
     const listAt = shotFn.indexOf("prefetchShareableWindows()");
     assert.equal(listAt > 0 && restoreAt > listAt, true);
     assert.match(driver, /focus omit=/);
-    assert.match(driver, /leftStrip/);
     assert.match(driver, /undoBegin/);
     assert.match(driver, /undoEnd/);
+    assert.match(driver, /undoDelay/);
     assert.match(driver, /captureStart cg=/);
+    assert.match(driver, /captureRetry/);
+    assert.match(driver, /splitStyledAtNewlines/);
+    assert.match(driver, /com\.apple\.TextEdit/);
+    assert.equal(driver.includes("leftStrip"), false);
+    assert.equal(driver.includes("sizeAfterLeavingStrip"), false);
+    assert.equal(shotFn.includes("isStripTile"), false);
     assert.equal(driver.includes("pendingOmitFocus"), false);
     assert.equal(driver.includes("waitForCaptureSize"), false);
     assert.equal(driver.includes("captureMinimumWidth"), false);
@@ -1005,6 +1011,12 @@ export async function runContract() {
     assert.equal(third.screenshot.url.includes("/2/"), false);
     assert.match(third.screenshot.url, /\.jpeg$/);
     assert.equal(new URL(third.screenshot.url).pathname.includes(`${path.basename(root)}/3/`), false);
+    local.resetCaptureOrdinal();
+    await local.captureFresh("Notes", { count: false });
+    await local.captureFresh("Notes");
+    const placed = await local.get_app_state({ app: "Notes" });
+    assert.match(placed.screenshot.url, /\/2\/Notes%20Screenshot%20/);
+    assert.equal(placed.screenshot.url.includes("/3/"), false);
   });
 
   const seen = new Set(results.map((result) => result.id));

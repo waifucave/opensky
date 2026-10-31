@@ -267,7 +267,8 @@ export async function runContract() {
     assert.equal(shotFn.includes("sizeForLiveCapture"), false);
     const restoreAt = shotFn.indexOf("restoreMinimizedWindow(tree.windowElement, false)");
     const listAt = shotFn.indexOf("prefetchShareableWindows()");
-    assert.equal(restoreAt > 0 && listAt > restoreAt, true);
+    assert.equal(listAt > 0 && restoreAt > listAt, true);
+    assert.match(driver, /focus omit=/);
     assert.match(shotFn, /restoreMinimizedWindow\(tree\.windowElement, false\)/);
     assert.match(driver, /SCContentFilter\(desktopIndependentWindow:/);
     assert.match(driver, /OPENSKY_TRACE/);

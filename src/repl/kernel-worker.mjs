@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { builtinModules, createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -29,6 +29,7 @@ const state = {
 };
 const modules = new Map();
 let known = new Set();
+let constNames = new Set();
 let prevUrl = null;
 let prevModule = null;
 let generation = 0;
@@ -503,14 +504,16 @@ async function nativeModule(specifier) {
 
 function resolvePackage(specifier) {
   if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.includes(":")) return null;
+  let exportError = null;
   for (const dir of state.dirs) {
     try {
       const resolved = createRequire(path.join(path.dirname(dir), "package.json")).resolve(specifier);
       if (existsSync(resolved)) return pathToFileURL(resolved).href;
-    } catch {
-      // The next node_modules directory may hold it.
+    } catch (error) {
+      if (error?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED") exportError = error;
     }
   }
+  if (exportError) throw new Error(exportError.message);
   return null;
 }
 
@@ -518,12 +521,45 @@ function scriptFile(specifier) {
   return /\.(?:js|mjs)$/i.test(specifier.split(/[?#]/, 1)[0]);
 }
 
-function unsupportedImport(specifier) {
+function unsupportedFile(specifier) {
   throw new Error(`Unsupported import specifier ${JSON.stringify(specifier)} in node_repl. Only .js and .mjs files are supported.`);
+}
+
+function unsupportedSpecifier(specifier) {
+  throw new Error(`Unsupported import specifier ${JSON.stringify(specifier)} in node_repl. Use a package name like "lodash" or "@scope/pkg", or a relative/absolute/file:// .js/.mjs path.`);
 }
 
 function missingModule(specifier) {
   throw new Error(`Module not found: ${specifier}`);
+}
+
+function moduleURL(mod) {
+  return mod?.url || mod?.identifier || null;
+}
+
+function loadUserFile(pathname) {
+  const href = pathToFileURL(pathname).href;
+  if (modules.has(href)) return modules.get(href);
+  const code = readFileSync(pathname, "utf8");
+  try {
+    const mod = new vm.SourceTextModule(code, {
+      context,
+      identifier: href,
+      importModuleDynamically: dynamicLinker,
+    });
+    modules.set(href, mod);
+    return mod;
+  } catch (error) {
+    if (error?.name !== "SyntaxError") throw error;
+    const exported = createRequire(href)(pathname);
+    const names = exported && typeof exported === "object" ? Object.keys(exported) : [];
+    const mod = synthetic(href, [...new Set(["default", ...names])], (module) => {
+      module.setExport("default", exported);
+      for (const name of names) module.setExport(name, exported[name]);
+    });
+    modules.set(href, mod);
+    return mod;
+  }
 }
 
 function builtinImport(specifier) {
@@ -571,38 +607,45 @@ async function linker(specifier, referencingModule) {
       throw error;
     }
   }
+  if (/^(?:data|https?|blob):/i.test(specifier)) unsupportedSpecifier(specifier);
   if (specifier.startsWith("file:")) {
-    if (!scriptFile(specifier)) unsupportedImport(specifier);
+    if (!scriptFile(specifier)) unsupportedFile(specifier);
     let pathname;
     try {
       pathname = fileURLToPath(specifier);
     } catch {
-      unsupportedImport(specifier);
+      unsupportedFile(specifier);
     }
     if (!existsSync(pathname)) missingModule(specifier);
-    return nativeModule(pathToFileURL(pathname).href);
+    return loadUserFile(pathname);
   }
-  if (specifier.startsWith(".") || specifier.startsWith("/")) {
-    if (!scriptFile(specifier)) unsupportedImport(specifier);
-    const base = referencingModule?.url;
+  if (specifier.startsWith("/")) {
+    if (!scriptFile(specifier)) unsupportedSpecifier(specifier);
+    if (!existsSync(specifier)) missingModule(specifier);
+    return loadUserFile(specifier);
+  }
+  if (specifier.startsWith(".")) {
+    if (!scriptFile(specifier)) unsupportedSpecifier(specifier);
+    const base = moduleURL(referencingModule);
     if (!base) missingModule(specifier);
-    const resolved = new URL(specifier, base);
-    const pathname = fileURLToPath(resolved);
+    const pathname = fileURLToPath(new URL(specifier, base));
     if (!existsSync(pathname)) missingModule(specifier);
-    return nativeModule(resolved.href);
+    return loadUserFile(pathname);
   }
   const packaged = resolvePackage(specifier);
-  if (packaged) return nativeModule(packaged);
+  if (packaged) return loadUserFile(fileURLToPath(packaged));
   missingModule(specifier);
 }
 
-function declaredNames(code) {
-  const names = [];
+function declaredBindings(code) {
+  const items = [];
   for (const line of code.split("\n")) {
-    const match = /^(?:export\s+)?(?:async\s+function|function|class|const|let|var)\s+([A-Za-z_$][\w$]*)/.exec(line);
-    if (match) names.push(match[1]);
+    const match = /^(?:export\s+)?(async\s+function|function|class|const|let|var)\s+([A-Za-z_$][\w$]*)/.exec(line);
+    if (!match) continue;
+    const kind = match[1] === "async function" ? "function" : match[1];
+    items.push({ kind, name: match[2] });
   }
-  return names;
+  return items;
 }
 
 function exportTop(code) {
@@ -622,7 +665,7 @@ function formatSyntax(error, code) {
 
 function classifyError(error) {
   const message = String(error?.message ?? "");
-  if (/not allowed in node_repl|Module not found:|No such built-in module:|Unsupported import specifier /.test(message)) return "import_error";
+  if (/not allowed in node_repl|Module not found:|No such built-in module:|Unsupported import specifier |Package subpath /.test(message)) return "import_error";
   if (error?.name === "SyntaxError") return "syntax_error";
   if (error?.name === "ReferenceError") return "reference_error";
   if (error?.name === "TypeError" || /invalid type|invalid value|invalid params|must be|must include|expected a /i.test(message)) return "type_error";
@@ -641,7 +684,13 @@ function errorText(error, code) {
 
 async function runCell(code) {
   const source = String(code ?? "");
-  const declared = declaredNames(source);
+  const bindings = declaredBindings(source);
+  const declared = bindings.map((binding) => binding.name);
+  for (const binding of bindings) {
+    if (binding.kind === "const" && constNames.has(binding.name)) {
+      writeValue(`Warning: ${binding.name} was declared with const; use let for reassignable variables.`);
+    }
+  }
   const imports = [...known].filter((name) => !declared.includes(name));
   const header = imports.length && prevUrl
     ? `import { ${imports.join(", ")} } from ${JSON.stringify(prevUrl)};\n`
@@ -663,7 +712,11 @@ async function runCell(code) {
   }
   await mod.link(linker);
   await mod.evaluate();
-  for (const name of declared) known.add(name);
+  for (const binding of bindings) {
+    known.add(binding.name);
+    if (binding.kind === "const") constNames.add(binding.name);
+    else constNames.delete(binding.name);
+  }
   if (imports.length) {
     for (const name of imports) known.add(name);
   }
@@ -674,6 +727,7 @@ async function runCell(code) {
 
 function resetKernel() {
   known = new Set();
+  constNames = new Set();
   prevUrl = null;
   prevModule = null;
   modules.clear();

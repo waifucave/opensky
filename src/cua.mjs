@@ -258,12 +258,19 @@ export function createDispatch(sky, hooks = {}) {
       return { value: state.text, emits };
     }
     if (method === "getScreenshot") {
-      const { image } = await shotFor(app, true);
+      await approve(app, "get_app_state");
+      const shot = await sky.captureFresh(app);
+      noteApp(sky.lastResolvedAppId || app);
+      const image = await readShot(shot);
       const emits = payload.emit === false ? [] : [{ type: "image", ...image }];
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
-      const { state, image } = await shotFor(app, true);
+      await approve(app, "get_app_state");
+      const shot = await sky.captureFresh(app);
+      const image = await readShot(shot);
+      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
+      noteApp(sky.lastResolvedAppId || app);
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
       return { value: { state: state.text, screenshot: image }, emits };
     }
@@ -323,7 +330,11 @@ export function createDispatch(sky, hooks = {}) {
       return {
         value: {
           app: state.app,
-          screenshot: { url: image?.url ?? state.screenshot?.url ?? null },
+          screenshot: {
+            url: image?.url ?? state.screenshot?.url ?? null,
+            width: state.screenshot?.width ?? null,
+            height: state.screenshot?.height ?? null,
+          },
           text: state.text,
         },
       };

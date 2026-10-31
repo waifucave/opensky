@@ -963,6 +963,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         "hidden": app.isHidden,
         "frontmost": app.isActive,
         "main": boolAttr(window, "AXMain") == true,
+        "omitFocus": pendingOmitFocus.removeValue(forKey: app.processIdentifier) ?? false,
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),
@@ -1364,23 +1365,42 @@ func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
     return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
 }
 
+var pendingOmitFocus: [pid_t: Bool] = [:]
+
+struct StagedCapture {
+    var content: SCShareableContent
+    var wid: CGWindowID
+    var frame: CGRect
+    var at: Date
+}
+
+var stagedCapture: StagedCapture?
+
 /// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
 /// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
 /// is unminimised with AXMinimized=false.
-func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) {
+/// The focus decision is taken from this pre-restore snapshot: omit unless the window is AXMain
+/// and another app is front. `pendingOmitFocus` carries it to the next tree read.
+func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [String: Any] {
     let minimized = minimizedFlag(window)
-    if !minimized && !windowIsParked(window) { return }
+    let unchanged = ["omitFocus": false, "main": false, "front": false] as [String: Any]
+    if !minimized && !windowIsParked(window) { return unchanged }
     guard let wid = axWindowID(window) else {
         if minimized {
             _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
         }
-        return
+        return unchanged
     }
     let previous = NSWorkspace.shared.frontmostApplication
     var ownerPid: pid_t = 0
     AXUIElementGetPid(window, &ownerPid)
     let isMain = boolAttr(window, "AXMain") == true
+    let targetFront = previous?.processIdentifier == ownerPid
+    // main=false is a minimised window (s-minpre, f-min). main=true with another app front is parked-by-switching.
+    let omitFocus = !(isMain && !targetFront)
     trace("shelved", "min=\(minimized) main=\(isMain)")
+    trace("focus", "omit=\(omitFocus) main=\(isMain) front=\(targetFront)")
+    pendingOmitFocus[ownerPid] = omitFocus
     // The reference raises first. On a parked window this orders it below the active app and changes nothing visible.
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
     if let button = stripButton(containing: wid) {
@@ -1394,12 +1414,13 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) {
         if settle {
             waitUntilCGMatchesAX(window, wid)
         }
-        return
+        return ["omitFocus": omitFocus, "main": isMain, "front": targetFront]
     }
     if minimized {
         _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
         if settle { waitUntilCGMatchesAX(window, wid) }
     }
+    return ["omitFocus": omitFocus, "main": isMain, "front": targetFront]
 }
 
 func windowIdentifierList(_ element: AXUIElement) -> [Int] {
@@ -1451,6 +1472,8 @@ func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ 
 /// `OPENSKY_TRACE=1` prints them on stderr. `OPENSKY_TRACE_FILE=<path>` appends the same lines.
 /// Events:
 /// - `shelved min=<bool> main=<bool>` before AXRaise. Minimised windows are `main=false`. Parked-by-switching is `main=true`.
+/// - `focus omit=<bool> main=<bool> front=<bool>` from that same pre-restore snapshot. The next tree read keeps this omit flag.
+/// - `windowList ready=<bool>` when the ScreenCaptureKit list returns, before AXAddToStage.
 /// - `addToStage cg=<w>x<h>`
 /// - `targetFront cg=<w>x<h>`
 /// - `undo cg=<w>x<h>`
@@ -3415,10 +3438,11 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     }
     let frame = tree.window
     if windowIsParked(tree.windowElement) {
-        // AddToStage and the focus undo first. The window list comes after that undo,
-        // then the capture. Do not wait for the accessibility size: the window is still growing.
-        restoreMinimizedWindow(tree.windowElement, false)
+        // List windows before AXAddToStage. The list is the slow part; capture then starts
+        // within the undo, and the capture itself lands mid-animation.
         let listed = prefetchShareableWindows()
+        trace("windowList", "ready=\(listed != nil)")
+        _ = restoreMinimizedWindow(tree.windowElement, false)
         if let listed, let shot = captureLiveWindow(listed, wid, frame) {
             do {
                 try shot.0.write(to: URL(fileURLWithPath: path))
@@ -3936,19 +3960,41 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
     case "unminimize":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         let settle = message["settle"] as? Bool ?? true
+        var decision: [String: Any] = ["ok": true, "omitFocus": false, "main": false, "front": false]
         if let window = focusedWindow(elementApp(app)) {
-            restoreMinimizedWindow(window, settle)
+            let listed = prefetchShareableWindows()
+            trace("windowList", "ready=\(listed != nil)")
+            decision = restoreMinimizedWindow(window, settle)
+            // This call renders the tree itself, so the following read must not omit again.
+            pendingOmitFocus[app.processIdentifier] = nil
+            if let listed, let wid = axWindowID(window), let frame = axFrame(window) {
+                stagedCapture = StagedCapture(content: listed, wid: wid, frame: frame, at: Date())
+            }
         }
-        return ["ok": true]
+        decision["ok"] = true
+        return decision
+    case "screenshot":
+        let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpg"
+        let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpg" : requested
+        if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
+            stagedCapture = nil
+            if let shot = captureLiveWindow(staged.content, staged.wid, staged.frame) {
+                do {
+                    try shot.0.write(to: URL(fileURLWithPath: path))
+                    return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+                } catch {
+                    return screenshotError("Could not write the screenshot.", shot.1, shot.2)
+                }
+            }
+        }
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        return screenshot(message, app, try buildTree(app))
     case "settle_window":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
             waitUntilCGMatchesAX(window, wid)
         }
         return ["ok": true]
-    case "screenshot":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        return screenshot(message, app, try buildTree(app))
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try click(message, app, try buildTree(app))

@@ -253,7 +253,7 @@ test("golden parity fixtures stay green", async () => {
     meta: { "codex/sandbox-state-meta": { leaked: true }, callId: "c" },
   });
   const skyMod = await session.eval("const mod = await import('@oai/sky'); nodeRepl.write(Object.keys(mod).sort().join(','))");
-  const cuaMod = await session.eval("const mod = await import('@oai/cua'); nodeRepl.write(Object.keys(mod).sort().join(','))");
+  const cuaMod = await session.eval("const cuaNs = await import('@oai/cua'); nodeRepl.write(Object.keys(cuaNs).sort().join(','))");
   const badArgs = await session.eval("const app = await cua.getApp('Notes'); await app.click('no')");
   await session.close();
   assert.equal(skyMod.text, imports.sky.join(","));

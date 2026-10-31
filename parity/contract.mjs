@@ -83,6 +83,7 @@ export const BEHAVIORS = [
   "policy.modes",
   "repl.app_state_proto",
   "sky.capture_jpeg_dir",
+  "sky.capture_frame_scale",
 ];
 
 function skyWith(backend, extras = {}) {
@@ -276,6 +277,9 @@ export async function runContract() {
     assert.match(driver, /undoEnd/);
     assert.match(driver, /undoDelay/);
     assert.match(driver, /captureStart cg=/);
+    assert.match(driver, /DispatchQueue\.global/);
+    assert.match(driver, /asyncAfter/);
+    assert.match(driver, /liveCapturePixels/);
     assert.match(driver, /captureRetry/);
     assert.match(driver, /splitStyledAtNewlines/);
     assert.match(driver, /com\.apple\.TextEdit/);
@@ -967,6 +971,25 @@ export async function runContract() {
     assert.equal(second.url(), "about:blank");
     await browser.close();
     await assert.rejects(() => browser.tabs.new(), (error) => error.code === "browser_disconnected");
+  });
+
+  await check(results, "sky.capture_frame_scale", async () => {
+    const driver = await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8");
+    const fn = driver.slice(driver.indexOf("func captureLiveConfigured"), driver.indexOf("func captureLiveWindow"));
+    assert.match(fn, /let pixels = liveCapturePixels\(live, scale\)/);
+    assert.match(fn, /config\.width = pixels\.0/);
+    assert.match(fn, /config\.height = pixels\.1/);
+    assert.match(fn, /pointW: live\.0/);
+    assert.match(fn, /pointH: live\.1/);
+    assert.equal(fn.includes("explicit"), false);
+    assert.equal(/1920|1080/.test(fn), false);
+    const pixels = (width, height, scale) => [
+      Math.max(Math.round(width * scale), 1),
+      Math.max(Math.round(height * scale), 1),
+    ];
+    assert.deepEqual(pixels(573, 812, 2), [1146, 1624]);
+    assert.deepEqual(pixels(272, 487, 2), [544, 974]);
+    assert.notDeepEqual(pixels(573, 812, 2), [1920, 1080]);
   });
 
   await check(results, "repl.app_state_proto", async () => {

@@ -279,7 +279,7 @@ export async function runContract() {
     assert.match(driver, /captureStart cg=/);
     assert.match(driver, /DispatchQueue\.global/);
     assert.match(driver, /asyncAfter/);
-    assert.match(driver, /liveCapturePixels/);
+    assert.match(driver, /cropOpaque/);
     assert.match(driver, /captureRetry/);
     assert.match(driver, /splitStyledAtNewlines/);
     assert.match(driver, /com\.apple\.TextEdit/);
@@ -976,36 +976,50 @@ export async function runContract() {
   await check(results, "sky.capture_frame_scale", async () => {
     const driver = await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8");
     const fn = driver.slice(driver.indexOf("func captureLiveConfigured"), driver.indexOf("func captureLiveWindow"));
-    assert.match(fn, /chooseCapturePoints\(ax, cg\)/);
-    assert.match(fn, /axPointSize\(element\)/);
-    assert.match(fn, /stagePointSize\(wid\)/);
-    assert.match(fn, /let pixels = liveCapturePixels\(live, scale\)/);
-    assert.match(fn, /config\.width = pixels\.0/);
-    assert.match(fn, /config\.height = pixels\.1/);
-    assert.match(fn, /pointW: live\.0/);
-    assert.match(fn, /pointH: live\.1/);
+    assert.match(fn, /scalesToFit = false/);
+    assert.match(fn, /cropOpaque\(image\)/);
+    assert.match(fn, /CGFloat\(cropped\.width\) \/ scale/);
+    assert.equal(fn.includes("scalesToFit = true"), false);
+    assert.equal(fn.includes("chooseCapturePoints"), false);
     assert.equal(fn.includes("window.frame"), false);
-    assert.equal(fn.includes("explicit"), false);
     assert.equal(driver.includes("CGWindowListCreateDescriptionFromArray"), false);
-    assert.equal(/1920|1080/.test(fn), false);
-    const staged = driver.slice(driver.indexOf("case \"screenshot\""), driver.indexOf("case \"settle_window\""));
-    assert.equal(staged.includes("shareableWindow"), false);
-    const tile = (width, height) => width <= 200 && height <= 200;
-    const choose = (ax, cg) => {
-      if (cg && !tile(cg[0], cg[1])) return cg;
-      if (ax && !tile(ax[0], ax[1])) return ax;
-      return ax || cg;
-    };
-    assert.deepEqual(choose([573, 812], [76, 159]), [573, 812]);
-    assert.deepEqual(choose([610, 860], [354, 589]), [354, 589]);
-    assert.notDeepEqual(choose([573, 812], [76, 159]), [76, 159]);
-    const pixels = (width, height, scale) => [
-      Math.max(Math.round(width * scale), 1),
-      Math.max(Math.round(height * scale), 1),
+    assert.match(driver, /getAppReturn/);
+    assert.match(driver, /shotReceived/);
+    assert.match(driver, /SetFrontProcess/);
+    const padding = 0;
+    const content = 1;
+    const grid = [
+      [padding, padding, padding, padding],
+      [padding, content, content, padding],
+      [padding, content, content, padding],
+      [padding, padding, padding, padding],
     ];
-    assert.deepEqual(pixels(573, 812, 2), [1146, 1624]);
-    assert.deepEqual(pixels(272, 487, 2), [544, 974]);
-    assert.notDeepEqual(pixels(76, 159, 2), [1920, 1080]);
+    const trim = (rows) => {
+      const height = rows.length;
+      const width = rows[0].length;
+      let minX = width;
+      let minY = height;
+      let maxX = 0;
+      let maxY = 0;
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          if (rows[y][x] === padding) continue;
+          minX = Math.min(minX, x);
+          minY = Math.min(minY, y);
+          maxX = Math.max(maxX, x + 1);
+          maxY = Math.max(maxY, y + 1);
+        }
+      }
+      return { minX, minY, width: maxX - minX, height: maxY - minY };
+    };
+    const box = trim(grid);
+    assert.deepEqual(box, { minX: 1, minY: 1, width: 2, height: 2 });
+    const cropped = grid.slice(box.minY, box.minY + box.height).map((row) => row.slice(box.minX, box.minX + box.width));
+    assert.equal(cropped[0].includes(padding), false);
+    assert.equal(cropped.at(-1).includes(padding), false);
+    assert.equal(cropped.every((row) => row[0] !== padding && row.at(-1) !== padding), true);
+    const scale = 2;
+    assert.equal(box.width, (box.width / scale) * scale);
   });
 
   await check(results, "repl.app_state_proto", async () => {

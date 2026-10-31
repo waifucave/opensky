@@ -47,6 +47,7 @@ func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = ni
     guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
     FileHandle.standardOutput.write(data)
     FileHandle.standardOutput.write(Data([0x0A]))
+    fflush(stdout)
 }
 
 func fail(_ code: String, _ message: String) throws -> Never {
@@ -1407,28 +1408,6 @@ func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
     return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
 }
 
-func axPointSize(_ element: AXUIElement) -> (Int, Int)? {
-    guard let frame = axFrame(element) else { return nil }
-    let width = Int(frame.width.rounded())
-    let height = Int(frame.height.rounded())
-    if width < 1 || height < 1 { return nil }
-    return (width, height)
-}
-
-/// Fresh CG list wins when it has left the strip. A stale tile falls through to the AX size
-/// read at this moment. The prefetched SCWindow frame is never a candidate.
-func chooseCapturePoints(_ ax: (Int, Int)?, _ cg: (Int, Int)?) -> (Int, Int)? {
-    if let cg, !isStripTile(cg) { return cg }
-    if let ax, !isStripTile(ax) { return ax }
-    return ax ?? cg
-}
-
-func liveCapturePixels(_ points: (Int, Int), _ scale: CGFloat) -> (Int, Int) {
-    let pixelW = max(Int((CGFloat(points.0) * scale).rounded()), 1)
-    let pixelH = max(Int((CGFloat(points.1) * scale).rounded()), 1)
-    return (pixelW, pixelH)
-}
-
 struct PendingUndo {
     var app: NSRunningApplication
     var ownerPid: pid_t
@@ -1526,8 +1505,24 @@ func stripButton(containing wid: CGWindowID) -> AXUIElement? {
 }
 
 func reactivatePrevious(_ app: NSRunningApplication) {
-    // activateIgnoringOtherApps. The named option is deprecated and warns under swiftc;
-    // NSApplicationActivateIgnoringOtherApps is 1 << 1, which is what the measured trial called.
+    // activateIgnoringOtherApps is NSApplication.ActivationOptions raw value 2.
+    // SetFrontProcess does not hop to the main thread, so a capture holding that thread
+    // cannot stall the undo for the length of the screenshot.
+    typealias GetFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32
+    typealias SetFn = @convention(c) (UnsafeMutableRawPointer) -> Int32
+    if let getSym = dlsym(dlopen(nil, RTLD_NOW), "GetProcessForPID"),
+       let setSym = dlsym(dlopen(nil, RTLD_NOW), "SetFrontProcess") {
+        let getPID = unsafeBitCast(getSym, to: GetFn.self)
+        let setFront = unsafeBitCast(setSym, to: SetFn.self)
+        var psn = (high: UInt32(0), low: UInt32(0))
+        let status = withUnsafeMutablePointer(to: &psn) { pointer -> Int32 in
+            let raw = UnsafeMutableRawPointer(pointer)
+            let found = getPID(app.processIdentifier, raw)
+            if found != 0 { return found }
+            return setFront(raw)
+        }
+        if status == 0 { return }
+    }
     _ = app.activate(options: NSApplication.ActivationOptions(rawValue: 2))
 }
 
@@ -2942,24 +2937,28 @@ func imageIsBlank(_ image: CGImage) -> Bool {
 func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     let targetW = max(width, 1)
     let targetH = max(height, 1)
+    let source = (image.width == targetW && image.height == targetH) ? image : resized(image, targetW, targetH)
+    guard let source else {
+        return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+    }
+    return NSBitmapImageRep(cgImage: source).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+}
+
+func resized(_ image: CGImage, _ width: Int, _ height: Int) -> CGImage? {
+    let space = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
     let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-    if let context = CGContext(
+    guard let context = CGContext(
         data: nil,
-        width: targetW,
-        height: targetH,
+        width: width,
+        height: height,
         bitsPerComponent: 8,
         bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
+        space: space,
         bitmapInfo: bitmapInfo
-    ) {
-        context.interpolationQuality = .medium
-        context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
-        if let copy = context.makeImage(),
-           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
-            return data
-        }
-    }
-    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+    ) else { return nil }
+    context.interpolationQuality = .high
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return context.makeImage()
 }
 
 final class CapturedShot: @unchecked Sendable {
@@ -3337,6 +3336,60 @@ func croppedContent(_ image: CGImage) -> CGImage {
     return image.cropping(to: rect) ?? image
 }
 
+/// Tight bounds of pixels that are not the capture padding. A near-white edge row or column is padding.
+func opaqueBounds(_ image: CGImage) -> CGRect {
+    let width = image.width
+    let height = image.height
+    let full = CGRect(x: 0, y: 0, width: width, height: height)
+    if width < 2 || height < 2 { return full }
+    var pixels = [UInt8](repeating: 255, count: width * height * 4)
+    let found: CGRect? = pixels.withUnsafeMutableBytes { raw in
+        guard let context = CGContext(
+            data: raw.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .none
+        context.draw(image, in: full)
+        func content(_ pixel: Int) -> Bool {
+            let index = pixel * 4
+            if index + 2 >= raw.count { return false }
+            return Int(raw[index]) < 250 || Int(raw[index + 1]) < 250 || Int(raw[index + 2]) < 250
+        }
+        var minX = width
+        var minY = height
+        var maxX = 0
+        var maxY = 0
+        var pixel = 0
+        let count = width * height
+        while pixel < count {
+            if content(pixel) {
+                let x = pixel % width
+                let y = pixel / width
+                minX = min(minX, x)
+                minY = min(minY, y)
+                maxX = max(maxX, x + 1)
+                maxY = max(maxY, y + 1)
+            }
+            pixel += 1
+        }
+        if maxX <= minX || maxY <= minY { return full }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+    return found ?? full
+}
+
+func cropOpaque(_ image: CGImage) -> CGImage {
+    let rect = opaqueBounds(image)
+    let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    if rect.equalTo(full) { return image }
+    return image.cropping(to: rect) ?? image
+}
+
 func captureNote(_ message: String) {
     let line = "opensky capture: \(message)\n"
     try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
@@ -3501,36 +3554,33 @@ func shareableWindow(_ content: SCShareableContent, _ wid: CGWindowID) -> SCWind
     content.windows.first { $0.windowID == wid }
 }
 
-func pointText(_ size: (Int, Int)?) -> String {
-    guard let size else { return "missing" }
-    return "\(size.0)x\(size.1)"
-}
-
-/// Config pixels are the window size read at capture time, times the backing scale.
-/// A prefetched SCWindow frame stays at the strip tile and must not be used.
+/// Capture into the screen buffer with scalesToFit off, then crop to the pixels SCK
+/// actually drew. Predicting the window size scales it into a box that no longer fits.
 @MainActor
 func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) async throws -> LiveFrame {
-    let ax = axPointSize(element)
-    let cg = stagePointSize(wid)
-    let live = chooseCapturePoints(ax, cg) ?? (1, 1)
-    trace("liveFrame", "ax=\(pointText(ax)) cg=\(pointText(cg))" + msSinceAddToStage())
-    let rect = axFrame(element) ?? CGRect(x: 0, y: 0, width: CGFloat(live.0), height: CGFloat(live.1))
-    let scale = backingScale(rect)
-    let pixels = liveCapturePixels(live, scale)
+    let anchor = axFrame(element) ?? .zero
+    let screen = NSScreen.screens.first { $0.frame.intersects(anchor) } ?? NSScreen.main
+    let scale = max(screen?.backingScaleFactor ?? 2, 1)
+    let pixelW = max(Int(((screen?.frame.width ?? anchor.width) * scale).rounded()), 1)
+    let pixelH = max(Int(((screen?.frame.height ?? anchor.height) * scale).rounded()), 1)
     let filter = SCContentFilter(desktopIndependentWindow: window)
-    trace("filter", "px=\(pixels.0)x\(pixels.1)" + msSinceAddToStage())
+    trace("filter", "px=\(pixelW)x\(pixelH)" + msSinceAddToStage())
     let config = SCStreamConfiguration()
-    config.width = pixels.0
-    config.height = pixels.1
-    config.scalesToFit = true
+    config.width = pixelW
+    config.height = pixelH
+    config.scalesToFit = false
     config.preservesAspectRatio = true
     config.showsCursor = false
     config.capturesAudio = false
     config.pixelFormat = kCVPixelFormatType_32BGRA
     config.ignoreShadowsSingleWindow = true
-    trace("captureStart", "cg=\(live.0)x\(live.1) px=\(pixels.0)x\(pixels.1)" + msSinceAddToStage())
+    trace("captureStart", "cg=\(wid) px=\(pixelW)x\(pixelH)" + msSinceAddToStage())
     let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-    return LiveFrame(image: image, pointW: live.0, pointH: live.1)
+    let cropped = cropOpaque(image)
+    let pointW = max(Int((CGFloat(cropped.width) / scale).rounded()), 1)
+    let pointH = max(Int((CGFloat(cropped.height) / scale).rounded()), 1)
+    trace("liveFrame", "crop=\(cropped.width)x\(cropped.height) reported=\(pointW)x\(pointH)" + msSinceAddToStage())
+    return LiveFrame(image: cropped, pointW: pointW, pointH: pointH)
 }
 
 /// ScreenCaptureKit capture of a window resolved before AXAddToStage.
@@ -4142,9 +4192,11 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
                 stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
             }
         }
+        trace("getAppReturn", "driver" + msSinceAddToStage())
         decision["ok"] = true
         return decision
     case "screenshot":
+        trace("shotReceived", msSinceAddToStage())
         let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
         if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {

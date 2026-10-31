@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,6 +10,16 @@ import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
 import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
 import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole } from "./tree.mjs";
+
+function traceJs(event) {
+  if (process.env.OPENSKY_TRACE !== "1" && !process.env.OPENSKY_TRACE_FILE) return;
+  const line = `opensky trace t=js wall=${(Date.now() / 1000).toFixed(3)} ${event}\n`;
+  if (process.env.OPENSKY_TRACE === "1") process.stderr.write(line);
+  const file = process.env.OPENSKY_TRACE_FILE;
+  if (file) {
+    try { appendFileSync(file, line); } catch { /* the driver trace is the one that must survive */ }
+  }
+}
 
 function screenshotStamp(ms) {
   const date = new Date(ms);
@@ -166,6 +176,7 @@ export class Sky {
       let omitFocus = !wasMain;
       if (this.backend.platform === "macos" && !capture) {
         const decision = await this.backend.restoreMinimized(app, { settle: false });
+        traceJs("getAppReturn js");
         if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
       } else if (this.backend.platform === "macos") {
         shotAhead = await this.#screenshot(app, raw);
@@ -580,6 +591,7 @@ export class Sky {
         error: freshScreenshotError(raw),
       };
     }
+    traceJs("shotSend");
     const shotDir = this.#captureDir(options);
     await mkdir(shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpeg" : "png";

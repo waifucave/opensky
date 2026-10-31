@@ -526,10 +526,14 @@ function visibleRole(node, parent) {
   const sub = humanRole(node.subrole);
   if (ax === "radio button") return "radio button";
   if (sub === "close button" || sub === "minimize button" || sub === "zoom button" || sub === "full screen button") return sub;
-  if (node.subrole === "AXIncrementArrow") return "increment arrow";
-  if (node.subrole === "AXDecrementArrow") return "decrement arrow";
-  if (node.subrole === "AXIncrementPage") return "increment page button";
-  if (node.subrole === "AXDecrementPage") return "decrement page button";
+  if (node.subrole === "AXIncrementArrow" || node.subrole === "AXDecrementArrow" || node.subrole === "AXIncrementPage" || node.subrole === "AXDecrementPage") {
+    const described = String(node.roleDescription ?? "").trim();
+    if (described) return described;
+    if (node.subrole === "AXIncrementArrow") return "increment arrow button";
+    if (node.subrole === "AXDecrementArrow") return "decrement arrow button";
+    if (node.subrole === "AXIncrementPage") return "increment page button";
+    return "decrement page button";
+  }
   if (ax === "button") return "button";
   const role = sub && sub !== ax ? sub : ax;
   const inToolbar = Boolean(parent && humanRole(parent.role) === "toolbar") || sub === "toolbar button";

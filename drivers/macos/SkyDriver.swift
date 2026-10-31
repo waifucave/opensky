@@ -840,6 +840,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             "help": info.help,
             "identifier": info.identifier,
             "subrole": info.subrole,
+            "roleDescription": axString(element, "AXRoleDescription"),
             "orientation": info.orientation,
             "url": info.url,
             "value": storedValue,
@@ -2744,8 +2745,6 @@ func imageIsBlank(_ image: CGImage) -> Bool {
     return blank
 }
 
-// Reference parked JPEGs are about 0.066 bytes per point (26920–30435 bytes at 532×766 and 573×812).
-// Capture and encode at point size, not the retina backing scale, at this compression.
 func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     let targetW = max(width, 1)
     let targetH = max(height, 1)
@@ -2762,11 +2761,11 @@ func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
         context.interpolationQuality = .medium
         context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
         if let copy = context.makeImage(),
-           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.55]) {
+           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
             return data
         }
     }
-    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.55])
+    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
 }
 
 final class CapturedShot: @unchecked Sendable {
@@ -2785,6 +2784,12 @@ func connectWindowServer() {
     _ = CGMainDisplayID()
     _ = CGSessionCopyCurrentDictionary()
     _ = CGEvent(source: nil)?.location
+}
+
+func backingScale(_ frame: CGRect) -> CGFloat {
+    let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main
+    let scale = screen?.backingScaleFactor ?? 2
+    return scale > 0 ? scale : 2
 }
 
 func singleFault(_ message: String) -> String {
@@ -3170,16 +3175,23 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 return
             }
             let parked = onScreenStrip(window, record, axW, axH)
-            let basis = parked ? window.frame : axFrame
-            let fullW = max(Int(basis.width.rounded()), 1)
-            let fullH = max(Int(basis.height.rounded()), 1)
+            let liveW = max(Int(window.frame.width.rounded()), 1)
+            let liveH = max(Int(window.frame.height.rounded()), 1)
+            // While a strip window is growing, AX stays at the final frame. Use the live
+            // frame at this moment so the JPEG matches the animation, not 610×860.
+            let growing = abs(liveW - axW) > 2 || abs(liveH - axH) > 2
+            let basis = (parked || growing) ? window.frame : axFrame
+            let scale = backingScale(basis)
+            let fullW = max(Int((basis.width * scale).rounded()), 1)
+            let fullH = max(Int((basis.height * scale).rounded()), 1)
             let shareArea = max(window.frame.width, 1) * max(window.frame.height, 1)
             let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
             let sidebar = axArea > 10_000 && shareArea < axArea * 0.75
             let facts = windowFacts(window, record)
             let screen = content.displays.first { $0.frame.intersects(window.frame.width >= 2 ? window.frame : axFrame) } ?? content.displays.first
-            let thumbW = max(Int(window.frame.width.rounded()), 1)
-            let thumbH = max(Int(window.frame.height.rounded()), 1)
+            let thumbScale = backingScale(window.frame)
+            let thumbW = max(Int((window.frame.width * thumbScale).rounded()), 1)
+            let thumbH = max(Int((window.frame.height * thumbScale).rounded()), 1)
             let thumbPointW = max(Int(window.frame.width.rounded()), 1)
             let thumbPointH = max(Int(window.frame.height.rounded()), 1)
             func keep(_ image: CGImage, _ pointW: Int, _ pointH: Int) -> Bool {
@@ -3205,12 +3217,12 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             }
             if parked, let backing = captureWindowBacking(window.windowID) {
                 let image = croppedContent(backing)
-                let pointW = max(Int(image.width), 1)
-                let pointH = max(Int(image.height), 1)
+                let imageW = max(Int(image.width), 1)
+                let imageH = max(Int(image.height), 1)
                 captureNote("CGWindowListCreateImage boundsIgnoreFraming|bestResolution \(image.width)x\(image.height)")
-                if image.width >= 200 && image.height >= 200 {
+                if !growing && image.width >= 200 && image.height >= 200 {
                     if keep(image, axW, axH) { return }
-                } else if keep(image, pointW, pointH) { return }
+                } else if keep(image, growing ? liveW : imageW, growing ? liveH : imageH) { return }
             }
             let pointW = max(Int(basis.width.rounded()), 1)
             let pointH = max(Int(basis.height.rounded()), 1)
@@ -3221,8 +3233,9 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             var blockedCrop: String?
             let cropSource: CGRect? = parked ? window.frame : displayCropRect(window, axFrame, screen)
             if let screen, let rect = cropSource {
-                let cropW = max(Int(rect.width.rounded()), 1)
-                let cropH = max(Int(rect.height.rounded()), 1)
+                let cropScale = backingScale(rect)
+                let cropW = max(Int((rect.width * cropScale).rounded()), 1)
+                let cropH = max(Int((rect.height * cropScale).rounded()), 1)
                 let cropPointW = max(Int(rect.width.rounded()), 1)
                 let cropPointH = max(Int(rect.height.rounded()), 1)
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
@@ -3282,20 +3295,11 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     if !CGPreflightScreenCaptureAccess() {
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
-    var frame = tree.window
+    let frame = tree.window
     if windowIsParked(tree.windowElement) {
-        // The reference captures during the stage grow, not after CG bounds match the AX frame.
+        // AddToStage, then the front-app undo, then capture. Do not wait for CG == AX;
+        // that settle is only for the tree read, and it runs after this screenshot returns.
         restoreMinimizedWindow(tree.windowElement, false)
-        if windowIsParked(tree.windowElement) {
-            _ = stageParkedWindow(tree.windowElement, wid, frame)
-        }
-    }
-    if let size = stagePointSize(wid) {
-        let axW = Int(frame.width.rounded())
-        let axH = Int(frame.height.rounded())
-        if size.0 > 0 && size.1 > 0 && (abs(size.0 - axW) > 2 || abs(size.1 - axH) > 2) {
-            frame = CGRect(x: frame.minX, y: frame.minY, width: CGFloat(size.0), height: CGFloat(size.1))
-        }
     }
     let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, frame)
     guard let data else {

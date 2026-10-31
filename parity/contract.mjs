@@ -257,7 +257,11 @@ export async function runContract() {
     assert.match(driver, /AXWindowsIDs/);
     assert.match(driver, /activateIgnoringOtherApps/);
     assert.match(driver, /pump\(0\.004\)/);
-    assert.match(driver, /compressionFactor: 0\.55/);
+    assert.match(driver, /compressionFactor: 0\.85/);
+    const shotFn = driver.slice(driver.indexOf("func screenshot("), driver.indexOf("func framesDiffer"));
+    assert.equal(shotFn.includes("waitUntilCGMatchesAX"), false);
+    assert.equal(shotFn.includes("stageParkedWindow"), false);
+    assert.match(shotFn, /restoreMinimizedWindow\(tree\.windowElement, false\)/);
     assert.match(restore, /if settle/);
     const backend = createMemoryBackend();
     const local = skyWith(backend, { shotDir });

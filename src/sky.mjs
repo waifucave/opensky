@@ -118,9 +118,10 @@ export class Sky {
     this.touchAppId = app.id;
     await this.#settle(app.id);
     let raw = await this.backend.tree(app);
-    // A minimised window (AXMinimized) is restored before the read. A Stage Manager
-    // strip thumbnail is parked without that flag and stays shelved.
-    if (raw.minimized && this.backend.restoreMinimized) {
+    // Stage Manager puts a minimised window in the strip with AXMinimized false.
+    // Nothing in the AX or CGWindow fields separates that from a window parked by
+    // switching apps, so a strip window is restored before the read either way.
+    if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
       await this.backend.restoreMinimized(app);
       raw = await this.backend.tree(app);
     }

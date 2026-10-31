@@ -25,6 +25,7 @@ export const BEHAVIORS = [
   "sky.get_app_state.screenshot_keeps_baseline",
   "sky.get_app_state.minimized_omits_focus",
   "sky.get_app_state.minimized_restores_focus",
+  "sky.get_app_state.parked_restores_focus",
   "sky.get_app_state.background_launch",
   "sky.get_app_state.app_path",
   "sky.get_app_state.settle_1s",
@@ -180,10 +181,13 @@ export async function runContract() {
     const first = await local.get_app_state({ app: "Notes" });
     void first.text;
     backend.configure("Notes", { minimized: false, parked: true, focusedIndex: null });
+    backend.restoreMinimized = async () => {
+      backend.events.push({ type: "restore_minimized" });
+    };
     const strip = await local.get_app_state({ app: "Notes" });
     assert.match(strip.text, /^There has been no change/);
     assert.equal(strip.text.includes("The focused UI element is"), false);
-    assert.equal(backend.events.some((event) => event.type === "restore_minimized"), false);
+    assert.equal(backend.snapshot("Notes").parked, true);
   });
 
   await check(results, "sky.get_app_state.minimized_restores_focus", async () => {
@@ -206,6 +210,33 @@ export async function runContract() {
       'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
     );
     assert.equal(backend.snapshot("Notes").minimized, false);
+    assert.equal(backend.events.some((event) => event.type === "restore_minimized"), true);
+  });
+
+  await check(results, "sky.get_app_state.parked_restores_focus", async () => {
+    const backend = createMemoryBackend();
+    const local = skyWith(backend, { shotDir });
+    backend.configure("Notes", {
+      focusedIndex: 2,
+      window: { screenX: 234, screenY: 77, width: 610, height: 860 },
+      nodes: [
+        { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
+        { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+      ],
+    });
+    const first = await local.get_app_state({ app: "Notes" });
+    void first.text;
+    backend.configure("Notes", { minimized: false, parked: true, focusedIndex: null });
+    const restored = await local.get_app_state({ app: "Notes" });
+    assert.equal(
+      restored.text,
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+    );
+    assert.equal(backend.snapshot("Notes").parked, false);
+    assert.equal(backend.snapshot("Notes").minimized, false);
+    assert.equal(restored.screenshot.width, 610);
+    assert.equal(restored.screenshot.height, 860);
     assert.equal(backend.events.some((event) => event.type === "restore_minimized"), true);
   });
 

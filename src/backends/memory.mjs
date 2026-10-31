@@ -133,6 +133,7 @@ export function createMemoryBackend() {
     async restoreMinimized(app) {
       const found = requireApp(app);
       found.minimized = false;
+      found.parked = false;
       found.hidden = false;
       record("restore_minimized", { app: found.id });
     },

@@ -1360,9 +1360,16 @@ func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
     return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
 }
 
-/// AXMinimized=false puts the window on stage and lets its app come front. Wait until that frame stops changing.
+/// A Stage Manager strip reports AXMinimized false. Toggling it true, then false, puts the window
+/// on stage and lets its app come front. AXMinimized, onscreen, layer, and alpha do not say whether
+/// the window was minimised or parked by switching apps. Wait until the frame is at least 400×400 and stable.
 func restoreMinimizedWindow(_ window: AXUIElement) {
-    guard minimizedFlag(window) else { return }
+    let minimized = minimizedFlag(window)
+    if !minimized && !windowIsParked(window) { return }
+    if !minimized {
+        _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanTrue)
+        pump(0.15)
+    }
     _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
     guard let wid = axWindowID(window) else {
         pump(1.0)
@@ -3225,10 +3232,16 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     if !CGPreflightScreenCaptureAccess() {
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
+    var frame = tree.window
     if windowIsParked(tree.windowElement) {
-        _ = stageParkedWindow(tree.windowElement, wid, tree.window)
+        restoreMinimizedWindow(tree.windowElement)
+        if let live = axFrame(tree.windowElement) { frame = live }
+        if windowIsParked(tree.windowElement) {
+            _ = stageParkedWindow(tree.windowElement, wid, frame)
+            if let live = axFrame(tree.windowElement) { frame = live }
+        }
     }
-    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window)
+    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, frame)
     guard let data else {
         return screenshotError(singleFault(captureMessage ?? "Could not capture window \(wid)."), width, height)
     }

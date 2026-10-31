@@ -3002,8 +3002,8 @@ func imageIsBlank(_ image: CGImage) -> Bool {
 /// Retag pixels with the main display profile. ImageIO then writes that profile into an APP2 ICC segment.
 /// The profile's description is "Display". The samples themselves are unchanged.
 func imageTaggedWithDisplayProfile(_ image: CGImage) -> CGImage {
-    guard let space = CGDisplayCopyColorSpace(CGMainDisplayID()),
-          let data = image.dataProvider?.data,
+    let space = CGDisplayCopyColorSpace(CGMainDisplayID())
+    guard let data = image.dataProvider?.data,
           let provider = CGDataProvider(data: data) else { return image }
     let info = CGBitmapInfo(rawValue: image.bitmapInfo.rawValue | image.alphaInfo.rawValue)
     return CGImage(

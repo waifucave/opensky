@@ -960,6 +960,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         "minimized": minimizedFlag(window),
         "parked": windowIsParked(window),
         "hidden": app.isHidden,
+        "frontmost": app.isActive,
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),
@@ -1364,7 +1365,7 @@ func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
 /// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
 /// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
 /// is unminimised with AXMinimized=false.
-func restoreMinimizedWindow(_ window: AXUIElement) {
+func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) {
     let minimized = minimizedFlag(window)
     if !minimized && !windowIsParked(window) { return }
     guard let wid = axWindowID(window) else {
@@ -1385,12 +1386,14 @@ func restoreMinimizedWindow(_ window: AXUIElement) {
         if !minimized, let previous, previous.processIdentifier != ownerPid {
             undoStripFocusSteal(previous, ownerPid)
         }
-        waitUntilCGMatchesAX(window, wid)
+        if settle {
+            waitUntilCGMatchesAX(window, wid)
+        }
         return
     }
     if minimized {
         _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
-        waitUntilCGMatchesAX(window, wid)
+        if settle { waitUntilCGMatchesAX(window, wid) }
     }
 }
 
@@ -2741,6 +2744,8 @@ func imageIsBlank(_ image: CGImage) -> Bool {
     return blank
 }
 
+// Reference parked JPEGs are about 0.066 bytes per point (26920–30435 bytes at 532×766 and 573×812).
+// Capture and encode at point size, not the retina backing scale, at this compression.
 func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     let targetW = max(width, 1)
     let targetH = max(height, 1)
@@ -2757,11 +2762,11 @@ func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
         context.interpolationQuality = .medium
         context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
         if let copy = context.makeImage(),
-           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.55]) {
             return data
         }
     }
-    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.55])
 }
 
 final class CapturedShot: @unchecked Sendable {
@@ -2780,12 +2785,6 @@ func connectWindowServer() {
     _ = CGMainDisplayID()
     _ = CGSessionCopyCurrentDictionary()
     _ = CGEvent(source: nil)?.location
-}
-
-func backingScale(_ frame: CGRect) -> CGFloat {
-    let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main
-    let scale = screen?.backingScaleFactor ?? 2
-    return scale > 0 ? scale : 2
 }
 
 func singleFault(_ message: String) -> String {
@@ -3172,17 +3171,15 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             }
             let parked = onScreenStrip(window, record, axW, axH)
             let basis = parked ? window.frame : axFrame
-            let scale = backingScale(basis)
-            let fullW = max(Int((basis.width * scale).rounded()), 1)
-            let fullH = max(Int((basis.height * scale).rounded()), 1)
+            let fullW = max(Int(basis.width.rounded()), 1)
+            let fullH = max(Int(basis.height.rounded()), 1)
             let shareArea = max(window.frame.width, 1) * max(window.frame.height, 1)
             let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
             let sidebar = axArea > 10_000 && shareArea < axArea * 0.75
             let facts = windowFacts(window, record)
             let screen = content.displays.first { $0.frame.intersects(window.frame.width >= 2 ? window.frame : axFrame) } ?? content.displays.first
-            let thumbScale = backingScale(window.frame)
-            let thumbW = max(Int((window.frame.width * thumbScale).rounded()), 1)
-            let thumbH = max(Int((window.frame.height * thumbScale).rounded()), 1)
+            let thumbW = max(Int(window.frame.width.rounded()), 1)
+            let thumbH = max(Int(window.frame.height.rounded()), 1)
             let thumbPointW = max(Int(window.frame.width.rounded()), 1)
             let thumbPointH = max(Int(window.frame.height.rounded()), 1)
             func keep(_ image: CGImage, _ pointW: Int, _ pointH: Int) -> Bool {
@@ -3224,9 +3221,8 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             var blockedCrop: String?
             let cropSource: CGRect? = parked ? window.frame : displayCropRect(window, axFrame, screen)
             if let screen, let rect = cropSource {
-                let cropScale = backingScale(rect)
-                let cropW = max(Int((rect.width * cropScale).rounded()), 1)
-                let cropH = max(Int((rect.height * cropScale).rounded()), 1)
+                let cropW = max(Int(rect.width.rounded()), 1)
+                let cropH = max(Int(rect.height.rounded()), 1)
                 let cropPointW = max(Int(rect.width.rounded()), 1)
                 let cropPointH = max(Int(rect.height.rounded()), 1)
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
@@ -3288,11 +3284,17 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     }
     var frame = tree.window
     if windowIsParked(tree.windowElement) {
-        restoreMinimizedWindow(tree.windowElement)
-        if let live = axFrame(tree.windowElement) { frame = live }
+        // The reference captures during the stage grow, not after CG bounds match the AX frame.
+        restoreMinimizedWindow(tree.windowElement, false)
         if windowIsParked(tree.windowElement) {
             _ = stageParkedWindow(tree.windowElement, wid, frame)
-            if let live = axFrame(tree.windowElement) { frame = live }
+        }
+    }
+    if let size = stagePointSize(wid) {
+        let axW = Int(frame.width.rounded())
+        let axH = Int(frame.height.rounded())
+        if size.0 > 0 && size.1 > 0 && (abs(size.0 - axW) > 2 || abs(size.1 - axH) > 2) {
+            frame = CGRect(x: frame.minX, y: frame.minY, width: CGFloat(size.0), height: CGFloat(size.1))
         }
     }
     let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, frame)
@@ -3802,8 +3804,15 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         return ["snapshot": built.snapshot]
     case "unminimize":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let settle = message["settle"] as? Bool ?? true
         if let window = focusedWindow(elementApp(app)) {
-            restoreMinimizedWindow(window)
+            restoreMinimizedWindow(window, settle)
+        }
+        return ["ok": true]
+    case "settle_window":
+        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
+            waitUntilCGMatchesAX(window, wid)
         }
         return ["ok": true]
     case "screenshot":

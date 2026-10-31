@@ -22,6 +22,7 @@ function buildSnapshot(app) {
     minimized: app.minimized === true,
     parked: app.parked === true,
     hidden: app.hidden === true,
+    frontmost: app.frontmost === true,
     nodes,
   };
 }
@@ -137,6 +138,7 @@ export function createMemoryBackend() {
       found.hidden = false;
       record("restore_minimized", { app: found.id });
     },
+    async settleRestored() {},
     async click({ app, x, y, button, count, key, duration, elementIndex }) {
       const found = requireApp(app);
       found.focused = true;

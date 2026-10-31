@@ -206,7 +206,7 @@ export async function runContract() {
     });
     const first = await local.get_app_state({ app: "Notes" });
     void first.text;
-    backend.configure("Notes", { minimized: true, focusedIndex: null });
+    backend.configure("Notes", { minimized: true, frontmost: true, focusedIndex: null });
     const restored = await local.get_app_state({ app: "Notes" });
     assert.equal(restored.text, 'There has been no change in the accessibility tree for Window: "te.rtf".');
     assert.equal(restored.text.includes("The focused UI element is"), false);
@@ -232,7 +232,7 @@ export async function runContract() {
     });
     const first = await local.get_app_state({ app: "Notes" });
     void first.text;
-    backend.configure("Notes", { minimized: true, focusedIndex: null });
+    backend.configure("Notes", { minimized: true, frontmost: true, focusedIndex: null });
     const during = await local.get_app_state({ app: "Notes" });
     assert.equal(during.text, 'There has been no change in the accessibility tree for Window: "te.rtf".');
     assert.equal(backend.snapshot("Notes").minimized, false);
@@ -257,6 +257,8 @@ export async function runContract() {
     assert.match(driver, /AXWindowsIDs/);
     assert.match(driver, /activateIgnoringOtherApps/);
     assert.match(driver, /pump\(0\.004\)/);
+    assert.match(driver, /compressionFactor: 0\.55/);
+    assert.match(restore, /if settle/);
     const backend = createMemoryBackend();
     const local = skyWith(backend, { shotDir });
     backend.configure("Notes", {
@@ -272,7 +274,10 @@ export async function runContract() {
     void first.text;
     backend.configure("Notes", { minimized: false, parked: true, focusedIndex: null });
     const during = await local.get_app_state({ app: "Notes" });
-    assert.equal(during.text, 'There has been no change in the accessibility tree for Window: "te.rtf".');
+    assert.equal(
+      during.text,
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+    );
     assert.equal(during.screenshot.width, 610);
     assert.equal(during.screenshot.height, 860);
     const next = await local.get_app_state({ app: "Notes" });
@@ -295,7 +300,10 @@ export async function runContract() {
     void first.text;
     backend.configure("Notes", { minimized: false, parked: true, focusedIndex: null });
     const restored = await local.get_app_state({ app: "Notes" });
-    assert.equal(restored.text, 'There has been no change in the accessibility tree for Window: "te.rtf".');
+    assert.equal(
+      restored.text,
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+    );
     const followed = await local.get_app_state({ app: "Notes" });
     assert.equal(
       followed.text,

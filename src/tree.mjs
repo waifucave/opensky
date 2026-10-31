@@ -526,6 +526,10 @@ function visibleRole(node, parent) {
   const sub = humanRole(node.subrole);
   if (ax === "radio button") return "radio button";
   if (sub === "close button" || sub === "minimize button" || sub === "zoom button" || sub === "full screen button") return sub;
+  if (node.subrole === "AXIncrementArrow") return "increment arrow";
+  if (node.subrole === "AXDecrementArrow") return "decrement arrow";
+  if (node.subrole === "AXIncrementPage") return "increment page button";
+  if (node.subrole === "AXDecrementPage") return "decrement page button";
   if (ax === "button") return "button";
   const role = sub && sub !== ax ? sub : ax;
   const inToolbar = Boolean(parent && humanRole(parent.role) === "toolbar") || sub === "toolbar button";
@@ -622,9 +626,9 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   const states = node.states ?? [];
   const numeric = node.value != null && node.value !== "" && Number.isFinite(Number(node.value));
   if (states.includes("disabled")) flags.push("disabled");
-  if (states.includes("settable") || states.includes("editable") || ((role === "scroll bar" || role === "ruler marker") && numeric)) flags.push("settable");
+  if (states.includes("settable") || states.includes("editable") || ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric)) flags.push("settable");
   if (states.includes("expanded")) flags.push("expanded");
-  if ((role === "scroll bar" || role === "ruler marker") && numeric) flags.push("float");
+  if ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
   const described = ["checkbox", "color well", "combo box"].includes(role);
   const structural = role === "container" || role === "split group" || role === "group";
@@ -648,7 +652,7 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   const identity = [];
   const idField = ident && !structural && !sameId ? `ID: ${ident}` : "";
   let valueField = "";
-  if (role === "scroll bar" && numeric) valueField = String(node.value);
+  if ((role === "scroll bar" || role === "value indicator") && numeric) valueField = String(node.value);
   else if (!hideValue && !blank(node.value)) valueField = `Value: ${node.value}`;
   const idBeforeValue = /[\r\n]/.test(String(node.value ?? "")) || (node.rich === true && Boolean(idField));
   if (idBeforeValue) {

@@ -118,26 +118,39 @@ export class Sky {
     this.touchAppId = app.id;
     await this.#settle(app.id);
     let raw = await this.backend.tree(app);
-    // A strip window is restored before the read. The text of that read stays the
-    // pre-restore tree; the next read is the one that includes the focus line.
-    // Minimised-into-strip leaves that app front. Parked by switching apps puts the
-    // previous app back in front after AXAddToStage.
-    let restoredNow = false;
+    // Minimised-into-strip: the target app is already front, and this read keeps the
+    // pre-restore text (no focus line). Parked by switching apps: another app is front,
+    // and this read includes the focus line.
+    let deferFocus = false;
+    let shotAhead = null;
+    const capture = args?.capture !== false;
     if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
-      await this.backend.restoreMinimized(app);
+      const targetWasFront = raw.frontmost === true;
+      if (!targetWasFront && capture) {
+        // macOS unparks inside the screenshot so the JPEG is taken while the window is still growing.
+        if (this.backend.platform === "macos") {
+          shotAhead = await this.#screenshot(app, raw);
+        } else {
+          await this.backend.restoreMinimized(app, { settle: false });
+          shotAhead = await this.#screenshot(app, raw);
+        }
+        await this.backend.settleRestored?.(app);
+      } else {
+        await this.backend.restoreMinimized(app, { settle: true });
+      }
       raw = await this.backend.tree(app);
-      restoredNow = !(raw.minimized || raw.parked);
+      deferFocus = !(raw.minimized || raw.parked) && targetWasFront;
     }
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
     const shelved = raw.minimized || raw.parked;
-    if ((shelved || restoredNow) && previous?.snapshot && !args?.disableDiff) {
+    if ((shelved || deferFocus) && previous?.snapshot && !args?.disableDiff) {
       const rendered = diffTrees(
         { ...previous.snapshot, focusedIndex: null },
         { ...previous.snapshot, focusedIndex: null },
         { ...treeOptions, omitFocus: true },
       );
-      return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText, Boolean(previous.read));
+      return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText, Boolean(previous.read), shotAhead);
     }
     const forceFull = previous ? !previous.read : false;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
@@ -155,13 +168,14 @@ export class Sky {
     } else {
       rendered = diffTrees(previous.snapshot, snapshot, treeOptions);
     }
-    return this.#stateFrom(app, snapshot, rendered, args, full, Boolean(previous?.read) && same);
+    return this.#stateFrom(app, snapshot, rendered, args, full, Boolean(previous?.read) && same, shotAhead);
   }
 
-  async #stateFrom(app, snapshot, rendered, args, fullText, initialRead = false) {
-    const screenshot = args?.capture === false
-      ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
-      : await this.#screenshot(app, snapshot);
+  async #stateFrom(app, snapshot, rendered, args, fullText, initialRead = false, shotAhead = null) {
+    const screenshot = shotAhead
+      ?? (args?.capture === false
+        ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
+        : await this.#screenshot(app, snapshot));
     const state = {
       app: app.path || app.id,
       screenshot,

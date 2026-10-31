@@ -247,7 +247,7 @@ test("a minimized window defers the focus line until the next read", async () =>
   const local = new Sky(backend, { sleep: async () => {}, now: () => 0 });
   const first = await local.get_app_state({ app: "Notes", capture: false });
   assert.match(first.text, /The focused UI element is/);
-  backend.configure("Notes", { minimized: true, focusedIndex: null });
+  backend.configure("Notes", { minimized: true, frontmost: true, focusedIndex: null });
   const second = await local.get_app_state({ app: "Notes", capture: false });
   assert.match(second.text, /no change/i);
   assert.equal(second.text.includes("The focused UI element is"), false);

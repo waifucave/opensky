@@ -77,6 +77,11 @@ test("golden parity fixtures stay green", async () => {
   const dirtyChild = dirtyText.split("\n").find((line) => line.startsWith("\t"));
   assert.equal(dirtyChild.includes(dirty.firstChild), true, dirtyText);
 
+  const scrollbar = loaded.find((item) => item.id === "scrollbar-parts");
+  const scrollbarText = renderFixture(scrollbar);
+  for (const snippet of scrollbar.contains) assert.equal(scrollbarText.includes(snippet), true, scrollbarText);
+  for (const snippet of scrollbar.absent) assert.equal(scrollbarText.includes(snippet), false, scrollbarText);
+
   const preview = loaded.find((item) => item.id === "preview-tree");
   const previewText = renderFixture(preview);
   const previewWindow = previewText.split("\n").find((line) => line.startsWith("0 "));
@@ -204,7 +209,7 @@ test("golden parity fixtures stay green", async () => {
   await clicked.click({ app: "Notes", element_index: Number(textIndex[1]) });
   const selected = await clicked.select_text({ app: "Notes", element_index: Number(textIndex[1]), text: "beta" });
   assert.deepEqual(Object.keys(selected), ["caret", "end", "start"]);
-  backend.configure("Notes", { minimized: true, focusedIndex: null });
+  backend.configure("Notes", { minimized: true, frontmost: true, focusedIndex: null });
   const afterClick = await clicked.get_app_state({ app: "Notes", capture: false });
   assert.match(afterClick.text, /There has been no change/);
   assert.equal(afterClick.text.includes("The focused UI element is"), false);

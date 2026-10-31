@@ -262,6 +262,9 @@ export async function runContract() {
     assert.equal(shotFn.includes("waitUntilCGMatchesAX"), false);
     assert.equal(shotFn.includes("stageParkedWindow"), false);
     assert.match(shotFn, /restoreMinimizedWindow\(tree\.windowElement, false\)/);
+    assert.match(driver, /SCContentFilter\(desktopIndependentWindow:/);
+    assert.match(driver, /OPENSKY_TRACE/);
+    assert.match(driver, /captureStart/);
     assert.match(restore, /if settle/);
     const backend = createMemoryBackend();
     const local = skyWith(backend, { shotDir });

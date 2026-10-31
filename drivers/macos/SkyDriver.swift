@@ -1384,8 +1384,9 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) {
         _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
         // Minimised into the strip: that app is already front, so this does not run and it stays front.
         // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
+        traceCG("addToStage", wid)
         if !minimized, let previous, previous.processIdentifier != ownerPid {
-            undoStripFocusSteal(previous, ownerPid)
+            undoStripFocusSteal(previous, ownerPid, wid)
         }
         if settle {
             waitUntilCGMatchesAX(window, wid)
@@ -1429,15 +1430,58 @@ func reactivatePrevious(_ app: NSRunningApplication) {
     _ = app.activate(options: NSApplication.ActivationOptions(rawValue: 2))
 }
 
-func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t) {
+func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ wid: CGWindowID) {
     let deadline = Date().addingTimeInterval(1)
     while Date() < deadline {
         pump(0.004)
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPid {
+            traceCG("targetFront", wid)
             reactivatePrevious(previous)
+            traceCG("undo", wid)
             return
         }
     }
+    trace("undoTimeout", "pid=\(ownerPid)")
+}
+
+func traceOn() -> Bool {
+    ProcessInfo.processInfo.environment["OPENSKY_TRACE"] == "1"
+}
+
+func trace(_ event: String, _ detail: String = "") {
+    guard traceOn() else { return }
+    let line = String(format: "opensky trace t=%.3f wall=%.3f %@ %@\n", ProcessInfo.processInfo.systemUptime, Date().timeIntervalSince1970, event, detail)
+    fputs(line, stderr)
+}
+
+func traceCG(_ event: String, _ wid: CGWindowID) {
+    if let size = stagePointSize(wid) {
+        trace(event, "cg=\(size.0)x\(size.1)")
+    } else {
+        trace(event, "cg=missing")
+    }
+}
+
+/// First on-screen size after the focus undo that has left the strip and is not yet the final AX frame.
+/// Does not wait for CG == AX. 350 ms is inside the ~450 ms stage animation.
+func sizeForLiveCapture(_ wid: CGWindowID, _ axFrame: CGRect) -> (Int, Int) {
+    let axW = max(Int(axFrame.width.rounded()), 1)
+    let axH = max(Int(axFrame.height.rounded()), 1)
+    let deadline = Date().addingTimeInterval(0.35)
+    var latest = stagePointSize(wid) ?? (axW, axH)
+    while Date() < deadline {
+        guard let size = stagePointSize(wid) else {
+            pump(0.016)
+            continue
+        }
+        latest = size
+        let pastStrip = size.0 > 220 && size.1 > 220
+        let shortOfFinal = abs(size.0 - axW) > 8 || abs(size.1 - axH) > 8
+        if pastStrip && shortOfFinal { return size }
+        if !shortOfFinal { return size }
+        pump(0.016)
+    }
+    return latest
 }
 
 func waitUntilCGMatchesAX(_ window: AXUIElement, _ wid: CGWindowID) {
@@ -3279,6 +3323,74 @@ func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String:
     ]
 }
 
+final class ShareBox: @unchecked Sendable {
+    var content: SCShareableContent?
+    var done = false
+}
+
+func prefetchShareableWindows() -> SCShareableContent? {
+    let box = ShareBox()
+    Task { @MainActor in
+        box.content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        box.done = true
+    }
+    let deadline = Date().addingTimeInterval(3)
+    while !box.done && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    return box.content
+}
+
+/// ScreenCaptureKit capture of the live window after AXAddToStage. The output size is the
+/// on-screen frame at capture start, not the final accessibility rect, and not CGWindowListCreateImage.
+func captureLiveWindow(_ content: SCShareableContent, _ wid: CGWindowID, _ axFrame: CGRect) -> (Data, Int, Int)? {
+    guard let scWindow = content.windows.first(where: { $0.windowID == wid }) else {
+        trace("captureMiss", "wid=\(wid)")
+        return nil
+    }
+    let size = sizeForLiveCapture(wid, axFrame)
+    trace("captureStart", "cg=\(size.0)x\(size.1)")
+    let scale = backingScale(CGRect(x: axFrame.minX, y: axFrame.minY, width: CGFloat(size.0), height: CGFloat(size.1)))
+    let pixelW = max(Int((CGFloat(size.0) * scale).rounded()), 1)
+    let pixelH = max(Int((CGFloat(size.1) * scale).rounded()), 1)
+    let box = CapturedShot()
+    Task { @MainActor in
+        defer { box.done = true }
+        do {
+            let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+            let config = SCStreamConfiguration()
+            config.width = pixelW
+            config.height = pixelH
+            config.scalesToFit = true
+            config.preservesAspectRatio = true
+            config.showsCursor = false
+            config.capturesAudio = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.ignoreShadowsSingleWindow = true
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            guard let encoded = jpegData(image, size.0, size.1) else {
+                trace("captureEnd", "encodeFailed image=\(image.width)x\(image.height)")
+                return
+            }
+            box.data = encoded
+            box.width = size.0
+            box.height = size.1
+            let now = stagePointSize(wid).map { "\($0.0)x\($0.1)" } ?? "missing"
+            trace("captureEnd", "cg=\(now) image=\(image.width)x\(image.height) reported=\(size.0)x\(size.1)")
+        } catch {
+            let message = captureFailure(error)
+            box.message = message
+            trace("captureEnd", "error=\(message)")
+        }
+    }
+    let deadline = Date().addingTimeInterval(8)
+    while !box.done && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    guard let data = box.data else { return nil }
+    return (data, box.width, box.height)
+}
+
 func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
     connectWindowServer()
     let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpg"
@@ -3297,9 +3409,19 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     }
     let frame = tree.window
     if windowIsParked(tree.windowElement) {
-        // AddToStage, then the front-app undo, then capture. Do not wait for CG == AX;
-        // that settle is only for the tree read, and it runs after this screenshot returns.
+        // List ScreenCaptureKit windows before AXAddToStage so that fetch does not eat the animation.
+        // Then AddToStage, undo the focus steal, and capture the live window. The tree-read settle
+        // runs only after this screenshot returns.
+        let prefetched = prefetchShareableWindows()
         restoreMinimizedWindow(tree.windowElement, false)
+        if let prefetched, let shot = captureLiveWindow(prefetched, wid, frame) {
+            do {
+                try shot.0.write(to: URL(fileURLWithPath: path))
+            } catch {
+                return screenshotError("Could not write the screenshot.", shot.1, shot.2)
+            }
+            return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+        }
     }
     let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, frame)
     guard let data else {

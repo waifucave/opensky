@@ -126,8 +126,8 @@ export class Sky {
     const capture = args?.capture !== false;
     if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
       const targetWasFront = raw.frontmost === true;
-      if (!targetWasFront && capture) {
-        // macOS unparks inside the screenshot so the JPEG is taken while the window is still growing.
+      if (capture) {
+        // Unpark and capture before the tree-read settle, including a minimised window.
         if (this.backend.platform === "macos") {
           shotAhead = await this.#screenshot(app, raw);
         } else {

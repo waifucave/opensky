@@ -98,6 +98,30 @@ test("golden parity fixtures stay green", async () => {
   for (const snippet of popups.contains) assert.equal(popupText.includes(snippet), true, popupText);
   for (const snippet of popups.absent) assert.equal(popupText.includes(snippet), false, popupText);
 
+  const hiddenNodes = [
+    { index: 0, role: "AXWindow", name: "te.rtf", url: "file:///tmp/te.rtf", parentIndex: null, depth: 0, actions: [], states: [] },
+    { index: 1, role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", parentIndex: 0, depth: 1, actions: [], states: ["settable"] },
+    { index: 2, role: "AXCloseButton", name: "", parentIndex: 0, depth: 1, actions: [], states: [] },
+  ];
+  const visibleTree = assignStableIds({
+    appName: "TextEdit",
+    windowTitle: "te.rtf",
+    hidden: false,
+    focusedIndex: 1,
+    nodes: hiddenNodes,
+  }, null);
+  const hiddenTree = assignStableIds({
+    appName: "TextEdit",
+    windowTitle: "te.rtf",
+    hidden: true,
+    focusedIndex: 1,
+    nodes: hiddenNodes,
+  }, visibleTree);
+  const hiddenDiff = diffTrees(visibleTree, hiddenTree);
+  assert.match(hiddenDiff.text, /The following is a diff from the previous accessibility tree for Window: "te\.rtf"/);
+  assert.match(hiddenDiff.text, /~0 dialog te\.rtf, URL: file:\/\/\/tmp\/te\.rtf, Secondary Actions: Raise/);
+  assert.match(hiddenDiff.text, /The focused UI element is \d+ text entry area \(settable\) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two/);
+
   const stickies = loaded.find((item) => item.id === "stickies-tree");
   const stickiesText = renderFixture(stickies);
   assert.equal(stickiesText.includes(stickies.window), true, stickiesText);

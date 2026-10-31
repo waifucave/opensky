@@ -353,26 +353,29 @@ func displayValue(_ element: AXUIElement) -> Any {
     return NSNull()
 }
 
-func emphasis(of attrs: [NSAttributedString.Key: Any]) -> (bold: Bool, italic: Bool) {
-    var bold = false
-    var italic = false
-    if let font = attrs[.font] as? NSFont {
-        let traits = NSFontManager.shared.traits(of: font)
-        if traits.contains(.boldFontMask) { bold = true }
-        if traits.contains(.italicFontMask) { italic = true }
-        let symbolic = font.fontDescriptor.symbolicTraits
-        if symbolic.contains(.bold) { bold = true }
-        if symbolic.contains(.italic) { italic = true }
-        let folded = font.fontName.lowercased()
-        if folded.contains("bold") { bold = true }
-        if folded.contains("italic") || folded.contains("oblique") { italic = true }
+func axFontName(in attrs: [NSAttributedString.Key: Any]) -> String {
+    if let font = attrs[.font] as? NSFont { return font.fontName }
+    for (_, value) in attrs {
+        if let font = value as? NSFont { return font.fontName }
+        if let dict = value as? [String: Any], let name = dict["AXFontName"] as? String { return name }
+        if let dict = value as? NSDictionary, let name = dict["AXFontName"] as? String { return name }
     }
+    return ""
+}
+
+func emphasis(of name: String) -> (bold: Bool, italic: Bool) {
+    let folded = name.lowercased()
+    return (folded.contains("bold"), folded.contains("italic") || folded.contains("oblique"))
+}
+
+func emphasis(of attrs: [NSAttributedString.Key: Any]) -> (bold: Bool, italic: Bool) {
+    let named = emphasis(of: axFontName(in: attrs))
+    if named.bold || named.italic { return named }
     if let intent = attrs[NSAttributedString.Key("NSInlinePresentationIntent")] as? NSNumber {
         let bits = intent.intValue
-        if bits & 1 != 0 { italic = true }
-        if bits & 2 != 0 { bold = true }
+        return (bits & 2 != 0, bits & 1 != 0)
     }
-    return (bold, italic)
+    return (false, false)
 }
 
 func asAttributedString(_ raw: CFTypeRef?) -> NSAttributedString? {
@@ -438,6 +441,13 @@ func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
     return (out, true)
 }
 
+func userInputLabel(_ element: AXUIElement) -> String {
+    guard let raw = axCopy(element, "AXUserInputLabels") else { return "" }
+    if let list = raw as? [String] { return list.first ?? "" }
+    if let list = raw as? NSArray, let first = list.firstObject as? String { return first }
+    return ""
+}
+
 func axDumpEnabled() -> Bool {
     if ProcessInfo.processInfo.environment["OPENSKY_DUMP_AX"] == "1" { return true }
     return CommandLine.arguments.contains("--dump-ax")
@@ -462,9 +472,8 @@ func dumpAccessibility(_ element: AXUIElement, _ info: AxSnapshot, _ toolbar: Bo
         }
         attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
             let piece = attributed.attributedSubstring(from: range).string.replacingOccurrences(of: "\n", with: "\\n")
-            let font = attrs[.font] as? NSFont
-            let traits = font.map { NSFontManager.shared.traits(of: $0).rawValue } ?? 0
-            fputs("opensky ax run \(range.location)+\(range.length) font=\(font?.fontName ?? "-") traits=\(traits) \(piece.prefix(80))\n", stderr)
+            let fontName = axFontName(in: attrs)
+            fputs("opensky ax run \(range.location)+\(range.length) font=\(fontName.isEmpty ? "-" : fontName) \(piece.prefix(80))\n", stderr)
         }
     }
 }
@@ -806,6 +815,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             "url": info.url,
             "value": storedValue,
             "rich": rich,
+            "details": userInputLabel(element),
             "bounds": [
                 "x": Int(rect.minX - frame.minX),
                 "y": Int(rect.minY - frame.minY),
@@ -920,6 +930,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         "selectedText": selected,
         "minimized": minimizedFlag(window),
         "parked": windowIsParked(window),
+        "hidden": app.isHidden,
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),

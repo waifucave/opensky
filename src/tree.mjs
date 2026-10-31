@@ -256,26 +256,21 @@ function liftToolbarWrappers(nodes, dropped) {
     for (const node of nodes) {
       if (dropped.has(node) || !insideToolbar(nodes, node)) continue;
       const role = humanRole(node.role);
-      const leaves = contentLeaves(nodes, node).filter((leaf) => !dropped.has(leaf));
-      const searchOnly = (role === "container" || role === "group") && leaves.length > 0 && leaves.every((leaf) => humanRole(leaf.role) === "search field");
-      if (role !== "radio group" && !searchOnly) continue;
+      if (role !== "container" && role !== "group") continue;
+      if (!blank(node.name) || !blank(node.description)) continue;
       const id = nodeId(node);
-      for (const child of nodes) {
-        if (!dropped.has(child) && child.parentIndex === id) child.parentIndex = node.parentIndex;
-      }
+      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === id);
+      if (!kids.length) continue;
+      for (const child of kids) child.parentIndex = node.parentIndex;
       dropped.add(node);
       changed = true;
       break;
     }
   }
   for (const node of nodes) {
-    if (dropped.has(node) || humanRole(node.role) !== "checkbox" || !insideToolbar(nodes, node)) continue;
-    const parent = nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
-    if (!parent) continue;
-    const siblings = nodes.filter((item) => !dropped.has(item) && item.parentIndex === node.parentIndex);
-    if (humanRole(parent.role) === "radio group" || siblings.some((item) => humanRole(item.role) === "radio button")) {
-      dropped.add(node);
-    }
+    if (dropped.has(node) || !insideToolbar(nodes, node)) continue;
+    if (humanRole(node.role) !== "menu button") continue;
+    if (blank(node.name) && blank(node.description) && blank(node.help)) dropped.add(node);
   }
 }
 
@@ -392,6 +387,9 @@ export function assignStableIds(snapshot, previous) {
   const simplified = annotate(simplifyNodes(withoutApple(snapshot.nodes ?? []).map((node) => ({
     ...node,
     driverIndex: node.driverIndex ?? node.index,
+    ...(snapshot.hidden && node.parentIndex == null && humanRole(node.role).includes("window")
+      ? { presentedRole: "dialog" }
+      : {}),
   }))));
   const printed = nodesInPrintOrder(simplified, snapshot);
   const fresh = table.byKey.size === 0;
@@ -524,9 +522,14 @@ function roots(nodes) {
 }
 
 function visibleRole(node, parent) {
-  const role = humanRole(node.subrole || node.role);
-  const inToolbar = Boolean(parent && humanRole(parent.role) === "toolbar") || humanRole(node.subrole) === "toolbar button";
-  if (inToolbar && (role === "segment" || role === "checkbox" || humanRole(node.role) === "checkbox")) return "button";
+  const ax = humanRole(node.role);
+  const sub = humanRole(node.subrole);
+  if (ax === "radio button") return "radio button";
+  if (sub === "close button" || sub === "minimize button" || sub === "zoom button" || sub === "full screen button") return sub;
+  if (ax === "button") return "button";
+  const role = sub && sub !== ax ? sub : ax;
+  const inToolbar = Boolean(parent && humanRole(parent.role) === "toolbar") || sub === "toolbar button";
+  if (inToolbar && (role === "segment" || role === "checkbox" || ax === "checkbox")) return "button";
   if (role === "segment") return "checkbox";
   return role;
 }
@@ -547,19 +550,7 @@ function hasRichDescendant(nodes, node) {
 
 function omittedFromTree(node, nodes) {
   if (!insideToolbar(nodes, node)) return false;
-  const sourceRole = humanRole(node.role);
-  const role = humanRole(node.subrole || node.role);
-  if (role === "radio group" || sourceRole === "radio group") return true;
-  if ((sourceRole === "container" || sourceRole === "group") && contentLeaves(nodes, node).every((leaf) => humanRole(leaf.role) === "search field") && contentLeaves(nodes, node).length > 0) {
-    return true;
-  }
-  const parent = ancestorOf(nodes, node);
-  if (sourceRole === "checkbox" && parent) {
-    const parentRole = humanRole(parent.role);
-    const siblings = childrenOf(nodes, parent);
-    if (parentRole === "radio group" || siblings.some((item) => humanRole(item.role) === "radio button")) return true;
-  }
-  return false;
+  return humanRole(node.role) === "menu button" && blank(node.name) && blank(node.description) && blank(node.help);
 }
 
 function hasChromeChild(nodes, node) {
@@ -620,12 +611,11 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   const sourceSub = humanRole(node.subrole);
   const toolbar = insideToolbar(nodes, node);
   if (omittedFromTree(node, nodes)) return "";
-  let role = sourceRole === "radio button" ? "radio button" : visibleRole(node, parent);
+  let role = node.presentedRole || (sourceRole === "radio button" ? "radio button" : visibleRole(node, parent));
   if (role === "toolbar button") role = "button";
-  if (toolbar && sourceRole !== "radio button" && (sourceRole === "checkbox" || sourceSub === "segment" || sourceRole === "search field")) role = "button";
-  const header = toolbar && (sourceRole === "container" || sourceRole === "group") && !blank(node.name)
-    && hasRoleDescendant(nodes, node, new Set(["radio button", "radio group"]));
-  if (header) role = "";
+  if (toolbar && sourceRole !== "radio button" && sourceRole !== "button" && (sourceRole === "checkbox" || sourceSub === "segment" || sourceRole === "search field")) role = "button";
+  const radioHeader = toolbar && sourceRole === "radio group";
+  if (radioHeader) role = "";
   if (role === "menu bar item" && node.name === "Apple") return "";
   if (role === "menu bar item") return `${pad}${node.index} ${node.name ?? ""}`.trimEnd();
   const flags = [];
@@ -673,22 +663,26 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   const popup = role === "pop up button";
   const popupBare = popup && blank(node.help) && blank(node.value) && !ident;
   if (popupBare && blank(node.name) && descText) name = ` ${descText}`;
-  if (sourceRole === "search field" && blank(name) && descText) name = ` ${descText}`;
-  const wantsDescription = !popupBare && sourceRole !== "search field" && !header && !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
+  if (radioHeader && blank(node.name) && descText) name = ` ${descText}`;
+  const namedFromDescription = toolbar && role === "button" && (node.states ?? []).includes("disabled") && blank(node.help) && blank(node.details) && blank(node.name) && Boolean(descText);
+  if ((sourceRole === "search field" || namedFromDescription) && blank(name) && descText) {
+    name = ` ${descText}`;
+  }
+  const wantsDescription = !popupBare && !radioHeader && !namedFromDescription && sourceRole !== "search field" && !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
   const leading = [];
-  const showHelp = !header && helpText && helpText !== String(node.name ?? "") && helpText !== descText;
+  const showHelp = !radioHeader && helpText && helpText !== String(node.name ?? "") && helpText !== descText;
   if (wantsDescription && (showHelp || identity.length || inToolbar || described || !blank(node.name))) {
     leading.push(`Description: ${descText}`);
     if (name === ` ${descText}`) name = "";
   } else if (wantsDescription && blank(name)) name = ` ${descText}`;
   if (showHelp) leading.push(`Help: ${helpText}`);
-  const detailTitle = String(node.name ?? "");
+  const detailTitle = String(node.details || node.name || "");
   if (toolbar && role === "button" && detailTitle && detailTitle !== descText) {
     leading.push(`Details: ${detailTitle}`);
     if (name === ` ${detailTitle}`) name = "";
   }
   const actions = (node.actions ?? []).map(cleanActionName).filter((item) => item && !QUIET_ACTIONS.has(item));
-  if (role.includes("window") && !actions.includes("Raise")) actions.push("Raise");
+  if ((role.includes("window") || role === "dialog") && !actions.includes("Raise")) actions.push("Raise");
   if (role === "scroll area") {
     const hadScroll = actions.some((item) => /scroll/i.test(item));
     const other = actions.filter((item) => !/scroll/i.test(item));
@@ -703,7 +697,7 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
     return titled[item.toLowerCase()] ?? item;
   });
   const actionText = shown.length ? [`Secondary Actions: ${shown.join(", ")}`] : [];
-  const documentWindow = role.includes("window") && hasChromeChild(nodes, node);
+  const documentWindow = (role.includes("window") || role === "dialog") && hasChromeChild(nodes, node);
   const extras = documentWindow
     ? [...leading, ...(urlFollower ? [urlFollower] : []), ...identity, ...actionText]
     : [...leading, ...identity, ...actionText, ...(urlFollower ? [urlFollower] : [])];
@@ -807,6 +801,7 @@ function changedFields(prior, node) {
   for (const field of fields) {
     if (String(prior[field] ?? "") !== String(node[field] ?? "")) changed.push(field);
   }
+  if (String(prior.presentedRole ?? "") !== String(node.presentedRole ?? "")) changed.push("presentedRole");
   const actions = (item) => (item.actions ?? []).map(cleanActionName).join("|");
   if (actions(prior) !== actions(node)) changed.push("actions");
   const states = (item) => (item.states ?? []).join("|");
@@ -861,12 +856,26 @@ export function diffTrees(previous, next, options = {}) {
   const addedVisible = added.filter((node) => !isEmptyGroup(node));
   const changedVisible = changed.filter((item) => !isEmptyGroup(item.node) || !isEmptyGroup(item.prior));
   const title = windowTitle(next);
+  const focus = options.omitFocus || !Number.isInteger(next.focusedIndex) ? "" : focusLine(next);
   if (!removedVisible.length && !addedVisible.length && !changedVisible.length) {
     const lead = `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.`;
-    return {
-      kind: "diff",
-      text: options.omitFocus || !Number.isInteger(next.focusedIndex) ? lead : `${lead}\n${focusLine(next)}`,
-    };
+    return { kind: "diff", text: focus ? `${lead}\n${focus}` : lead };
+  }
+  const presentationOnly = !removedVisible.length && !addedVisible.length && changedVisible.every(({ prior, node }) => {
+    const fields = changedFields(prior, node);
+    return fields.length === 1 && fields[0] === "presentedRole";
+  });
+  if (presentationOnly) {
+    const lines = [
+      `The following is a diff from the previous accessibility tree for Window: ${JSON.stringify(title)} with ~ and + representing changed and added elements, respectively. Removed elements are summarized by ID range.`,
+    ];
+    for (const item of changedVisible) {
+      const parent = (next.nodes ?? []).find((node) => nodeId(node) === item.node.parentIndex);
+      const line = formatLine(item.node, item.node.depth ?? 0, false, parent, next.nodes ?? []);
+      if (line) lines.push(`~${line}`);
+    }
+    if (focus) lines.push(focus);
+    return { kind: "diff", text: lines.join("\n") };
   }
   return { kind: "full", text: formatTree(next, options) };
 }

@@ -21,6 +21,7 @@ function buildSnapshot(app) {
     selectedText: selected,
     minimized: app.minimized === true,
     parked: app.parked === true,
+    hidden: app.hidden === true,
     nodes,
   };
 }

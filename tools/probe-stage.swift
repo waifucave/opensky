@@ -346,6 +346,40 @@ step("shift press strip") {
     return notes.joined(separator: "; ")
 }
 
+func shiftClickStripButton() -> String {
+    guard let rect = frame(of: record(for: wid)) else { return "no window frame" }
+    let center = CGPoint(x: rect.midX, y: rect.midY)
+    let buttons = windowManagerButtons()
+    guard let best = buttons.min(by: {
+        hypot($0.1.x - center.x, $0.1.y - center.y) < hypot($1.1.x - center.x, $1.1.y - center.y)
+    }) else { return "no untitled WindowManager buttons" }
+    shiftClick(best.1)
+    return String(format: "shift-click @%.0f,%.0f %@", best.1.x, best.1.y, describe(wid))
+}
+
+step("shift press strip then activate previous") {
+    let previous = NSWorkspace.shared.frontmostApplication
+    let clicked = shiftClickStripButton()
+    let activated = previous.flatMap { $0.processIdentifier == pid ? nil : $0 }?.activate(options: []) ?? false
+    return "\(clicked); activate \(activated) previous \(previous?.processIdentifier ?? 0) immediate \(describe(wid))"
+}
+
+step("shift press strip then raise previous window") {
+    let previous = NSWorkspace.shared.frontmostApplication
+    let clicked = shiftClickStripButton()
+    var note = clicked
+    if let previous, previous.processIdentifier != pid {
+        let root = AXUIElementCreateApplication(previous.processIdentifier)
+        let raised = AXUIElementPerformAction(root, kAXRaiseAction as CFString)
+        var windowRaise = "no-window"
+        if let frontWindow = windows(of: root).first {
+            windowRaise = "\(AXUIElementPerformAction(frontWindow, kAXRaiseAction as CFString).rawValue)"
+        }
+        note += " AXRaise app \(raised.rawValue) window \(windowRaise) immediate \(describe(wid))"
+    }
+    return note
+}
+
 step("window stage state") {
     var note = "owner-connection \(owner) \(describe(wid))"
     if let info = record(for: wid) {
@@ -355,13 +389,7 @@ step("window stage state") {
         let onscreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
         note += " onscreen \(onscreen) layer \(layer) owner \(ownerName) alpha \(String(format: "%.2f", alpha))"
     }
-    fputs("window stage state public \(note)\n", stderr)
-    guard owner != 0, let pointer = symbol("SLSWindowIsOrderedIn") else {
-        return note + " SLSWindowIsOrderedIn skipped"
-    }
-    typealias OrderedFn = @convention(c) (Int32, UInt32) -> Bool
-    let ordered = unsafeBitCast(pointer, to: OrderedFn.self)(owner, UInt32(wid))
-    return note + " SLSWindowIsOrderedIn \(ordered)"
+    return note
 }
 
 func pressMatch(_ element: AXUIElement, _ depth: Int, _ hits: inout [String]) {
@@ -458,6 +486,16 @@ func shortValue(_ raw: CFTypeRef?) -> String {
     return "type \(CFGetTypeID(raw))"
 }
 
+func axFontName(_ attrs: [NSAttributedString.Key: Any]) -> String {
+    if let font = attrs[.font] as? NSFont { return font.fontName }
+    for (_, value) in attrs {
+        if let font = value as? NSFont { return font.fontName }
+        if let dict = value as? [String: Any], let name = dict["AXFontName"] as? String { return name }
+        if let dict = value as? NSDictionary, let name = dict["AXFontName"] as? String { return name }
+    }
+    return ""
+}
+
 func dumpRuns(_ element: AXUIElement) {
     let plain = axString(element, kAXValueAttribute as String) as NSString
     guard plain.length > 0, let parameter = rangeValue(CFRange(location: 0, length: plain.length)) else {
@@ -472,9 +510,8 @@ func dumpRuns(_ element: AXUIElement) {
     fputs("  AXAttributedStringForRange length \(attributed.length)\n", stderr)
     attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
         let piece = attributed.attributedSubstring(from: range).string.replacingOccurrences(of: "\n", with: "\\n")
-        let font = attrs[.font] as? NSFont
-        let traits = font.map { NSFontManager.shared.traits(of: $0).rawValue } ?? 0
-        fputs("  run \(range.location)+\(range.length) font=\(font?.fontName ?? "-") traits=\(traits) text=\(piece.prefix(80))\n", stderr)
+        let fontName = axFontName(attrs)
+        fputs("  run \(range.location)+\(range.length) font=\(fontName.isEmpty ? "-" : fontName) text=\(piece.prefix(80))\n", stderr)
     }
 }
 

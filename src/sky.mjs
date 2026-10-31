@@ -53,7 +53,6 @@ export class Sky {
     this.captureFailures = 0;
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
-    this.heldShots = new Map();
     this.clickedFocus = new Map();
     this.clipboardDirty = null;
     this.heldKeys = [];
@@ -69,7 +68,6 @@ export class Sky {
     this.idTables.clear();
     this.previousTextRead.clear();
     this.lastActionAt.clear();
-    this.heldShots?.clear();
     this.clickedFocus?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
@@ -120,19 +118,24 @@ export class Sky {
     this.touchAppId = app.id;
     await this.#settle(app.id);
     let raw = await this.backend.tree(app);
-    // Minimised-into-strip: the target app is already front, and this read keeps the
-    // pre-restore text (no focus line). Parked by switching apps: another app is front,
-    // and this read includes the focus line.
+    // The restoring read omits the focus line for a minimised window and keeps it
+    // for a window parked by switching apps. Park-by-switch is the measured state
+    // min=0, AXMain=1, another app front (f-park). f-min stays front, so it is not
+    // that state. s-minpre is minimised before the call (AXMinimized, or shelved
+    // without AXMain) even when this app is not front.
     let deferFocus = false;
     let shotAhead = null;
     const capture = args?.capture !== false;
     if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
+      const wasMinimized = raw.minimized === true;
+      const wasMain = raw.main === true;
       const targetWasFront = raw.frontmost === true;
-      // getApp restores with capture:false, but the reference still takes the
-      // screenshot inside that read, right after AddToStage and the focus undo.
+      const parkedBySwitch = !wasMinimized && wasMain && !targetWasFront;
       if (this.backend.platform === "macos") {
+        // AX is already the final frame. Capture now, at the live size, and return
+        // while the window is still growing. Do not wait for CG to match AX, and
+        // do not reuse this image on a later getScreenshot.
         shotAhead = await this.#screenshot(app, raw);
-        await this.backend.settleRestored?.(app);
       } else if (capture) {
         await this.backend.restoreMinimized(app, { settle: false });
         shotAhead = await this.#screenshot(app, raw);
@@ -141,8 +144,7 @@ export class Sky {
         await this.backend.restoreMinimized(app, { settle: true });
       }
       raw = await this.backend.tree(app);
-      deferFocus = !(raw.minimized || raw.parked) && targetWasFront;
-      if (shotAhead?.url) this.#holdShot(query, app, shotAhead);
+      deferFocus = !(raw.minimized || raw.parked) && !parkedBySwitch;
     }
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
@@ -483,25 +485,6 @@ export class Sky {
 
   #markAction(appId) {
     this.lastActionAt.set(appId, this.now());
-  }
-
-  #holdShot(query, app, screenshot) {
-    const record = {
-      screenshot,
-      appId: app.id,
-      actionAt: this.lastActionAt.get(app.id) ?? null,
-    };
-    this.heldShots.set(app.id, record);
-    if (query != null && String(query) !== app.id) this.heldShots.set(String(query), record);
-  }
-
-  /** The mid-animation shot from the last strip restore, if no action has run since. */
-  peekHeldShot(query) {
-    const record = this.heldShots.get(String(query ?? ""));
-    if (!record) return null;
-    const actionAt = this.lastActionAt.get(record.appId) ?? null;
-    if (record.actionAt !== actionAt) return null;
-    return record.screenshot;
   }
 
   #noteUse(appId) {

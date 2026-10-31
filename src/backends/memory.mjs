@@ -23,6 +23,7 @@ function buildSnapshot(app) {
     parked: app.parked === true,
     hidden: app.hidden === true,
     frontmost: app.frontmost === true,
+    main: app.main === true,
     nodes,
   };
 }

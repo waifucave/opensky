@@ -7,7 +7,10 @@ import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
 import { apiText, confirmationPolicy } from "./docs.mjs";
 
-const ALLOWED = new Set(["node:fs", "fs", "node:fs/promises", "node:child_process", "node:os", "node:path", "node:vm", "node:worker_threads"]);
+const ALLOWED = new Set([
+  "node:fs", "fs", "node:fs/promises", "node:child_process", "node:os", "node:path",
+  "node:vm", "node:worker_threads", "node:crypto",
+]);
 const EARLY_GLOBALS = ["DisposableStack", "AsyncDisposableStack", "SharedArrayBuffer", "WebAssembly"];
 const LATE_GLOBALS = [
   "Buffer", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal",

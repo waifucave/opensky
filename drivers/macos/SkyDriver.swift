@@ -962,6 +962,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         "parked": windowIsParked(window),
         "hidden": app.isHidden,
         "frontmost": app.isActive,
+        "main": boolAttr(window, "AXMain") == true,
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),
@@ -1378,6 +1379,8 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) {
     let previous = NSWorkspace.shared.frontmostApplication
     var ownerPid: pid_t = 0
     AXUIElementGetPid(window, &ownerPid)
+    let isMain = boolAttr(window, "AXMain") == true
+    trace("shelved", "min=\(minimized) main=\(isMain)")
     // The reference raises first. On a parked window this orders it below the active app and changes nothing visible.
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
     if let button = stripButton(containing: wid) {
@@ -1474,28 +1477,6 @@ func traceCG(_ event: String, _ wid: CGWindowID) {
     } else {
         trace(event, "cg=missing")
     }
-}
-
-/// First on-screen size after the focus undo that has left the strip and is not yet the final AX frame.
-/// Does not wait for CG == AX. 350 ms is inside the ~450 ms stage animation.
-func sizeForLiveCapture(_ wid: CGWindowID, _ axFrame: CGRect) -> (Int, Int) {
-    let axW = max(Int(axFrame.width.rounded()), 1)
-    let axH = max(Int(axFrame.height.rounded()), 1)
-    let deadline = Date().addingTimeInterval(0.35)
-    var latest = stagePointSize(wid) ?? (axW, axH)
-    while Date() < deadline {
-        guard let size = stagePointSize(wid) else {
-            pump(0.016)
-            continue
-        }
-        latest = size
-        let pastStrip = size.0 > 220 && size.1 > 220
-        let shortOfFinal = abs(size.0 - axW) > 8 || abs(size.1 - axH) > 8
-        if pastStrip && shortOfFinal { return size }
-        if !shortOfFinal { return size }
-        pump(0.016)
-    }
-    return latest
 }
 
 func waitUntilCGMatchesAX(_ window: AXUIElement, _ wid: CGWindowID) {
@@ -3355,14 +3336,14 @@ func prefetchShareableWindows() -> SCShareableContent? {
     return box.content
 }
 
-/// ScreenCaptureKit capture of the live window after AXAddToStage. The output size is the
-/// on-screen frame at capture start, not the final accessibility rect, and not CGWindowListCreateImage.
+/// ScreenCaptureKit capture of the live window. The caller has already listed windows
+/// after the focus undo. The output size is the on-screen frame at this moment.
 func captureLiveWindow(_ content: SCShareableContent, _ wid: CGWindowID, _ axFrame: CGRect) -> (Data, Int, Int)? {
     guard let scWindow = content.windows.first(where: { $0.windowID == wid }) else {
         trace("captureMiss", "wid=\(wid)")
         return nil
     }
-    let size = sizeForLiveCapture(wid, axFrame)
+    let size = stagePointSize(wid) ?? (max(Int(axFrame.width.rounded()), 1), max(Int(axFrame.height.rounded()), 1))
     trace("captureStart", "cg=\(size.0)x\(size.1)")
     let scale = backingScale(CGRect(x: axFrame.minX, y: axFrame.minY, width: CGFloat(size.0), height: CGFloat(size.1)))
     let pixelW = max(Int((CGFloat(size.0) * scale).rounded()), 1)
@@ -3423,12 +3404,11 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     }
     let frame = tree.window
     if windowIsParked(tree.windowElement) {
-        // List ScreenCaptureKit windows before AXAddToStage so that fetch does not eat the animation.
-        // Then AddToStage, undo the focus steal, and capture the live window. The tree-read settle
-        // runs only after this screenshot returns.
-        let prefetched = prefetchShareableWindows()
+        // AddToStage and the focus undo first. The window list comes after that undo,
+        // then the capture. Do not wait for the accessibility size: the window is still growing.
         restoreMinimizedWindow(tree.windowElement, false)
-        if let prefetched, let shot = captureLiveWindow(prefetched, wid, frame) {
+        let listed = prefetchShareableWindows()
+        if let listed, let shot = captureLiveWindow(listed, wid, frame) {
             do {
                 try shot.0.write(to: URL(fileURLWithPath: path))
             } catch {

@@ -112,6 +112,8 @@ test("the kernel sandbox drops sky and process and blocks code generation", asyn
   assert.equal(generated.text, "Code generation from strings disallowed for this context");
   const blocked = await session.eval("try { await import('node:process') } catch (e) { nodeRepl.write(e.message) }");
   assert.equal(blocked.text, 'Importing module "node:process" is not allowed in node_repl');
+  const crypto = await session.eval("const { randomUUID } = await import('node:crypto'); nodeRepl.write(typeof randomUUID)");
+  assert.equal(crypto.text, "function");
   const meta = await session.eval("nodeRepl.write(JSON.stringify(nodeRepl.requestMeta))", { meta: { b: 1, a: 2 } });
   assert.equal(meta.text, '{"a":2,"b":1}');
   const plain = await session.eval("throw new Error('plain boom')");

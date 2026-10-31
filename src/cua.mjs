@@ -258,26 +258,11 @@ export function createDispatch(sky, hooks = {}) {
       return { value: state.text, emits };
     }
     if (method === "getScreenshot") {
-      const cached = sky.peekHeldShot?.(app);
-      if (cached?.url) {
-        await approve(app, "get_app_state");
-        noteApp(sky.lastResolvedAppId || app);
-        const image = await readShot(cached);
-        const emits = payload.emit === false ? [] : [{ type: "image", ...image }];
-        return { value: image, emits };
-      }
       const { image } = await shotFor(app, true);
       const emits = payload.emit === false ? [] : [{ type: "image", ...image }];
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
-      const cached = sky.peekHeldShot?.(app);
-      if (cached?.url) {
-        const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, action: "get_app_state" });
-        const image = await readShot(cached);
-        const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
-        return { value: { state: state.text, screenshot: image }, emits };
-      }
       const { state, image } = await shotFor(app, true);
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
       return { value: { state: state.text, screenshot: image }, emits };

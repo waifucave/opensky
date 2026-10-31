@@ -470,6 +470,13 @@ func userInputLabel(_ element: AXUIElement) -> String {
     return ""
 }
 
+/// Preview's zoom segments answer AXValueDescription when asked directly. The name is absent from AXAttributeNames.
+func detailLabel(_ element: AXUIElement, _ inToolbar: Bool) -> String {
+    let labels = userInputLabel(element)
+    if !labels.isEmpty || !inToolbar { return labels }
+    return axString(element, "AXValueDescription")
+}
+
 func axDumpEnabled() -> Bool {
     if ProcessInfo.processInfo.environment["OPENSKY_DUMP_AX"] == "1" { return true }
     return CommandLine.arguments.contains("--dump-ax")
@@ -837,7 +844,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             "url": info.url,
             "value": storedValue,
             "rich": rich,
-            "details": userInputLabel(element),
+            "details": detailLabel(element, inToolbar),
             "bounds": [
                 "x": Int(rect.minX - frame.minX),
                 "y": Int(rect.minY - frame.minY),
@@ -1346,6 +1353,40 @@ func stageParkedWindow(_ window: AXUIElement, _ wid: CGWindowID, _ axFrame: CGRe
     if waitOnStage(wid, 0.4) { captureNote("window on stage"); return true }
     captureNote("stage restore failed \(cgWindowSize(wid))")
     return false
+}
+
+func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
+    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return nil }
+    return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
+}
+
+/// AXMinimized=false puts the window on stage and lets its app come front. Wait until that frame stops changing.
+func restoreMinimizedWindow(_ window: AXUIElement) {
+    guard minimizedFlag(window) else { return }
+    _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+    guard let wid = axWindowID(window) else {
+        pump(1.0)
+        return
+    }
+    let deadline = Date().addingTimeInterval(1.5)
+    var lastWidth = 0
+    var lastHeight = 0
+    var stable = 0
+    while Date() < deadline {
+        pump(0.05)
+        guard let size = stagePointSize(wid), size.0 >= 400, size.1 >= 400, !minimizedFlag(window) else {
+            stable = 0
+            continue
+        }
+        if size.0 == lastWidth && size.1 == lastHeight {
+            stable += 1
+            if stable >= 4 { return }
+        } else {
+            stable = 0
+            lastWidth = size.0
+            lastHeight = size.1
+        }
+    }
 }
 
 func raiseMinimized(_ window: AXUIElement) {
@@ -3692,6 +3733,12 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         let built = try buildTree(app)
         publishTree(built)
         return ["snapshot": built.snapshot]
+    case "unminimize":
+        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        if let window = focusedWindow(elementApp(app)) {
+            restoreMinimizedWindow(window)
+        }
+        return ["ok": true]
     case "screenshot":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return screenshot(message, app, try buildTree(app))

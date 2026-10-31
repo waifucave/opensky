@@ -206,7 +206,9 @@ test("golden parity fixtures stay green", async () => {
   assert.deepEqual(Object.keys(selected), ["caret", "end", "start"]);
   backend.configure("Notes", { minimized: true, focusedIndex: null });
   const afterClick = await clicked.get_app_state({ app: "Notes", capture: false });
-  assert.equal(afterClick.text.includes("The focused UI element is"), false, afterClick.text);
+  assert.match(afterClick.text, /There has been no change/);
+  assert.match(afterClick.text, /The focused UI element is/);
+  assert.equal(backend.snapshot("Notes").minimized, false);
 
   const imports = loaded.find((item) => item.id === "imports");
 

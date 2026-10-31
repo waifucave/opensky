@@ -49,6 +49,9 @@ export function createMacosBackend(options = {}) {
       const result = await client.request("tree", { query: app.id });
       return result.snapshot;
     },
+    async restoreMinimized(app) {
+      return client.request("unminimize", { query: app.id });
+    },
     async screenshot({ app, path: file }) {
       return client.request("screenshot", { query: app.id, path: file }, 20000);
     },

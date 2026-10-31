@@ -130,6 +130,12 @@ export function createMemoryBackend() {
       found.minimized = false;
       found.hidden = false;
     },
+    async restoreMinimized(app) {
+      const found = requireApp(app);
+      found.minimized = false;
+      found.hidden = false;
+      record("restore_minimized", { app: found.id });
+    },
     async click({ app, x, y, button, count, key, duration, elementIndex }) {
       const found = requireApp(app);
       found.focused = true;

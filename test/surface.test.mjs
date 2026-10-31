@@ -242,14 +242,14 @@ test("null code is a JSON-RPC type error and empty code is rejected", async () =
   assert.equal(invalid.error.message, "js: invalid type: null, expected a string");
 });
 
-test("a minimized window reports no accessibility change", async () => {
+test("a minimized window is restored and keeps the focus line", async () => {
   const backend = createMemoryBackend();
   const local = new Sky(backend, { sleep: async () => {}, now: () => 0 });
   const first = await local.get_app_state({ app: "Notes", capture: false });
   assert.match(first.text, /The focused UI element is/);
-  const original = backend.tree.bind(backend);
-  backend.tree = async (app) => ({ ...(await original(app)), minimized: true, focusedIndex: null, nodes: [] });
+  backend.configure("Notes", { minimized: true, focusedIndex: null });
   const second = await local.get_app_state({ app: "Notes", capture: false });
   assert.match(second.text, /no change/i);
-  assert.equal(second.text.includes("The focused UI element is"), false);
+  assert.match(second.text, /The focused UI element is/);
+  assert.equal(backend.snapshot("Notes").minimized, false);
 });

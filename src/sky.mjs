@@ -117,7 +117,13 @@ export class Sky {
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
     await this.#settle(app.id);
-    const raw = await this.backend.tree(app);
+    let raw = await this.backend.tree(app);
+    // A minimised window (AXMinimized) is restored before the read. A Stage Manager
+    // strip thumbnail is parked without that flag and stays shelved.
+    if (raw.minimized && this.backend.restoreMinimized) {
+      await this.backend.restoreMinimized(app);
+      raw = await this.backend.tree(app);
+    }
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
     const shelved = raw.minimized || raw.parked;

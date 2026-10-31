@@ -98,6 +98,11 @@ test("golden parity fixtures stay green", async () => {
   for (const snippet of popups.contains) assert.equal(popupText.includes(snippet), true, popupText);
   for (const snippet of popups.absent) assert.equal(popupText.includes(snippet), false, popupText);
 
+  const bold = loaded.find((item) => item.id === "textedit-bold");
+  const boldText = renderFixture(bold);
+  for (const snippet of bold.contains) assert.equal(boldText.includes(snippet), true, boldText);
+  for (const snippet of bold.absent) assert.equal(boldText.includes(snippet), false, snippet);
+
   const hiddenNodes = [
     { index: 0, role: "AXWindow", name: "te.rtf", url: "file:///tmp/te.rtf", parentIndex: null, depth: 0, actions: [], states: [] },
     { index: 1, role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", parentIndex: 0, depth: 1, actions: [], states: ["settable"] },

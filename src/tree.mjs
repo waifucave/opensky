@@ -629,9 +629,9 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   const described = ["checkbox", "color well", "combo box"].includes(role);
   const structural = role === "container" || role === "split group" || role === "group";
   const ident = !blank(node.identifier) && !String(node.identifier).includes("_NS:") ? String(node.identifier) : "";
-  const richText = node.rich === true && (role === "text entry area" || role === "text") && !blank(node.value);
+  const richText = node.rich === true && role === "text entry area" && !ident && blank(node.name) && !blank(node.value);
   let hideValue = false;
-  if (richText && blank(node.name)) hideValue = true;
+  if (richText) hideValue = true;
   else if (role === "text" && blank(node.name) && !blank(node.value) && !/[\n\r]/.test(String(node.value))) hideValue = true;
   let name = "";
   if (structural) {
@@ -650,7 +650,8 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   let valueField = "";
   if (role === "scroll bar" && numeric) valueField = String(node.value);
   else if (!hideValue && !blank(node.value)) valueField = `Value: ${node.value}`;
-  if (/[\r\n]/.test(String(node.value ?? ""))) {
+  const idBeforeValue = /[\r\n]/.test(String(node.value ?? "")) || (node.rich === true && Boolean(idField));
+  if (idBeforeValue) {
     if (idField) identity.push(idField);
     if (valueField) identity.push(valueField);
   } else {
@@ -686,9 +687,9 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   if (role === "scroll area") {
     const hadScroll = actions.some((item) => /scroll/i.test(item));
     const other = actions.filter((item) => !/scroll/i.test(item));
-    const richNote = hasRichDescendant(nodes, node);
+    const bars = childrenOf(nodes, node).some((child) => humanRole(child.role) === "scroll bar");
     actions.length = 0;
-    if (hadScroll && other.length === 0 && !richNote) actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
+    if (hadScroll && other.length === 0 && bars) actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
     else actions.push(...other);
   }
   if (role === "ruler marker" && !actions.some((item) => item.toLowerCase() === "delete")) actions.push("Delete");

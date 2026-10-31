@@ -423,6 +423,32 @@ func attributedText(_ element: AXUIElement) -> NSAttributedString? {
 }
 
 /// Rich text (Stickies) becomes markdown. A plain string (TextEdit) stays a Value.
+func splitTrailingNewlines(_ piece: String) -> (String, String) {
+    var body = piece
+    var trailing = ""
+    while true {
+        if body.hasSuffix("\r\n") {
+            body.removeLast(2)
+            trailing = "\r\n" + trailing
+        } else if body.hasSuffix("\n") || body.hasSuffix("\r") {
+            trailing = String(body.removeLast()) + trailing
+        } else {
+            break
+        }
+    }
+    return (body, trailing)
+}
+
+func styledPiece(_ piece: String, _ style: (bold: Bool, italic: Bool)) -> String {
+    if !style.bold && !style.italic { return piece }
+    let marker = style.bold && style.italic ? "***" : (style.bold ? "**" : "*")
+    let (body, trailing) = splitTrailingNewlines(piece)
+    if trailing.isEmpty { return marker + body + marker }
+    let inside = trailing.hasPrefix("\r\n") ? "\r\n" : String(trailing.prefix(1))
+    let outside = String(trailing.dropFirst(inside.count))
+    return marker + body + inside + marker + outside
+}
+
 func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
     guard let attributed = attributedText(element), attributed.length > 0 else { return nil }
     var rich = false
@@ -431,11 +457,7 @@ func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
         let piece = attributed.attributedSubstring(from: range).string
         let style = emphasis(of: attrs)
         if style.bold || style.italic { rich = true }
-        if piece.isEmpty { return }
-        if style.bold && style.italic { out += "***\(piece)***" }
-        else if style.bold { out += "**\(piece)**" }
-        else if style.italic { out += "*\(piece)*" }
-        else { out += piece }
+        out += styledPiece(piece, style)
     }
     if !rich { return nil }
     return (out, true)
@@ -457,7 +479,7 @@ func dumpAccessibility(_ element: AXUIElement, _ info: AxSnapshot, _ toolbar: Bo
     let role = info.role
     let interesting = role == "AXScrollArea" || role == "AXTextArea" || role == "AXTextField" || toolbar
     if !interesting { return }
-    fputs("opensky ax \(role) title=\(info.title) desc=\(info.detail) help=\(info.help) sub=\(info.subrole) value=\(String(describing: info.value).prefix(120))\n", stderr)
+    fputs("opensky ax \(role) title=\(info.title) desc=\(info.detail) help=\(info.help) sub=\(info.subrole) id=\(info.identifier) labels=\(userInputLabel(element)) value=\(String(describing: info.value).prefix(120))\n", stderr)
     if role == "AXScrollArea" {
         fputs("opensky ax actions \(actions(element).joined(separator: ","))\n", stderr)
     }
@@ -797,7 +819,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         }
         var storedValue = info.value
         var rich = false
-        if info.role == "AXTextArea" || info.role == "AXTextField" || info.role == "AXStaticText" {
+        if info.role == "AXTextArea" {
             if let markdown = attributedMarkdown(element) {
                 storedValue = markdown.text
                 rich = markdown.rich

@@ -323,38 +323,54 @@ func windowManagerButtons() -> [(AXUIElement, CGPoint)] {
     return found
 }
 
-step("shift press strip") {
-    guard let rect = frame(of: record(for: wid)) else { return "no window frame" }
+func stripTarget() -> (element: AXUIElement, point: CGPoint, note: String)? {
+    guard let rect = frame(of: record(for: wid)) else {
+        fputs("refused: no window frame\n", stderr)
+        return nil
+    }
+    if rect.width >= 400 && rect.height >= 400 {
+        fputs("refused: window not parked \(describe(wid))\n", stderr)
+        return nil
+    }
     let center = CGPoint(x: rect.midX, y: rect.midY)
     let buttons = windowManagerButtons()
     guard let best = buttons.min(by: {
         hypot($0.1.x - center.x, $0.1.y - center.y) < hypot($1.1.x - center.x, $1.1.y - center.y)
-    }) else { return "no untitled WindowManager buttons" }
+    }) else {
+        fputs("refused: no untitled WindowManager buttons\n", stderr)
+        return nil
+    }
     let distance = hypot(best.1.x - center.x, best.1.y - center.y)
-    var notes = [String(format: "button @%.0f,%.0f distance %.0f from window @%.0f,%.0f", best.1.x, best.1.y, distance, center.x, center.y)]
-    let pressed = AXUIElementPerformAction(best.0, kAXPressAction as CFString)
+    let near = rect.insetBy(dx: -48, dy: -48).contains(best.1)
+    if !near || distance > 80 {
+        fputs(String(format: "refused: button @%.0f,%.0f is %.0fpt from parked window @%.0f,%.0f\n", best.1.x, best.1.y, distance, center.x, center.y), stderr)
+        return nil
+    }
+    let note = String(format: "button @%.0f,%.0f distance %.0f from window @%.0f,%.0f", best.1.x, best.1.y, distance, center.x, center.y)
+    return (best.0, best.1, note)
+}
+
+step("shift press strip") {
+    guard let target = stripTarget() else { return "refused" }
+    var notes = [target.note]
+    let pressed = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
     notes.append("AXPress \(pressed.rawValue) \(describe(wid))")
     let source = CGEventSource(stateID: .combinedSessionState)
     let shiftDown = CGEvent(keyboardEventSource: source, virtualKey: 0x38, keyDown: true)
     shiftDown?.flags = .maskShift
     shiftDown?.post(tap: .cghidEventTap)
-    let shifted = AXUIElementPerformAction(best.0, kAXPressAction as CFString)
+    let shifted = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
     CGEvent(keyboardEventSource: source, virtualKey: 0x38, keyDown: false)?.post(tap: .cghidEventTap)
     notes.append("shift+AXPress \(shifted.rawValue) \(describe(wid))")
-    shiftClick(best.1)
+    shiftClick(target.point)
     notes.append("shift-click \(describe(wid))")
     return notes.joined(separator: "; ")
 }
 
 func shiftClickStripButton() -> String {
-    guard let rect = frame(of: record(for: wid)) else { return "no window frame" }
-    let center = CGPoint(x: rect.midX, y: rect.midY)
-    let buttons = windowManagerButtons()
-    guard let best = buttons.min(by: {
-        hypot($0.1.x - center.x, $0.1.y - center.y) < hypot($1.1.x - center.x, $1.1.y - center.y)
-    }) else { return "no untitled WindowManager buttons" }
-    shiftClick(best.1)
-    return String(format: "shift-click @%.0f,%.0f %@", best.1.x, best.1.y, describe(wid))
+    guard let target = stripTarget() else { return "refused" }
+    shiftClick(target.point)
+    return "\(target.note); shift-click \(describe(wid))"
 }
 
 step("shift press strip then activate previous") {
@@ -482,6 +498,9 @@ func shortValue(_ raw: CFTypeRef?) -> String {
     guard let raw else { return "nil" }
     if let text = raw as? String { return String(text.prefix(180)) }
     if let number = raw as? NSNumber { return number.stringValue }
+    if let list = raw as? [Any] {
+        return list.map { String(String(describing: $0).prefix(80)) }.joined(separator: " | ")
+    }
     if let attributed = raw as? NSAttributedString { return "attributed \(attributed.length) \(attributed.string.prefix(80))" }
     return "type \(CFGetTypeID(raw))"
 }
@@ -526,6 +545,11 @@ func dumpElement(_ element: AXUIElement, _ depth: Int, _ toolbar: Bool) {
         let help = axString(element, kAXHelpAttribute as String)
         let names = attributeNames(element).joined(separator: ",")
         fputs(String(repeating: " ", count: depth) + "\(role) title=\(title) desc=\(detail) help=\(help) attrs=\(names)\n", stderr)
+        if inToolbar && (role == "AXButton" || role == "AXCheckBox" || role == "AXPopUpButton" || role == "AXMenuButton") {
+            for name in ["AXTitle", "AXDescription", "AXHelp", "AXValue", "AXValueDescription", "AXIdentifier", "AXSubrole", "AXUserInputLabels"] {
+                fputs(String(repeating: " ", count: depth) + " \(name)=\(shortValue(copyAttribute(element, name)))\n", stderr)
+            }
+        }
         if role == "AXScrollArea" {
             fputs(String(repeating: " ", count: depth) + " actions=\(actionNames(element).joined(separator: ","))\n", stderr)
         }

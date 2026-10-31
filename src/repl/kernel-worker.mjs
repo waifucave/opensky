@@ -1,16 +1,14 @@
 import { existsSync } from "node:fs";
+import { builtinModules, createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
 import { apiText, confirmationPolicy } from "./docs.mjs";
 
-const ALLOWED = new Set([
-  "node:fs", "fs", "node:fs/promises", "node:child_process", "node:os", "node:path",
-  "node:vm", "node:worker_threads", "node:crypto",
-]);
+const BUILTINS = new Set(builtinModules);
 const EARLY_GLOBALS = ["DisposableStack", "AsyncDisposableStack", "SharedArrayBuffer", "WebAssembly"];
 const LATE_GLOBALS = [
   "Buffer", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal",
@@ -506,28 +504,45 @@ async function nativeModule(specifier) {
 function resolvePackage(specifier) {
   if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.includes(":")) return null;
   for (const dir of state.dirs) {
-    const candidates = [
-      path.join(dir, specifier),
-      path.join(dir, `${specifier}.mjs`),
-      path.join(dir, specifier, "index.mjs"),
-    ];
-    for (const candidate of candidates) {
-      if (existsSync(candidate)) return pathToFileURL(candidate).href;
+    try {
+      const resolved = createRequire(path.join(path.dirname(dir), "package.json")).resolve(specifier);
+      if (existsSync(resolved)) return pathToFileURL(resolved).href;
+    } catch {
+      // The next node_modules directory may hold it.
     }
   }
   return null;
 }
 
-async function dynamicLinker(specifier) {
-  const mod = await linker(specifier);
+function scriptFile(specifier) {
+  return /\.(?:js|mjs)$/i.test(specifier.split(/[?#]/, 1)[0]);
+}
+
+function unsupportedImport(specifier) {
+  throw new Error(`Unsupported import specifier ${JSON.stringify(specifier)} in node_repl. Only .js and .mjs files are supported.`);
+}
+
+function missingModule(specifier) {
+  throw new Error(`Module not found: ${specifier}`);
+}
+
+function builtinImport(specifier) {
+  if (specifier === "process" || specifier === "node:process") return null;
+  if (specifier.startsWith("node:")) return specifier;
+  if (BUILTINS.has(specifier)) return `node:${specifier}`;
+  return null;
+}
+
+async function dynamicLinker(specifier, referencingModule) {
+  const mod = await linker(specifier, referencingModule);
   if (mod.status === "unlinked") await mod.link(dynamicLinker);
   if (mod.status === "linked") await mod.evaluate();
   return mod;
 }
 
-async function linker(specifier) {
+async function linker(specifier, referencingModule) {
   if (specifier === "node:process" || specifier === "process") {
-    throw new Error('Importing module "node:process" is not allowed in node_repl');
+    throw new Error(`Importing module ${JSON.stringify(specifier)} is not allowed in node_repl`);
   }
   if (specifier === prevUrl && prevModule) return prevModule;
   if (specifier === "@oai/sky" || specifier === "@oai/sky/service") {
@@ -544,10 +559,41 @@ async function linker(specifier) {
       module.setExport("cua", importedCua);
     }));
   }
-  if (ALLOWED.has(specifier)) return nativeModule(specifier);
+  const builtin = builtinImport(specifier);
+  if (builtin) {
+    try {
+      return await nativeModule(builtin);
+    } catch (error) {
+      const message = String(error?.message ?? "");
+      if (error?.code === "ERR_UNKNOWN_BUILTIN_MODULE" || message.includes("No such built-in module")) {
+        throw new Error(`No such built-in module: ${specifier}`);
+      }
+      throw error;
+    }
+  }
+  if (specifier.startsWith("file:")) {
+    if (!scriptFile(specifier)) unsupportedImport(specifier);
+    let pathname;
+    try {
+      pathname = fileURLToPath(specifier);
+    } catch {
+      unsupportedImport(specifier);
+    }
+    if (!existsSync(pathname)) missingModule(specifier);
+    return nativeModule(pathToFileURL(pathname).href);
+  }
+  if (specifier.startsWith(".") || specifier.startsWith("/")) {
+    if (!scriptFile(specifier)) unsupportedImport(specifier);
+    const base = referencingModule?.url;
+    if (!base) missingModule(specifier);
+    const resolved = new URL(specifier, base);
+    const pathname = fileURLToPath(resolved);
+    if (!existsSync(pathname)) missingModule(specifier);
+    return nativeModule(resolved.href);
+  }
   const packaged = resolvePackage(specifier);
   if (packaged) return nativeModule(packaged);
-  throw new Error(`Importing module ${JSON.stringify(specifier)} is not allowed in node_repl`);
+  missingModule(specifier);
 }
 
 function declaredNames(code) {
@@ -576,7 +622,7 @@ function formatSyntax(error, code) {
 
 function classifyError(error) {
   const message = String(error?.message ?? "");
-  if (/not allowed in node_repl/.test(message)) return "import_error";
+  if (/not allowed in node_repl|Module not found:|No such built-in module:|Unsupported import specifier /.test(message)) return "import_error";
   if (error?.name === "SyntaxError") return "syntax_error";
   if (error?.name === "ReferenceError") return "reference_error";
   if (error?.name === "TypeError" || /invalid type|invalid value|invalid params|must be|must include|expected a /i.test(message)) return "type_error";

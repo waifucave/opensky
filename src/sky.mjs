@@ -118,24 +118,26 @@ export class Sky {
     this.touchAppId = app.id;
     await this.#settle(app.id);
     let raw = await this.backend.tree(app);
-    // The restoring read omits the focus line for a minimised window and keeps it
-    // for a window parked by switching apps. Park-by-switch is the measured state
-    // min=0, AXMain=1, another app front (f-park). f-min stays front, so it is not
-    // that state. s-minpre is minimised before the call (AXMinimized, or shelved
-    // without AXMain) even when this app is not front.
+    // Keep the focus line only when this window is AXMain and another app is front.
+    // That is parked-by-switching (trace: min=false main=true). A minimised window
+    // is main=false under Stage Manager, including s-minpre, so AXMinimized is not
+    // the signal. The restoring read omits the line on every render of that read,
+    // including the first full tree.
     let deferFocus = false;
     let shotAhead = null;
     const capture = args?.capture !== false;
     if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
-      const wasMinimized = raw.minimized === true;
       const wasMain = raw.main === true;
       const targetWasFront = raw.frontmost === true;
-      const parkedBySwitch = !wasMinimized && wasMain && !targetWasFront;
       if (this.backend.platform === "macos") {
-        // AX is already the final frame. Capture now, at the live size, and return
-        // while the window is still growing. Do not wait for CG to match AX, and
-        // do not reuse this image on a later getScreenshot.
-        shotAhead = await this.#screenshot(app, raw);
+        if (capture) {
+          shotAhead = await this.#screenshot(app, raw);
+        } else {
+          // getApp does not use an image. Restoring without a capture returns
+          // while the window is still growing, so the following getScreenshot
+          // records the live frame.
+          await this.backend.restoreMinimized(app, { settle: false });
+        }
       } else if (capture) {
         await this.backend.restoreMinimized(app, { settle: false });
         shotAhead = await this.#screenshot(app, raw);
@@ -144,10 +146,11 @@ export class Sky {
         await this.backend.restoreMinimized(app, { settle: true });
       }
       raw = await this.backend.tree(app);
-      deferFocus = !(raw.minimized || raw.parked) && !parkedBySwitch;
+      const restored = !(raw.minimized || raw.parked);
+      deferFocus = restored && !(wasMain && !targetWasFront);
     }
     const previous = this.previousTextRead.get(app.id);
-    const treeOptions = { showBounds: Boolean(args?.showBounds) };
+    const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus };
     const shelved = raw.minimized || raw.parked;
     if ((shelved || deferFocus) && previous?.snapshot && !args?.disableDiff) {
       const rendered = diffTrees(
@@ -159,7 +162,7 @@ export class Sky {
     }
     const forceFull = previous ? !previous.read : false;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
-    if (!shelved && !Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
+    if (!deferFocus && !shelved && !Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
       snapshot.focusedIndex = previous.snapshot.focusedIndex;
     }
     this.trees.set(app.id, snapshot);

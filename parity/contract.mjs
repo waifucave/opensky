@@ -273,6 +273,7 @@ export async function runContract() {
     assert.match(driver, /OPENSKY_TRACE/);
     assert.match(driver, /OPENSKY_TRACE_FILE/);
     assert.match(driver, /captureStart/);
+    assert.match(driver, /shelved min=<bool> main=<bool>/);
     assert.match(driver, /"main": boolAttr\(window, "AXMain"\)/);
     assert.match(restore, /if settle/);
     const backend = createMemoryBackend();
@@ -306,12 +307,15 @@ export async function runContract() {
     const order = [];
     const file = path.join(shotDir, "live.jpg");
     await writeFile(file, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
-    let width = 540;
-    let height = 770;
     backend.screenshot = async () => {
       order.push("shot");
       backend.configure("Notes", { parked: false, minimized: false });
-      return { path: file, width, height, fileWritten: true };
+      return { path: file, width: 540, height: 770, fileWritten: true };
+    };
+    const restore = backend.restoreMinimized.bind(backend);
+    backend.restoreMinimized = async (app, options) => {
+      order.push(options?.settle === false ? "restore" : "restore-settle");
+      return restore(app, options);
     };
     backend.settleRestored = async () => {
       order.push("settle");
@@ -326,13 +330,9 @@ export async function runContract() {
     order.length = 0;
     backend.configure("Notes", { parked: true, minimized: false, main: true, frontmost: false, focusedIndex: null });
     const during = await local.get_app_state({ app: "Notes", capture: false });
-    assert.deepEqual(order, ["shot"]);
-    assert.equal(during.screenshot.width, 540);
-    assert.equal(during.screenshot.height, 770);
+    assert.deepEqual(order, ["restore"]);
+    assert.equal(during.screenshot.url, null);
     order.length = 0;
-    width = 610;
-    height = 860;
-    await writeFile(file, Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0x00]));
     const dispatch = createDispatch(local, { ask: async () => {} });
     const shot = await dispatch.dispatch("app", {
       appId: "Notes",
@@ -340,7 +340,7 @@ export async function runContract() {
       payload: { emit: false },
     });
     assert.deepEqual(order, ["shot"]);
-    assert.equal(shot.value.bytes.length, 5);
+    assert.equal(shot.value.bytes.length, 4);
     assert.equal(order.includes("settle"), false);
   });
 
@@ -357,7 +357,7 @@ export async function runContract() {
     });
     const first = await local.get_app_state({ app: "Notes" });
     void first.text;
-    backend.configure("Notes", { minimized: true, parked: true, frontmost: false, main: true, focusedIndex: null });
+    backend.configure("Notes", { minimized: false, parked: true, frontmost: false, main: false, focusedIndex: null });
     const during = await local.get_app_state({ app: "Notes" });
     assert.equal(during.text, 'There has been no change in the accessibility tree for Window: "te.rtf".');
     assert.equal(during.text.includes("The focused UI element is"), false);
@@ -366,6 +366,23 @@ export async function runContract() {
       after.text,
       'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
     );
+    const firstBackend = createMemoryBackend();
+    const firstRead = skyWith(firstBackend, { shotDir });
+    firstBackend.configure("Notes", {
+      focusedIndex: 2,
+      parked: true,
+      main: false,
+      frontmost: false,
+      nodes: [
+        { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
+        { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+      ],
+    });
+    const opening = await firstRead.get_app_state({ app: "Notes" });
+    assert.equal(opening.text.includes("The focused UI element is"), false);
+    const openedNext = await firstRead.get_app_state({ app: "Notes" });
+    assert.match(openedNext.text, /The focused UI element is 2 text entry area \(settable\) ID: First Text View/);
     const other = skyWith(createMemoryBackend(), { shotDir });
     const otherBackend = other.backend;
     otherBackend.configure("Notes", {

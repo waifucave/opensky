@@ -1447,6 +1447,17 @@ func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ 
     trace("undoTimeout", "pid=\(ownerPid)")
 }
 
+/// Trace lines are `opensky trace t=<seconds since boot> wall=<unix> <event> <detail>`.
+/// `OPENSKY_TRACE=1` prints them on stderr. `OPENSKY_TRACE_FILE=<path>` appends the same lines.
+/// Events:
+/// - `shelved min=<bool> main=<bool>` before AXRaise. Minimised windows are `main=false`. Parked-by-switching is `main=true`.
+/// - `addToStage cg=<w>x<h>`
+/// - `targetFront cg=<w>x<h>`
+/// - `undo cg=<w>x<h>`
+/// - `undoTimeout pid=<pid>`
+/// - `captureStart cg=<w>x<h>`
+/// - `captureEnd cg=<w>x<h> image=<w>x<h> reported=<w>x<h>`
+/// - `captureMiss wid=<id>`
 func traceOn() -> Bool {
     ProcessInfo.processInfo.environment["OPENSKY_TRACE"] == "1"
 }

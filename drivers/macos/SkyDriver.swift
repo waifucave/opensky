@@ -1449,9 +1449,23 @@ func traceOn() -> Bool {
 }
 
 func trace(_ event: String, _ detail: String = "") {
-    guard traceOn() else { return }
-    let line = String(format: "opensky trace t=%.3f wall=%.3f %@ %@\n", ProcessInfo.processInfo.systemUptime, Date().timeIntervalSince1970, event, detail)
-    fputs(line, stderr)
+    let line = String(format: "opensky trace t=%.3f wall=%.3f ", ProcessInfo.processInfo.systemUptime, Date().timeIntervalSince1970) + event + " " + detail + "\n"
+    if traceOn() {
+        fputs(line, stderr)
+    }
+    guard let path = ProcessInfo.processInfo.environment["OPENSKY_TRACE_FILE"], !path.isEmpty else { return }
+    guard let data = line.data(using: .utf8) else { return }
+    if !FileManager.default.fileExists(atPath: path) {
+        FileManager.default.createFile(atPath: path, contents: nil)
+    }
+    guard let handle = FileHandle(forWritingAtPath: path) else { return }
+    do {
+        try handle.seekToEnd()
+        try handle.write(contentsOf: data)
+        try handle.close()
+    } catch {
+        try? handle.close()
+    }
 }
 
 func traceCG(_ event: String, _ wid: CGWindowID) {

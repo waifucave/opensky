@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -13,6 +13,7 @@ import { applyOpenAIActions } from "../src/openai/sky-adapter.mjs";
 import { pngSize } from "../src/png.mjs";
 import { evaluateConfirmation } from "../src/policy.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
+import { createDispatch } from "../src/cua.mjs";
 import { Sky } from "../src/sky.mjs";
 import { undoStripFocusSteal } from "../src/capture-error.mjs";
 import { diffTrees } from "../src/tree.mjs";
@@ -28,6 +29,7 @@ export const BEHAVIORS = [
   "sky.get_app_state.minimized_restores_focus",
   "sky.get_app_state.restore_defers_focus",
   "sky.get_app_state.strip_unpark",
+  "sky.get_app_state.held_strip_shot",
   "sky.get_app_state.parked_restores_focus",
   "sky.get_app_state.background_launch",
   "sky.get_app_state.app_path",
@@ -264,6 +266,7 @@ export async function runContract() {
     assert.match(shotFn, /restoreMinimizedWindow\(tree\.windowElement, false\)/);
     assert.match(driver, /SCContentFilter\(desktopIndependentWindow:/);
     assert.match(driver, /OPENSKY_TRACE/);
+    assert.match(driver, /OPENSKY_TRACE_FILE/);
     assert.match(driver, /captureStart/);
     assert.match(restore, /if settle/);
     const backend = createMemoryBackend();
@@ -289,6 +292,47 @@ export async function runContract() {
     assert.equal(during.screenshot.height, 860);
     const next = await local.get_app_state({ app: "Notes" });
     assert.match(next.text, /The focused UI element is 2 text entry area \(settable\) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two/);
+  });
+
+  await check(results, "sky.get_app_state.held_strip_shot", async () => {
+    const backend = createMemoryBackend();
+    backend.platform = "macos";
+    const order = [];
+    const file = path.join(shotDir, "held.jpg");
+    await writeFile(file, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    backend.screenshot = async () => {
+      order.push("shot");
+      backend.configure("Notes", { parked: false, minimized: false });
+      return { path: file, width: 463, height: 685, fileWritten: true };
+    };
+    backend.settleRestored = async () => {
+      order.push("settle");
+    };
+    const local = skyWith(backend, { shotDir });
+    const opened = await local.get_app_state({ app: "Notes", capture: false });
+    void opened.text;
+    assert.equal(local.peekHeldShot("Notes"), null);
+    order.length = 0;
+    backend.configure("Notes", { parked: true, frontmost: false, focusedIndex: null });
+    const during = await local.get_app_state({ app: "Notes", capture: false });
+    assert.deepEqual(order, ["shot", "settle"]);
+    assert.equal(during.screenshot.width, 463);
+    assert.equal(during.screenshot.height, 685);
+    assert.match(during.text, /The focused UI element is/);
+    order.length = 0;
+    await local.get_app_state({ app: "Notes", capture: false });
+    assert.deepEqual(order, []);
+    assert.equal(local.peekHeldShot("Notes")?.width, 463);
+    const dispatch = createDispatch(local, { ask: async () => {} });
+    const shot = await dispatch.dispatch("app", {
+      appId: "Notes",
+      method: "getScreenshot",
+      payload: { emit: false },
+    });
+    assert.equal(order.length, 0);
+    assert.equal(shot.value.bytes.length, 4);
+    await local.press_key({ app: "Notes", key: "a" });
+    assert.equal(local.peekHeldShot("Notes"), null);
   });
 
   await check(results, "sky.get_app_state.parked_restores_focus", async () => {

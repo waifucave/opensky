@@ -53,6 +53,7 @@ export class Sky {
     this.captureFailures = 0;
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
+    this.heldShots = new Map();
     this.clickedFocus = new Map();
     this.clipboardDirty = null;
     this.heldKeys = [];
@@ -68,6 +69,7 @@ export class Sky {
     this.idTables.clear();
     this.previousTextRead.clear();
     this.lastActionAt.clear();
+    this.heldShots?.clear();
     this.clickedFocus?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
@@ -126,20 +128,21 @@ export class Sky {
     const capture = args?.capture !== false;
     if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
       const targetWasFront = raw.frontmost === true;
-      if (capture) {
-        // Unpark and capture before the tree-read settle, including a minimised window.
-        if (this.backend.platform === "macos") {
-          shotAhead = await this.#screenshot(app, raw);
-        } else {
-          await this.backend.restoreMinimized(app, { settle: false });
-          shotAhead = await this.#screenshot(app, raw);
-        }
+      // getApp restores with capture:false, but the reference still takes the
+      // screenshot inside that read, right after AddToStage and the focus undo.
+      if (this.backend.platform === "macos") {
+        shotAhead = await this.#screenshot(app, raw);
+        await this.backend.settleRestored?.(app);
+      } else if (capture) {
+        await this.backend.restoreMinimized(app, { settle: false });
+        shotAhead = await this.#screenshot(app, raw);
         await this.backend.settleRestored?.(app);
       } else {
         await this.backend.restoreMinimized(app, { settle: true });
       }
       raw = await this.backend.tree(app);
       deferFocus = !(raw.minimized || raw.parked) && targetWasFront;
+      if (shotAhead?.url) this.#holdShot(query, app, shotAhead);
     }
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
@@ -480,6 +483,25 @@ export class Sky {
 
   #markAction(appId) {
     this.lastActionAt.set(appId, this.now());
+  }
+
+  #holdShot(query, app, screenshot) {
+    const record = {
+      screenshot,
+      appId: app.id,
+      actionAt: this.lastActionAt.get(app.id) ?? null,
+    };
+    this.heldShots.set(app.id, record);
+    if (query != null && String(query) !== app.id) this.heldShots.set(String(query), record);
+  }
+
+  /** The mid-animation shot from the last strip restore, if no action has run since. */
+  peekHeldShot(query) {
+    const record = this.heldShots.get(String(query ?? ""));
+    if (!record) return null;
+    const actionAt = this.lastActionAt.get(record.appId) ?? null;
+    if (record.actionAt !== actionAt) return null;
+    return record.screenshot;
   }
 
   #noteUse(appId) {

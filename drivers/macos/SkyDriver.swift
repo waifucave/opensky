@@ -349,7 +349,46 @@ func displayValue(_ element: AXUIElement) -> Any {
     guard let raw = axCopy(element, AX.value) else { return NSNull() }
     if let value = raw as? String { return value }
     if let value = raw as? NSNumber { return value.stringValue }
+    if let value = raw as? NSAttributedString { return value.string }
     return NSNull()
+}
+
+func emphasis(of attrs: [NSAttributedString.Key: Any]) -> (bold: Bool, italic: Bool) {
+    var bold = false
+    var italic = false
+    if let font = attrs[.font] as? NSFont {
+        let traits = NSFontManager.shared.traits(of: font)
+        if traits.contains(.boldFontMask) { bold = true }
+        if traits.contains(.italicFontMask) { italic = true }
+    }
+    if let intent = attrs[NSAttributedString.Key("NSInlinePresentationIntent")] as? NSNumber {
+        let bits = intent.intValue
+        if bits & 1 != 0 { italic = true }
+        if bits & 2 != 0 { bold = true }
+    }
+    return (bold, italic)
+}
+
+/// Rich text (Stickies) becomes markdown. A plain string (TextEdit) stays a Value.
+func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
+    guard let raw = axCopy(element, "AXAttributedString"), let attributed = raw as? NSAttributedString, attributed.length > 0 else {
+        return nil
+    }
+    var rich = false
+    var out = ""
+    attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
+        let piece = attributed.attributedSubstring(from: range).string
+        let style = emphasis(of: attrs)
+        if style.bold || style.italic { rich = true }
+        if piece.isEmpty {
+            return
+        }
+        if style.bold && style.italic { out += "***\(piece)***" }
+        else if style.bold { out += "**\(piece)**" }
+        else if style.italic { out += "*\(piece)*" }
+        else { out += piece }
+    }
+    return (out, rich)
 }
 
 func urlString(_ element: AXUIElement) -> String {
@@ -521,6 +560,7 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
     let value: Any
     if let text = valueRaw as? String { value = text }
     else if let number = valueRaw as? NSNumber { value = number.stringValue }
+    else if let text = valueRaw as? NSAttributedString { value = text.string }
     else { value = NSNull() }
     let urlRaw = item(6)
     let url: String
@@ -557,47 +597,33 @@ func wantsActions(_ role: String) -> Bool {
     }
 }
 
-func childPriority(_ element: AXUIElement) -> Int {
+func isChromeElement(_ element: AXUIElement) -> Bool {
+    let subrole = axString(element, "AXSubrole")
     let role = roleName(element)
-    if role.contains("LandmarkNavigation") || role.contains("LandmarkBanner") { return 4 }
-    if role.contains("Landmark") { return 0 }
-    switch role {
-    case "AXHeading", "AXStaticText", "AXTextArea", "AXTextField", "AXToolbar", "AXWebArea":
-        return 0
-    case "AXLink":
-        return 5
-    case "AXTable", "AXOutline", "AXList":
-        return 4
-    case "AXGroup", "AXScrollArea", "AXSplitGroup":
-        let sample = children(element).prefix(8)
-        var links = 0
-        var prose = 0
-        for child in sample {
-            let childRole = roleName(child)
-            if childRole == "AXLink" || childRole == "AXTable" || childRole == "AXList" { links += 1 }
-            if childRole == "AXStaticText" || childRole == "AXHeading" || childRole == "AXTextArea" { prose += 1 }
-        }
-        if links >= 3 && links > prose { return 4 }
-        return 1
-    default:
-        return 1
-    }
+    let chrome: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
+    return chrome.contains(subrole) || chrome.contains(role)
 }
 
-func contentRank(_ role: String, _ name: String) -> Int {
-    let foldedRole = role.lowercased()
-    let foldedName = name.lowercased()
-    if foldedRole.contains("toolbar") || foldedRole.contains("heading") { return 0 }
-    if foldedRole.contains("landmarkmain") || foldedName == "main" || foldedName == "article" || foldedName.contains("main content") {
-        return 1
+/// Keep accessibility order. A toolbar moves to sit immediately before the window buttons.
+func orderedSiblings(_ kids: [AXUIElement]) -> [AXUIElement] {
+    guard let firstChrome = kids.firstIndex(where: isChromeElement) else { return kids }
+    var before: [AXUIElement] = []
+    var chrome: [AXUIElement] = []
+    var after: [AXUIElement] = []
+    var toolbars: [AXUIElement] = []
+    for (offset, element) in kids.enumerated() {
+        if roleName(element) == "AXToolbar" {
+            toolbars.append(element)
+            continue
+        }
+        if isChromeElement(element) {
+            chrome.append(element)
+            continue
+        }
+        if offset < firstChrome { before.append(element) }
+        else { after.append(element) }
     }
-    if foldedRole.contains("landmarknavigation") || foldedRole.contains("landmarkbanner")
-        || foldedName.contains("navigation") || foldedName.contains("table of contents") || foldedName.contains("appearance") {
-        return 4
-    }
-    if foldedRole == "axtable" || foldedRole == "axoutline" || foldedRole == "axlist" { return 5 }
-    if foldedRole == "axlink" { return 6 }
-    return 2
+    return before + toolbars + chrome + after
 }
 
 func onScreen(_ frame: CGRect?, _ window: CGRect) -> Bool {
@@ -682,6 +708,14 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
                 nodeStates.append("settable")
             }
         }
+        var storedValue = info.value
+        var rich = false
+        if info.role == "AXTextArea" || info.role == "AXTextField" || info.role == "AXStaticText" {
+            if let markdown = attributedMarkdown(element) {
+                storedValue = markdown.text
+                rich = markdown.rich
+            }
+        }
         nodes.append([
             "index": index,
             "role": info.role,
@@ -692,7 +726,8 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             "subrole": info.subrole,
             "orientation": info.orientation,
             "url": info.url,
-            "value": info.value,
+            "value": storedValue,
+            "rich": rich,
             "bounds": [
                 "x": Int(rect.minX - frame.minX),
                 "y": Int(rect.minY - frame.minY),
@@ -705,17 +740,6 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             "parentIndex": parent as Any,
         ])
         return index
-    }
-    let titleText = axString(window, AX.title)
-    func rank(_ element: AXUIElement) -> Int {
-        let role = roleName(element)
-        let name = axString(element, AX.title)
-        let value = axString(element, AX.value)
-        if !titleText.isEmpty && (name == titleText || value == titleText) {
-            if role == "AXStaticText" { return 10 }
-            if role == "AXImage" { return 9 }
-        }
-        return childPriority(element)
     }
     func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool) {
         if nodes.count >= maxNodes || Date() >= deadline { return }
@@ -744,18 +768,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             }
             return
         }
-        let ordered: [AXUIElement]
-        if depth < 3 && kids.count > 1 && kids.count <= 40 {
-            let ranked = kids.enumerated().map { offset, element in
-                (offset, element, rank(element))
-            }
-            ordered = ranked.sorted { left, right in
-                if left.2 != right.2 { return left.2 < right.2 }
-                return left.0 < right.0
-            }.map { $0.1 }
-        } else {
-            ordered = kids
-        }
+        let ordered = depth < 3 ? orderedSiblings(kids) : kids
         var rows = 0
         var links = 0
         for child in ordered {

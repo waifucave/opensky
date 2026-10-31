@@ -169,8 +169,7 @@ export async function runContract() {
     const shot = await quiet.get_app_state({ app: "Notes" });
     void shot.screenshot;
     const third = await quiet.get_app_state({ app: "Notes" });
-    assert.match(third.text, /^Window:/);
-    assert.equal(third.text.includes("There has been no change"), false);
+    assert.match(third.text, /There has been no change/);
     assert.match(third.text, /The focused UI element is/);
   });
 
@@ -182,7 +181,7 @@ export async function runContract() {
     backend.configure("Notes", { minimized: true, focusedIndex: null });
     const parked = await local.get_app_state({ app: "Notes" });
     assert.match(parked.text, /^There has been no change/);
-    assert.match(parked.text, /The focused UI element is \d+ text entry area/);
+    assert.equal(parked.text.includes("The focused UI element is"), false);
   });
 
   await check(results, "sky.get_app_state.settle_1s", async () => {

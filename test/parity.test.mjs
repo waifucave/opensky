@@ -6,6 +6,7 @@ import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { isOmittedNonRunning, orderListedApps } from "../src/listed-apps.mjs";
 import { redactSource, createReplSession } from "../src/repl/session.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
+import { createDispatch } from "../src/cua.mjs";
 import { Sky } from "../src/sky.mjs";
 import { assignStableIds, diffTrees, formatTree } from "../src/tree.mjs";
 
@@ -65,6 +66,27 @@ test("golden parity fixtures stay green", async () => {
   assert.ok(Math.max(...beforeAt) < Math.min(...chromeAt));
   assert.ok(Math.max(...chromeAt) < Math.min(...afterAt));
   assert.equal(orderedText.includes(texteditOrder.focus), true);
+  assert.equal(orderedText.includes(texteditOrder.window), true, orderedText);
+  assert.equal(orderedText.includes(texteditOrder.value), true, orderedText);
+  assert.equal(orderedText.includes("\\n"), false, orderedText);
+
+  const dirty = loaded.find((item) => item.id === "textedit-dirty");
+  const dirtyText = renderFixture(dirty);
+  for (const snippet of dirty.contains) assert.equal(dirtyText.includes(snippet), true, dirtyText);
+  for (const snippet of dirty.absent) assert.equal(dirtyText.includes(snippet), false, snippet);
+  const dirtyChild = dirtyText.split("\n").find((line) => line.startsWith("\t"));
+  assert.equal(dirtyChild.includes(dirty.firstChild), true, dirtyText);
+
+  const preview = loaded.find((item) => item.id === "preview-tree");
+  const previewText = renderFixture(preview);
+  const previewWindow = previewText.split("\n").find((line) => line.startsWith("0 "));
+  const previewAt = preview.windowOrder.map((label) => previewWindow.indexOf(label));
+  assert.equal(previewAt.every((index) => index >= 0), true, previewWindow);
+  assert.deepEqual(previewAt, [...previewAt].sort((a, b) => a - b));
+  for (const snippet of preview.absent) assert.equal(previewText.includes(snippet), false, previewText);
+  assert.equal((previewText.match(/scroll area/g) ?? []).length, 1, previewText);
+  assert.match(previewText, /button Description: Zoom In/);
+  assert.match(previewText, /pop up button Description: Zoom/);
 
   const stickies = loaded.find((item) => item.id === "stickies-tree");
   const stickiesText = renderFixture(stickies);
@@ -145,7 +167,7 @@ test("golden parity fixtures stay green", async () => {
   assert.deepEqual(Object.keys(selected), ["caret", "end", "start"]);
   backend.configure("Notes", { minimized: true, focusedIndex: null });
   const afterClick = await clicked.get_app_state({ app: "Notes", capture: false });
-  assert.match(afterClick.text, new RegExp(`The focused UI element is ${textIndex[1]} text`));
+  assert.equal(afterClick.text.includes("The focused UI element is"), false, afterClick.text);
 
   const imports = loaded.find((item) => item.id === "imports");
 
@@ -316,4 +338,42 @@ test("auto-emitted text in one cell is a single content item", async () => {
   assert.equal(emitted[0].text.includes("\nThere has been"), false);
   assert.equal(written.length, 1);
   assert.equal(written[0].text.includes("Window:"), false);
+});
+
+test("a write that runs before the tree is still the second content item", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const messages = [];
+  const parser = createFrameParser((message) => messages.push(message));
+  output.on("data", (chunk) => parser(chunk));
+  const attached = await attachMcp({
+    input,
+    output,
+    sky: new Sky(createMemoryBackend(), { sleep: async () => {}, now: () => 0 }),
+    elicit: async () => true,
+  });
+  input.write(encodeMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "js", arguments: { code: "nodeRepl.write('FIRST'); const app = await cua.getApp('Notes'); await app.getAXState()" } },
+  }));
+  const deadline = Date.now() + 8000;
+  while (!messages.some((message) => message.id === 1) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  attached.close();
+  const texts = messages.find((message) => message.id === 1).result.content.filter((item) => item.type === "text");
+  const treeAt = texts.findIndex((item) => item.text.includes("Window:"));
+  const writeAt = texts.findIndex((item) => item.text === "FIRST");
+  assert.ok(treeAt >= 0, JSON.stringify(texts));
+  assert.ok(writeAt > treeAt, JSON.stringify(texts));
+});
+
+test("getAXState returns the tree without the focus line that the emit keeps", async () => {
+  const sky = new Sky(createMemoryBackend(), { sleep: async () => {}, now: () => 0 });
+  const dispatch = createDispatch(sky, { elicit: async () => true });
+  const result = await dispatch.dispatch("app", { appId: "Notes", method: "getAXState", payload: {} });
+  assert.match(result.emits[0].text, /The focused UI element is/);
+  assert.equal(String(result.value).includes("The focused UI element is"), false);
 });

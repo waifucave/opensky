@@ -287,38 +287,27 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       const pieces = Array.isArray(evaluated.output) && (evaluated.output.length || !evaluated.text)
         ? evaluated.output
         : [
-          ...(evaluated.text ? [{ type: "text", text: evaluated.text, kind: "write" }] : []),
           ...(evaluated.emits ?? []),
+          ...(evaluated.text ? [{ type: "text", text: evaluated.text, kind: "write" }] : []),
           ...(evaluated.images ?? []).map((image) => ({ type: "image", ...image })),
         ];
-      let pending = "";
-      let pendingKind = "";
-      const flushText = () => {
-        if (!pending) return;
-        content.push({ type: "text", text: pending });
-        pending = "";
-        pendingKind = "";
-      };
-      const appendText = (text, kind) => {
-        if (pendingKind && pendingKind !== kind) flushText();
-        pendingKind = kind;
-        pending += text ?? "";
-      };
+      const emitText = [];
+      const writeText = [];
+      const images = [];
       for (const item of pieces) {
-        if (item?.type === "image") {
-          flushText();
-          content.push({
-            type: "image",
-            data: Buffer.from(item.bytes ?? []).toString("base64"),
-            mimeType: item.mimeType ?? "image/jpeg",
-          });
-        } else if (item?.kind === "write") {
-          appendText(item.text, "write");
-        } else if (item?.text) {
-          appendText(item.text, "emit");
-        }
+        if (item?.type === "image") images.push(item);
+        else if (item?.kind === "write") writeText.push(item.text ?? "");
+        else if (item?.text) emitText.push(item.text);
       }
-      flushText();
+      if (emitText.length) content.push({ type: "text", text: emitText.join("") });
+      for (const item of images) {
+        content.push({
+          type: "image",
+          data: Buffer.from(item.bytes ?? []).toString("base64"),
+          mimeType: item.mimeType ?? "image/jpeg",
+        });
+      }
+      if (writeText.length) content.push({ type: "text", text: writeText.join("") });
       const meta = {};
       const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
       if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;

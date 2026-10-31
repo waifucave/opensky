@@ -251,5 +251,5 @@ test("a minimized window reports no accessibility change", async () => {
   backend.tree = async (app) => ({ ...(await original(app)), minimized: true, focusedIndex: null, nodes: [] });
   const second = await local.get_app_state({ app: "Notes", capture: false });
   assert.match(second.text, /no change/i);
-  assert.match(second.text, /The focused UI element is \d+ text entry area/);
+  assert.equal(second.text.includes("The focused UI element is"), false);
 });

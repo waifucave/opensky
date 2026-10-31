@@ -15,6 +15,10 @@ function finitePair(value, label) {
   return { x: value[0], y: value[1] };
 }
 
+function treeValue(text) {
+  return String(text ?? "").replace(/\n+The focused UI element is[\s\S]*$/, "");
+}
+
 async function readShot(screenshot) {
   if (!screenshot?.url) {
     throw new Error(screenshot?.error || "Could not capture the window.");
@@ -208,7 +212,7 @@ export function createDispatch(sky, hooks = {}) {
         const state = await appState(args.target, { capture: false });
       noteApp(sky.lastResolvedAppId || args.target);
       return {
-          value: { appId: args.target, path: state.app, text: state.text },
+          value: { appId: args.target, path: state.app, text: treeValue(state.text) },
           emits: [{ type: "text", text: state.text }],
         };
       }
@@ -255,7 +259,7 @@ export function createDispatch(sky, hooks = {}) {
     if (method === "getAXState") {
       const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, action: "get_app_state" });
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
-      return { value: state.text, emits };
+      return { value: treeValue(state.text), emits };
     }
     if (method === "getScreenshot") {
       const { image } = await shotFor(app, true);
@@ -265,7 +269,7 @@ export function createDispatch(sky, hooks = {}) {
     if (method === "getAXStateAndScreenshot") {
       const { state, image } = await shotFor(app, true);
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
-      return { value: { state: state.text, screenshot: image }, emits };
+      return { value: { state: treeValue(state.text), screenshot: image }, emits };
     }
     if (method === "click") {
       await callSky("click", { app, ...payload }, app, true);

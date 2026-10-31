@@ -243,7 +243,62 @@ function simplifyNodes(nodes) {
       }
     }
   }
+  mergeEditedTitles(nodes, dropped);
+  collapseScrollAreas(nodes, dropped);
   return nodes.filter((node) => !dropped.has(node));
+}
+
+function isDashLabel(value) {
+  return /^[\u2010-\u2015\u2212\-–—]$/.test(String(value ?? "").trim());
+}
+
+/** The edited-document marker is its own disabled text node. The reference prints it on the title. */
+function mergeEditedTitles(nodes, dropped) {
+  for (const node of nodes) {
+    if (dropped.has(node) || humanRole(node.role) !== "standard window") continue;
+    const title = String(node.name ?? "");
+    if (!title) continue;
+    const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+    const dash = kids.find((child) => humanRole(child.role) === "text" && (child.states ?? []).includes("disabled") && (isDashLabel(child.name) || isDashLabel(child.value)));
+    const titled = kids.find((child) => child !== dash && humanRole(child.role) === "text" && (String(child.name ?? "") === title || String(child.value ?? "") === title));
+    if (!dash || !titled) continue;
+    const mark = String(isDashLabel(dash.name) ? dash.name : dash.value).trim();
+    titled.name = `${mark} ${title}`;
+    titled.value = "";
+    titled.states = (titled.states ?? []).filter((state) => state !== "disabled");
+    dropped.add(dash);
+  }
+}
+
+function isScrollChrome(node) {
+  const role = humanRole(node.role);
+  return role === "scroll bar" || role === "value indicator";
+}
+
+/** Drop a scroll area that only holds scroll bars, and a scroll area whose only content is another scroll area. */
+function collapseScrollAreas(nodes, dropped) {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const node of nodes) {
+      if (dropped.has(node) || humanRole(node.role) !== "scroll area") continue;
+      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+      const content = kids.filter((child) => !isScrollChrome(child));
+      if (kids.length > 0 && content.length === 0) {
+        for (const kid of kids) dropped.add(kid);
+        dropped.add(node);
+        changed = true;
+        break;
+      }
+      if (content.length === 1 && humanRole(content[0].role) === "scroll area") {
+        content[0].parentIndex = node.parentIndex;
+        for (const kid of kids) if (kid !== content[0]) dropped.add(kid);
+        dropped.add(node);
+        changed = true;
+        break;
+      }
+    }
+  }
 }
 
 function isUnlabeledStructural(node) {
@@ -358,36 +413,70 @@ function inWebContent(node) {
   return role === "html content" || String(node?.role ?? "").includes("WebArea");
 }
 
+function isChromeNode(node) {
+  const role = visibleRole(node);
+  return role === "close button" || role === "minimize button" || role === "zoom button" || role === "full screen button";
+}
+
+function byDriverIndex(a, b) {
+  return (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index);
+}
+
 function contentRank(node, nodes, frame, inWeb = false, windowTitle = "", parent = null) {
   const role = visibleRole(node);
   const axRole = humanRole(node.role);
   const name = String(node.name ?? "").toLowerCase();
   const visible = inWeb || onScreenNode(node, frame) ? 0 : 20;
   let rank = 3;
-  const chrome = role === "close button" || role === "minimize button" || role === "zoom button" || role === "full screen button";
+  const chrome = isChromeNode(node);
   const realToolbar = axRole === "toolbar";
   const parentIsWindow = parent && humanRole(parent.role) === "standard window";
-  const states = node.states ?? [];
-  const proxy = parentIsWindow && role === "image" && windowTitle
-    && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle);
-  const titleMenu = parentIsWindow && role === "menu button" && states.includes("disabled");
-  if (role === "text" && windowTitle && (String(node.name ?? "") === windowTitle || String(node.value ?? "") === windowTitle)) rank = 8;
+  if (role === "heading") rank = 0;
   else if (realToolbar) rank = 5;
   else if (chrome) rank = 6;
-  else if (proxy || titleMenu) rank = 7;
-  else if (role === "heading") rank = 0;
+  else if (parentIsWindow && role === "text") rank = 3;
   else if (role === "text" || role === "text entry area" || role === "text field") rank = 1;
   else if (role.includes("landmark main") || name === "main" || name === "article" || role === "html content") rank = 1;
   else if (linkHeavy(node, nodes) || role === "link" || role === "table") rank = 8;
   else if (role.includes("navigation") || role === "menu bar" || name.includes("table of contents") || name === "navigation") rank = 9;
-  if (realToolbar || chrome || proxy || titleMenu) return rank;
+  if (realToolbar || chrome) return rank;
   return rank + visible;
+}
+
+/** Window siblings stay in accessibility order. Chrome stays where it is, and a toolbar is placed immediately before it. */
+function orderWindowChildren(kids, nodes, frame, inWeb, windowTitle, parent) {
+  const ax = [...kids].sort(byDriverIndex);
+  const firstChrome = ax.findIndex((node) => isChromeNode(node));
+  if (firstChrome < 0) {
+    return ax.sort((a, b) => contentRank(a, nodes, frame, inWeb, windowTitle, parent) - contentRank(b, nodes, frame, inWeb, windowTitle, parent) || byDriverIndex(a, b));
+  }
+  const before = [];
+  const chrome = [];
+  const after = [];
+  let toolbar = null;
+  for (let index = 0; index < ax.length; index += 1) {
+    const node = ax[index];
+    if (humanRole(node.role) === "toolbar") {
+      toolbar = node;
+      continue;
+    }
+    if (isChromeNode(node)) {
+      chrome.push(node);
+      continue;
+    }
+    if (index < firstChrome) before.push(node);
+    else after.push(node);
+  }
+  return [...before, ...(toolbar ? [toolbar] : []), ...chrome, ...after];
 }
 
 function orderedChildren(nodes, parent, frame, inWeb = false, windowTitle = "") {
   const web = inWeb || inWebContent(parent);
-  return childrenOf(nodes, parent)
-    .sort((a, b) => contentRank(a, nodes, frame, web, windowTitle, parent) - contentRank(b, nodes, frame, web, windowTitle, parent) || (a.driverIndex ?? a.index) - (b.driverIndex ?? b.index));
+  const kids = childrenOf(nodes, parent);
+  if (parent && humanRole(parent.role) === "standard window" && !web) {
+    return orderWindowChildren(kids, nodes, frame, web, windowTitle, parent);
+  }
+  return kids.sort((a, b) => contentRank(a, nodes, frame, web, windowTitle, parent) - contentRank(b, nodes, frame, web, windowTitle, parent) || byDriverIndex(a, b));
 }
 
 const QUIET_ACTIONS = new Set(["press", "show menu", "scroll to visible"]);
@@ -396,15 +485,35 @@ function roots(nodes) {
   return nodes.filter((node) => node.parentIndex == null);
 }
 
-function visibleRole(node) {
+function visibleRole(node, parent) {
   const role = humanRole(node.subrole || node.role);
+  const inToolbar = Boolean(parent && humanRole(parent.role) === "toolbar") || humanRole(node.subrole) === "toolbar button";
+  if (inToolbar && (role === "segment" || role === "checkbox" || humanRole(node.role) === "checkbox")) return "button";
   if (role === "segment") return "checkbox";
   return role;
 }
 
-function formatLine(node, depth, showBounds, parent) {
+function hasRichDescendant(nodes, node) {
+  const pending = [...childrenOf(nodes, node)];
+  const seen = new Set();
+  while (pending.length) {
+    const child = pending.pop();
+    const id = nodeId(child);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (child.rich === true) return true;
+    pending.push(...childrenOf(nodes, child));
+  }
+  return false;
+}
+
+function hasChromeChild(nodes, node) {
+  return childrenOf(nodes, node).some((child) => isChromeNode(child));
+}
+
+function formatLine(node, depth, showBounds, parent, nodes = []) {
   const pad = "\t".repeat(depth);
-  let role = visibleRole(node);
+  let role = visibleRole(node, parent);
   if (role === "toolbar button") role = "button";
   if (role === "menu bar item" && node.name === "Apple") return "";
   if (role === "menu bar item") return `${pad}${node.index} ${node.name ?? ""}`.trimEnd();
@@ -419,42 +528,45 @@ function formatLine(node, depth, showBounds, parent) {
   const described = ["checkbox", "color well", "pop up button", "combo box"].includes(role);
   const structural = role === "container" || role === "split group" || role === "group";
   const ident = !blank(node.identifier) && !String(node.identifier).includes("_NS:") ? String(node.identifier) : "";
-  const richText = (role === "text entry area" || role === "text") && /[\n\r]/.test(String(node.value ?? ""));
+  const richText = node.rich === true && (role === "text entry area" || role === "text") && !blank(node.value);
   let hideValue = false;
-  if ((role === "text" && blank(node.name) && !blank(node.value)) || (richText && blank(node.name))) hideValue = true;
+  if (richText && blank(node.name)) hideValue = true;
+  else if (role === "text" && blank(node.name) && !blank(node.value) && !/[\n\r]/.test(String(node.value))) hideValue = true;
   let name = "";
   if (structural) {
     const primary = !blank(node.name) ? String(node.name) : ident || (!blank(node.description) ? String(node.description) : "");
     const secondary = [node.description, ident, node.name].map((value) => (blank(value) ? "" : String(value))).find((value) => value && value !== primary);
     name = primary ? ` ${primary}${secondary ? `, ${secondary}` : ""}` : "";
   } else if (hideValue && (role === "text" || richText)) {
-    name = ` ${String(node.value).replace(/\\/g, "\\\\").replace(/\r\n|\r|\n/g, "\\n")}`;
+    name = ` ${String(node.value)}`;
   } else if (!described && !blank(node.name)) {
     name = ` ${node.name}`;
   }
-  const followers = [];
-  if (!blank(node.help)) followers.push(`Help: ${node.help}`);
+  const helpText = blank(node.help) ? "" : String(node.help);
   const sameId = ident && (ident === node.name || ident === node.description || (structural && name.includes(ident)));
-  if (ident && !structural && !sameId) followers.push(`ID: ${ident}`);
-  if (role === "scroll bar" && numeric) followers.push(String(node.value));
-  else if (!hideValue && !blank(node.value)) followers.push(`Value: ${node.value}`);
+  const identity = [];
+  if (ident && !structural && !sameId) identity.push(`ID: ${ident}`);
+  if (role === "scroll bar" && numeric) identity.push(String(node.value));
+  else if (!hideValue && !blank(node.value)) identity.push(`Value: ${node.value}`);
   const urlFollower = !blank(node.url) ? `URL: ${node.url}` : "";
   const descText = !blank(node.description) ? String(node.description) : (described && !blank(node.name) ? String(node.name) : "");
   const inToolbar = (parent && humanRole(parent.role) === "toolbar") || humanRole(node.subrole) === "toolbar button";
   const wantsDescription = !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
-  const extras = [];
-  if (wantsDescription && (followers.length || inToolbar || described)) {
-    extras.push(`Description: ${descText}`);
+  const leading = [];
+  const showHelp = helpText && helpText !== String(node.name ?? "") && helpText !== descText;
+  if (wantsDescription && (showHelp || identity.length || inToolbar || described || !blank(node.name))) {
+    leading.push(`Description: ${descText}`);
     if (name === ` ${descText}`) name = "";
   } else if (wantsDescription && blank(name)) name = ` ${descText}`;
-  extras.push(...followers);
+  if (showHelp) leading.push(`Help: ${helpText}`);
   const actions = (node.actions ?? []).map(cleanActionName).filter((item) => item && !QUIET_ACTIONS.has(item));
   if (role.includes("window") && !actions.includes("Raise")) actions.push("Raise");
   if (role === "scroll area") {
     const hadScroll = actions.some((item) => /scroll/i.test(item));
     const other = actions.filter((item) => !/scroll/i.test(item));
+    const richNote = hasRichDescendant(nodes, node);
     actions.length = 0;
-    if (hadScroll && other.length === 0) actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
+    if (hadScroll && other.length === 0 && !richNote) actions.push("Scroll Left", "Scroll Right", "Scroll Up", "Scroll Down");
     else actions.push(...other);
   }
   if (role === "ruler marker" && !actions.some((item) => item.toLowerCase() === "delete")) actions.push("Delete");
@@ -462,8 +574,11 @@ function formatLine(node, depth, showBounds, parent) {
     const titled = { confirm: "Confirm", delete: "Delete", increment: "Increment", decrement: "Decrement", cancel: "Cancel" };
     return titled[item.toLowerCase()] ?? item;
   });
-  if (shown.length) extras.push(`Secondary Actions: ${shown.join(", ")}`);
-  if (urlFollower) extras.push(urlFollower);
+  const actionText = shown.length ? [`Secondary Actions: ${shown.join(", ")}`] : [];
+  const documentWindow = role.includes("window") && hasChromeChild(nodes, node);
+  const extras = documentWindow
+    ? [...leading, ...(urlFollower ? [urlFollower] : []), ...identity, ...actionText]
+    : [...leading, ...identity, ...actionText, ...(urlFollower ? [urlFollower] : [])];
   const bounds = showBounds && node.bounds
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`
     : "";
@@ -490,7 +605,7 @@ export function formatTree(snapshot, options = {}) {
       && node.name
       && node.name === parent.name
       && humanRole(node.role) === "text";
-    const line = formatLine(node, depth, showBounds, parent);
+    const line = formatLine(node, depth, showBounds, parent, nodes);
     if (!duplicateText && line) into.push(line);
     for (const child of orderedChildren(nodes, node, frame, web, windowTitle(snapshot))) collect(child, depth + 1, into, web);
   };
@@ -552,7 +667,7 @@ function focusLine(snapshot) {
   const node = (snapshot.nodes ?? []).find((item) => item.index === snapshot.focusedIndex);
   if (!node) return `The focused UI element is ${snapshot.focusedIndex}`;
   const parent = (snapshot.nodes ?? []).find((item) => nodeId(item) === node.parentIndex);
-  const body = formatLine(node, 0, false, parent).replace(/^\d+\s/, "");
+  const body = formatLine(node, 0, false, parent, snapshot.nodes ?? []).replace(/^\d+\s/, "");
   return `The focused UI element is ${snapshot.focusedIndex} ${body}`;
 }
 

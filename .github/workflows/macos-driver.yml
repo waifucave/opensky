@@ -19,5 +19,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
       - name: Compile SkyDriver
         run: swiftc -o "$RUNNER_TEMP/opensky-sky-driver" drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon -framework CoreVideo -framework ScreenCaptureKit
+      - name: Driver run loop stays on the main thread
+        run: OPENSKY_DRIVER="$RUNNER_TEMP/opensky-sky-driver" node scripts/driver-runloop.mjs

@@ -230,6 +230,33 @@ test("golden parity fixtures stay green", async () => {
   assert.equal(relaunched.id, "com.apple.calculator");
   assert.equal(relaunched.isRunning, false);
   assert.equal(await sky.lookupApp("Not A Real App"), null);
+  const quitting = new Sky({
+    platform: "linux",
+    async listApps() {
+      return [{
+        id: "com.apple.calculator",
+        displayName: "Calculator",
+        path: "/System/Applications/Calculator.app",
+        isRunning: false,
+        useCount: 4,
+        lastUsedDate: "2026-10-01T00:00:00Z",
+      }];
+    },
+    async appTerminated() { return true; },
+  }, { sleep: async () => {}, now: () => 0 });
+  quitting.resolvedApp = {
+    id: "com.apple.calculator",
+    displayName: "Calculator",
+    path: "/System/Applications/Calculator.app",
+    pid: 42,
+    isRunning: true,
+  };
+  const afterQuit = await quitting.lookupApp("Calculator", { allowCache: true });
+  assert.equal(afterQuit.isRunning, false);
+  assert.equal(afterQuit.id, "com.apple.calculator");
+  assert.equal(quitting.resolvedApp.pid, undefined);
+  const named = await quitting.lookupApp("Calculator");
+  assert.equal(named.isRunning, false);
   const input = new PassThrough();
   const output = new PassThrough();
   const messages = [];

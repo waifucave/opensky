@@ -126,8 +126,36 @@ let backgroundBundles: Set<String> = [
 
 func running() -> [NSRunningApplication] {
     NSWorkspace.shared.runningApplications.filter { app in
-        app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
+        !app.isTerminated && app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
     }
+}
+
+let terminatedLock = NSLock()
+var terminatedPids = Set<pid_t>()
+var terminatedNames = Set<String>()
+
+func noteTerminated(_ app: NSRunningApplication) {
+    terminatedLock.lock()
+    terminatedPids.insert(app.processIdentifier)
+    if let id = app.bundleIdentifier?.lowercased(), !id.isEmpty { terminatedNames.insert(id) }
+    if let name = app.localizedName?.lowercased(), !name.isEmpty { terminatedNames.insert(name) }
+    if let path = app.bundleURL?.path.lowercased(), !path.isEmpty { terminatedNames.insert(path) }
+    terminatedLock.unlock()
+}
+
+/// A cached pid or name from before quit. A live process is not terminated, even if the name quit earlier and was relaunched.
+func cachedAppIsTerminated(_ pid: pid_t, _ query: String) -> Bool {
+    if pid > 0 {
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            return app.isTerminated
+        }
+        return true
+    }
+    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    terminatedLock.lock()
+    let known = terminatedNames.contains(folded) || terminatedNames.contains(query.lowercased())
+    terminatedLock.unlock()
+    return known
 }
 
 func publicApp(_ app: NSRunningApplication) -> [String: Any] {
@@ -234,6 +262,41 @@ private final class LaunchBox: @unchecked Sendable {
     var error: (any Error)?
     var done = false
     let semaphore = DispatchSemaphore(value: 0)
+}
+
+/// Spotlight's finish callback is a main-queue block. Building it outside a MainActor function
+/// keeps that block from capturing main-actor state.
+final class SpotlightGather: @unchecked Sendable {
+    let query = NSMetadataQuery()
+    let box = LaunchBox()
+    private var token: NSObjectProtocol?
+
+    func start() -> Bool {
+        let query = self.query
+        let box = self.box
+        token = NotificationCenter.default.addObserver(
+            forName: .NSMetadataQueryDidFinishGathering,
+            object: query,
+            queue: .main
+        ) { _ in
+            query.disableUpdates()
+            box.done = true
+            box.semaphore.signal()
+        }
+        if !query.start() {
+            stop()
+            return false
+        }
+        return true
+    }
+
+    func stop() {
+        query.stop()
+        if let token {
+            NotificationCenter.default.removeObserver(token)
+            self.token = nil
+        }
+    }
 }
 
 func elementApp(_ app: NSRunningApplication) -> AXUIElement {
@@ -1549,13 +1612,15 @@ func armUndo() {
     DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + undoDelay) {
         reactivatePrevious(app)
         trace("undoEnd", "pid=\(ownerPid)" + msSinceAddToStage())
-        DispatchQueue.main.async {
+        let loop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) {
             if pendingUndo?.ownerPid == ownerPid {
                 pendingUndo = nil
                 undoArmed = false
                 undoDue = 0
             }
         }
+        CFRunLoopWakeUp(loop)
     }
 }
 
@@ -2950,11 +3015,11 @@ func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
         context.interpolationQuality = .medium
         context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
         if let copy = context.makeImage(),
-           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.80]) {
             return data
         }
     }
-    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.80])
 }
 
 final class CapturedShot: @unchecked Sendable {
@@ -3391,7 +3456,8 @@ func captureNote(_ message: String) {
     try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
 }
 
-func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
+@MainActor
+func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) async -> (Data?, String?, Int, Int) {
     connectWindowServer()
     let box = CapturedShot()
     let axW = max(Int(axFrame.width), 1)
@@ -3506,7 +3572,10 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
     }
     let deadline = Date().addingTimeInterval(12)
     while !box.done && Date() < deadline {
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        // Yield so the MainActor capture task runs. A nested run loop inside this command never did.
+        await Task.yield()
+        if box.done { break }
+        try? await Task.sleep(nanoseconds: 4_000_000)
     }
     if !box.done { return (nil, "Screen capture timed out.", axW, axH) }
     return (box.data, box.message, box.width, box.height)
@@ -3527,17 +3596,9 @@ final class ShareBox: @unchecked Sendable {
     var done = false
 }
 
-func prefetchShareableWindows() -> SCShareableContent? {
-    let box = ShareBox()
-    Task { @MainActor in
-        box.content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        box.done = true
-    }
-    let deadline = Date().addingTimeInterval(3)
-    while !box.done && Date() < deadline {
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
-    }
-    return box.content
+@MainActor
+func prefetchShareableWindows() async -> SCShareableContent? {
+    try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
 }
 
 struct LiveFrame {
@@ -3607,10 +3668,13 @@ func claimInflight() -> CapturedShot? {
     return flight.box
 }
 
-func waitForShot(_ box: CapturedShot) -> (Data, Int, Int)? {
+@MainActor
+func waitForShot(_ box: CapturedShot) async -> (Data, Int, Int)? {
     let deadline = Date().addingTimeInterval(8)
     while !box.done && Date() < deadline {
-        pump(0.004)
+        await Task.yield()
+        if box.done { break }
+        try? await Task.sleep(nanoseconds: 4_000_000)
     }
     guard let data = box.data else { return nil }
     return (data, box.width, box.height)
@@ -3665,14 +3729,16 @@ func beginLiveCapture(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindo
 
 /// ScreenCaptureKit capture of a window resolved before AXAddToStage.
 /// A result that is still a strip tile is retried once and still returned.
-func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) -> (Data, Int, Int)? {
+@MainActor
+func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) async -> (Data, Int, Int)? {
     let box = beginLiveCapture(window, element, wid)
-    let shot = waitForShot(box)
+    let shot = await waitForShot(box)
     if inflightShot?.box === box { inflightShot = nil }
     return shot
 }
 
-func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
+@MainActor
+func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
     connectWindowServer()
     let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
     let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
@@ -3692,12 +3758,12 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     if windowIsParked(tree.windowElement) {
         // List windows before AXAddToStage. The list is the slow part; capture then starts
         // within the undo, and the capture itself lands mid-animation.
-        let listed = prefetchShareableWindows()
+        let listed = await prefetchShareableWindows()
         trace("windowList", "ready=\(listed != nil)")
         let scWindow = listed.flatMap { shareableWindow($0, wid) }
         trace("scWindow", "hit=\(scWindow != nil) n=\(listed?.windows.count ?? 0)")
         _ = restoreMinimizedWindow(tree.windowElement, false)
-        if let scWindow, let shot = captureLiveWindow(scWindow, tree.windowElement, wid) {
+        if let scWindow, let shot = await captureLiveWindow(scWindow, tree.windowElement, wid) {
             do {
                 try shot.0.write(to: URL(fileURLWithPath: path))
             } catch {
@@ -3706,7 +3772,7 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
             return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
         }
     }
-    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, frame)
+    let (data, captureMessage, shotW, shotH) = await captureIndependentWindow(wid, frame)
     guard let data else {
         return screenshotError(singleFault(captureMessage ?? "Could not capture window \(wid)."), width, height)
     }
@@ -3993,39 +4059,25 @@ func isoDate(_ date: Date) -> String {
     ISO8601DateFormatter().string(from: date)
 }
 
-func spotlightApps() -> [[String: Any]] {
-    let query = NSMetadataQuery()
+@MainActor
+func spotlightApps() async -> [[String: Any]] {
+    let gather = SpotlightGather()
+    let query = gather.query
     query.searchScopes = [NSMetadataQueryLocalComputerScope]
     // 30 days is inside the 3–86 day window that reproduced the reference set.
     // This is Spotlight's ranking predicate, not a client-side date cut.
     let spotlight = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == '*.app' && kMDItemLastUsedDate_Ranking >= $time.today(-30)"
     query.predicate = NSPredicate(fromMetadataQueryString: spotlight) ?? NSPredicate(value: false)
     query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
-    let box = LaunchBox()
-    let token = NotificationCenter.default.addObserver(
-        forName: .NSMetadataQueryDidFinishGathering,
-        object: query,
-        queue: .main
-    ) { _ in
-        query.disableUpdates()
-        box.done = true
-        box.semaphore.signal()
-    }
-    if !query.start() {
-        NotificationCenter.default.removeObserver(token)
-        return []
-    }
+    if !gather.start() { return [] }
     let deadline = Date().addingTimeInterval(1.5)
-    if Thread.isMainThread {
-        while !box.done && Date() < deadline {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
-        }
-    } else {
-        _ = box.semaphore.wait(timeout: .now() + 1.5)
+    while !gather.box.done && Date() < deadline {
+        await Task.yield()
+        if gather.box.done { break }
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
     }
-    query.stop()
-    NotificationCenter.default.removeObserver(token)
-    if !box.done { return [] }
+    gather.stop()
+    if !gather.box.done { return [] }
     var items: [[String: Any]] = []
     for index in 0..<query.resultCount {
         guard let item = query.result(at: index) as? NSMetadataItem else { continue }
@@ -4091,8 +4143,9 @@ func isCoreServicesHelper(_ path: String) -> Bool {
     path.contains("/System/Library/CoreServices/") || path.contains("/System/Library/PrivateFrameworks/")
 }
 
-func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
-    let recent = spotlightApps()
+@MainActor
+func listApps(_ runningOnly: Bool = true) async -> [[String: Any]] {
+    let recent = await spotlightApps()
     var byPath: [String: [String: Any]] = [:]
     for item in recent {
         if let path = item["path"] as? String, !path.isEmpty { byPath[path] = item }
@@ -4151,34 +4204,37 @@ func listApps(_ runningOnly: Bool = true) -> [[String: Any]] {
 var overlayPanel: NSPanel?
 
 func setOverlay(_ active: Bool) {
-    DispatchQueue.main.async {
-        if !active {
-            overlayPanel?.orderOut(nil)
-            return
-        }
-        NSApplication.shared.setActivationPolicy(.accessory)
-        if overlayPanel == nil {
-            let panel = NSPanel(
-                contentRect: NSRect(x: 80, y: 80, width: 66, height: 20),
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            panel.title = "Window"
-            panel.isFloatingPanel = true
-            panel.level = .statusBar
-            panel.backgroundColor = NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.86, alpha: 0.95)
-            panel.isOpaque = false
-            panel.hasShadow = false
-            panel.ignoresMouseEvents = true
-            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
-            overlayPanel = panel
-        }
-        overlayPanel?.orderFrontRegardless()
+    // The panel is AppKit. This runs on the main thread via CFRunLoopPerformBlock, not DispatchQueue.main.
+    if !Thread.isMainThread {
+        trace("overlay", "offmain=1")
     }
+    if !active {
+        overlayPanel?.orderOut(nil)
+        return
+    }
+    NSApplication.shared.setActivationPolicy(.accessory)
+    if overlayPanel == nil {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 80, y: 80, width: 66, height: 20),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "Window"
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.backgroundColor = NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.86, alpha: 0.95)
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        overlayPanel = panel
+    }
+    overlayPanel?.orderFrontRegardless()
 }
 
-func handle(_ message: [String: Any]) throws -> [String: Any] {
+@MainActor
+func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
     if ["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "clipboard_set"].contains(cmd) {
         noteInput()
@@ -4186,7 +4242,24 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
     switch cmd {
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
-        return ["ok": true]
+        return ["ok": true, "main": Thread.isMainThread]
+    case "main_actor_ping":
+        let box = ShareBox()
+        let started = Date()
+        Task { @MainActor in
+            box.done = true
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while !box.done && Date() < deadline {
+            await Task.yield()
+            if box.done { break }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        return ["ok": box.done, "main": Thread.isMainThread, "ms": Int(Date().timeIntervalSince(started) * 1000)]
+    case "app_terminated":
+        let pid = pid_t(number(message["pid"]) ?? 0)
+        let query = text(message["query"]) ?? ""
+        return ["terminated": cachedAppIsTerminated(pid, query)]
     case "ping":
         let prompt = message["prompt"] as? Bool ?? false
         let trusted: Bool
@@ -4205,7 +4278,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         return ["platform": "macos", "accessibility": trusted, "screenRecording": screen]
     case "list_apps":
         let runningOnly = message["runningOnly"] as? Bool ?? true
-        return ["apps": listApps(runningOnly)]
+        return ["apps": await listApps(runningOnly)]
     case "ensure_app":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return ["app": publicApp(app)]
@@ -4220,7 +4293,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         let settle = message["settle"] as? Bool ?? true
         var decision: [String: Any] = ["ok": true, "omitFocus": false, "main": false, "front": false]
         if let window = focusedWindow(elementApp(app)) {
-            let listed = prefetchShareableWindows()
+            let listed = await prefetchShareableWindows()
             trace("windowList", "ready=\(listed != nil)")
             let wid = axWindowID(window)
             let scWindow: SCWindow? = {
@@ -4232,6 +4305,8 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
             if let scWindow, let wid {
                 stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
                 _ = beginLiveCapture(scWindow, window, wid)
+                // Let the capture task reach its first await before this command returns.
+                await Task.yield()
             }
         }
         trace("getAppReturn", "driver" + msSinceAddToStage())
@@ -4241,7 +4316,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         trace("shotReceived", msSinceAddToStage())
         let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
-        if let box = claimInflight(), let shot = waitForShot(box) {
+        if let box = claimInflight(), let shot = await waitForShot(box) {
             stagedCapture = nil
             do {
                 try shot.0.write(to: URL(fileURLWithPath: path))
@@ -4256,7 +4331,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
             let stagedWid = staged.wid
             stagedCapture = nil
             trace("handoff", "staged=1" + msSinceAddToStage())
-            if let shot = captureLiveWindow(stagedWindow, stagedElement, stagedWid) {
+            if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
                     return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
@@ -4266,7 +4341,7 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
             }
         }
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        return screenshot(message, app, try buildTree(app))
+        return await screenshot(message, app, try buildTree(app))
     case "settle_window":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
@@ -4360,12 +4435,8 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
     }
 }
 
-connectWindowServer()
-
-var commandLines: [String] = []
-var drainingCommands = false
-
-func processCommandLine(_ line: String) {
+@MainActor
+func processCommandLine(_ line: String) async {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return }
     guard let data = trimmed.data(using: .utf8),
@@ -4374,7 +4445,7 @@ func processCommandLine(_ line: String) {
         return
     }
     do {
-        emit(message["id"], true, result: try handle(message))
+        emit(message["id"], true, result: try await handle(message))
     } catch let error as DriverError {
         emit(message["id"], false, error: ["code": error.code, "message": error.message])
     } catch {
@@ -4382,25 +4453,31 @@ func processCommandLine(_ line: String) {
     }
 }
 
-func drainCommands() {
-    if drainingCommands { return }
-    drainingCommands = true
-    while !commandLines.isEmpty {
-        let line = commandLines.removeFirst()
-        processCommandLine(line)
-    }
-    drainingCommands = false
-    if !commandLines.isEmpty { drainCommands() }
+connectWindowServer()
+NSWorkspace.shared.notificationCenter.addObserver(
+    forName: NSWorkspace.didTerminateApplicationNotification,
+    object: nil,
+    queue: nil
+) { note in
+    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+    noteTerminated(app)
+    let id = app.bundleIdentifier ?? ""
+    trace("terminated", "id=\(id) pid=\(app.processIdentifier)")
 }
 
+let mainLoop = CFRunLoopGetMain()
+let mainMode = CFRunLoopMode.commonModes.rawValue
 DispatchQueue.global(qos: .userInitiated).async {
     while let line = readLine() {
         let copy = line
-        DispatchQueue.main.async {
-            commandLines.append(copy)
-            drainCommands()
+        CFRunLoopPerformBlock(mainLoop, mainMode) {
+            Task { @MainActor in
+                await processCommandLine(copy)
+            }
         }
+        CFRunLoopWakeUp(mainLoop)
     }
-    DispatchQueue.main.async { exit(0) }
+    CFRunLoopPerformBlock(mainLoop, mainMode) { exit(0) }
+    CFRunLoopWakeUp(mainLoop)
 }
-dispatchMain()
+CFRunLoopRun()

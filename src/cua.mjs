@@ -31,8 +31,8 @@ export function createDispatch(sky, hooks = {}) {
   let tabSeq = 0;
   const browsers = new Map();
 
-  async function approve(query, action) {
-    const found = await sky.lookupApp(query);
+  async function approve(query, action, options = {}) {
+    const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
     if (!found) throw new Error(`Invalid app: ${query}`);
     const params = appElicitation({
       action,
@@ -258,7 +258,7 @@ export function createDispatch(sky, hooks = {}) {
       return { value: state.text, emits };
     }
     if (method === "getScreenshot") {
-      await approve(app, "get_app_state");
+      await approve(app, "get_app_state", { allowCache: true });
       const shot = await sky.captureFresh(app, { count: false });
       noteApp(sky.lastResolvedAppId || app);
       const image = await readShot(shot);

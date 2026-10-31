@@ -45,6 +45,13 @@ export function createMacosBackend(options = {}) {
       const result = await client.request("ensure_app", { query });
       return result.app;
     },
+    async appTerminated(app) {
+      const result = await client.request("app_terminated", {
+        pid: app?.pid,
+        query: app?.displayName || app?.id || "",
+      });
+      return result.terminated === true;
+    },
     async tree(app) {
       const result = await client.request("tree", { query: app.id });
       return result.snapshot;

@@ -129,9 +129,29 @@ export class Sky {
     return null;
   }
 
-  async lookupApp(query) {
+  // The name cache is a snapshot. After quit it still says isRunning, so ask the driver
+  // (or honor isTerminated) before reuse. A dead entry is dropped and the lookup continues.
+  async forgetIfQuit(query) {
     const cached = this.remembersApp(query);
-    if (cached) return cached;
+    if (!cached) return null;
+    let terminated = cached.isTerminated === true || cached.isRunning === false;
+    if (!terminated && typeof this.backend.appTerminated === "function") {
+      terminated = await this.backend.appTerminated(cached);
+    }
+    if (terminated) {
+      this.resolvedApp = null;
+      return null;
+    }
+    return cached;
+  }
+
+  async lookupApp(query, options = {}) {
+    if (options.allowCache) {
+      const cached = await this.forgetIfQuit(query);
+      if (cached) return cached;
+    } else {
+      await this.forgetIfQuit(query);
+    }
     const apps = await this.backend.listApps?.({ all: true }) ?? [];
     const needle = String(query ?? "");
     const folded = needle.toLowerCase();
@@ -586,7 +606,7 @@ export class Sky {
 
   async captureFresh(query, options = {}) {
     traceJs("captureFresh");
-    const app = this.remembersApp(query) ?? await this.backend.ensureApp(query, { background: true });
+    const app = await this.forgetIfQuit(query) ?? await this.backend.ensureApp(query, { background: true });
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;

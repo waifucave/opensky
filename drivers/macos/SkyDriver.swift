@@ -268,7 +268,7 @@ private final class LaunchBox: @unchecked Sendable {
 /// keeps that block from capturing main-actor state.
 final class SpotlightGather: @unchecked Sendable {
     let query = NSMetadataQuery()
-    let box = LaunchBox()
+    fileprivate let box = LaunchBox()
     private var token: NSObjectProtocol?
 
     func start() -> Bool {
@@ -4074,7 +4074,7 @@ func spotlightApps() async -> [[String: Any]] {
     while !gather.box.done && Date() < deadline {
         await Task.yield()
         if gather.box.done { break }
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        try? await Task.sleep(nanoseconds: 20_000_000)
     }
     gather.stop()
     if !gather.box.done { return [] }
@@ -4203,6 +4203,10 @@ func listApps(_ runningOnly: Bool = true) async -> [[String: Any]] {
 
 var overlayPanel: NSPanel?
 
+func driverIsMainThread() -> Bool {
+    Thread.isMainThread
+}
+
 func setOverlay(_ active: Bool) {
     // The panel is AppKit. This runs on the main thread via CFRunLoopPerformBlock, not DispatchQueue.main.
     if !Thread.isMainThread {
@@ -4242,7 +4246,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     switch cmd {
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
-        return ["ok": true, "main": Thread.isMainThread]
+        return ["ok": true, "main": driverIsMainThread()]
     case "main_actor_ping":
         let box = ShareBox()
         let started = Date()
@@ -4255,7 +4259,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             if box.done { break }
             try? await Task.sleep(nanoseconds: 1_000_000)
         }
-        return ["ok": box.done, "main": Thread.isMainThread, "ms": Int(Date().timeIntervalSince(started) * 1000)]
+        return ["ok": box.done, "main": driverIsMainThread(), "ms": Int(Date().timeIntervalSince(started) * 1000)]
     case "app_terminated":
         let pid = pid_t(number(message["pid"]) ?? 0)
         let query = text(message["query"]) ?? ""

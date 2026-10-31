@@ -182,6 +182,10 @@ export async function runContract() {
     const parked = await local.get_app_state({ app: "Notes" });
     assert.match(parked.text, /^There has been no change/);
     assert.equal(parked.text.includes("The focused UI element is"), false);
+    backend.configure("Notes", { minimized: false, parked: true, focusedIndex: null });
+    const strip = await local.get_app_state({ app: "Notes" });
+    assert.match(strip.text, /^There has been no change/);
+    assert.equal(strip.text.includes("The focused UI element is"), false);
   });
 
   await check(results, "sky.get_app_state.settle_1s", async () => {

@@ -438,6 +438,37 @@ func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
     return (out, true)
 }
 
+func axDumpEnabled() -> Bool {
+    if ProcessInfo.processInfo.environment["OPENSKY_DUMP_AX"] == "1" { return true }
+    return CommandLine.arguments.contains("--dump-ax")
+}
+
+func dumpAccessibility(_ element: AXUIElement, _ info: AxSnapshot, _ toolbar: Bool) {
+    let role = info.role
+    let interesting = role == "AXScrollArea" || role == "AXTextArea" || role == "AXTextField" || toolbar
+    if !interesting { return }
+    fputs("opensky ax \(role) title=\(info.title) desc=\(info.detail) help=\(info.help) sub=\(info.subrole) value=\(String(describing: info.value).prefix(120))\n", stderr)
+    if role == "AXScrollArea" {
+        fputs("opensky ax actions \(actions(element).joined(separator: ","))\n", stderr)
+    }
+    if role == "AXTextArea" || role == "AXTextField" {
+        var names: CFArray?
+        if AXUIElementCopyAttributeNames(element, &names) == .success, let list = names as? [String] {
+            fputs("opensky ax attrs \(list.joined(separator: ","))\n", stderr)
+        }
+        guard let attributed = attributedText(element) else {
+            fputs("opensky ax attributed none\n", stderr)
+            return
+        }
+        attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
+            let piece = attributed.attributedSubstring(from: range).string.replacingOccurrences(of: "\n", with: "\\n")
+            let font = attrs[.font] as? NSFont
+            let traits = font.map { NSFontManager.shared.traits(of: $0).rawValue } ?? 0
+            fputs("opensky ax run \(range.location)+\(range.length) font=\(font?.fontName ?? "-") traits=\(traits) \(piece.prefix(80))\n", stderr)
+        }
+    }
+}
+
 func urlString(_ element: AXUIElement) -> String {
     if let value = axCopy(element, AX.url) as? String { return value }
     if let value = axCopy(element, AX.url) as? URL { return value.absoluteString }
@@ -737,7 +768,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
     var nodes: [[String: Any]] = []
     var elements: [AXUIElement] = []
     let deadline = Date().addingTimeInterval(treeBudgetSeconds)
-    func add(_ element: AXUIElement, _ info: AxSnapshot, _ depth: Int, _ parent: Int?) -> Int {
+    func add(_ element: AXUIElement, _ info: AxSnapshot, _ depth: Int, _ parent: Int?, _ inToolbar: Bool = false) -> Int {
         let rect = info.frame ?? frame
         let index = nodes.count
         elements.append(element)
@@ -786,16 +817,17 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             "depth": depth,
             "parentIndex": parent as Any,
         ])
+        if axDumpEnabled() { dumpAccessibility(element, info, inToolbar || info.role == "AXToolbar") }
         return index
     }
-    func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool) {
+    func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool, _ inToolbar: Bool = false) {
         if nodes.count >= maxNodes || Date() >= deadline { return }
         let info = readSnapshot(element)
         let web = inWeb || info.role == "AXWebArea"
         let listLike = info.role == "AXRow" || info.role == "AXCell" || info.role == "AXOutlineRow"
         // Off-screen web content stays in the tree. Lists outside the page still keep on-screen rows.
         if depth > 0 && listLike && !web && !onScreen(info.frame, frame) { return }
-        let index = add(element, info, depth, parent)
+        let index = add(element, info, depth, parent, inToolbar || info.role == "AXToolbar")
         if info.role == "AXLink" && (!info.title.isEmpty || !info.detail.isEmpty) { return }
         let collapsed = info.disclosed == false || (info.role == "AXRow" && info.expanded == false)
         let kids = info.children
@@ -811,7 +843,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
                 let childFrame = axFrame(child)
                 if !web && !onScreen(childFrame, frame) { continue }
                 seen += 1
-                walk(child, depth + 1, index, web)
+                walk(child, depth + 1, index, web, inToolbar || info.role == "AXToolbar")
             }
             return
         }
@@ -831,7 +863,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
                 if rows > rowCap && !web { continue }
                 if !web && !onScreen(axFrame(child), frame) { continue }
             }
-            walk(child, depth + 1, index, web)
+            walk(child, depth + 1, index, web, inToolbar || info.role == "AXToolbar")
         }
     }
     walk(window, 0, nil, false)

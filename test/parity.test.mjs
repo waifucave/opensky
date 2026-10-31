@@ -86,6 +86,17 @@ test("golden parity fixtures stay green", async () => {
   for (const snippet of preview.absent) assert.equal(previewText.includes(snippet), false, previewText);
   assert.equal((previewText.match(/scroll area/g) ?? []).length, 1, previewText);
   for (const snippet of preview.contains) assert.equal(previewText.includes(snippet), true, previewText);
+  const highlightAt = previewText.split("\n").find((line) => line.includes("Highlight Selection"));
+  const radioAt = previewText.split("\n").find((line) => line.includes("radio button"));
+  assert.equal(highlightAt.startsWith("\t\t"), true, highlightAt);
+  assert.equal(highlightAt.startsWith("\t\t\t"), false, highlightAt);
+  assert.equal(radioAt.startsWith("\t\t\t"), true, radioAt);
+  assert.equal(radioAt.startsWith("\t\t\t\t"), false, radioAt);
+
+  const popups = loaded.find((item) => item.id === "popup-description");
+  const popupText = renderFixture(popups);
+  for (const snippet of popups.contains) assert.equal(popupText.includes(snippet), true, popupText);
+  for (const snippet of popups.absent) assert.equal(popupText.includes(snippet), false, popupText);
 
   const stickies = loaded.find((item) => item.id === "stickies-tree");
   const stickiesText = renderFixture(stickies);

@@ -245,7 +245,38 @@ function simplifyNodes(nodes) {
   }
   mergeEditedTitles(nodes, dropped);
   collapseScrollAreas(nodes, dropped);
+  liftToolbarWrappers(nodes, dropped);
   return nodes.filter((node) => !dropped.has(node));
+}
+
+function liftToolbarWrappers(nodes, dropped) {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const node of nodes) {
+      if (dropped.has(node) || !insideToolbar(nodes, node)) continue;
+      const role = humanRole(node.role);
+      const leaves = contentLeaves(nodes, node).filter((leaf) => !dropped.has(leaf));
+      const searchOnly = (role === "container" || role === "group") && leaves.length > 0 && leaves.every((leaf) => humanRole(leaf.role) === "search field");
+      if (role !== "radio group" && !searchOnly) continue;
+      const id = nodeId(node);
+      for (const child of nodes) {
+        if (!dropped.has(child) && child.parentIndex === id) child.parentIndex = node.parentIndex;
+      }
+      dropped.add(node);
+      changed = true;
+      break;
+    }
+  }
+  for (const node of nodes) {
+    if (dropped.has(node) || humanRole(node.role) !== "checkbox" || !insideToolbar(nodes, node)) continue;
+    const parent = nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
+    if (!parent) continue;
+    const siblings = nodes.filter((item) => !dropped.has(item) && item.parentIndex === node.parentIndex);
+    if (humanRole(parent.role) === "radio group" || siblings.some((item) => humanRole(item.role) === "radio button")) {
+      dropped.add(node);
+    }
+  }
 }
 
 function isDashLabel(value) {
@@ -342,7 +373,7 @@ function nodesInPrintOrder(nodes, snapshot) {
     const kids = orderedChildren(nodes, node, frame, web, title);
     if (isEmptyGroup(node) && kids.length === 0) return;
     const parent = nodes.find((item) => nodeId(item) === node.parentIndex);
-    if (wouldPrint(node, parent)) printed.push(node);
+    if (wouldPrint(node, parent) && !omittedFromTree(node, nodes)) printed.push(node);
     for (const child of kids) visit(child, web);
   };
   const windowRoots = [];
@@ -514,6 +545,23 @@ function hasRichDescendant(nodes, node) {
   return false;
 }
 
+function omittedFromTree(node, nodes) {
+  if (!insideToolbar(nodes, node)) return false;
+  const sourceRole = humanRole(node.role);
+  const role = humanRole(node.subrole || node.role);
+  if (role === "radio group" || sourceRole === "radio group") return true;
+  if ((sourceRole === "container" || sourceRole === "group") && contentLeaves(nodes, node).every((leaf) => humanRole(leaf.role) === "search field") && contentLeaves(nodes, node).length > 0) {
+    return true;
+  }
+  const parent = ancestorOf(nodes, node);
+  if (sourceRole === "checkbox" && parent) {
+    const parentRole = humanRole(parent.role);
+    const siblings = childrenOf(nodes, parent);
+    if (parentRole === "radio group" || siblings.some((item) => humanRole(item.role) === "radio button")) return true;
+  }
+  return false;
+}
+
 function hasChromeChild(nodes, node) {
   return childrenOf(nodes, node).some((child) => isChromeNode(child));
 }
@@ -571,23 +619,13 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   const sourceRole = humanRole(node.role);
   const sourceSub = humanRole(node.subrole);
   const toolbar = insideToolbar(nodes, node);
-  let role = visibleRole(node, parent);
+  if (omittedFromTree(node, nodes)) return "";
+  let role = sourceRole === "radio button" ? "radio button" : visibleRole(node, parent);
   if (role === "toolbar button") role = "button";
-  if (toolbar && (sourceRole === "checkbox" || sourceSub === "segment" || sourceRole === "search field")) role = "button";
-  if (toolbar && (role === "container" || role === "group") && !blank(node.name) && hasRoleDescendant(nodes, node, new Set(["radio button", "radio group"]))) {
-    role = "button";
-  }
-  if (toolbar && role === "radio group") return "";
-  if (toolbar && (role === "container" || role === "group" || sourceRole === "container" || sourceRole === "group")) {
-    const leaves = contentLeaves(nodes, node);
-    if (leaves.length > 0 && leaves.every((leaf) => humanRole(leaf.role) === "search field")) return "";
-  }
-  if (toolbar && sourceRole === "checkbox" && parent) {
-    const parentRole = humanRole(parent.role);
-    const siblings = childrenOf(nodes, parent);
-    const besideRadio = parentRole === "radio group" || siblings.some((item) => humanRole(item.role) === "radio button");
-    if (besideRadio) return "";
-  }
+  if (toolbar && sourceRole !== "radio button" && (sourceRole === "checkbox" || sourceSub === "segment" || sourceRole === "search field")) role = "button";
+  const header = toolbar && (sourceRole === "container" || sourceRole === "group") && !blank(node.name)
+    && hasRoleDescendant(nodes, node, new Set(["radio button", "radio group"]));
+  if (header) role = "";
   if (role === "menu bar item" && node.name === "Apple") return "";
   if (role === "menu bar item") return `${pad}${node.index} ${node.name ?? ""}`.trimEnd();
   const flags = [];
@@ -632,18 +670,23 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   const urlFollower = !blank(node.url) ? `URL: ${node.url}` : "";
   const descText = !blank(node.description) ? String(node.description) : (described && !blank(node.name) ? String(node.name) : "");
   const inToolbar = toolbar || humanRole(node.subrole) === "toolbar button";
-  const usesDetails = toolbar && role === "button" && (sourceRole === "checkbox" || sourceSub === "segment");
   const popup = role === "pop up button";
-  if (popup && blank(node.name) && descText) name = ` ${descText}`;
-  const wantsDescription = !popup && sourceRole !== "search field" && !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
+  const popupBare = popup && blank(node.help) && blank(node.value) && !ident;
+  if (popupBare && blank(node.name) && descText) name = ` ${descText}`;
+  if (sourceRole === "search field" && blank(name) && descText) name = ` ${descText}`;
+  const wantsDescription = !popupBare && sourceRole !== "search field" && !header && !structural && descText && (inToolbar || described || blank(node.name) || descText !== node.name);
   const leading = [];
-  const showHelp = helpText && helpText !== String(node.name ?? "") && helpText !== descText;
-  const fieldLabel = usesDetails ? "Details" : "Description";
+  const showHelp = !header && helpText && helpText !== String(node.name ?? "") && helpText !== descText;
   if (wantsDescription && (showHelp || identity.length || inToolbar || described || !blank(node.name))) {
-    leading.push(`${fieldLabel}: ${descText}`);
+    leading.push(`Description: ${descText}`);
     if (name === ` ${descText}`) name = "";
   } else if (wantsDescription && blank(name)) name = ` ${descText}`;
   if (showHelp) leading.push(`Help: ${helpText}`);
+  const detailTitle = String(node.name ?? "");
+  if (toolbar && role === "button" && detailTitle && detailTitle !== descText) {
+    leading.push(`Details: ${detailTitle}`);
+    if (name === ` ${detailTitle}`) name = "";
+  }
   const actions = (node.actions ?? []).map(cleanActionName).filter((item) => item && !QUIET_ACTIONS.has(item));
   if (role.includes("window") && !actions.includes("Raise")) actions.push("Raise");
   if (role === "scroll area") {
@@ -668,7 +711,8 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
     ? ` bounds=${node.bounds.x},${node.bounds.y},${node.bounds.width},${node.bounds.height}`
     : "";
   const extraText = extras.length ? `${name ? "," : ""} ${extras.join(", ")}` : "";
-  return `${pad}${node.index} ${role}${flagText}${name}${extraText}${bounds}`;
+  const roleText = role ? `${role}${flagText}` : flagText.trim();
+  return `${pad}${node.index} ${roleText}${name}${extraText}${bounds}`;
 }
 
 const TREE_CHAR_BUDGET = 15000;
@@ -692,7 +736,8 @@ export function formatTree(snapshot, options = {}) {
       && humanRole(node.role) === "text";
     const line = formatLine(node, depth, showBounds, parent, nodes);
     if (!duplicateText && line) into.push(line);
-    for (const child of orderedChildren(nodes, node, frame, web, windowTitle(snapshot))) collect(child, depth + 1, into, web);
+    const childDepth = line ? depth + 1 : depth;
+    for (const child of orderedChildren(nodes, node, frame, web, windowTitle(snapshot))) collect(child, childDepth, into, web);
   };
   const windowLines = [];
   const menuLines = [];

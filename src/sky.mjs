@@ -120,7 +120,8 @@ export class Sky {
     const raw = await this.backend.tree(app);
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds) };
-    if (raw.minimized && previous?.snapshot && !args?.disableDiff) {
+    const shelved = raw.minimized || raw.parked;
+    if (shelved && previous?.snapshot && !args?.disableDiff) {
       const rendered = diffTrees(
         { ...previous.snapshot, focusedIndex: null },
         { ...previous.snapshot, focusedIndex: null },
@@ -130,7 +131,7 @@ export class Sky {
     }
     const forceFull = previous ? !previous.read : false;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
-    if (!Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
+    if (!shelved && !Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
       snapshot.focusedIndex = previous.snapshot.focusedIndex;
     }
     this.trees.set(app.id, snapshot);

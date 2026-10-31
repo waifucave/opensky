@@ -219,44 +219,15 @@ step("minimise unminimise then restore front") {
     return "status \(raised.rawValue); during \(during) front \(duringFront); previous \(previous?.processIdentifier ?? 0); after-restore \(describe(wid))"
 }
 
-step("AXMinimized toggle with activation prohibited") {
-    let cid = mainConnection()
-    let setters = [
-        "SLSSetApplicationActivationPolicy",
-        "_SLSSetApplicationActivationPolicy",
-        "CGSSetApplicationActivationPolicy",
-        "_CGSSetApplicationActivationPolicy",
-    ]
-    let getters = ["SLSGetApplicationActivationPolicy", "_SLSGetApplicationActivationPolicy", "CGSGetApplicationActivationPolicy"]
-    var note = "cid \(cid)"
-    let setSymbol = setters.compactMap { name -> (String, UnsafeMutableRawPointer)? in
-        guard let pointer = symbol(name) else { return nil }
-        return (name, pointer)
-    }.first
-    let getSymbol = getters.compactMap { name -> (String, UnsafeMutableRawPointer)? in
-        guard let pointer = symbol(name) else { return nil }
-        return (name, pointer)
-    }.first
-    note += " getter \(getSymbol?.0 ?? "missing") setter \(setSymbol?.0 ?? "missing")"
-    var previousPolicy: Int32 = 0
-    if let getSymbol {
-        typealias GetFn = @convention(c) (Int32, pid_t, UnsafeMutablePointer<Int32>) -> Int32
-        let read = unsafeBitCast(getSymbol.1, to: GetFn.self)(cid, pid, &previousPolicy)
-        note += " policy \(previousPolicy) read \(read)"
-    }
-    if let setSymbol {
-        typealias SetFn = @convention(c) (Int32, pid_t, Int32) -> Int32
-        let set = unsafeBitCast(setSymbol.1, to: SetFn.self)
-        let wrote = set(cid, pid, 2)
-        note += " set-prohibited \(wrote)"
-        _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
-        pump(0.15)
-        let status = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        pump(0.25)
-        let restored = set(cid, pid, previousPolicy)
-        note += " toggle \(status.rawValue) restored \(restored) mid \(describe(wid))"
-    } else {
-        note += " no activation-policy symbol"
+step("minimise then raise previous front") {
+    let previous = NSWorkspace.shared.frontmostApplication
+    _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+    let raised = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    var note = "toggle \(raised.rawValue) immediate \(describe(wid))"
+    if let previous, previous.processIdentifier != pid {
+        let raise = AXUIElementPerformAction(AXUIElementCreateApplication(previous.processIdentifier), kAXRaiseAction as CFString)
+        let activated = previous.activate(options: [])
+        note += " AXRaise \(raise.rawValue) activate \(activated) previous \(previous.processIdentifier) immediate \(describe(wid))"
     }
     return note
 }
@@ -334,54 +305,63 @@ step("dump window manager") {
     return "lines \(lines.count) hits \(hits.count)"
 }
 
+func windowManagerButtons() -> [(AXUIElement, CGPoint)] {
+    var found: [(AXUIElement, CGPoint)] = []
+    func walk(_ element: AXUIElement, _ depth: Int) {
+        if depth > 8 || found.count > 40 { return }
+        let role = axString(element, kAXRoleAttribute as String)
+        let title = axString(element, kAXTitleAttribute as String)
+        if role == "AXButton" && title.isEmpty, let point = elementCenter(element) {
+            found.append((element, point))
+        }
+        guard let kids = copyAttribute(element, kAXChildrenAttribute as String) as? [AXUIElement] else { return }
+        for child in kids.prefix(40) { walk(child, depth + 1) }
+    }
+    for running in NSWorkspace.shared.runningApplications where running.bundleIdentifier == "com.apple.WindowManager" {
+        walk(AXUIElementCreateApplication(running.processIdentifier), 0)
+    }
+    return found
+}
+
 step("shift press strip") {
-    var lines: [String] = []
-    var hits: [StripHit] = []
-    let bundles = ["com.apple.WindowManager", "com.apple.dock", "com.apple.controlcenter", "com.apple.SystemUIServer"]
-    for running in NSWorkspace.shared.runningApplications {
-        let bundle = running.bundleIdentifier ?? ""
-        let name = running.localizedName ?? ""
-        if !bundles.contains(bundle) && name != "WindowManager" { continue }
-        collectStrip(AXUIElementCreateApplication(running.processIdentifier), 0, &hits, &lines)
-    }
-    guard let hit = hits.first(where: { $0.point != nil }) ?? hits.first else {
-        return "no strip item among \(lines.count) nodes"
-    }
+    guard let rect = frame(of: record(for: wid)) else { return "no window frame" }
+    let center = CGPoint(x: rect.midX, y: rect.midY)
+    let buttons = windowManagerButtons()
+    guard let best = buttons.min(by: {
+        hypot($0.1.x - center.x, $0.1.y - center.y) < hypot($1.1.x - center.x, $1.1.y - center.y)
+    }) else { return "no untitled WindowManager buttons" }
+    let distance = hypot(best.1.x - center.x, best.1.y - center.y)
+    var notes = [String(format: "button @%.0f,%.0f distance %.0f from window @%.0f,%.0f", best.1.x, best.1.y, distance, center.x, center.y)]
+    let pressed = AXUIElementPerformAction(best.0, kAXPressAction as CFString)
+    notes.append("AXPress \(pressed.rawValue) \(describe(wid))")
     let source = CGEventSource(stateID: .combinedSessionState)
     let shiftDown = CGEvent(keyboardEventSource: source, virtualKey: 0x38, keyDown: true)
-    let shiftUp = CGEvent(keyboardEventSource: source, virtualKey: 0x38, keyDown: false)
     shiftDown?.flags = .maskShift
     shiftDown?.post(tap: .cghidEventTap)
-    let pressed = AXUIElementPerformAction(hit.element, kAXPressAction as CFString)
-    shiftUp?.post(tap: .cghidEventTap)
-    pump(1.0)
-    let afterPress = describe(wid)
-    var clickNote = "no point"
-    if let point = hit.point {
-        shiftClick(point)
-        pump(1.0)
-        clickNote = String(format: "shift-click %.0f,%.0f %@", point.x, point.y, describe(wid))
-    }
-    return "\(hit.line); AXPress \(pressed.rawValue) \(afterPress); \(clickNote)"
+    let shifted = AXUIElementPerformAction(best.0, kAXPressAction as CFString)
+    CGEvent(keyboardEventSource: source, virtualKey: 0x38, keyDown: false)?.post(tap: .cghidEventTap)
+    notes.append("shift+AXPress \(shifted.rawValue) \(describe(wid))")
+    shiftClick(best.1)
+    notes.append("shift-click \(describe(wid))")
+    return notes.joined(separator: "; ")
 }
 
 step("window stage state") {
-    let cid = mainConnection()
-    var note = "cid \(cid) \(describe(wid))"
+    var note = "owner-connection \(owner) \(describe(wid))"
     if let info = record(for: wid) {
         let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-        let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+        let ownerName = info[kCGWindowOwnerName as String] as? String ?? ""
         let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? -1
-        note += " layer \(layer) owner \(owner) alpha \(alpha)"
+        let onscreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+        note += " onscreen \(onscreen) layer \(layer) owner \(ownerName) alpha \(String(format: "%.2f", alpha))"
     }
-    for name in ["SLSWindowIsOrderedIn", "_SLSWindowIsOrderedIn"] {
-        guard let pointer = symbol(name) else { continue }
-        typealias Fn = @convention(c) (Int32, UInt32) -> Int32
-        let ordered = unsafeBitCast(pointer, to: Fn.self)(cid, UInt32(wid))
-        note += " \(name) \(ordered)"
-        break
+    fputs("window stage state public \(note)\n", stderr)
+    guard owner != 0, let pointer = symbol("SLSWindowIsOrderedIn") else {
+        return note + " SLSWindowIsOrderedIn skipped"
     }
-    return note
+    typealias OrderedFn = @convention(c) (Int32, UInt32) -> Bool
+    let ordered = unsafeBitCast(pointer, to: OrderedFn.self)(owner, UInt32(wid))
+    return note + " SLSWindowIsOrderedIn \(ordered)"
 }
 
 func pressMatch(_ element: AXUIElement, _ depth: Int, _ hits: inout [String]) {
@@ -451,6 +431,77 @@ step("SLS spaces") {
         note += " SLSCopySpacesForWindows missing"
     }
     return note
+}
+
+func parameterizedValue(_ element: AXUIElement, _ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyParameterizedAttributeValue(element, name as CFString, parameter, &value) == .success else { return nil }
+    return value
+}
+
+func rangeValue(_ range: CFRange) -> AXValue? {
+    var copy = range
+    return AXValueCreate(.cfRange, &copy)
+}
+
+func attributeNames(_ element: AXUIElement) -> [String] {
+    var names: CFArray?
+    guard AXUIElementCopyAttributeNames(element, &names) == .success, let names else { return [] }
+    return names as? [String] ?? []
+}
+
+func shortValue(_ raw: CFTypeRef?) -> String {
+    guard let raw else { return "nil" }
+    if let text = raw as? String { return String(text.prefix(180)) }
+    if let number = raw as? NSNumber { return number.stringValue }
+    if let attributed = raw as? NSAttributedString { return "attributed \(attributed.length) \(attributed.string.prefix(80))" }
+    return "type \(CFGetTypeID(raw))"
+}
+
+func dumpRuns(_ element: AXUIElement) {
+    let plain = axString(element, kAXValueAttribute as String) as NSString
+    guard plain.length > 0, let parameter = rangeValue(CFRange(location: 0, length: plain.length)) else {
+        fputs("  AXAttributedStringForRange skipped length \(plain.length)\n", stderr)
+        return
+    }
+    let raw = parameterizedValue(element, "AXAttributedStringForRange", parameter)
+    guard let attributed = raw as? NSAttributedString else {
+        fputs("  AXAttributedStringForRange \(shortValue(raw))\n", stderr)
+        return
+    }
+    fputs("  AXAttributedStringForRange length \(attributed.length)\n", stderr)
+    attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
+        let piece = attributed.attributedSubstring(from: range).string.replacingOccurrences(of: "\n", with: "\\n")
+        let font = attrs[.font] as? NSFont
+        let traits = font.map { NSFontManager.shared.traits(of: $0).rawValue } ?? 0
+        fputs("  run \(range.location)+\(range.length) font=\(font?.fontName ?? "-") traits=\(traits) text=\(piece.prefix(80))\n", stderr)
+    }
+}
+
+func dumpElement(_ element: AXUIElement, _ depth: Int, _ toolbar: Bool) {
+    if depth > 14 { return }
+    let role = axString(element, kAXRoleAttribute as String)
+    let inToolbar = toolbar || role == "AXToolbar"
+    let interesting = role == "AXScrollArea" || role == "AXTextArea" || role == "AXTextField" || inToolbar
+    if interesting {
+        let title = axString(element, kAXTitleAttribute as String)
+        let detail = axString(element, kAXDescriptionAttribute as String)
+        let help = axString(element, kAXHelpAttribute as String)
+        let names = attributeNames(element).joined(separator: ",")
+        fputs(String(repeating: " ", count: depth) + "\(role) title=\(title) desc=\(detail) help=\(help) attrs=\(names)\n", stderr)
+        if role == "AXScrollArea" {
+            fputs(String(repeating: " ", count: depth) + " actions=\(actionNames(element).joined(separator: ","))\n", stderr)
+        }
+        if role == "AXTextArea" || role == "AXTextField" { dumpRuns(element) }
+    }
+    guard let kids = copyAttribute(element, kAXChildrenAttribute as String) as? [AXUIElement] else { return }
+    for child in kids.prefix(80) { dumpElement(child, depth + 1, inToolbar) }
+}
+
+step("dump ax") {
+    fputs("dump ax pid \(pid) \(windowTitle)\n", stderr)
+    for item in windows(of: app) { dumpElement(item, 0, false) }
+    return "dumped \(windowTitle)"
 }
 
 fputs("final \(describe(wid)) front \(frontPid())\n", stderr)

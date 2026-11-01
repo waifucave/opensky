@@ -3571,8 +3571,6 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) async -> (Da
             }
             if parked, let backing = captureWindowBacking(window.windowID) {
                 let image = croppedContent(backing)
-                let imageW = max(Int(image.width), 1)
-                let imageH = max(Int(image.height), 1)
                 captureNote("CGWindowListCreateImage boundsIgnoreFraming|bestResolution \(image.width)x\(image.height)")
                 if !growing && image.width >= 200 && image.height >= 200 {
                     if keep(image, axW, axH) { return }

@@ -325,7 +325,7 @@ export async function runContract() {
     assert.equal(shotFn.includes("sizeForLiveCapture"), false);
     const restoreAt = shotFn.indexOf("restoreMinimizedWindow(tree.windowElement, false)");
     const listAt = shotFn.indexOf("prefetchShareableWindows()");
-    assert.equal(listAt > 0 && restoreAt > listAt, true);
+    assert.equal(restoreAt > 0 && listAt > restoreAt, true);
     assert.match(driver, /focus omit=/);
     assert.match(driver, /undoBegin/);
     assert.match(driver, /undoEnd/);
@@ -366,6 +366,11 @@ export async function runContract() {
     assert.match(listed, /lastUsedDate/);
     assert.match(listed, /orderListedApps/);
     assert.equal(cuaSource.split("allowCache: true").length - 1, 1);
+    assert.match(driver, /trace\("unpark"/);
+    assert.match(driver, /trace\("shotSize"/);
+    assert.match(skySource, /getAppStart/);
+    const stateFn = skySource.slice(skySource.indexOf("async get_app_state"), skySource.indexOf("async #stateFrom"));
+    assert.equal(stateFn.indexOf("restoreMinimized") < stateFn.indexOf("this.backend.tree"), true);
     assert.match(driver, /captureRetry/);
     assert.match(driver, /splitStyledAtNewlines/);
     assert.match(driver, /com\.apple\.TextEdit/);
@@ -1062,10 +1067,12 @@ export async function runContract() {
   await check(results, "sky.capture_frame_scale", async () => {
     const driver = await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8");
     const fn = driver.slice(driver.indexOf("func captureLiveConfigured"), driver.indexOf("func captureLiveWindow"));
-    assert.match(fn, /scalesToFit = false/);
+    assert.match(fn, /scalesToFit = true/);
+    assert.match(fn, /preservesAspectRatio = false/);
     assert.match(fn, /cropOpaque\(image\)/);
-    assert.match(fn, /CGFloat\(cropped\.width\) \/ scale/);
-    assert.equal(fn.includes("scalesToFit = true"), false);
+    assert.match(fn, /pointW: fixed\.0/);
+    assert.equal(fn.includes("scalesToFit = false"), false);
+    assert.equal(fn.includes("CGFloat(cropped.width) / scale"), false);
     assert.equal(fn.includes("chooseCapturePoints"), false);
     assert.equal(fn.includes("window.frame"), false);
     assert.equal(driver.includes("CGWindowListCreateDescriptionFromArray"), false);

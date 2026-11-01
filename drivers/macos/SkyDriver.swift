@@ -1479,6 +1479,7 @@ struct PendingUndo {
 
 var pendingUndo: PendingUndo?
 var addToStageAt: TimeInterval = 0
+var getAppStartedAt: TimeInterval = 0
 var undoArmed = false
 /// Reactivate the previous app this long after AXAddToStage. The reference lands at ~54–77 ms.
 let undoDelay: TimeInterval = 0.06
@@ -1492,6 +1493,7 @@ struct StagedCapture {
 }
 
 var stagedCapture: StagedCapture?
+var stageWindowPending = false
 
 /// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
 /// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
@@ -1501,8 +1503,9 @@ var stagedCapture: StagedCapture?
 /// delay captureStart.
 func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [String: Any] {
     let minimized = minimizedFlag(window)
-    let unchanged = ["omitFocus": false, "main": false, "front": false] as [String: Any]
-    if !minimized && !windowIsParked(window) { return unchanged }
+    let parked = windowIsParked(window)
+    let unchanged = ["omitFocus": false, "main": false, "front": false, "restored": false, "minimized": minimized, "parked": parked] as [String: Any]
+    if !minimized && !parked { return unchanged }
     guard let wid = axWindowID(window) else {
         if minimized {
             _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
@@ -1525,6 +1528,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [St
         // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
         addToStageAt = ProcessInfo.processInfo.systemUptime
         trace("addToStage", "wid=\(wid)")
+        trace("unpark", "addToStage" + msSinceGetAppStart())
         if !minimized, let previous, previous.processIdentifier != ownerPid {
             pendingUndo = PendingUndo(app: previous, ownerPid: ownerPid, wid: wid)
             // Arm the undo now. It fires on a short delay, not when the capture returns.
@@ -1533,13 +1537,14 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [St
         if settle {
             waitUntilCGMatchesAX(window, wid)
         }
-        return ["omitFocus": omitFocus, "main": isMain, "front": targetFront]
+        return ["omitFocus": omitFocus, "main": isMain, "front": targetFront, "restored": true, "minimized": minimized, "parked": parked]
     }
     if minimized {
         _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+        trace("unpark", "minimized" + msSinceGetAppStart())
         if settle { waitUntilCGMatchesAX(window, wid) }
     }
-    return ["omitFocus": omitFocus, "main": isMain, "front": targetFront]
+    return ["omitFocus": omitFocus, "main": isMain, "front": targetFront, "restored": true, "minimized": minimized, "parked": parked]
 }
 
 func windowIdentifierList(_ element: AXUIElement) -> [Int] {
@@ -1592,6 +1597,11 @@ func reactivatePrevious(_ app: NSRunningApplication) {
 func msSinceAddToStage() -> String {
     guard addToStageAt > 0 else { return "" }
     return String(format: " dt=%.0f", (ProcessInfo.processInfo.systemUptime - addToStageAt) * 1000)
+}
+
+func msSinceGetAppStart() -> String {
+    guard getAppStartedAt > 0 else { return "" }
+    return String(format: " since=%.0f", (ProcessInfo.processInfo.systemUptime - getAppStartedAt) * 1000)
 }
 
 /// A Stage Manager thumbnail, such as 64×129. A window that is already leaving the strip
@@ -3637,22 +3647,22 @@ func shareableWindow(_ content: SCShareableContent, _ wid: CGWindowID) -> SCWind
     content.windows.first { $0.windowID == wid }
 }
 
-/// Capture into the screen buffer with scalesToFit off, then crop to the pixels SCK
-/// actually drew. Predicting the window size scales it into a box that no longer fits.
+/// The output size is the CGWindowList frame from when the screenshot request arrived.
+/// ScreenCaptureKit then scales the later window content into that box, with no letterbox.
 @MainActor
-func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) async throws -> LiveFrame {
+func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async throws -> LiveFrame {
     let anchor = axFrame(element) ?? .zero
     let screen = NSScreen.screens.first { $0.frame.intersects(anchor) } ?? NSScreen.main
     let scale = max(screen?.backingScaleFactor ?? 2, 1)
-    let pixelW = max(Int(((screen?.frame.width ?? anchor.width) * scale).rounded()), 1)
-    let pixelH = max(Int(((screen?.frame.height ?? anchor.height) * scale).rounded()), 1)
+    let pixelW = max(Int((CGFloat(fixed.0) * scale).rounded()), 1)
+    let pixelH = max(Int((CGFloat(fixed.1) * scale).rounded()), 1)
     let filter = SCContentFilter(desktopIndependentWindow: window)
     trace("filter", "px=\(pixelW)x\(pixelH)" + msSinceAddToStage())
     let config = SCStreamConfiguration()
     config.width = pixelW
     config.height = pixelH
-    config.scalesToFit = false
-    config.preservesAspectRatio = true
+    config.scalesToFit = true
+    config.preservesAspectRatio = false
     config.showsCursor = false
     config.capturesAudio = false
     config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -3660,16 +3670,22 @@ func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
     trace("captureStart", "cg=\(wid) px=\(pixelW)x\(pixelH)" + msSinceAddToStage())
     let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     let cropped = cropOpaque(image)
-    let pointW = max(Int((CGFloat(cropped.width) / scale).rounded()), 1)
-    let pointH = max(Int((CGFloat(cropped.height) / scale).rounded()), 1)
-    trace("liveFrame", "crop=\(cropped.width)x\(cropped.height) reported=\(pointW)x\(pointH)" + msSinceAddToStage())
-    return LiveFrame(image: cropped, pointW: pointW, pointH: pointH)
+    trace("liveFrame", "image=\(cropped.width)x\(cropped.height) reported=\(fixed.0)x\(fixed.1)" + msSinceAddToStage())
+    return LiveFrame(image: cropped, pointW: fixed.0, pointH: fixed.1)
 }
 
 /// One-shot ScreenCaptureKit capture. getScreenshot always starts this when it is called.
 /// A result that is still a strip tile is retried once and still returned.
+func lockShotSize(_ wid: CGWindowID, _ fallbackW: Int, _ fallbackH: Int) -> (Int, Int) {
+    let size = stagePointSize(wid) ?? (fallbackW, fallbackH)
+    let width = max(size.0, 1)
+    let height = max(size.1, 1)
+    trace("shotSize", "cg=\(width)x\(height)" + msSinceAddToStage())
+    return (width, height)
+}
+
 @MainActor
-func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID) async -> (Data, Int, Int)? {
+func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async -> (Data, Int, Int)? {
     func store(_ frame: LiveFrame) -> (Data, Int, Int)? {
         guard let encoded = jpegData(frame.image, frame.pointW, frame.pointH) else {
             trace("captureEnd", "encodeFailed image=\(frame.image.width)x\(frame.image.height)")
@@ -3681,11 +3697,11 @@ func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWind
     trace("handoff", "wid=\(wid)" + msSinceAddToStage())
     var retried = false
     do {
-        var frame = try await captureLiveConfigured(window, element, wid)
-        if isStripTile((frame.pointW, frame.pointH)) {
+        var frame = try await captureLiveConfigured(window, element, wid, fixed)
+        if isStripTile((frame.image.width, frame.image.height)) {
             retried = true
             trace("captureRetry", "cg=\(frame.pointW)x\(frame.pointH)" + msSinceAddToStage())
-            if let again = try? await captureLiveConfigured(window, element, wid) {
+            if let again = try? await captureLiveConfigured(window, element, wid, fixed) {
                 frame = again
             }
         }
@@ -3695,7 +3711,7 @@ func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWind
         trace("captureEnd", "error=\(message)")
         if !retried {
             trace("captureRetry", "error=1" + msSinceAddToStage())
-            if let frame = try? await captureLiveConfigured(window, element, wid) {
+            if let frame = try? await captureLiveConfigured(window, element, wid, fixed) {
                 return store(frame)
             }
         }
@@ -3722,14 +3738,14 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     }
     let frame = tree.window
     if windowIsParked(tree.windowElement) {
-        // List windows before AXAddToStage. The list is the slow part; capture then starts
-        // within the undo, and the capture itself lands mid-animation.
+        // Un-park first. The size is the CG frame once the request is in, and the capture scales into it.
+        _ = restoreMinimizedWindow(tree.windowElement, false)
+        let fixed = lockShotSize(wid, width, height)
         let listed = await prefetchShareableWindows()
         trace("windowList", "ready=\(listed != nil)")
         let scWindow = listed.flatMap { shareableWindow($0, wid) }
         trace("scWindow", "hit=\(scWindow != nil) n=\(listed?.windows.count ?? 0)")
-        _ = restoreMinimizedWindow(tree.windowElement, false)
-        if let scWindow, let shot = await captureLiveWindow(scWindow, tree.windowElement, wid) {
+        if let scWindow, let shot = await captureLiveWindow(scWindow, tree.windowElement, wid, fixed) {
             do {
                 try shot.0.write(to: URL(fileURLWithPath: path))
             } catch {
@@ -4252,28 +4268,35 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "tree":
         finishPendingUndo()
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        let built = try buildTree(app)
-        publishTree(built)
-        return ["snapshot": built.snapshot]
-    case "unminimize":
-        let app = try resolve(text(message["query"]) ?? "", launch: false)
-        let settle = message["settle"] as? Bool ?? true
-        var decision: [String: Any] = ["ok": true, "omitFocus": false, "main": false, "front": false]
-        if let window = focusedWindow(elementApp(app)) {
+        if stageWindowPending, let window = focusedWindow(elementApp(app)) {
+            stageWindowPending = false
             let listed = await prefetchShareableWindows()
             trace("windowList", "ready=\(listed != nil)")
             let wid = axWindowID(window)
-            let scWindow: SCWindow? = {
-                guard let listed, let wid else { return nil }
-                return shareableWindow(listed, wid)
-            }()
-            trace("scWindow", "hit=\(scWindow != nil)")
-            decision = restoreMinimizedWindow(window, settle)
-            if let scWindow, let wid {
+            if let listed, let wid, let scWindow = shareableWindow(listed, wid) {
                 stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
+                trace("scWindow", "hit=1")
+            } else {
+                trace("scWindow", "hit=0")
             }
         }
+        let built = try buildTree(app)
+        publishTree(built)
+        trace("treeDone", msSinceAddToStage())
         trace("getAppReturn", "driver" + msSinceAddToStage())
+        return ["snapshot": built.snapshot]
+    case "unminimize":
+        getAppStartedAt = ProcessInfo.processInfo.systemUptime
+        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let settle = message["settle"] as? Bool ?? true
+        var decision: [String: Any] = ["ok": true, "omitFocus": false, "main": false, "front": false, "restored": false]
+        if let window = focusedWindow(elementApp(app)) {
+            decision = restoreMinimizedWindow(window, settle)
+            if decision["restored"] as? Bool == true {
+                stageWindowPending = true
+            }
+        }
+        trace("unparkDone", msSinceGetAppStart() + msSinceAddToStage())
         decision["ok"] = true
         return decision
     case "screenshot":
@@ -4285,8 +4308,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             let stagedElement = staged.element
             let stagedWid = staged.wid
             stagedCapture = nil
+            let fixed = lockShotSize(stagedWid, 1, 1)
             trace("handoff", "staged=1" + msSinceAddToStage())
-            if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid) {
+            if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid, fixed) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
                     return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]

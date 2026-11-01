@@ -194,40 +194,54 @@ export class Sky {
 
   async get_app_state(args) {
     const query = required(args?.app, "app");
+    const capture = args?.capture !== false;
+    if (this.backend.platform === "macos" && !capture) traceJs("getAppStart");
     const app = await this.backend.ensureApp(query, { background: true });
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
     await this.#settle(app.id);
-    let raw = await this.backend.tree(app);
     // Only this restoring read omits the focus line, and only when AXMain was false
     // before the restore. A later getAXState keeps the line. getScreenshot does not
     // stamp a flag onto that later read.
     let deferFocus = false;
     let shotAhead = null;
-    const capture = args?.capture !== false;
-    if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
-      const wasMain = raw.main === true;
-      let omitFocus = !wasMain;
-      if (this.backend.platform === "macos" && !capture) {
-        const decision = await this.backend.restoreMinimized(app, { settle: false });
-        traceJs("getAppReturn js");
-        if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
-      } else if (this.backend.platform === "macos") {
-        shotAhead = await this.#screenshot(app, raw);
-        raw = await this.backend.tree(app);
-      } else if (capture) {
-        const decision = await this.backend.restoreMinimized(app, { settle: false });
-        if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
-        shotAhead = await this.#screenshot(app, raw);
-        await this.backend.settleRestored?.(app);
-        raw = await this.backend.tree(app);
-      } else {
-        const decision = await this.backend.restoreMinimized(app, { settle: true });
-        if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
-        raw = await this.backend.tree(app);
+    let raw;
+    if (this.backend.platform === "macos" && !capture && this.backend.restoreMinimized) {
+      // Un-park first, then read the tree while the window grows.
+      const decision = await this.backend.restoreMinimized(app, { settle: false });
+      raw = await this.backend.tree(app);
+      traceJs("getAppReturn js");
+      if (decision?.restored === true) {
+        deferFocus = decision.omitFocus === true;
+        raw = {
+          ...raw,
+          minimized: decision.minimized === true,
+          parked: decision.parked === true,
+          main: decision.main === true,
+        };
       }
-      deferFocus = omitFocus;
+    } else {
+      raw = await this.backend.tree(app);
+      if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
+        const wasMain = raw.main === true;
+        let omitFocus = !wasMain;
+        if (this.backend.platform === "macos") {
+          shotAhead = await this.#screenshot(app, raw);
+          raw = await this.backend.tree(app);
+        } else if (capture) {
+          const decision = await this.backend.restoreMinimized(app, { settle: false });
+          if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
+          shotAhead = await this.#screenshot(app, raw);
+          await this.backend.settleRestored?.(app);
+          raw = await this.backend.tree(app);
+        } else {
+          const decision = await this.backend.restoreMinimized(app, { settle: true });
+          if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
+          raw = await this.backend.tree(app);
+        }
+        deferFocus = omitFocus;
+      }
     }
     const previous = this.previousTextRead.get(app.id);
     const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus };

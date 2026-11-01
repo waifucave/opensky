@@ -166,6 +166,8 @@ export function createDispatch(sky, hooks = {}) {
         disableDiff: Boolean(options.disableDiffing),
         showBounds: Boolean(options.showBounds),
         capture: options.capture,
+        unpark: options.unpark,
+        hold: options.hold === true,
       });
       noteApp(sky.touchAppId || sky.lastResolvedAppId || app);
       return state;
@@ -205,7 +207,8 @@ export function createDispatch(sky, hooks = {}) {
         return { value: { apps, browsers: listed } };
       }
       if (name === "getApp") {
-        const state = await appState(args.target, { capture: false });
+        const unpark = sky.beginUnpark?.(args.target) ?? null;
+        const state = await appState(args.target, { capture: false, unpark, hold: true });
       noteApp(sky.lastResolvedAppId || args.target);
       return {
           value: { appId: args.target, path: state.app, text: state.text },
@@ -253,7 +256,8 @@ export function createDispatch(sky, hooks = {}) {
       return { value: null };
     }
     if (method === "getAXState") {
-      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, action: "get_app_state" });
+      const unpark = sky.beginUnpark?.(app) ?? null;
+      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, action: "get_app_state", unpark, hold: false });
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
       return { value: state.text, emits };
     }
@@ -323,7 +327,8 @@ export function createDispatch(sky, hooks = {}) {
       if (payload == null || typeof payload !== "object" || typeof payload.app !== "string") {
         throw new Error("Computer Use app approval requires app to be a plain data property");
       }
-      const state = await appState(payload.app, { disableDiffing: payload.disableDiff });
+      const unpark = sky.beginUnpark?.(payload.app) ?? null;
+      const state = await appState(payload.app, { disableDiffing: payload.disableDiff, unpark, hold: true });
       let image = null;
       if (state.screenshot?.url) image = await readShot(state.screenshot);
       else if (state.screenshot?.error) throw new Error(state.screenshot.error);

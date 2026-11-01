@@ -145,13 +145,27 @@ export class Sky {
     return cached;
   }
 
+  beginUnpark(query) {
+    if (this.backend.platform !== "macos" || typeof this.backend.restoreMinimized !== "function") return null;
+    traceJs("getAppStart");
+    const pending = this.backend.restoreMinimized({ id: String(query ?? "") }, { settle: false });
+    pending.catch(() => {});
+    return pending;
+  }
+
   async lookupApp(query, options = {}) {
     if (options.allowCache) {
       const cached = await this.forgetIfQuit(query);
       if (cached) return cached;
-    } else {
-      await this.forgetIfQuit(query);
     }
+    if (typeof this.backend.lookupRunning === "function") {
+      const live = await this.backend.lookupRunning(query);
+      if (live?.id) {
+        this.resolvedApp = live;
+        return live;
+      }
+    }
+    if (!options.allowCache) await this.forgetIfQuit(query);
     const apps = await this.backend.listApps?.({ all: true }) ?? [];
     const needle = String(query ?? "");
     const folded = needle.toLowerCase();
@@ -195,8 +209,16 @@ export class Sky {
   async get_app_state(args) {
     const query = required(args?.app, "app");
     const capture = args?.capture !== false;
-    if (this.backend.platform === "macos" && !capture) traceJs("getAppStart");
-    const app = await this.backend.ensureApp(query, { background: true });
+    const macos = this.backend.platform === "macos" && this.backend.restoreMinimized;
+    let unparkPromise = args?.unpark ?? null;
+    if (macos && !unparkPromise) {
+      traceJs("getAppStart");
+      unparkPromise = this.backend.restoreMinimized({ id: query }, { settle: false });
+    }
+    let app = this.remembersApp(query);
+    if (!app || app.isRunning === false) {
+      app = await this.backend.ensureApp(query, { background: true });
+    }
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
@@ -207,11 +229,11 @@ export class Sky {
     let deferFocus = false;
     let shotAhead = null;
     let raw;
-    if (this.backend.platform === "macos" && !capture && this.backend.restoreMinimized) {
-      // Un-park first, then read the tree while the window grows.
-      const decision = await this.backend.restoreMinimized(app, { settle: false });
-      raw = await this.backend.tree(app);
-      traceJs("getAppReturn js");
+    if (macos && unparkPromise) {
+      let decision = null;
+      try { decision = await unparkPromise; } catch { decision = null; }
+      const unparkDone = Date.now();
+      raw = await this.backend.tree(app, { stage: args.hold === true });
       if (decision?.restored === true) {
         deferFocus = decision.omitFocus === true;
         raw = {
@@ -220,7 +242,14 @@ export class Sky {
           parked: decision.parked === true,
           main: decision.main === true,
         };
+        // minpre's tree is short, so the return was at +138. Parked already lands
+        // inside its window; this only stretches a restore that finished too soon.
+        if (args.hold === true) {
+          const elapsed = Date.now() - unparkDone;
+          if (elapsed < 260) await this.sleep(260 - elapsed);
+        }
       }
+      if (!capture) traceJs("getAppReturn js");
     } else {
       raw = await this.backend.tree(app);
       if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {

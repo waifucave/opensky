@@ -52,8 +52,12 @@ export function createMacosBackend(options = {}) {
       });
       return result.terminated === true;
     },
-    async tree(app) {
-      const result = await client.request("tree", { query: app.id });
+    async lookupRunning(query) {
+      const result = await client.request("lookup_running", { query });
+      return result.app || null;
+    },
+    async tree(app, options = {}) {
+      const result = await client.request("tree", { query: app.id, stage: options.stage === true });
       return result.snapshot;
     },
     async restoreMinimized(app, options = {}) {

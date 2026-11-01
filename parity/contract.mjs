@@ -347,6 +347,9 @@ export async function runContract() {
     assert.match(jpegFn, /jpegEncoded\(copy\)/);
     assert.match(jpegFn, /compressionFactor: 0\.80/);
     assert.match(jpegFn, /CGColorSpaceCreateDeviceRGB\(\)/);
+    assert.match(jpegFn, /setFillColor/);
+    assert.match(jpegFn, /CGFloat\(targetH\) - drawH/);
+    assert.match(driver.slice(driver.indexOf("func lockShotSize"), driver.indexOf("@MainActor\nfunc captureLiveWindow")), /isStripTile/);
     assert.equal(app2IccDescription(jpegWithApp2(iccProfile("Display"))), "Display");
     assert.equal(app2IccDescription(Buffer.from([0xff, 0xd8, 0xff, 0xd9])), null);
     assert.match(driver, /CFRunLoopRun\(\)/);
@@ -369,6 +372,11 @@ export async function runContract() {
     assert.match(driver, /trace\("unpark"/);
     assert.match(driver, /trace\("shotSize"/);
     assert.match(skySource, /getAppStart/);
+    assert.match(skySource, /beginUnpark/);
+    assert.match(driver, /case "lookup_running"/);
+    assert.match(driver, /trace\("getAppStart"/);
+    const getAppFn = cuaSource.slice(cuaSource.indexOf('if (name === "getApp")'), cuaSource.indexOf('if (name === "app")'));
+    assert.equal(getAppFn.indexOf("beginUnpark") < getAppFn.indexOf("appState"), true);
     const stateFn = skySource.slice(skySource.indexOf("async get_app_state"), skySource.indexOf("async #stateFrom"));
     assert.equal(stateFn.indexOf("restoreMinimized") < stateFn.indexOf("this.backend.tree"), true);
     assert.match(driver, /captureRetry/);
@@ -1068,7 +1076,8 @@ export async function runContract() {
     const driver = await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8");
     const fn = driver.slice(driver.indexOf("func captureLiveConfigured"), driver.indexOf("func captureLiveWindow"));
     assert.match(fn, /scalesToFit = true/);
-    assert.match(fn, /preservesAspectRatio = false/);
+    assert.match(fn, /preservesAspectRatio = true/);
+    assert.equal(fn.includes("preservesAspectRatio = false"), false);
     assert.match(fn, /cropOpaque\(image\)/);
     assert.match(fn, /pointW: fixed\.0/);
     assert.equal(fn.includes("scalesToFit = false"), false);

@@ -232,7 +232,7 @@ export class Sky {
     if (macos && unparkPromise) {
       let decision = null;
       try { decision = await unparkPromise; } catch { decision = null; }
-      raw = await this.backend.tree(app, { stage: true });
+      raw = await this.backend.tree(app, { stage: true, warm: args.hold === true });
       if (decision?.restored === true) {
         deferFocus = decision.omitFocus === true;
         raw = {

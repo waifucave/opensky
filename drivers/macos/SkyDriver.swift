@@ -1495,6 +1495,7 @@ struct StagedCapture {
 var stagedCapture: StagedCapture?
 var stageWindowPending = false
 var stageFetch: ShareBox?
+var captureWarm: ShareBox?
 
 /// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
 /// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
@@ -3034,7 +3035,11 @@ func imageTaggedWithDisplayProfile(_ image: CGImage) -> CGImage {
 
 func jpegEncoded(_ image: CGImage) -> Data? {
     let tagged = imageTaggedWithDisplayProfile(image)
-    return NSBitmapImageRep(cgImage: tagged).representation(using: .jpeg, properties: [.compressionFactor: 0.80])
+    let data = NSBitmapImageRep(cgImage: tagged).representation(using: .jpeg, properties: [.compressionFactor: 0.80])
+    if let data {
+        trace("jpeg", "w=\(image.width) h=\(image.height) bytes=\(data.count)")
+    }
+    return data
 }
 
 func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
@@ -3653,6 +3658,35 @@ func kickStageFetch() {
     }
 }
 
+func kickCaptureWarmup(_ window: SCWindow) {
+    let box = ShareBox()
+    captureWarm = box
+    Task { @MainActor in
+        defer { box.done = true }
+        // FigVideoQueue setup. The pixels are discarded; getScreenshot reads the size later.
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let config = SCStreamConfiguration()
+        config.width = 320
+        config.height = 240
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        _ = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        trace("captureWarm", msSinceAddToStage())
+    }
+}
+
+func awaitShareBox(_ box: ShareBox) async {
+    let deadline = Date().addingTimeInterval(3)
+    while !box.done && Date() < deadline {
+        await Task.yield()
+        if box.done { break }
+        try? await Task.sleep(nanoseconds: 4_000_000)
+    }
+}
+
 @MainActor
 func takeStageWindows() async -> SCShareableContent? {
     if let box = stageFetch {
@@ -3707,28 +3741,12 @@ func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
 
 /// One-shot ScreenCaptureKit capture. getScreenshot always starts this when it is called.
 /// A result that is still a strip tile is retried once and still returned.
-func isSkinnyFrame(_ size: (Int, Int)) -> Bool {
-    size.0 < 200 || size.1 < 200
-}
-
 func lockShotSize(_ wid: CGWindowID, _ fallbackW: Int, _ fallbackH: Int) -> (Int, Int) {
-    let fallback = (max(fallbackW, 1), max(fallbackH, 1))
-    var size = stagePointSize(wid) ?? fallback
-    // A strip tile or a one-sided sliver is mid-animation. Wait until the window has a real frame.
-    let deadline = Date().addingTimeInterval(0.45)
-    while isSkinnyFrame((max(size.0, 1), max(size.1, 1))) && Date() < deadline {
-        pump(0.02)
-        if let next = stagePointSize(wid) { size = next } else { break }
-    }
-    var width = max(size.0, 1)
-    var height = max(size.1, 1)
-    if isSkinnyFrame((width, height)) && !isSkinnyFrame(fallback) {
-        width = fallback.0
-        height = fallback.1
-        trace("shotSize", "sliver=\(size.0)x\(size.1) ax=\(width)x\(height)" + msSinceAddToStage())
-    } else {
-        trace("shotSize", "cg=\(width)x\(height)" + msSinceAddToStage())
-    }
+    // One read, at send. The reference sizes from the live window at that moment.
+    let size = stagePointSize(wid) ?? (fallbackW, fallbackH)
+    let width = max(size.0, 1)
+    let height = max(size.1, 1)
+    trace("shotSize", "cg=\(width)x\(height)" + msSinceAddToStage())
     return (width, height)
 }
 
@@ -4323,15 +4341,33 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "tree":
         finishPendingUndo()
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let warm = message["warm"] as? Bool == true
         if stageWindowPending {
-            // Let the window list start before the accessibility walk so it can finish during it.
-            for _ in 0..<4 {
+            // A list that already finished would not extend a short getAXState. Start a fresh one.
+            if !warm && stageFetch?.done != false {
+                kickStageFetch()
+            }
+            await Task.yield()
+            await Task.yield()
+            if warm, let content = stageFetch?.content, let window = focusedWindow(elementApp(app)),
+               let wid = axWindowID(window), let scWindow = shareableWindow(content, wid) {
+                kickCaptureWarmup(scWindow)
                 await Task.yield()
-                if stageFetch?.done == true { break }
             }
         }
         let built = try buildTree(app)
         publishTree(built)
+        if warm && captureWarm == nil, let window = focusedWindow(elementApp(app)),
+           let wid = axWindowID(window) {
+            let listed = stageFetch?.content ?? await takeStageWindows()
+            if let listed, let scWindow = shareableWindow(listed, wid) {
+                kickCaptureWarmup(scWindow)
+            }
+        }
+        if let warmBox = captureWarm {
+            await awaitShareBox(warmBox)
+            captureWarm = nil
+        }
         if stageWindowPending {
             stageWindowPending = false
             if let window = focusedWindow(elementApp(app)) {

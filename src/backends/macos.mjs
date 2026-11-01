@@ -57,7 +57,11 @@ export function createMacosBackend(options = {}) {
       return result.app || null;
     },
     async tree(app, options = {}) {
-      const result = await client.request("tree", { query: app.id, stage: options.stage === true });
+      const result = await client.request("tree", {
+        query: app.id,
+        stage: options.stage === true,
+        warm: options.warm === true,
+      });
       return result.snapshot;
     },
     async restoreMinimized(app, options = {}) {

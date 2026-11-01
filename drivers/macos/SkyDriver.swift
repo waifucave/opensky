@@ -4359,7 +4359,12 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         publishTree(built)
         if warm && captureWarm == nil, let window = focusedWindow(elementApp(app)),
            let wid = axWindowID(window) {
-            let listed = stageFetch?.content ?? await takeStageWindows()
+            let listed: SCShareableContent?
+            if let ready = stageFetch?.content {
+                listed = ready
+            } else {
+                listed = await takeStageWindows()
+            }
             if let listed, let scWindow = shareableWindow(listed, wid) {
                 kickCaptureWarmup(scWindow)
             }

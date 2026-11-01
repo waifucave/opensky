@@ -65,13 +65,21 @@ export function createMacosBackend(options = {}) {
       return result.snapshot;
     },
     async restoreMinimized(app, options = {}) {
-      return client.request("unminimize", { query: app.id, settle: options.settle !== false });
+      return client.request("unminimize", {
+        query: app.id,
+        settle: options.settle !== false,
+        early: options.early === true,
+      });
     },
     async settleRestored(app) {
       return client.request("settle_window", { query: app.id });
     },
-    async screenshot({ app, path: file }) {
-      return client.request("screenshot", { query: app.id, path: file }, 20000);
+    async screenshot({ app, path: file, queryBeforeSize = false }) {
+      return client.request("screenshot", {
+        query: app.id,
+        path: file,
+        queryBeforeSize: queryBeforeSize === true,
+      }, 20000);
     },
     async click({ app, x, y, button, count, key, duration, elementIndex, accessibilityOnly }) {
       return client.request("click", {

@@ -145,10 +145,13 @@ export class Sky {
     return cached;
   }
 
-  beginUnpark(query) {
+  beginUnpark(query, options = {}) {
     if (this.backend.platform !== "macos" || typeof this.backend.restoreMinimized !== "function") return null;
     traceJs("getAppStart");
-    const pending = this.backend.restoreMinimized({ id: String(query ?? "") }, { settle: false });
+    const pending = this.backend.restoreMinimized({ id: String(query ?? "") }, {
+      settle: false,
+      early: options.early === true,
+    });
     pending.catch(() => {});
     return pending;
   }
@@ -299,7 +302,9 @@ export class Sky {
     const screenshot = shotAhead
       ?? (args?.capture === false
         ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
-        : await this.#screenshot(app, snapshot));
+        : await this.#screenshot(app, snapshot, {
+            queryBeforeSize: this.backend.platform === "macos",
+          }));
     const state = {
       app: app.path || app.id,
       screenshot,
@@ -674,7 +679,12 @@ export class Sky {
     if (existsSync(file)) file = path.join(shotDir, `${label} Screenshot ${stamp} ${this.now()}.${ext}`);
     let image;
     try {
-      image = await this.backend.screenshot({ app, snapshot, path: file });
+      image = await this.backend.screenshot({
+        app,
+        snapshot,
+        path: file,
+        queryBeforeSize: options.queryBeforeSize === true,
+      });
     } catch (error) {
       return {
         url: null,

@@ -256,7 +256,7 @@ export function createDispatch(sky, hooks = {}) {
       return { value: null };
     }
     if (method === "getAXState") {
-      const unpark = sky.beginUnpark?.(app) ?? null;
+      const unpark = sky.beginUnpark?.(app, { early: true }) ?? null;
       const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, action: "get_app_state", unpark, hold: false });
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
       return { value: state.text, emits };

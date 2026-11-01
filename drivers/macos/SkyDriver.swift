@@ -1506,7 +1506,29 @@ var warmFrontRestore = false
 /// The focus decision is taken from this pre-restore snapshot. Only a getApp read omits the
 /// focus line, and only when AXMain was false. The focus undo is deferred so it does not
 /// delay captureStart.
-func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true) -> [String: Any] {
+func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ early: Bool = false) -> [String: Any] {
+    // getAXState of a window whose app is already front. The full window list was
+    // running before AXAddToStage and pushing motion to 74–80 ms (ref 49–60).
+    // Switch-park and getApp keep that list first.
+    if early, let wid = axWindowID(window) {
+        let previous = NSWorkspace.shared.frontmostApplication
+        var ownerPid: pid_t = 0
+        AXUIElementGetPid(window, &ownerPid)
+        if previous?.processIdentifier == ownerPid, let button = stripButton(containing: wid) {
+            let minimized = minimizedFlag(window)
+            let isMain = boolAttr(window, "AXMain") == true
+            let omitFocus = !isMain
+            trace("shelved", "min=\(minimized) main=\(isMain)")
+            trace("focus", "omit=\(omitFocus) main=\(isMain) front=true")
+            _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
+            _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
+            addToStageAt = ProcessInfo.processInfo.systemUptime
+            trace("addToStage", "wid=\(wid)")
+            trace("unpark", "addToStage" + msSinceGetAppStart())
+            if settle { waitUntilCGMatchesAX(window, wid) }
+            return ["omitFocus": omitFocus, "main": isMain, "front": true, "restored": true, "minimized": minimized, "parked": true]
+        }
+    }
     let minimized = minimizedFlag(window)
     let parked = windowIsParked(window)
     let unchanged = ["omitFocus": false, "main": false, "front": false, "restored": false, "minimized": minimized, "parked": parked] as [String: Any]
@@ -4364,8 +4386,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         warmFrontRestore = false
         let warm = requested || warmFromFront
         if stageWindowPending {
-            // A list that already finished would not extend a short getAXState. Start a fresh one.
-            if !warm && stageFetch?.done != false {
+            // Switch-park getAXState. A list kicked at AXAddToStage is joined below.
+            // Starting another one after it had already finished held the return past the reference.
+            if !warm && stageFetch == nil {
                 kickStageFetch()
             }
             // getApp keeps the list after AXAddToStage and lets the warm-up overlap the tree.
@@ -4440,9 +4463,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         getAppStartedAt = ProcessInfo.processInfo.systemUptime
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         let settle = message["settle"] as? Bool ?? true
+        let early = message["early"] as? Bool == true
         var decision: [String: Any] = ["ok": true, "omitFocus": false, "main": false, "front": false, "restored": false]
         if let window = focusedWindow(elementApp(app)) {
-            decision = restoreMinimizedWindow(window, settle)
+            decision = restoreMinimizedWindow(window, settle, early)
             if decision["restored"] as? Bool == true {
                 stageWindowPending = true
                 warmFrontRestore = decision["front"] as? Bool == true
@@ -4463,6 +4487,12 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             let stagedElement = staged.element
             let stagedWid = staged.wid
             stagedCapture = nil
+            if message["queryBeforeSize"] as? Bool == true {
+                // In-call get_app_state. The reference's size is the window at its
+                // send-time shareable-content query, which is later than the instant
+                // the accessibility walk returns.
+                _ = await prefetchShareableWindows()
+            }
             let axBox = axFrame(stagedElement)
             let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
             trace("handoff", "staged=1" + msSinceAddToStage())

@@ -1494,6 +1494,7 @@ struct StagedCapture {
 
 var stagedCapture: StagedCapture?
 var stageWindowPending = false
+var stageFetch: ShareBox?
 
 /// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
 /// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
@@ -3575,7 +3576,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) async -> (Da
                 captureNote("CGWindowListCreateImage boundsIgnoreFraming|bestResolution \(image.width)x\(image.height)")
                 if !growing && image.width >= 200 && image.height >= 200 {
                     if keep(image, axW, axH) { return }
-                } else if keep(image, growing ? liveW : imageW, growing ? liveH : imageH) { return }
+                } else if keep(image, liveW, liveH) { return }
             }
             let pointW = max(Int(basis.width.rounded()), 1)
             let pointH = max(Int(basis.height.rounded()), 1)
@@ -3645,6 +3646,30 @@ func prefetchShareableWindows() async -> SCShareableContent? {
     try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
 }
 
+func kickStageFetch() {
+    let box = ShareBox()
+    stageFetch = box
+    Task { @MainActor in
+        box.content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        box.done = true
+    }
+}
+
+@MainActor
+func takeStageWindows() async -> SCShareableContent? {
+    if let box = stageFetch {
+        let deadline = Date().addingTimeInterval(1.5)
+        while !box.done && Date() < deadline {
+            await Task.yield()
+            if box.done { break }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        stageFetch = nil
+        if let content = box.content { return content }
+    }
+    return await prefetchShareableWindows()
+}
+
 struct LiveFrame {
     var image: CGImage
     var pointW: Int
@@ -3684,20 +3709,25 @@ func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
 
 /// One-shot ScreenCaptureKit capture. getScreenshot always starts this when it is called.
 /// A result that is still a strip tile is retried once and still returned.
+func isSkinnyFrame(_ size: (Int, Int)) -> Bool {
+    size.0 < 200 || size.1 < 200
+}
+
 func lockShotSize(_ wid: CGWindowID, _ fallbackW: Int, _ fallbackH: Int) -> (Int, Int) {
     let fallback = (max(fallbackW, 1), max(fallbackH, 1))
     var size = stagePointSize(wid) ?? fallback
-    let deadline = Date().addingTimeInterval(0.22)
-    while isStripTile((max(size.0, 1), max(size.1, 1))) && Date() < deadline {
+    // A strip tile or a one-sided sliver is mid-animation. Wait until the window has a real frame.
+    let deadline = Date().addingTimeInterval(0.45)
+    while isSkinnyFrame((max(size.0, 1), max(size.1, 1))) && Date() < deadline {
         pump(0.02)
         if let next = stagePointSize(wid) { size = next } else { break }
     }
     var width = max(size.0, 1)
     var height = max(size.1, 1)
-    if isStripTile((width, height)) && !isStripTile(fallback) {
+    if isSkinnyFrame((width, height)) && !isSkinnyFrame(fallback) {
         width = fallback.0
         height = fallback.1
-        trace("shotSize", "tile=\(size.0)x\(size.1) ax=\(width)x\(height)" + msSinceAddToStage())
+        trace("shotSize", "sliver=\(size.0)x\(size.1) ax=\(width)x\(height)" + msSinceAddToStage())
     } else {
         trace("shotSize", "cg=\(width)x\(height)" + msSinceAddToStage())
     }
@@ -4295,13 +4325,19 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "tree":
         finishPendingUndo()
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        if stageWindowPending {
+            // Let the window list start before the accessibility walk so it can finish during it.
+            for _ in 0..<4 {
+                await Task.yield()
+                if stageFetch?.done == true { break }
+            }
+        }
         let built = try buildTree(app)
         publishTree(built)
         if stageWindowPending {
-            let list = message["stage"] as? Bool == true
             stageWindowPending = false
-            if list, let window = focusedWindow(elementApp(app)) {
-                let listed = await prefetchShareableWindows()
+            if let window = focusedWindow(elementApp(app)) {
+                let listed = await takeStageWindows()
                 trace("windowList", "ready=\(listed != nil)")
                 let wid = axWindowID(window)
                 if let listed, let wid, let scWindow = shareableWindow(listed, wid) {
@@ -4325,6 +4361,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             decision = restoreMinimizedWindow(window, settle)
             if decision["restored"] as? Bool == true {
                 stageWindowPending = true
+                kickStageFetch()
             }
         }
         trace("unparkDone", msSinceGetAppStart() + msSinceAddToStage())
@@ -4352,6 +4389,24 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
         }
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
+            if windowIsParked(window) {
+                _ = restoreMinimizedWindow(window, false)
+            }
+            let axBox = axFrame(window)
+            let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
+            trace("handoff", "fresh=1" + msSinceAddToStage())
+            let listed = await takeStageWindows()
+            if let listed, let scWindow = shareableWindow(listed, wid),
+               let shot = await captureLiveWindow(scWindow, window, wid, fixed) {
+                do {
+                    try shot.0.write(to: URL(fileURLWithPath: path))
+                    return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+                } catch {
+                    return screenshotError("Could not write the screenshot.", shot.1, shot.2)
+                }
+            }
+        }
         return await screenshot(message, app, try buildTree(app))
     case "settle_window":
         let app = try resolve(text(message["query"]) ?? "", launch: false)

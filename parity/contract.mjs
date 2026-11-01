@@ -349,7 +349,7 @@ export async function runContract() {
     assert.match(jpegFn, /CGColorSpaceCreateDeviceRGB\(\)/);
     assert.match(jpegFn, /setFillColor/);
     assert.match(jpegFn, /CGFloat\(targetH\) - drawH/);
-    assert.match(driver.slice(driver.indexOf("func lockShotSize"), driver.indexOf("@MainActor\nfunc captureLiveWindow")), /isStripTile/);
+    assert.match(driver.slice(driver.indexOf("func lockShotSize"), driver.indexOf("@MainActor\nfunc captureLiveWindow")), /isSkinnyFrame/);
     assert.equal(app2IccDescription(jpegWithApp2(iccProfile("Display"))), "Display");
     assert.equal(app2IccDescription(Buffer.from([0xff, 0xd8, 0xff, 0xd9])), null);
     assert.match(driver, /CFRunLoopRun\(\)/);

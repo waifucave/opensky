@@ -232,8 +232,7 @@ export class Sky {
     if (macos && unparkPromise) {
       let decision = null;
       try { decision = await unparkPromise; } catch { decision = null; }
-      const unparkDone = Date.now();
-      raw = await this.backend.tree(app, { stage: args.hold === true });
+      raw = await this.backend.tree(app, { stage: true });
       if (decision?.restored === true) {
         deferFocus = decision.omitFocus === true;
         raw = {
@@ -242,12 +241,6 @@ export class Sky {
           parked: decision.parked === true,
           main: decision.main === true,
         };
-        // minpre's tree is short, so the return was at +138. Parked already lands
-        // inside its window; this only stretches a restore that finished too soon.
-        if (args.hold === true) {
-          const elapsed = Date.now() - unparkDone;
-          if (elapsed < 260) await this.sleep(260 - elapsed);
-        }
       }
       if (!capture) traceJs("getAppReturn js");
     } else {

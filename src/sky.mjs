@@ -642,12 +642,7 @@ export class Sky {
 
   async captureFresh(query, options = {}) {
     traceJs("captureFresh");
-    // approve already asked the driver whether this cached app had quit. A second
-    // round trip here runs while a restore is in progress and the size read lands later.
-    let app = this.remembersApp(query);
-    if (!app || app.isRunning === false) {
-      app = await this.forgetIfQuit(query) ?? await this.backend.ensureApp(query, { background: true });
-    }
+    const app = await this.forgetIfQuit(query) ?? await this.backend.ensureApp(query, { background: true });
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;

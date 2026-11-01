@@ -4359,15 +4359,19 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         // Minimised-into-the-strip: that app was already front, so this getAXState pays the same
         // discarded capture as getApp. Switch-park (another app was front) does not.
+        let requested = message["warm"] as? Bool == true
         let warmFromFront = warmFrontRestore
         warmFrontRestore = false
-        let warm = message["warm"] as? Bool == true || warmFromFront
+        let warm = requested || warmFromFront
         if stageWindowPending {
             // A list that already finished would not extend a short getAXState. Start a fresh one.
             if !warm && stageFetch?.done != false {
                 kickStageFetch()
             }
-            if warmFromFront && stageFetch != nil && stageFetch?.content == nil {
+            // getApp keeps the list after AXAddToStage and lets the warm-up overlap the tree.
+            // Waiting for that list first pulled minpre forward by 50–80 ms.
+            // A front-app getAXState does wait, so its discarded capture can start.
+            if warmFromFront && !requested && stageFetch != nil && stageFetch?.content == nil {
                 await waitForStageContent()
             }
             await Task.yield()
@@ -4378,9 +4382,27 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 await Task.yield()
             }
         }
+        if warmFromFront && !requested {
+            // Discarded capture first. The accessibility tree is what getAXState still
+            // has to do after FigVideoQueue; overlapping it returned at +82..+97,
+            // 22–38 ms before the reference's earliest return.
+            if captureWarm == nil, let window = focusedWindow(elementApp(app)),
+               let wid = axWindowID(window) {
+                if stageFetch?.content == nil {
+                    await waitForStageContent()
+                }
+                if let listed = stageFetch?.content, let scWindow = shareableWindow(listed, wid) {
+                    kickCaptureWarmup(scWindow)
+                }
+            }
+            if let warmBox = captureWarm {
+                await awaitShareBox(warmBox)
+                captureWarm = nil
+            }
+        }
         let built = try buildTree(app)
         publishTree(built)
-        if warm && captureWarm == nil, let window = focusedWindow(elementApp(app)),
+        if requested && captureWarm == nil, let window = focusedWindow(elementApp(app)),
            let wid = axWindowID(window) {
             let listed: SCShareableContent?
             if let ready = stageFetch?.content {
@@ -4392,7 +4414,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 kickCaptureWarmup(scWindow)
             }
         }
-        if let warmBox = captureWarm {
+        if !(warmFromFront && !requested), let warmBox = captureWarm {
             await awaitShareBox(warmBox)
             captureWarm = nil
         }
@@ -4441,19 +4463,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             let stagedElement = staged.element
             let stagedWid = staged.wid
             stagedCapture = nil
-            // CG at the start of this command. The accessibility frame is only fetched when
-            // that read is still a Dock tile.
-            let live = stagePointSize(stagedWid)
-            let fixed: (Int, Int)
-            if let live, !isStripTile(live) {
-                let width = max(live.0, 1)
-                let height = max(live.1, 1)
-                trace("shotSize", "cg=\(width)x\(height)" + msSinceAddToStage())
-                fixed = (width, height)
-            } else {
-                let axBox = axFrame(stagedElement)
-                fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
-            }
+            let axBox = axFrame(stagedElement)
+            let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
             trace("handoff", "staged=1" + msSinceAddToStage())
             if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid, fixed) {
                 do {
@@ -4466,25 +4477,11 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         }
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
-            let parkedNow = windowIsParked(window)
-            if parkedNow {
-                // The shareable-content query runs while the window is still a tile, then
-                // AXAddToStage. The size is the next CG read, which is the send.
-                if stageFetch == nil { kickStageFetch() }
+            if windowIsParked(window) {
                 _ = restoreMinimizedWindow(window, false)
             }
-            // CG at send, before the accessibility frame. A Dock tile uses that frame instead.
-            let live = stagePointSize(wid)
-            let fixed: (Int, Int)
-            if let live, !isStripTile(live) {
-                let width = max(live.0, 1)
-                let height = max(live.1, 1)
-                trace("shotSize", "cg=\(width)x\(height)" + msSinceAddToStage())
-                fixed = (width, height)
-            } else {
-                let axBox = axFrame(window)
-                fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
-            }
+            let axBox = axFrame(window)
+            let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
             trace("handoff", "fresh=1" + msSinceAddToStage())
             let listed = await takeStageWindows()
             if let listed, let scWindow = shareableWindow(listed, wid),

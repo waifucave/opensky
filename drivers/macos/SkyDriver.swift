@@ -1500,6 +1500,13 @@ var stagedCapture: StagedCapture?
 var stageWindowPending = false
 var stageFetch: ShareBox?
 var captureWarm: ShareBox?
+/// Stream opened while the window is still parked, so AXAddToStage does not pay stream startup.
+var liveCapture: LiveCapture?
+var streamGeneration = 0
+var streamStartAt: TimeInterval = 0
+var streamStartTraced = false
+/// Set for the AXAddToStage that belongs to the current stream generation.
+var stageNoted = false
 /// Set when a restore's target app was already front (minimised into the strip). The next
 /// tree pays the same discarded capture warm-up as getApp. Switch-park leaves this false.
 var warmFrontRestore = false
@@ -1526,7 +1533,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
             trace("focus", "omit=\(omitFocus) main=\(isMain) front=true")
             _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
             _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
-            addToStageAt = ProcessInfo.processInfo.systemUptime
+            noteAddToStage()
             trace("addToStage", "wid=\(wid)")
             trace("unpark", "addToStage" + msSinceGetAppStart())
             if settle { waitUntilCGMatchesAX(window, wid) }
@@ -1557,7 +1564,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
         _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
         // Minimised into the strip: that app is already front, so this does not run and it stays front.
         // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
-        addToStageAt = ProcessInfo.processInfo.systemUptime
+        noteAddToStage()
         trace("addToStage", "wid=\(wid)")
         trace("unpark", "addToStage" + msSinceGetAppStart())
         if !minimized, let previous, previous.processIdentifier != ownerPid {
@@ -1630,6 +1637,25 @@ func msSinceAddToStage() -> String {
     return String(format: " dt=%.0f", (ProcessInfo.processInfo.systemUptime - addToStageAt) * 1000)
 }
 
+func noteAddToStage() {
+    addToStageAt = ProcessInfo.processInfo.systemUptime
+    stageNoted = true
+    liveCapture?.stamp()
+    traceStreamStartIfNeeded()
+}
+
+func markStreamStart(_ generation: Int) {
+    guard generation == streamGeneration else { return }
+    streamStartAt = ProcessInfo.processInfo.systemUptime
+    traceStreamStartIfNeeded()
+}
+
+func traceStreamStartIfNeeded() {
+    guard stageNoted, streamStartAt > 0, !streamStartTraced else { return }
+    streamStartTraced = true
+    trace("streamStart", String(format: "dt=%.0f", (streamStartAt - addToStageAt) * 1000))
+}
+
 func msSinceGetAppStart() -> String {
     guard getAppStartedAt > 0 else { return "" }
     return String(format: " since=%.0f", (ProcessInfo.processInfo.systemUptime - getAppStartedAt) * 1000)
@@ -1691,6 +1717,7 @@ func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ 
 /// - `windowList ready=<bool>` when the ScreenCaptureKit list returns, before AXAddToStage.
 /// - `addToStage cg=<w>x<h>` is the origin for the `dt=<ms>` fields below.
 /// - `scWindow hit=<bool> n=<count>` after the prefetched list is searched, before AXAddToStage.
+/// - `streamStart dt=<ms>` when the capture stream is started. Negative when that is before AXAddToStage.
 /// - `handoff dt=<ms>` immediately after AXAddToStage, before any capture work.
 /// - `undoBegin dt=<ms>` when the focus undo is armed. A global queue fires it `undoDelay` later, not the capture loop.
 /// - `liveFrame ax=<w>x<h> cg=<w>x<h> dt=<ms>` AX size and a fresh CGWindowListCopyWindowInfo read at capture time.
@@ -3716,32 +3743,43 @@ func awaitShareBox(_ box: ShareBox) async {
     }
 }
 
-/// The first sample buffer from a stream. `startCapture` itself does not return until the
-/// stream is fully up, which is well after the window has started moving.
-final class FirstFrameOutput: NSObject, SCStreamOutput, @unchecked Sendable {
+/// A capture stream opened before AXAddToStage. The parked walk waits until it has
+/// delivered a frame. After the unpark, getApp waits only for the next frame.
+final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     private let lock = NSLock()
+    private var frames = 0
+    private var unparkMark = -1
+    private var target = Int.max
     private var continuation: CheckedContinuation<Void, Never>?
-    private var fired = false
+    private var failed = false
+    private var ready = false
+    private var wantReady = false
+    private var stream: SCStream?
 
-    func arm(_ continuation: CheckedContinuation<Void, Never>) {
+    var hasStream: Bool {
         lock.lock()
-        if fired {
-            lock.unlock()
-            continuation.resume()
-            return
-        }
-        self.continuation = continuation
+        let open = stream != nil
+        lock.unlock()
+        return open
+    }
+
+    func stamp() {
+        lock.lock()
+        unparkMark = frames
         lock.unlock()
     }
 
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        _ = sampleBuffer
+    func unparkFrames() -> Int {
         lock.lock()
-        if fired {
-            lock.unlock()
-            return
-        }
-        fired = true
+        let mark = unparkMark
+        lock.unlock()
+        return mark
+    }
+
+    func fail() {
+        lock.lock()
+        failed = true
+        wantReady = false
         let pending = continuation
         continuation = nil
         lock.unlock()
@@ -3750,55 +3788,186 @@ final class FirstFrameOutput: NSObject, SCStreamOutput, @unchecked Sendable {
 
     func finish() {
         lock.lock()
-        if fired {
-            lock.unlock()
-            return
-        }
-        fired = true
+        wantReady = false
         let pending = continuation
         continuation = nil
         lock.unlock()
         pending?.resume()
     }
 
-    func firstFrame() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            arm(continuation)
+    func takeStream() -> SCStream? {
+        lock.lock()
+        let current = stream
+        stream = nil
+        lock.unlock()
+        return current
+    }
+
+    func signalReady() {
+        lock.lock()
+        ready = true
+        let pending = wantReady ? continuation : nil
+        if pending != nil {
+            continuation = nil
+            wantReady = false
         }
+        lock.unlock()
+        pending?.resume()
+    }
+
+    /// Parked walk: the stream's pipeline is up. A frame is enough, and so is startCapture returning.
+    func waitUntilReady() async {
+        await parkedWait {
+            self.wantReady = true
+        } done: {
+            self.failed || self.ready || self.frames >= 1
+        }
+    }
+
+    func wait(until count: Int) async {
+        await parkedWait {
+            self.target = count
+        } done: {
+            self.failed || self.frames >= count
+        }
+    }
+
+    private func parkedWait(_ arm: @escaping () -> Void, done: @escaping () -> Bool) async {
+        let sleeper = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if Task.isCancelled { return }
+            self?.finish()
+        }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if done() {
+                lock.unlock()
+                c.resume()
+                return
+            }
+            arm()
+            continuation = c
+            lock.unlock()
+        }
+        sleeper.cancel()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        _ = sampleBuffer
+        lock.lock()
+        frames += 1
+        let hit = frames >= target || (wantReady && frames >= 1)
+        let pending = hit ? continuation : nil
+        if pending != nil {
+            continuation = nil
+            wantReady = false
+        }
+        lock.unlock()
+        pending?.resume()
+    }
+
+    @MainActor
+    func open(_ wid: CGWindowID, _ generation: Int) async {
+        guard generation == streamGeneration else { return }
+        guard let listed = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+              let scWindow = listed.windows.first(where: { $0.windowID == wid })
+        else {
+            fail()
+            return
+        }
+        guard generation == streamGeneration else { return }
+        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let config = SCStreamConfiguration()
+        config.width = 320
+        config.height = 240
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        let opened = SCStream(filter: filter, configuration: config, delegate: nil)
+        try? opened.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue.global(qos: .userInteractive))
+        lock.lock()
+        stream = opened
+        lock.unlock()
+        markStreamStart(generation)
+        try? await opened.startCapture()
+        if generation != streamGeneration {
+            try? await opened.stopCapture()
+            return
+        }
+        signalReady()
     }
 }
 
-/// Shareable-window list, then the first delivered frame. getApp is not held for
-/// `startCapture` returning, which lands after the unpark animation is already underway.
-func captureReadyAfterUnpark(_ window: AXUIElement) async {
-    if stageFetch == nil { kickStageFetch() }
-    await waitForStageContent()
-    guard let wid = axWindowID(window),
-          let listed = stageFetch?.content,
-          let scWindow = shareableWindow(listed, wid) else { return }
-    let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-    let config = SCStreamConfiguration()
-    config.width = 320
-    config.height = 240
-    config.scalesToFit = true
-    config.preservesAspectRatio = true
-    config.showsCursor = false
-    config.capturesAudio = false
-    config.pixelFormat = kCVPixelFormatType_32BGRA
-    let output = FirstFrameOutput()
-    let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-    try? stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue.global(qos: .userInteractive))
-    let starting = Task { try? await stream.startCapture() }
-    // Hang guard only. The return is the first sample buffer, not this deadline.
-    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3) { output.finish() }
-    await output.firstFrame()
-    trace("captureReady", "frame" + msSinceAddToStage())
-    // stopCapture does not return until the in-flight capture winds down, which is
-    // when the unpark animation finishes. getApp has already returned by then.
-    Task {
-        starting.cancel()
-        try? await stream.stopCapture()
+/// Switch-park getApp, and a minimized getAXState, need a stream that is already
+/// delivering frames when AXAddToStage runs. Front-app getApp keeps its discarded
+/// capture. Switch-park getAXState keeps the shareable-window list.
+func kickParkedStream(_ app: NSRunningApplication, _ tail: String) -> Bool {
+    guard tail == "auto" || tail == "list" else { return false }
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    // Front-app getApp keeps the discarded capture after unpark.
+    // Switch-park getAXState keeps the shareable-window list. Neither opens a stream here.
+    if (tail == "auto" && front) || (tail == "list" && !front) { return false }
+    guard let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return false }
+    if !minimizedFlag(window) && !windowIsParked(window) { return false }
+    retireLiveCapture()
+    streamGeneration += 1
+    streamStartAt = 0
+    streamStartTraced = false
+    stageNoted = false
+    let generation = streamGeneration
+    let capture = LiveCapture()
+    liveCapture = capture
+    Task { @MainActor in
+        await capture.open(wid, generation)
     }
+    return true
+}
+
+func awaitParkedStreamWarm() async {
+    guard let live = liveCapture else { return }
+    await live.waitUntilReady()
+}
+
+func retireLiveCapture() {
+    guard let live = liveCapture else { return }
+    liveCapture = nil
+    streamGeneration += 1
+    live.fail()
+    if let stream = live.takeStream() {
+        Task { try? await stream.stopCapture() }
+    }
+}
+
+/// The next frame from the stream that was already running before the unpark.
+/// A stream that is not warm yet is started here and still has to deliver a frame.
+/// Returning on the shareable-window list alone was early and produced an empty frame.
+func captureReadyAfterUnpark(_ window: AXUIElement) async {
+    if liveCapture?.hasStream != true {
+        liveCapture?.fail()
+        liveCapture = nil
+        streamGeneration += 1
+        streamStartAt = 0
+        streamStartTraced = false
+        let generation = streamGeneration
+        let capture = LiveCapture()
+        liveCapture = capture
+        if let wid = axWindowID(window) {
+            await capture.open(wid, generation)
+        } else {
+            capture.fail()
+        }
+    }
+    guard let live = liveCapture, live.hasStream else { return }
+    let mark = live.unparkFrames()
+    if mark < 0 {
+        await live.wait(until: 1)
+    } else {
+        await live.wait(until: mark + 1)
+    }
+    trace("captureReady", "frame" + msSinceAddToStage())
+    retireLiveCapture()
 }
 
 func warmAfterUnpark(_ window: AXUIElement) async {
@@ -4476,6 +4645,12 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "tree":
         finishPendingUndo()
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        // The parked walk runs before AXAddToStage. Start the capture stream here so the
+        // unpark does not pay stream startup. Front-app and list-only reads do not.
+        let tail = text(message["tail"]) ?? ""
+        let warming = kickParkedStream(app, tail)
+        if !warming { retireLiveCapture() }
+        if warming { await Task.yield() }
         // Minimised-into-the-strip: that app was already front, so this getAXState pays the same
         // discarded capture as getApp. Switch-park (another app was front) does not.
         let requested = message["warm"] as? Bool == true
@@ -4552,6 +4727,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 }
             }
         }
+        if warming {
+            await awaitParkedStreamWarm()
+        }
         trace("treeDone", msSinceAddToStage())
         trace("getAppReturn", "driver" + msSinceAddToStage())
         return ["snapshot": built.snapshot]
@@ -4570,20 +4748,26 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 let front = decision["front"] as? Bool == true
                 warmFrontRestore = front
                 if tail == "warm" || (tail == "auto" && front) {
+                    retireLiveCapture()
                     await warmAfterUnpark(window)
                 } else if tail == "auto" || (tail == "list" && front) {
-                    // Parked getApp, and a minimized getAXState. The list alone returns
-                    // early; the discarded frame returns late. Stop when the stream starts.
+                    // The stream was opened during the parked walk. This waits for one
+                    // frame from it, not for a new stream to start.
                     await captureReadyAfterUnpark(window)
                 } else if tail == "list" {
+                    retireLiveCapture()
                     if stageFetch == nil { kickStageFetch() }
                     await waitForStageContent()
                 } else {
+                    retireLiveCapture()
                     kickStageFetch()
                 }
             } else {
                 warmFrontRestore = false
+                retireLiveCapture()
             }
+        } else {
+            retireLiveCapture()
         }
         trace("unparkDone", msSinceGetAppStart() + msSinceAddToStage())
         // dt is ms after AXAddToStage. The window's first motion is a few ms after that.

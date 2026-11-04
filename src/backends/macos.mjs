@@ -61,6 +61,7 @@ export function createMacosBackend(options = {}) {
         query: app.id,
         stage: options.stage === true,
         warm: options.warm === true,
+        tail: options.tail ?? "",
       });
       return result.snapshot;
     },

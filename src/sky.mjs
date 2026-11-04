@@ -213,10 +213,10 @@ export class Sky {
     const query = required(args?.app, "app");
     const capture = args?.capture !== false;
     const macos = this.backend.platform === "macos" && this.backend.restoreMinimized;
-    // A state read with capture:false (getApp / getAXState) unparks after the tree.
-    // getApp warms only when that app is already front. Switch-park and getAXState
-    // stop after one shareable-window list, so the following shot is still early.
-    // Plain get_app_state leaves a parked Stage Manager window on its strip tile.
+    // A state read with capture:false (getApp / getAXState) walks the tree, then unparks.
+    // Switch-park getApp and a minimized getAXState open their capture stream during that
+    // walk. The unpark then waits for one frame from the stream that is already running.
+    // Front-app getApp still warms after the unpark. Plain get_app_state does not unpark.
     const restoreTail = args?.capture === false ? (args?.hold === true ? "auto" : "list") : "";
     let app = this.remembersApp(query);
     if (!app || app.isRunning === false) {
@@ -234,7 +234,7 @@ export class Sky {
     let raw;
     if (macos && restoreTail) {
       traceJs("getAppStart");
-      raw = await this.backend.tree(app, { stage: true, warm: false });
+      raw = await this.backend.tree(app, { stage: true, warm: false, tail: restoreTail });
       let decision = null;
       try {
         decision = await this.backend.restoreMinimized(app, { settle: false, tail: restoreTail });

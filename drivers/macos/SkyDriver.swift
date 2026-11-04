@@ -1510,6 +1510,16 @@ var stageNoted = false
 /// Set when a restore's target app was already front (minimised into the strip). The next
 /// tree pays the same discarded capture warm-up as getApp. Switch-park leaves this false.
 var warmFrontRestore = false
+/// AXMain from the accessibility walk, before a capture stream can make the window main.
+var preStreamMain: Bool?
+
+func consumePreStreamMain(_ live: Bool) -> Bool {
+    if let cached = preStreamMain {
+        preStreamMain = nil
+        return cached
+    }
+    return live
+}
 
 /// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
 /// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
@@ -1527,7 +1537,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
         AXUIElementGetPid(window, &ownerPid)
         if previous?.processIdentifier == ownerPid, let button = stripButton(containing: wid) {
             let minimized = minimizedFlag(window)
-            let isMain = boolAttr(window, "AXMain") == true
+            let isMain = consumePreStreamMain(boolAttr(window, "AXMain") == true)
             let omitFocus = !isMain
             trace("shelved", "min=\(minimized) main=\(isMain)")
             trace("focus", "omit=\(omitFocus) main=\(isMain) front=true")
@@ -1543,8 +1553,12 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
     let minimized = minimizedFlag(window)
     let parked = windowIsParked(window)
     let unchanged = ["omitFocus": false, "main": false, "front": false, "restored": false, "minimized": minimized, "parked": parked] as [String: Any]
-    if !minimized && !parked { return unchanged }
+    if !minimized && !parked {
+        preStreamMain = nil
+        return unchanged
+    }
     guard let wid = axWindowID(window) else {
+        preStreamMain = nil
         if minimized {
             _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
         }
@@ -1553,7 +1567,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
     let previous = NSWorkspace.shared.frontmostApplication
     var ownerPid: pid_t = 0
     AXUIElementGetPid(window, &ownerPid)
-    let isMain = boolAttr(window, "AXMain") == true
+    let isMain = consumePreStreamMain(boolAttr(window, "AXMain") == true)
     let targetFront = previous?.processIdentifier == ownerPid
     let omitFocus = !isMain
     trace("shelved", "min=\(minimized) main=\(isMain)")
@@ -3743,8 +3757,68 @@ func awaitShareBox(_ box: ShareBox) async {
     }
 }
 
-/// A capture stream opened before AXAddToStage. The parked walk waits until it has
-/// delivered a frame. After the unpark, getApp waits only for the next frame.
+struct StreamFrameInfo {
+    var status: SCFrameStatus?
+    var contentRect: CGRect?
+    var scale: CGFloat?
+    var displaySeconds: Double?
+}
+
+func rectFromAttachment(_ value: Any?) -> CGRect? {
+    guard let value else { return nil }
+    if let value = value as? NSValue { return value.cgRectValue }
+    if let dict = value as? NSDictionary, let rect = CGRect(dictionaryRepresentation: dict as CFDictionary) {
+        return rect
+    }
+    return nil
+}
+
+func secondsFromAttachment(_ value: Any?) -> Double? {
+    guard let value else { return nil }
+    if let time = value as? CMTime, time.isValid, time.timescale != 0 {
+        return CMTimeGetSeconds(time)
+    }
+    if let value = value as? NSValue {
+        var time = CMTime.zero
+        value.getValue(&time)
+        if time.isValid, time.timescale != 0 { return CMTimeGetSeconds(time) }
+    }
+    if let dict = value as? NSDictionary,
+       let raw = (dict["value"] as? NSNumber)?.int64Value,
+       let scale = (dict["timescale"] as? NSNumber)?.int32Value, scale != 0 {
+        return Double(raw) / Double(scale)
+    }
+    return nil
+}
+
+func streamFrameInfo(_ sampleBuffer: CMSampleBuffer) -> StreamFrameInfo {
+    var info = StreamFrameInfo(status: nil, contentRect: nil, scale: nil, displaySeconds: nil)
+    let presented = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+    if presented.isValid, presented.timescale != 0 {
+        info.displaySeconds = CMTimeGetSeconds(presented)
+    }
+    guard let rows = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [NSDictionary],
+          let raw = rows.first else { return info }
+    func field(_ key: SCStreamFrameInfo) -> Any? { raw[key.rawValue] }
+    if let number = field(.status) as? NSNumber, let status = SCFrameStatus(rawValue: number.intValue) {
+        info.status = status
+    } else if let rawStatus = field(.status) as? Int, let status = SCFrameStatus(rawValue: rawStatus) {
+        info.status = status
+    }
+    info.contentRect = rectFromAttachment(field(.contentRect)) ?? rectFromAttachment(field(.boundingRect))
+    if let number = field(.scaleFactor) as? NSNumber {
+        info.scale = CGFloat(number.doubleValue)
+    } else if let number = field(.contentScale) as? NSNumber {
+        info.scale = CGFloat(number.doubleValue)
+    }
+    if let displayed = secondsFromAttachment(field(.displayTime)) {
+        info.displaySeconds = displayed
+    }
+    return info
+}
+
+/// A capture stream opened before AXAddToStage. The parked walk waits until it is up.
+/// After the unpark, getApp waits for a frame that is not the pre-unpark picture.
 final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     private let lock = NSLock()
     private var frames = 0
@@ -3754,6 +3828,12 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     private var failed = false
     private var ready = false
     private var wantReady = false
+    private var wantMotion = false
+    private var moved = false
+    private var baselineRect: CGRect?
+    private var baselineScale: CGFloat?
+    private var baselineDisplay: Double?
+    private var motionDetail = ""
     private var stream: SCStream?
 
     var hasStream: Bool {
@@ -3780,6 +3860,7 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         lock.lock()
         failed = true
         wantReady = false
+        wantMotion = false
         let pending = continuation
         continuation = nil
         lock.unlock()
@@ -3789,10 +3870,18 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     func finish() {
         lock.lock()
         wantReady = false
+        wantMotion = false
         let pending = continuation
         continuation = nil
         lock.unlock()
         pending?.resume()
+    }
+
+    func detail() -> String {
+        lock.lock()
+        let text = motionDetail
+        lock.unlock()
+        return text
     }
 
     func takeStream() -> SCStream? {
@@ -3838,6 +3927,16 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
+    /// The next sample after AXAddToStage is still the strip. Wait until a frame's own
+    /// attachments say the window has moved.
+    func waitForMotion() async {
+        await parkedWait {
+            self.wantMotion = true
+        } done: {
+            self.failed || self.moved
+        }
+    }
+
     private func parkedWait(_ arm: @escaping () -> Void, done: @escaping () -> Bool) async {
         let sleeper = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -3858,15 +3957,61 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         sleeper.cancel()
     }
 
+    func showsMotion(_ info: StreamFrameInfo) -> Bool {
+        if let status = info.status, status != .complete { return false }
+        let rectChanged: Bool = {
+            guard let rect = info.contentRect, let base = baselineRect else { return false }
+            return abs(rect.width - base.width) > 1 || abs(rect.height - base.height) > 1
+        }()
+        let scaleChanged: Bool = {
+            guard let scale = info.scale, let base = baselineScale else { return false }
+            return abs(scale - base) > 0.01
+        }()
+        if rectChanged || scaleChanged { return true }
+        // A sample queued before the unpark has a display time at or before AXAddToStage.
+        guard let display = info.displaySeconds, addToStageAt > 0, display > addToStageAt else { return false }
+        if let base = baselineDisplay, abs(base - addToStageAt) > 2 { return false }
+        if baselineDisplay == nil && abs(display - ProcessInfo.processInfo.systemUptime) > 2 { return false }
+        return true
+    }
+
+    func remember(_ info: StreamFrameInfo) {
+        if let rect = info.contentRect { baselineRect = rect }
+        if let scale = info.scale { baselineScale = scale }
+        if let display = info.displaySeconds { baselineDisplay = display }
+    }
+
+    func describe(_ info: StreamFrameInfo) -> String {
+        let status: String
+        if let raw = info.status {
+            status = String(describing: raw)
+        } else {
+            status = "unknown"
+        }
+        var text = " status=" + status
+        if let rect = info.contentRect {
+            text += " rect=\(Int(rect.width.rounded()))x\(Int(rect.height.rounded()))"
+        }
+        return text
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        _ = sampleBuffer
+        let info = streamFrameInfo(sampleBuffer)
         lock.lock()
         frames += 1
-        let hit = frames >= target || (wantReady && frames >= 1)
+        let beforeUnpark = unparkMark < 0 || frames <= unparkMark
+        if beforeUnpark {
+            remember(info)
+        } else if !moved && showsMotion(info) {
+            moved = true
+            motionDetail = describe(info)
+        }
+        let hit = frames >= target || (wantReady && frames >= 1) || (wantMotion && moved)
         let pending = hit ? continuation : nil
         if pending != nil {
             continuation = nil
             wantReady = false
+            wantMotion = false
         }
         lock.unlock()
         pending?.resume()
@@ -3963,14 +4108,12 @@ func captureReadyAfterUnpark(_ window: AXUIElement) async {
             capture.fail()
         }
     }
-    guard let live = liveCapture, live.hasStream else { return }
-    let mark = live.unparkFrames()
-    if mark < 0 {
-        await live.wait(until: 1)
-    } else {
-        await live.wait(until: mark + 1)
+    guard let live = liveCapture, live.hasStream else {
+        trace("captureReady", "miss" + msSinceAddToStage())
+        return
     }
-    trace("captureReady", "frame" + msSinceAddToStage())
+    await live.waitForMotion()
+    trace("captureReady", "frame" + live.detail() + msSinceAddToStage())
     retireLiveCapture()
 }
 
@@ -4652,9 +4795,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         // The parked walk runs before AXAddToStage. Start the capture stream here so the
         // unpark does not pay stream startup. Front-app and list-only reads do not.
         let tail = text(message["tail"]) ?? ""
-        let warming = kickParkedStream(app, tail)
-        if !warming { retireLiveCapture() }
-        if warming { await Task.yield() }
+        preStreamMain = nil
         // Minimised-into-the-strip: that app was already front, so this getAXState pays the same
         // discarded capture as getApp. Switch-park (another app was front) does not.
         let requested = message["warm"] as? Bool == true
@@ -4731,8 +4872,15 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 }
             }
         }
+        // The walk above is the pre-stream snapshot. Opening the stream first was making
+        // a minimized window AXMain, so getAXState grew a focus line.
+        let warming = kickParkedStream(app, tail)
         if warming {
+            preStreamMain = built.snapshot["main"] as? Bool
+            await Task.yield()
             await awaitParkedStreamWarm()
+        } else {
+            retireLiveCapture()
         }
         trace("treeDone", msSinceAddToStage())
         trace("getAppReturn", "driver" + msSinceAddToStage())
@@ -4751,13 +4899,13 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 stageWindowPending = true
                 let front = decision["front"] as? Bool == true
                 warmFrontRestore = front
-                if tail == "warm" || (tail == "auto" && front) {
+                if liveCapture != nil || (tail == "auto" && !front) || (tail == "list" && front) {
+                    // A stream opened during the walk stays on this path even if front
+                    // flips before the unpark. Dropping it returned the strip tile.
+                    await captureReadyAfterUnpark(window)
+                } else if tail == "warm" || (tail == "auto" && front) {
                     retireLiveCapture()
                     await warmAfterUnpark(window)
-                } else if tail == "auto" || (tail == "list" && front) {
-                    // The stream was opened during the parked walk. This waits for one
-                    // frame from it, not for a new stream to start.
-                    await captureReadyAfterUnpark(window)
                 } else if tail == "list" {
                     retireLiveCapture()
                     if stageFetch == nil { kickStageFetch() }

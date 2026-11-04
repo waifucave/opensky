@@ -214,8 +214,9 @@ export class Sky {
     const capture = args?.capture !== false;
     const macos = this.backend.platform === "macos" && this.backend.restoreMinimized;
     // A state read with capture:false (getApp / getAXState) walks the tree, then unparks.
-    // Switch-park getApp and a minimized getAXState open their capture stream during that
-    // walk. The unpark then waits for one frame from the stream that is already running.
+    // The walk is recorded before any capture stream, so a minimized getAXState keeps the
+    // focus line it had. Switch-park getApp and a minimized getAXState then open the stream
+    // and, after the unpark, wait for a frame that shows the window has moved.
     // Front-app getApp still warms after the unpark. Plain get_app_state does not unpark.
     const restoreTail = args?.capture === false ? (args?.hold === true ? "auto" : "list") : "";
     let app = this.remembersApp(query);

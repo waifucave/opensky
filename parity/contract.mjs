@@ -387,7 +387,9 @@ export async function runContract() {
     const stateFn = skySource.slice(skySource.indexOf("async get_app_state"), skySource.indexOf("async #stateFrom"));
     assert.equal(stateFn.indexOf("this.backend.tree") < stateFn.indexOf("restoreMinimized(app"), true);
     const treeFn = driver.slice(driver.indexOf('case "tree"'), driver.indexOf('case "unminimize"'));
-    assert.equal(treeFn.indexOf("kickParkedStream") > 0 && treeFn.indexOf("kickParkedStream") < treeFn.indexOf("buildTree(app)"), true);
+    assert.equal(treeFn.indexOf("buildTree(app)") > 0 && treeFn.indexOf("buildTree(app)") < treeFn.indexOf("kickParkedStream"), true);
+    assert.match(driver, /preStreamMain/);
+    assert.match(driver, /SCStreamFrameInfo/);
     assert.match(treeFn, /awaitParkedStreamWarm/);
     assert.match(driver, /streamStart/);
     const computerState = cuaSource.slice(cuaSource.indexOf('method === "get_app_state"'), cuaSource.indexOf("const skyMethod = method"));

@@ -3803,6 +3803,12 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         return current
     }
 
+    func storeStream(_ opened: SCStream) {
+        lock.lock()
+        stream = opened
+        lock.unlock()
+    }
+
     func signalReady() {
         lock.lock()
         ready = true
@@ -3887,9 +3893,7 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         config.pixelFormat = kCVPixelFormatType_32BGRA
         let opened = SCStream(filter: filter, configuration: config, delegate: nil)
         try? opened.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue.global(qos: .userInteractive))
-        lock.lock()
-        stream = opened
-        lock.unlock()
+        storeStream(opened)
         markStreamStart(generation)
         try? await opened.startCapture()
         if generation != streamGeneration {

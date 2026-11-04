@@ -3716,14 +3716,60 @@ func awaitShareBox(_ box: ShareBox) async {
     }
 }
 
-/// The list kicked at AXAddToStage. Does not clear it; the tree still hands the window to the screenshot.
-final class CaptureReadyOutput: NSObject, SCStreamOutput {
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {}
+/// The first sample buffer from a stream. `startCapture` itself does not return until the
+/// stream is fully up, which is well after the window has started moving.
+final class FirstFrameOutput: NSObject, SCStreamOutput, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var fired = false
+
+    func arm(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        if fired {
+            lock.unlock()
+            continuation.resume()
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        _ = sampleBuffer
+        lock.lock()
+        if fired {
+            lock.unlock()
+            return
+        }
+        fired = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume()
+    }
+
+    func finish() {
+        lock.lock()
+        if fired {
+            lock.unlock()
+            return
+        }
+        fired = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume()
+    }
+
+    func firstFrame() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            arm(continuation)
+        }
+    }
 }
 
-/// Shareable-content list, then the point where ScreenCaptureKit has started the stream.
-/// Waiting for the discarded frame to finish is later than today's sky; returning at the
-/// list alone is earlier. `startCapture` is the queue coming up.
+/// Shareable-window list, then the first delivered frame. getApp is not held for
+/// `startCapture` returning, which lands after the unpark animation is already underway.
 func captureReadyAfterUnpark(_ window: AXUIElement) async {
     if stageFetch == nil { kickStageFetch() }
     await waitForStageContent()
@@ -3739,16 +3785,16 @@ func captureReadyAfterUnpark(_ window: AXUIElement) async {
     config.showsCursor = false
     config.capturesAudio = false
     config.pixelFormat = kCVPixelFormatType_32BGRA
-    let output = CaptureReadyOutput()
+    let output = FirstFrameOutput()
     let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-    try? stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: nil)
-    do {
-        try await stream.startCapture()
-        try? await stream.stopCapture()
-        trace("captureReady", msSinceAddToStage())
-    } catch {
-        trace("captureReady", "error=1" + msSinceAddToStage())
-    }
+    try? stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue.global(qos: .userInteractive))
+    let starting = Task { try? await stream.startCapture() }
+    // Hang guard only. The return is the first sample buffer, not this deadline.
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3) { output.finish() }
+    await output.firstFrame()
+    starting.cancel()
+    try? await stream.stopCapture()
+    trace("captureReady", "frame" + msSinceAddToStage())
 }
 
 func warmAfterUnpark(_ window: AXUIElement) async {

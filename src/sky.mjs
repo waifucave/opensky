@@ -213,11 +213,9 @@ export class Sky {
     const query = required(args?.app, "app");
     const capture = args?.capture !== false;
     const macos = this.backend.platform === "macos" && this.backend.restoreMinimized;
-    let unparkPromise = args?.unpark ?? null;
-    if (macos && !unparkPromise) {
-      traceJs("getAppStart");
-      unparkPromise = this.backend.restoreMinimized({ id: query }, { settle: false });
-    }
+    // A state read with capture:false (getApp / getAXState) unparks after the tree.
+    // Plain get_app_state leaves a parked Stage Manager window on its strip tile.
+    const restoreTail = args?.capture === false ? (args?.hold === true ? "warm" : "auto") : "";
     let app = this.remembersApp(query);
     if (!app || app.isRunning === false) {
       app = await this.backend.ensureApp(query, { background: true });
@@ -232,10 +230,13 @@ export class Sky {
     let deferFocus = false;
     let shotAhead = null;
     let raw;
-    if (macos && unparkPromise) {
+    if (macos && restoreTail) {
+      traceJs("getAppStart");
+      raw = await this.backend.tree(app, { stage: true, warm: false });
       let decision = null;
-      try { decision = await unparkPromise; } catch { decision = null; }
-      raw = await this.backend.tree(app, { stage: true, warm: args.hold === true });
+      try {
+        decision = await this.backend.restoreMinimized(app, { settle: false, tail: restoreTail });
+      } catch { decision = null; }
       if (decision?.restored === true) {
         deferFocus = decision.omitFocus === true;
         raw = {
@@ -246,6 +247,8 @@ export class Sky {
         };
       }
       if (!capture) traceJs("getAppReturn js");
+    } else if (macos) {
+      raw = await this.backend.tree(app, { stage: true, warm: false });
     } else {
       raw = await this.backend.tree(app);
       if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
@@ -303,7 +306,7 @@ export class Sky {
       ?? (args?.capture === false
         ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
         : await this.#screenshot(app, snapshot, {
-            queryBeforeSize: this.backend.platform === "macos",
+            restore: this.backend.platform === "macos" ? false : undefined,
           }));
     const state = {
       app: app.path || app.id,
@@ -683,7 +686,7 @@ export class Sky {
         app,
         snapshot,
         path: file,
-        queryBeforeSize: options.queryBeforeSize === true,
+        restore: options.restore,
       });
     } catch (error) {
       return {

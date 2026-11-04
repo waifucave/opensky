@@ -351,8 +351,7 @@ export async function runContract() {
     assert.match(jpegFn, /CGFloat\(targetH\) - drawH/);
     const lockFn = driver.slice(driver.indexOf("func lockShotSize"), driver.indexOf("@MainActor\nfunc captureLiveWindow"));
     assert.match(lockFn, /stagePointSize/);
-    assert.match(lockFn, /isStripTile/);
-    assert.match(lockFn, /fallbackW > 200/);
+    assert.equal(lockFn.includes("isStripTile"), false);
     assert.equal(lockFn.includes("while "), false);
     assert.equal(driver.includes("isSkinnyFrame"), false);
     assert.match(driver, /warmFrontRestore/);
@@ -383,9 +382,12 @@ export async function runContract() {
     assert.match(driver, /case "lookup_running"/);
     assert.match(driver, /trace\("getAppStart"/);
     const getAppFn = cuaSource.slice(cuaSource.indexOf('if (name === "getApp")'), cuaSource.indexOf('if (name === "app")'));
-    assert.equal(getAppFn.indexOf("beginUnpark") < getAppFn.indexOf("appState"), true);
+    assert.equal(getAppFn.includes("beginUnpark"), false);
+    assert.match(getAppFn, /capture: false/);
     const stateFn = skySource.slice(skySource.indexOf("async get_app_state"), skySource.indexOf("async #stateFrom"));
-    assert.equal(stateFn.indexOf("restoreMinimized") < stateFn.indexOf("this.backend.tree"), true);
+    assert.equal(stateFn.indexOf("this.backend.tree") < stateFn.indexOf("restoreMinimized(app"), true);
+    const computerState = cuaSource.slice(cuaSource.indexOf('method === "get_app_state"'), cuaSource.indexOf("const skyMethod = method"));
+    assert.equal(computerState.includes("beginUnpark"), false);
     assert.match(driver, /captureRetry/);
     assert.match(driver, /splitStyledAtNewlines/);
     assert.match(driver, /com\.apple\.TextEdit/);

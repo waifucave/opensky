@@ -69,16 +69,17 @@ export function createMacosBackend(options = {}) {
         query: app.id,
         settle: options.settle !== false,
         early: options.early === true,
+        tail: options.tail ?? "",
       });
     },
     async settleRestored(app) {
       return client.request("settle_window", { query: app.id });
     },
-    async screenshot({ app, path: file, queryBeforeSize = false }) {
+    async screenshot({ app, path: file, restore = true }) {
       return client.request("screenshot", {
         query: app.id,
         path: file,
-        queryBeforeSize: queryBeforeSize === true,
+        restore,
       }, 20000);
     },
     async click({ app, x, y, button, count, key, duration, elementIndex, accessibilityOnly }) {

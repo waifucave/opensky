@@ -3713,6 +3713,19 @@ func awaitShareBox(_ box: ShareBox) async {
 }
 
 /// The list kicked at AXAddToStage. Does not clear it; the tree still hands the window to the screenshot.
+func warmAfterUnpark(_ window: AXUIElement) async {
+    if stageFetch == nil { kickStageFetch() }
+    await waitForStageContent()
+    guard let wid = axWindowID(window),
+          let listed = stageFetch?.content,
+          let scWindow = shareableWindow(listed, wid) else { return }
+    kickCaptureWarmup(scWindow)
+    if let box = captureWarm {
+        await awaitShareBox(box)
+        captureWarm = nil
+    }
+}
+
 func waitForStageContent() async {
     let deadline = Date().addingTimeInterval(0.5)
     while stageFetch != nil && stageFetch?.content == nil && stageFetch?.done != true && Date() < deadline {
@@ -3774,14 +3787,9 @@ func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
     return LiveFrame(image: cropped, pointW: fixed.0, pointH: fixed.1)
 }
 
-/// One read, at send. A Dock or strip tile is not the window: the accessibility frame is
-/// the size it is restoring to. A frame that has already left the tile is kept as read.
+/// One read, at send. A parked get_app_state keeps the strip tile this returns.
 func lockShotSize(_ wid: CGWindowID, _ fallbackW: Int, _ fallbackH: Int) -> (Int, Int) {
     let live = stagePointSize(wid) ?? (fallbackW, fallbackH)
-    if isStripTile(live), fallbackW > 200, fallbackH > 200 {
-        trace("shotSize", "tile=\(live.0)x\(live.1) ax=\(fallbackW)x\(fallbackH)" + msSinceAddToStage())
-        return (fallbackW, fallbackH)
-    }
     let width = max(live.0, 1)
     let height = max(live.1, 1)
     trace("shotSize", "cg=\(width)x\(height)" + msSinceAddToStage())
@@ -3841,7 +3849,8 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
     let frame = tree.window
-    if windowIsParked(tree.windowElement) {
+    let restoreShot = message["restore"] as? Bool != false
+    if restoreShot && windowIsParked(tree.windowElement) {
         // Un-park first. The size is the CG frame once the request is in, and the capture scales into it.
         _ = restoreMinimizedWindow(tree.windowElement, false)
         let axBox = axFrame(tree.windowElement)
@@ -4464,13 +4473,22 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         let settle = message["settle"] as? Bool ?? true
         let early = message["early"] as? Bool == true
+        let tail = text(message["tail"]) ?? ""
         var decision: [String: Any] = ["ok": true, "omitFocus": false, "main": false, "front": false, "restored": false]
         if let window = focusedWindow(elementApp(app)) {
             decision = restoreMinimizedWindow(window, settle, early)
             if decision["restored"] as? Bool == true {
                 stageWindowPending = true
-                warmFrontRestore = decision["front"] as? Bool == true
-                kickStageFetch()
+                let front = decision["front"] as? Bool == true
+                warmFrontRestore = front
+                if tail == "warm" || (tail == "auto" && front) {
+                    await warmAfterUnpark(window)
+                } else if tail == "auto" {
+                    if stageFetch == nil { kickStageFetch() }
+                    await waitForStageContent()
+                } else {
+                    kickStageFetch()
+                }
             } else {
                 warmFrontRestore = false
             }
@@ -4480,6 +4498,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return decision
     case "screenshot":
         trace("shotReceived", msSinceAddToStage())
+        let restoreShot = message["restore"] as? Bool != false
         let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
         if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
@@ -4487,12 +4506,6 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             let stagedElement = staged.element
             let stagedWid = staged.wid
             stagedCapture = nil
-            if message["queryBeforeSize"] as? Bool == true {
-                // In-call get_app_state. The reference's size is the window at its
-                // send-time shareable-content query, which is later than the instant
-                // the accessibility walk returns.
-                _ = await prefetchShareableWindows()
-            }
             let axBox = axFrame(stagedElement)
             let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
             trace("handoff", "staged=1" + msSinceAddToStage())
@@ -4507,7 +4520,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         }
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
-            if windowIsParked(window) {
+            if restoreShot && windowIsParked(window) {
                 _ = restoreMinimizedWindow(window, false)
             }
             let axBox = axFrame(window)

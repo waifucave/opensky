@@ -3766,7 +3766,7 @@ struct StreamFrameInfo {
 
 func rectFromAttachment(_ value: Any?) -> CGRect? {
     guard let value else { return nil }
-    if let value = value as? NSValue { return value.cgRectValue }
+    if let value = value as? NSValue { return value.rectValue }
     if let dict = value as? NSDictionary, let rect = CGRect(dictionaryRepresentation: dict as CFDictionary) {
         return rect
     }

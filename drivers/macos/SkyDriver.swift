@@ -1378,24 +1378,78 @@ func isNavigationKey(_ name: String) -> Bool {
 }
 
 func minimizedFlag(_ window: AXUIElement) -> Bool {
-    var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return false }
-    if let flag = value as? Bool { return flag }
-    if let number = value as? NSNumber { return number.boolValue }
+    guard let raw = axCopy(window, "AXMinimized") else { return false }
+    if let flag = raw as? Bool { return flag }
+    if let number = raw as? NSNumber { return number.boolValue }
+    if CFGetTypeID(raw) == CFBooleanGetTypeID() {
+        return CFBooleanGetValue(unsafeBitCast(raw, to: CFBoolean.self))
+    }
     return false
 }
 
+func windowGeometry(_ window: AXUIElement) -> (axW: Int, axH: Int, cgW: Int, cgH: Int, wid: CGWindowID) {
+    let frame = axFrame(window)
+    let axW = Int((frame?.width ?? 0).rounded())
+    let axH = Int((frame?.height ?? 0).rounded())
+    let wid = axWindowID(window) ?? 0
+    let cg = wid == 0 ? nil : stagePointSize(wid)
+    return (axW, axH, cg?.0 ?? 0, cg?.1 ?? 0, wid)
+}
+
+func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
+    let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
+    var lines: [String] = []
+    var chosen: AXUIElement?
+    var chosenRead: (MinimizedRead, CGWindowID, String)?
+    for window in windows {
+        let read = shelvedRead(window)
+        lines.append(read.2)
+        if chosen == nil && read.0.minimized {
+            chosen = window
+            chosenRead = read
+        }
+    }
+    if chosen == nil, let focused = focusedWindow(elementApp(app)) {
+        chosen = focused
+        chosenRead = shelvedRead(focused)
+    }
+    if let read = chosenRead {
+        earlyMinimized = read.0.minimized
+        earlyMinimizedWid = read.1
+        let main = chosen.map { boolAttr($0, "AXMain") == true } ?? false
+        preStreamMain = read.0.minimized ? false : main
+        trace("focusSample", "main=\(main) minimized=\(read.0.minimized) reason=\(read.0.reason) use=\(preStreamMain == true) \(read.2)")
+        trace("shelvedScan", "n=\(windows.count) " + lines.joined(separator: " | "))
+    } else {
+        trace("shelvedScan", "n=0")
+    }
+    return chosen
+}
+
+func windowForRestore(_ app: NSRunningApplication) -> AXUIElement? {
+    let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
+    if earlyMinimizedWid != 0, let match = windows.first(where: { axWindowID($0) == earlyMinimizedWid }) {
+        return match
+    }
+    if let shelved = windows.first(where: { shelvedRead($0).0.minimized }) {
+        return shelved
+    }
+    return focusedWindow(elementApp(app))
+}
+
+func shelvedRead(_ window: AXUIElement) -> (MinimizedRead, CGWindowID, String) {
+    let box = windowGeometry(window)
+    let ax = minimizedFlag(window)
+    let decision = minimizedDecision(ax, box.axW, box.axH, box.cgW, box.cgH)
+    let text = "wid=\(box.wid) axMin=\(ax) axFrame=\(box.axW)x\(box.axH) cg=\(box.cgW)x\(box.cgH) minimized=\(decision.minimized) reason=\(decision.reason)"
+    return (decision, box.wid, text)
+}
+
 func windowIsParked(_ window: AXUIElement) -> Bool {
-    if minimizedFlag(window) { return true }
-    guard let wid = axWindowID(window), let frame = axFrame(window) else { return false }
-    let reportedW = max(Int(frame.width.rounded()), 1)
-    let reportedH = max(Int(frame.height.rounded()), 1)
-    guard reportedW >= 200, reportedH >= 200 else { return false }
-    guard let size = stagePointSize(wid) else { return false }
-    if abs(size.0 - reportedW) <= 2 && abs(size.1 - reportedH) <= 2 { return false }
-    // A strip thumbnail is far smaller than the accessibility frame. 76×159 is one;
-    // the old both-sides-under-140 check missed it.
-    return size.0 <= 200 || size.1 <= 200
+    if let early = earlyMinimized, earlyMinimizedWid != 0, axWindowID(window) == earlyMinimizedWid {
+        return early
+    }
+    return shelvedRead(window).0.minimized
 }
 
 func setWindowFrame(_ window: AXUIElement, _ frame: CGRect) {
@@ -1517,6 +1571,9 @@ var warmFrontRestore = false
 /// AXMain from the accessibility walk, before a capture stream can make the window main.
 var preStreamMain: Bool?
 var usedPreStreamMain = false
+/// Measured at the start of the walk, before a stream or AXAddToStage can clear AXMinimized.
+var earlyMinimized: Bool?
+var earlyMinimizedWid: CGWindowID = 0
 
 func consumePreStreamMain(_ live: Bool) -> Bool {
     if let cached = preStreamMain {
@@ -1557,8 +1614,10 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
             return ["omitFocus": omitFocus, "main": isMain, "front": true, "restored": true, "minimized": minimized, "parked": true]
         }
     }
-    let minimized = minimizedFlag(window)
-    let parked = windowIsParked(window)
+    let liveMinimized = minimizedFlag(window)
+    let widForEarly = axWindowID(window) ?? 0
+    let minimized = (earlyMinimized == true && (earlyMinimizedWid == 0 || earlyMinimizedWid == widForEarly)) ? true : liveMinimized
+    let parked = windowIsParked(window) || minimized
     let unchanged = ["omitFocus": false, "main": false, "front": false, "restored": false, "minimized": minimized, "parked": parked] as [String: Any]
     if !minimized && !parked {
         preStreamMain = nil
@@ -3859,6 +3918,10 @@ func frameShowsMotion(_ frame: MotionSample, _ baseline: MotionBase, _ clocks: M
     if rectChanged || scaleChanged {
         return MotionVerdict(accept: true, reason: rectChanged ? "rect" : "scale", clock: "", display: nil, deltaMs: nil)
     }
+    // No display time is not a rejection. Rect and scale were already considered.
+    if frame.displayValue == nil {
+        return MotionVerdict(accept: false, reason: "same", clock: "", display: nil, deltaMs: nil)
+    }
     guard let resolved = resolveDisplay(frame, clocks) else {
         return MotionVerdict(accept: false, reason: "clock", clock: "", display: nil, deltaMs: nil)
     }
@@ -3940,12 +4003,46 @@ func runFrameFilterSelfTest() -> Bool {
         clocks
     )
     check("uptime", uptime.accept && uptime.clock == "uptime-seconds")
+    let noTimeGrown = frameShowsMotion(
+        MotionSample(status: 0, width: 182, height: 386, scale: nil, displayValue: nil, displayTimescale: nil),
+        MotionBase(width: 170, height: 240, scale: nil),
+        clocks
+    )
+    check("no-time-rect", noTimeGrown.accept && noTimeGrown.reason == "rect")
+    let noTimeSame = frameShowsMotion(
+        MotionSample(status: 0, width: 170, height: 240, scale: nil, displayValue: nil, displayTimescale: nil),
+        MotionBase(width: 170, height: 240, scale: nil),
+        clocks
+    )
+    check("no-time-same", !noTimeSame.accept && noTimeSame.reason == "same")
+    check("min-ax", minimizedDecision(true, 610, 860, 610, 860).minimized)
+    let strip = minimizedDecision(false, 610, 860, 64, 130)
+    check("min-strip", strip.minimized && strip.reason == "strip")
+    let thumbnail = minimizedDecision(false, 64, 130, 64, 130)
+    check("min-thumb", !thumbnail.minimized && thumbnail.reason == "shown")
+    let stage = minimizedDecision(false, 610, 860, 610, 860)
+    check("min-stage", !stage.minimized && stage.reason == "shown")
     return ok
+}
+
+struct MinimizedRead {
+    var minimized: Bool
+    var reason: String
+}
+
+func minimizedDecision(_ axMinimized: Bool, _ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> MinimizedRead {
+    if axMinimized { return MinimizedRead(minimized: true, reason: "ax") }
+    if axW >= 200 && axH >= 200 && cgW > 0 && cgH > 0 {
+        let same = abs(cgW - axW) <= 2 && abs(cgH - axH) <= 2
+        if !same && (cgW <= 200 || cgH <= 200) { return MinimizedRead(minimized: true, reason: "strip") }
+    }
+    return MinimizedRead(minimized: false, reason: "shown")
 }
 
 struct StreamFrameInfo {
     var sample: MotionSample
     var keys: String
+    var timeSource: String
 }
 
 func rectFromAttachment(_ value: Any?) -> CGRect? {
@@ -3957,11 +4054,11 @@ func rectFromAttachment(_ value: Any?) -> CGRect? {
     return nil
 }
 
-func fillDisplay(_ value: Any?, _ sample: inout MotionSample) {
+func fillDisplay(_ value: Any?, _ sample: inout MotionSample) -> Bool {
     if let time = value as? CMTime, time.isValid, time.timescale != 0 {
         sample.displayValue = Double(time.value)
         sample.displayTimescale = Double(time.timescale)
-        return
+        return true
     }
     if let value = value as? NSValue {
         var time = CMTime.zero
@@ -3969,7 +4066,7 @@ func fillDisplay(_ value: Any?, _ sample: inout MotionSample) {
         if time.isValid, time.timescale != 0 {
             sample.displayValue = Double(time.value)
             sample.displayTimescale = Double(time.timescale)
-            return
+            return true
         }
     }
     if let dict = value as? NSDictionary,
@@ -3977,21 +4074,32 @@ func fillDisplay(_ value: Any?, _ sample: inout MotionSample) {
        let scale = (dict["timescale"] as? NSNumber)?.doubleValue, scale != 0 {
         sample.displayValue = raw
         sample.displayTimescale = scale
-        return
+        return true
     }
     if let number = value as? NSNumber {
         sample.displayValue = number.doubleValue
         sample.displayTimescale = nil
+        return true
     }
+    return false
+}
+
+func applyTime(_ value: CMTime, _ sample: inout MotionSample) -> Bool {
+    guard value.isValid, value.timescale != 0 else { return false }
+    sample.displayValue = Double(value.value)
+    sample.displayTimescale = Double(value.timescale)
+    return true
 }
 
 func streamFrameInfo(_ sampleBuffer: CMSampleBuffer) -> StreamFrameInfo {
     var sample = MotionSample(status: nil, width: nil, height: nil, scale: nil, displayValue: nil, displayTimescale: nil)
     var keys = "none"
-    let presented = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-    if presented.isValid, presented.timescale != 0 {
-        sample.displayValue = Double(presented.value)
-        sample.displayTimescale = Double(presented.timescale)
+    var timeSource = "none"
+    // PTS is the fallback clock. An attachment that exists but does not parse must not erase it.
+    if applyTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), &sample) {
+        timeSource = "pts"
+    } else if applyTime(CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer), &sample) {
+        timeSource = "outPts"
     }
     let array = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as NSArray?
     if let raw = array?.firstObject as? NSDictionary {
@@ -4009,13 +4117,18 @@ func streamFrameInfo(_ sampleBuffer: CMSampleBuffer) -> StreamFrameInfo {
         if let number = field(.scaleFactor) as? NSNumber ?? field(.contentScale) as? NSNumber {
             sample.scale = number.doubleValue
         }
-        if field(.displayTime) != nil {
-            sample.displayValue = nil
-            sample.displayTimescale = nil
-            fillDisplay(field(.displayTime), &sample)
+        if let attached = field(.displayTime) {
+            var parsed = sample
+            if fillDisplay(attached, &parsed) {
+                sample.displayValue = parsed.displayValue
+                sample.displayTimescale = parsed.displayTimescale
+                timeSource = "attachment"
+            } else if timeSource == "none" {
+                timeSource = "attachment-unparsed"
+            }
         }
     }
-    return StreamFrameInfo(sample: sample, keys: keys)
+    return StreamFrameInfo(sample: sample, keys: keys, timeSource: timeSource)
 }
 
 /// A capture stream opened before AXAddToStage. The parked walk waits until it is up.
@@ -4226,7 +4339,7 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
             remember(info.sample)
         } else {
             let verdict = frameShowsMotion(info.sample, baseline, clocks())
-            let described = describe(info.sample, verdict)
+            let described = describe(info.sample, verdict) + " time=" + info.timeSource
             lastSee = described
             if !moved && verdict.accept {
                 moved = true
@@ -4288,10 +4401,9 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
 func kickParkedStream(_ app: NSRunningApplication, _ tail: String) -> Bool {
     guard tail == "auto" || tail == "list" else { return false }
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-    // Front-app getApp keeps the discarded capture after unpark.
-    // Switch-park getAXState keeps the shareable-window list. Neither opens a stream here.
-    guard let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return false }
-    let minimized = minimizedFlag(window)
+    guard let window = windowForRestore(app) ?? focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return false }
+    let fresh = shelvedRead(window).0.minimized
+    let minimized = (earlyMinimized == true && (earlyMinimizedWid == 0 || earlyMinimizedWid == wid)) ? true : fresh
     // Front-app getApp keeps the discarded capture. Switch-park getAXState (parked, not
     // minimized, another app front) keeps the shareable-window list. A minimized window
     // still needs the stream when that app is not front.
@@ -5042,13 +5154,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let tail = text(message["tail"]) ?? ""
         preStreamMain = nil
         streamArmed = false
-        if let window = focusedWindow(elementApp(app)) {
-            let minimized = minimizedFlag(window)
-            let main = boolAttr(window, "AXMain") == true
-            // A minimized window's focus line is omitted. Reading AXMain after the stream
-            // had already made the window main, which added the line.
-            preStreamMain = minimized ? false : main
-            trace("focusSample", "main=\(main) minimized=\(minimized) use=\(preStreamMain == true)")
+        earlyMinimized = nil
+        earlyMinimizedWid = 0
+        if tail == "auto" || tail == "list" {
+            _ = rememberShelved(app)
         }
         // Minimised-into-the-strip: that app was already front, so this getAXState pays the same
         // discarded capture as getApp. Switch-park (another app was front) does not.
@@ -5147,12 +5256,12 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let early = message["early"] as? Bool == true
         let tail = text(message["tail"]) ?? ""
         var decision: [String: Any] = ["ok": true, "omitFocus": false, "main": false, "front": false, "restored": false]
-        if let window = focusedWindow(elementApp(app)) {
+        if let window = windowForRestore(app) {
             decision = restoreMinimizedWindow(window, settle, early)
             if decision["restored"] as? Bool == true {
                 stageWindowPending = true
                 let front = decision["front"] as? Bool == true
-                let minimized = decision["minimized"] as? Bool == true
+                let minimized = earlyMinimized ?? (decision["minimized"] as? Bool == true)
                 warmFrontRestore = front
                 trace("unminBranch", "restored=1 front=\(front) tail=\(tail) minimized=\(minimized) armed=\(streamArmed) live=\(liveCapture != nil)")
                 let motion = streamArmed || liveCapture != nil || (tail == "auto" && !front) || (tail == "list" && (front || minimized))
@@ -5380,7 +5489,7 @@ func gitHead() -> String {
 }
 
 // Baked into this binary. git= is the checkout HEAD when the process starts.
-let driverBuild = "motion-clock-2"
+let driverBuild = "motion-clock-3"
 fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {

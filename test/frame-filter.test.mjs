@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { frameShowsMotion, hostSeconds, resolveDisplay } from "../src/frame-filter.mjs";
+import { frameShowsMotion, hostSeconds, minimizedDecision, resolveDisplay } from "../src/frame-filter.mjs";
 
 const timebase = { numer: 125, denom: 3 };
 const addMach = 500_000;
@@ -106,6 +106,58 @@ test("a display value on neither clock is not motion", () => {
   );
   assert.equal(verdict.accept, false);
   assert.equal(verdict.reason, "clock");
+});
+
+test("no display time and a changed rect is motion", () => {
+  const verdict = frameShowsMotion(
+    { status: 0, width: 182, height: 386, display: null },
+    { width: 170, height: 240 },
+    clocks,
+  );
+  assert.equal(verdict.accept, true);
+  assert.equal(verdict.reason, "rect");
+});
+
+test("no display time and the same rect is not a clock rejection", () => {
+  const verdict = frameShowsMotion(
+    { status: 0, width: 170, height: 240, display: null },
+    { width: 170, height: 240 },
+    clocks,
+  );
+  assert.equal(verdict.accept, false);
+  assert.equal(verdict.reason, "same");
+});
+
+test("AXMinimized true is minimized even when the frames match", () => {
+  const decision = minimizedDecision({
+    axMinimized: true, axWidth: 610, axHeight: 860, cgWidth: 610, cgHeight: 860,
+  });
+  assert.equal(decision.minimized, true);
+  assert.equal(decision.reason, "ax");
+});
+
+test("a strip thumbnail against a large accessibility frame is minimized", () => {
+  const decision = minimizedDecision({
+    axMinimized: false, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 130,
+  });
+  assert.equal(decision.minimized, true);
+  assert.equal(decision.reason, "strip");
+});
+
+test("a window whose accessibility frame is already the thumbnail is not minimized", () => {
+  const decision = minimizedDecision({
+    axMinimized: false, axWidth: 64, axHeight: 130, cgWidth: 64, cgHeight: 130,
+  });
+  assert.equal(decision.minimized, false);
+  assert.equal(decision.reason, "shown");
+});
+
+test("an on-stage window is not minimized", () => {
+  const decision = minimizedDecision({
+    axMinimized: false, axWidth: 610, axHeight: 860, cgWidth: 610, cgHeight: 860,
+  });
+  assert.equal(decision.minimized, false);
+  assert.equal(decision.reason, "shown");
 });
 
 test("uptime seconds are used when that is the nearer clock", () => {

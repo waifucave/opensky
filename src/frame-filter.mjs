@@ -56,6 +56,11 @@ export function frameShowsMotion(frame, baseline, clocks) {
     return { accept: true, reason: rectChanged ? "rect" : "scale", clock: "", display: null, deltaMs: null };
   }
   const resolved = resolveDisplay(frame?.display, clocks);
+  // No display time is not a rejection. Rect and scale already had their chance above.
+  // The caller keeps waiting for a later sample.
+  if (frame?.display == null) {
+    return { accept: false, reason: "same", clock: "", display: null, deltaMs: null };
+  }
   if (!resolved) {
     return { accept: false, reason: "clock", clock: "", display: null, deltaMs: null };
   }
@@ -64,4 +69,20 @@ export function frameShowsMotion(frame, baseline, clocks) {
     return { accept: true, reason: "display", clock: `${resolved.name}-${resolved.kind}`, display: resolved.seconds, deltaMs };
   }
   return { accept: false, reason: "before", clock: `${resolved.name}-${resolved.kind}`, display: resolved.seconds, deltaMs };
+}
+
+// AXMinimized wins. Otherwise a strip thumbnail (CG far smaller than the accessibility
+// frame, and at least one side within the strip) is minimized too. A window whose
+// accessibility frame is already the thumbnail is not, on this evidence.
+export function minimizedDecision({ axMinimized, axWidth, axHeight, cgWidth, cgHeight }) {
+  if (axMinimized === true) return { minimized: true, reason: "ax" };
+  const axW = Number(axWidth);
+  const axH = Number(axHeight);
+  const cgW = cgWidth == null ? null : Number(cgWidth);
+  const cgH = cgHeight == null ? null : Number(cgHeight);
+  if (axW >= 200 && axH >= 200 && cgW != null && cgH != null) {
+    const same = Math.abs(cgW - axW) <= 2 && Math.abs(cgH - axH) <= 2;
+    if (!same && (cgW <= 200 || cgH <= 200)) return { minimized: true, reason: "strip" };
+  }
+  return { minimized: false, reason: "shown" };
 }

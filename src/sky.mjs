@@ -214,8 +214,10 @@ export class Sky {
     const capture = args?.capture !== false;
     const macos = this.backend.platform === "macos" && this.backend.restoreMinimized;
     // A state read with capture:false (getApp / getAXState) unparks after the tree.
+    // getApp warms only when that app is already front. Switch-park and getAXState
+    // stop after one shareable-window list, so the following shot is still early.
     // Plain get_app_state leaves a parked Stage Manager window on its strip tile.
-    const restoreTail = args?.capture === false ? (args?.hold === true ? "warm" : "auto") : "";
+    const restoreTail = args?.capture === false ? (args?.hold === true ? "auto" : "list") : "";
     let app = this.remembersApp(query);
     if (!app || app.isRunning === false) {
       app = await this.backend.ensureApp(query, { background: true });
@@ -694,6 +696,14 @@ export class Sky {
         width: snapshot.window?.width ?? 0,
         height: snapshot.window?.height ?? 0,
         error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (image?.skipped === true) {
+      return {
+        url: null,
+        width: image.width ?? snapshot.window?.width ?? 0,
+        height: image.height ?? snapshot.window?.height ?? 0,
+        skip: true,
       };
     }
     if (image?.error && image.fileWritten !== true) {

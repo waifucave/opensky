@@ -45,8 +45,12 @@ func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = ni
     if ok { payload["result"] = result ?? [:] }
     if let error { payload["error"] = error }
     guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-    FileHandle.standardOutput.write(data)
-    FileHandle.standardOutput.write(Data([0x0A]))
+    do {
+        try FileHandle.standardOutput.write(contentsOf: data)
+        try FileHandle.standardOutput.write(contentsOf: Data([0x0A]))
+    } catch {
+        exit(0)
+    }
     fflush(stdout)
 }
 
@@ -1635,6 +1639,22 @@ func msSinceGetAppStart() -> String {
 /// (111×312) is not one: one side has opened up.
 func isStripTile(_ size: (Int, Int)) -> Bool {
     size.0 <= 200 && size.1 <= 200
+}
+
+/// A minimised window stays in the strip with its app in front. Today's sky does not
+/// send a screenshot of that tile. A switch-parked tile (another app is front) is returned.
+func minimizedStripShot(_ window: AXUIElement, _ size: (Int, Int)) -> [String: Any]? {
+    guard isStripTile(size) else { return nil }
+    var owner: pid_t = 0
+    AXUIElementGetPid(window, &owner)
+    guard owner != 0, NSWorkspace.shared.frontmostApplication?.processIdentifier == owner else { return nil }
+    return [
+        "skipped": true,
+        "width": size.0,
+        "height": size.1,
+        "fileWritten": false,
+        "mimeType": "image/jpeg",
+    ]
 }
 
 func armUndo() {
@@ -3855,6 +3875,7 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
         _ = restoreMinimizedWindow(tree.windowElement, false)
         let axBox = axFrame(tree.windowElement)
         let fixed = lockShotSize(wid, Int(axBox?.width.rounded() ?? CGFloat(width)), Int(axBox?.height.rounded() ?? CGFloat(height)))
+        if let skipped = minimizedStripShot(tree.windowElement, fixed) { return skipped }
         let listed = await prefetchShareableWindows()
         trace("windowList", "ready=\(listed != nil)")
         let scWindow = listed.flatMap { shareableWindow($0, wid) }
@@ -4483,7 +4504,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 warmFrontRestore = front
                 if tail == "warm" || (tail == "auto" && front) {
                     await warmAfterUnpark(window)
-                } else if tail == "auto" {
+                } else if tail == "auto" || tail == "list" {
                     if stageFetch == nil { kickStageFetch() }
                     await waitForStageContent()
                 } else {
@@ -4508,6 +4529,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             stagedCapture = nil
             let axBox = axFrame(stagedElement)
             let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
+            if let skipped = minimizedStripShot(stagedElement, fixed) { return skipped }
             trace("handoff", "staged=1" + msSinceAddToStage())
             if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid, fixed) {
                 do {
@@ -4525,6 +4547,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
             let axBox = axFrame(window)
             let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
+            if let skipped = minimizedStripShot(window, fixed) { return skipped }
             trace("handoff", "fresh=1" + msSinceAddToStage())
             let listed = await takeStageWindows()
             if let listed, let scWindow = shareableWindow(listed, wid),
@@ -4663,6 +4686,12 @@ NSWorkspace.shared.notificationCenter.addObserver(
 
 let mainLoop = CFRunLoopGetMain()
 let mainMode = CFRunLoopMode.commonModes.rawValue
+// The node client is our parent. A crash closes its end of the pipe and reparents us;
+// either one has to take the driver down, or the helpers pile up.
+let driverParent = getppid()
+let parentExit = DispatchSource.makeProcessSource(identifier: driverParent, eventMask: .exit, queue: .global(qos: .userInitiated))
+parentExit.setEventHandler { exit(0) }
+parentExit.resume()
 DispatchQueue.global(qos: .userInitiated).async {
     while let line = readLine() {
         let copy = line
@@ -4673,7 +4702,6 @@ DispatchQueue.global(qos: .userInitiated).async {
         }
         CFRunLoopWakeUp(mainLoop)
     }
-    CFRunLoopPerformBlock(mainLoop, mainMode) { exit(0) }
-    CFRunLoopWakeUp(mainLoop)
+    exit(0)
 }
 CFRunLoopRun()

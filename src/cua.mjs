@@ -262,6 +262,7 @@ export function createDispatch(sky, hooks = {}) {
     if (method === "getScreenshot") {
       await approve(app, "get_app_state", { allowCache: true });
       const shot = await sky.captureFresh(app, { count: false });
+      if (shot?.skip) return { value: null, emits: [] };
       noteApp(sky.lastResolvedAppId || app);
       const image = await readShot(shot);
       const emits = payload.emit === false ? [] : [{ type: "image", ...image }];
@@ -270,6 +271,12 @@ export function createDispatch(sky, hooks = {}) {
     if (method === "getAXStateAndScreenshot") {
       await approve(app, "get_app_state");
       const shot = await sky.captureFresh(app);
+      if (shot?.skip) {
+        const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
+        noteApp(sky.lastResolvedAppId || app);
+        const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
+        return { value: { state: state.text, screenshot: null }, emits };
+      }
       const image = await readShot(shot);
       const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
       noteApp(sky.lastResolvedAppId || app);

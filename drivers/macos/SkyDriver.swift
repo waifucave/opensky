@@ -1641,22 +1641,6 @@ func isStripTile(_ size: (Int, Int)) -> Bool {
     size.0 <= 200 && size.1 <= 200
 }
 
-/// A minimised window stays in the strip with its app in front. Today's sky does not
-/// send a screenshot of that tile. A switch-parked tile (another app is front) is returned.
-func minimizedStripShot(_ window: AXUIElement, _ size: (Int, Int)) -> [String: Any]? {
-    guard isStripTile(size) else { return nil }
-    var owner: pid_t = 0
-    AXUIElementGetPid(window, &owner)
-    guard owner != 0, NSWorkspace.shared.frontmostApplication?.processIdentifier == owner else { return nil }
-    return [
-        "skipped": true,
-        "width": size.0,
-        "height": size.1,
-        "fileWritten": false,
-        "mimeType": "image/jpeg",
-    ]
-}
-
 func armUndo() {
     guard let pending = pendingUndo, !undoArmed else { return }
     undoArmed = true
@@ -3733,6 +3717,40 @@ func awaitShareBox(_ box: ShareBox) async {
 }
 
 /// The list kicked at AXAddToStage. Does not clear it; the tree still hands the window to the screenshot.
+final class CaptureReadyOutput: NSObject, SCStreamOutput {
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {}
+}
+
+/// Shareable-content list, then the point where ScreenCaptureKit has started the stream.
+/// Waiting for the discarded frame to finish is later than today's sky; returning at the
+/// list alone is earlier. `startCapture` is the queue coming up.
+func captureReadyAfterUnpark(_ window: AXUIElement) async {
+    if stageFetch == nil { kickStageFetch() }
+    await waitForStageContent()
+    guard let wid = axWindowID(window),
+          let listed = stageFetch?.content,
+          let scWindow = shareableWindow(listed, wid) else { return }
+    let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+    let config = SCStreamConfiguration()
+    config.width = 320
+    config.height = 240
+    config.scalesToFit = true
+    config.preservesAspectRatio = true
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    let output = CaptureReadyOutput()
+    let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+    try? stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: nil)
+    do {
+        try await stream.startCapture()
+        try? await stream.stopCapture()
+        trace("captureReady", msSinceAddToStage())
+    } catch {
+        trace("captureReady", "error=1" + msSinceAddToStage())
+    }
+}
+
 func warmAfterUnpark(_ window: AXUIElement) async {
     if stageFetch == nil { kickStageFetch() }
     await waitForStageContent()
@@ -3875,7 +3893,6 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
         _ = restoreMinimizedWindow(tree.windowElement, false)
         let axBox = axFrame(tree.windowElement)
         let fixed = lockShotSize(wid, Int(axBox?.width.rounded() ?? CGFloat(width)), Int(axBox?.height.rounded() ?? CGFloat(height)))
-        if let skipped = minimizedStripShot(tree.windowElement, fixed) { return skipped }
         let listed = await prefetchShareableWindows()
         trace("windowList", "ready=\(listed != nil)")
         let scWindow = listed.flatMap { shareableWindow($0, wid) }
@@ -4504,7 +4521,11 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 warmFrontRestore = front
                 if tail == "warm" || (tail == "auto" && front) {
                     await warmAfterUnpark(window)
-                } else if tail == "auto" || tail == "list" {
+                } else if tail == "auto" || (tail == "list" && front) {
+                    // Parked getApp, and a minimized getAXState. The list alone returns
+                    // early; the discarded frame returns late. Stop when the stream starts.
+                    await captureReadyAfterUnpark(window)
+                } else if tail == "list" {
                     if stageFetch == nil { kickStageFetch() }
                     await waitForStageContent()
                 } else {
@@ -4529,7 +4550,6 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             stagedCapture = nil
             let axBox = axFrame(stagedElement)
             let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
-            if let skipped = minimizedStripShot(stagedElement, fixed) { return skipped }
             trace("handoff", "staged=1" + msSinceAddToStage())
             if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid, fixed) {
                 do {
@@ -4547,7 +4567,6 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
             let axBox = axFrame(window)
             let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
-            if let skipped = minimizedStripShot(window, fixed) { return skipped }
             trace("handoff", "fresh=1" + msSinceAddToStage())
             let listed = await takeStageWindows()
             if let listed, let scWindow = shareableWindow(listed, wid),

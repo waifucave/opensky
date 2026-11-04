@@ -3792,9 +3792,13 @@ func captureReadyAfterUnpark(_ window: AXUIElement) async {
     // Hang guard only. The return is the first sample buffer, not this deadline.
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3) { output.finish() }
     await output.firstFrame()
-    starting.cancel()
-    try? await stream.stopCapture()
     trace("captureReady", "frame" + msSinceAddToStage())
+    // stopCapture does not return until the in-flight capture winds down, which is
+    // when the unpark animation finishes. getApp has already returned by then.
+    Task {
+        starting.cancel()
+        try? await stream.stopCapture()
+    }
 }
 
 func warmAfterUnpark(_ window: AXUIElement) async {
@@ -4582,6 +4586,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
         }
         trace("unparkDone", msSinceGetAppStart() + msSinceAddToStage())
+        // dt is ms after AXAddToStage. The window's first motion is a few ms after that.
+        trace("getAppReturn", "unminimize" + msSinceAddToStage())
         decision["ok"] = true
         return decision
     case "screenshot":

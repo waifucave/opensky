@@ -1483,6 +1483,8 @@ struct PendingUndo {
 
 var pendingUndo: PendingUndo?
 var addToStageAt: TimeInterval = 0
+var addToStageMach: Double = 0
+var addToStageWall: TimeInterval = 0
 var getAppStartedAt: TimeInterval = 0
 var undoArmed = false
 /// Reactivate the previous app this long after AXAddToStage. The reference lands at ~54–77 ms.
@@ -1502,6 +1504,8 @@ var stageFetch: ShareBox?
 var captureWarm: ShareBox?
 /// Stream opened while the window is still parked, so AXAddToStage does not pay stream startup.
 var liveCapture: LiveCapture?
+/// Set for this walk even if the stream object is cleared before the unpark branch.
+var streamArmed = false
 var streamGeneration = 0
 var streamStartAt: TimeInterval = 0
 var streamStartTraced = false
@@ -1512,12 +1516,15 @@ var stageNoted = false
 var warmFrontRestore = false
 /// AXMain from the accessibility walk, before a capture stream can make the window main.
 var preStreamMain: Bool?
+var usedPreStreamMain = false
 
 func consumePreStreamMain(_ live: Bool) -> Bool {
     if let cached = preStreamMain {
         preStreamMain = nil
+        usedPreStreamMain = true
         return cached
     }
+    usedPreStreamMain = false
     return live
 }
 
@@ -1540,7 +1547,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
             let isMain = consumePreStreamMain(boolAttr(window, "AXMain") == true)
             let omitFocus = !isMain
             trace("shelved", "min=\(minimized) main=\(isMain)")
-            trace("focus", "omit=\(omitFocus) main=\(isMain) front=true")
+            trace("focus", "omit=\(omitFocus) main=\(isMain) front=true pre=\(usedPreStreamMain)")
             _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
             _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
             noteAddToStage()
@@ -1571,7 +1578,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
     let targetFront = previous?.processIdentifier == ownerPid
     let omitFocus = !isMain
     trace("shelved", "min=\(minimized) main=\(isMain)")
-    trace("focus", "omit=\(omitFocus) main=\(isMain) front=\(targetFront)")
+    trace("focus", "omit=\(omitFocus) main=\(isMain) front=\(targetFront) pre=\(usedPreStreamMain)")
     // The reference raises first. On a parked window this orders it below the active app and changes nothing visible.
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
     if let button = stripButton(containing: wid) {
@@ -1651,10 +1658,31 @@ func msSinceAddToStage() -> String {
     return String(format: " dt=%.0f", (ProcessInfo.processInfo.systemUptime - addToStageAt) * 1000)
 }
 
+func machSecondsNow() -> Double {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    let ticks = Double(mach_absolute_time())
+    let denom = Double(max(info.denom, 1))
+    return ticks * Double(info.numer) / denom / 1_000_000_000
+}
+
+func timebaseParts() -> (numer: Double, denom: Double) {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    return (Double(info.numer), Double(max(info.denom, 1)))
+}
+
 func noteAddToStage() {
     addToStageAt = ProcessInfo.processInfo.systemUptime
+    addToStageMach = machSecondsNow()
+    addToStageWall = Date().timeIntervalSince1970
     stageNoted = true
     liveCapture?.stamp()
+    if let live = liveCapture {
+        trace("frameBase", live.baselineTrace())
+    } else {
+        trace("frameBase", String(format: "rect=none frames=0 addMach=%.3f addUptime=%.3f", addToStageMach, addToStageAt))
+    }
     traceStreamStartIfNeeded()
 }
 
@@ -3757,11 +3785,167 @@ func awaitShareBox(_ box: ShareBox) async {
     }
 }
 
+struct MotionSample {
+    var status: Int?
+    var width: Double?
+    var height: Double?
+    var scale: Double?
+    var displayValue: Double?
+    var displayTimescale: Double?
+}
+
+struct MotionBase {
+    var width: Double?
+    var height: Double?
+    var scale: Double?
+}
+
+struct MotionClocks {
+    var addMach: Double
+    var addUptime: Double
+    var numer: Double
+    var denom: Double
+}
+
+struct MotionVerdict {
+    var accept: Bool
+    var reason: String
+    var clock: String
+    var display: Double?
+    var deltaMs: Double?
+}
+
+struct DisplayReading {
+    var seconds: Double
+    var ref: Double
+    var name: String
+    var kind: String
+    var delta: Double
+}
+
+func hostSeconds(_ ticks: Double, _ numer: Double, _ denom: Double) -> Double {
+    ticks * numer / denom / 1_000_000_000
+}
+
+func resolveDisplay(_ frame: MotionSample, _ clocks: MotionClocks) -> DisplayReading? {
+    var options: [(Double, String)] = []
+    if let scale = frame.displayTimescale, scale != 0, let value = frame.displayValue {
+        options.append((value / scale, "cmtime"))
+    } else if let raw = frame.displayValue {
+        options.append((raw, "seconds"))
+        options.append((hostSeconds(raw, clocks.numer, clocks.denom), "ticks"))
+    }
+    var best: DisplayReading?
+    for option in options {
+        for (name, ref) in [("mach", clocks.addMach), ("uptime", clocks.addUptime)] {
+            let delta = abs(option.0 - ref)
+            if best == nil || delta < best!.delta {
+                best = DisplayReading(seconds: option.0, ref: ref, name: name, kind: option.1, delta: delta)
+            }
+        }
+    }
+    guard let best, best.delta <= 30 else { return nil }
+    return best
+}
+
+/// Same rule as src/frame-filter.mjs. Status 0 is SCFrameStatus.complete.
+func frameShowsMotion(_ frame: MotionSample, _ baseline: MotionBase, _ clocks: MotionClocks) -> MotionVerdict {
+    if let status = frame.status, status != 0 {
+        return MotionVerdict(accept: false, reason: "status", clock: "", display: nil, deltaMs: nil)
+    }
+    let rectChanged = baseline.width != nil && baseline.height != nil && frame.width != nil && frame.height != nil
+        && (abs(frame.width! - baseline.width!) > 1 || abs(frame.height! - baseline.height!) > 1)
+    let scaleChanged = baseline.scale != nil && frame.scale != nil && abs(frame.scale! - baseline.scale!) > 0.01
+    if rectChanged || scaleChanged {
+        return MotionVerdict(accept: true, reason: rectChanged ? "rect" : "scale", clock: "", display: nil, deltaMs: nil)
+    }
+    guard let resolved = resolveDisplay(frame, clocks) else {
+        return MotionVerdict(accept: false, reason: "clock", clock: "", display: nil, deltaMs: nil)
+    }
+    let deltaMs = (resolved.seconds - resolved.ref) * 1000
+    let clock = resolved.name + "-" + resolved.kind
+    if resolved.seconds > resolved.ref {
+        return MotionVerdict(accept: true, reason: "display", clock: clock, display: resolved.seconds, deltaMs: deltaMs)
+    }
+    return MotionVerdict(accept: false, reason: "before", clock: clock, display: resolved.seconds, deltaMs: deltaMs)
+}
+
+func runFrameFilterSelfTest() -> Bool {
+    let numer = 125.0
+    let denom = 3.0
+    let addMach = 500_000.0
+    let addUptime = 120_000.0
+    let clocks = MotionClocks(addMach: addMach, addUptime: addUptime, numer: numer, denom: denom)
+    func ticks(_ seconds: Double) -> Double { seconds * 1_000_000_000 * denom / numer }
+    var ok = true
+    func check(_ name: String, _ condition: Bool) {
+        if !condition {
+            ok = false
+            fputs("frame filter fail \(name)\n", stderr)
+        }
+    }
+    let grown = frameShowsMotion(
+        MotionSample(status: 0, width: 140, height: 330, scale: nil, displayValue: ticks(addMach - 0.2), displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("rect", grown.accept && grown.reason == "rect")
+    let early = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: ticks(addMach - 0.03), displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("before", !early.accept && early.reason == "before")
+    let later = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: ticks(addMach + 0.02), displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("display", later.accept && later.reason == "display" && later.clock == "mach-ticks")
+    let cmtime = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: (addMach + 0.04) * 1_000_000_000, displayTimescale: 1_000_000_000),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("cmtime", cmtime.accept && cmtime.clock == "mach-cmtime")
+    for status in [1, 2, 3, 4, 5] {
+        let idle = frameShowsMotion(
+            MotionSample(status: status, width: 200, height: 400, scale: nil, displayValue: ticks(addMach + 1), displayTimescale: nil),
+            MotionBase(width: 23, height: 124, scale: nil),
+            clocks
+        )
+        check("status\(status)", !idle.accept && idle.reason == "status")
+    }
+    let unknown = frameShowsMotion(
+        MotionSample(status: nil, width: 80, height: 244, scale: nil, displayValue: nil, displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("unknown", unknown.accept && unknown.reason == "rect")
+    let scaled = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: 1, displayValue: ticks(addMach - 1), displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: 2),
+        clocks
+    )
+    check("scale", scaled.accept && scaled.reason == "scale")
+    let neither = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: 12, displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("clock", !neither.accept && neither.reason == "clock")
+    let uptime = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: addUptime + 0.03, displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("uptime", uptime.accept && uptime.clock == "uptime-seconds")
+    return ok
+}
+
 struct StreamFrameInfo {
-    var status: SCFrameStatus?
-    var contentRect: CGRect?
-    var scale: CGFloat?
-    var displaySeconds: Double?
+    var sample: MotionSample
+    var keys: String
 }
 
 func rectFromAttachment(_ value: Any?) -> CGRect? {
@@ -3773,48 +3957,65 @@ func rectFromAttachment(_ value: Any?) -> CGRect? {
     return nil
 }
 
-func secondsFromAttachment(_ value: Any?) -> Double? {
-    guard let value else { return nil }
+func fillDisplay(_ value: Any?, _ sample: inout MotionSample) {
     if let time = value as? CMTime, time.isValid, time.timescale != 0 {
-        return CMTimeGetSeconds(time)
+        sample.displayValue = Double(time.value)
+        sample.displayTimescale = Double(time.timescale)
+        return
     }
     if let value = value as? NSValue {
         var time = CMTime.zero
         value.getValue(&time)
-        if time.isValid, time.timescale != 0 { return CMTimeGetSeconds(time) }
+        if time.isValid, time.timescale != 0 {
+            sample.displayValue = Double(time.value)
+            sample.displayTimescale = Double(time.timescale)
+            return
+        }
     }
     if let dict = value as? NSDictionary,
-       let raw = (dict["value"] as? NSNumber)?.int64Value,
-       let scale = (dict["timescale"] as? NSNumber)?.int32Value, scale != 0 {
-        return Double(raw) / Double(scale)
+       let raw = (dict["value"] as? NSNumber)?.doubleValue,
+       let scale = (dict["timescale"] as? NSNumber)?.doubleValue, scale != 0 {
+        sample.displayValue = raw
+        sample.displayTimescale = scale
+        return
     }
-    return nil
+    if let number = value as? NSNumber {
+        sample.displayValue = number.doubleValue
+        sample.displayTimescale = nil
+    }
 }
 
 func streamFrameInfo(_ sampleBuffer: CMSampleBuffer) -> StreamFrameInfo {
-    var info = StreamFrameInfo(status: nil, contentRect: nil, scale: nil, displaySeconds: nil)
+    var sample = MotionSample(status: nil, width: nil, height: nil, scale: nil, displayValue: nil, displayTimescale: nil)
+    var keys = "none"
     let presented = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
     if presented.isValid, presented.timescale != 0 {
-        info.displaySeconds = CMTimeGetSeconds(presented)
+        sample.displayValue = Double(presented.value)
+        sample.displayTimescale = Double(presented.timescale)
     }
-    guard let rows = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [NSDictionary],
-          let raw = rows.first else { return info }
-    func field(_ key: SCStreamFrameInfo) -> Any? { raw[key.rawValue] }
-    if let number = field(.status) as? NSNumber, let status = SCFrameStatus(rawValue: number.intValue) {
-        info.status = status
-    } else if let rawStatus = field(.status) as? Int, let status = SCFrameStatus(rawValue: rawStatus) {
-        info.status = status
+    let array = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as NSArray?
+    if let raw = array?.firstObject as? NSDictionary {
+        keys = raw.allKeys.map { "\($0)" }.joined(separator: ",")
+        func field(_ key: SCStreamFrameInfo) -> Any? {
+            raw.object(forKey: key.rawValue) ?? raw.object(forKey: key.rawValue as NSString)
+        }
+        if let number = field(.status) as? NSNumber {
+            sample.status = number.intValue
+        }
+        if let rect = rectFromAttachment(field(.contentRect)) ?? rectFromAttachment(field(.boundingRect)) {
+            sample.width = Double(rect.width)
+            sample.height = Double(rect.height)
+        }
+        if let number = field(.scaleFactor) as? NSNumber ?? field(.contentScale) as? NSNumber {
+            sample.scale = number.doubleValue
+        }
+        if field(.displayTime) != nil {
+            sample.displayValue = nil
+            sample.displayTimescale = nil
+            fillDisplay(field(.displayTime), &sample)
+        }
     }
-    info.contentRect = rectFromAttachment(field(.contentRect)) ?? rectFromAttachment(field(.boundingRect))
-    if let number = field(.scaleFactor) as? NSNumber {
-        info.scale = CGFloat(number.doubleValue)
-    } else if let number = field(.contentScale) as? NSNumber {
-        info.scale = CGFloat(number.doubleValue)
-    }
-    if let displayed = secondsFromAttachment(field(.displayTime)) {
-        info.displaySeconds = displayed
-    }
-    return info
+    return StreamFrameInfo(sample: sample, keys: keys)
 }
 
 /// A capture stream opened before AXAddToStage. The parked walk waits until it is up.
@@ -3830,10 +4031,12 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     private var wantReady = false
     private var wantMotion = false
     private var moved = false
-    private var baselineRect: CGRect?
-    private var baselineScale: CGFloat?
-    private var baselineDisplay: Double?
+    private var baseline = MotionBase(width: nil, height: nil, scale: nil)
     private var motionDetail = ""
+    private var lastSee = ""
+    private var seeLogs = 0
+    private var loggedKeys = false
+    private var attachmentKeys = "none"
     private var stream: SCStream?
 
     var hasStream: Bool {
@@ -3882,6 +4085,13 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         let text = motionDetail
         lock.unlock()
         return text
+    }
+
+    func didMove() -> Bool {
+        lock.lock()
+        let value = moved
+        lock.unlock()
+        return value
     }
 
     func takeStream() -> SCStream? {
@@ -3957,41 +4167,51 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         sleeper.cancel()
     }
 
-    func showsMotion(_ info: StreamFrameInfo) -> Bool {
-        if let status = info.status, status != .complete { return false }
-        let rectChanged: Bool = {
-            guard let rect = info.contentRect, let base = baselineRect else { return false }
-            return abs(rect.width - base.width) > 1 || abs(rect.height - base.height) > 1
-        }()
-        let scaleChanged: Bool = {
-            guard let scale = info.scale, let base = baselineScale else { return false }
-            return abs(scale - base) > 0.01
-        }()
-        if rectChanged || scaleChanged { return true }
-        // A sample queued before the unpark has a display time at or before AXAddToStage.
-        guard let display = info.displaySeconds, addToStageAt > 0, display > addToStageAt else { return false }
-        if let base = baselineDisplay, abs(base - addToStageAt) > 2 { return false }
-        if baselineDisplay == nil && abs(display - ProcessInfo.processInfo.systemUptime) > 2 { return false }
-        return true
+    func clocks() -> MotionClocks {
+        let parts = timebaseParts()
+        return MotionClocks(addMach: addToStageMach, addUptime: addToStageAt, numer: parts.numer, denom: parts.denom)
     }
 
-    func remember(_ info: StreamFrameInfo) {
-        if let rect = info.contentRect { baselineRect = rect }
-        if let scale = info.scale { baselineScale = scale }
-        if let display = info.displaySeconds { baselineDisplay = display }
+    func remember(_ sample: MotionSample) {
+        if let width = sample.width { baseline.width = width }
+        if let height = sample.height { baseline.height = height }
+        if let scale = sample.scale { baseline.scale = scale }
     }
 
-    func describe(_ info: StreamFrameInfo) -> String {
-        let status: String
-        if let raw = info.status {
-            status = String(describing: raw)
-        } else {
-            status = "unknown"
-        }
-        var text = " status=" + status
-        if let rect = info.contentRect {
-            text += " rect=\(Int(rect.width.rounded()))x\(Int(rect.height.rounded()))"
-        }
+    func pair(_ width: Double?, _ height: Double?) -> String {
+        guard let width, let height else { return "none" }
+        return "\(Int(width.rounded()))x\(Int(height.rounded()))"
+    }
+
+    func describe(_ sample: MotionSample, _ verdict: MotionVerdict) -> String {
+        let statusText = sample.status.map { String($0) } ?? "none"
+        var text = " status=" + statusText
+        text += " rect=" + pair(sample.width, sample.height)
+        text += " ref=" + pair(baseline.width, baseline.height)
+        text += " scale=\(sample.scale.map { String(format: "%.3f", $0) } ?? "none")"
+        text += " refScale=\(baseline.scale.map { String(format: "%.3f", $0) } ?? "none")"
+        text += " display=\(verdict.display.map { String(format: "%.3f", $0) } ?? "none")"
+        text += " clock=\(verdict.clock.isEmpty ? "none" : verdict.clock)"
+        text += String(format: " addMach=%.3f addUptime=%.3f", addToStageMach, addToStageAt)
+        text += " deltaMs=\(verdict.deltaMs.map { String(format: "%.0f", $0) } ?? "none")"
+        text += " accept=\(verdict.accept ? 1 : 0) reason=\(verdict.reason)"
+        return text
+    }
+
+    func baselineTrace() -> String {
+        lock.lock()
+        let text = "rect=" + pair(baseline.width, baseline.height)
+            + " scale=\(baseline.scale.map { String(format: "%.3f", $0) } ?? "none")"
+            + " frames=\(frames) keys=\(attachmentKeys)"
+            + String(format: " addMach=%.3f addUptime=%.3f", addToStageMach, addToStageAt)
+        lock.unlock()
+        return text
+    }
+
+    func timeoutTrace() -> String {
+        lock.lock()
+        let text = "frames=\(frames) ref=" + pair(baseline.width, baseline.height) + " last=" + (lastSee.isEmpty ? "none" : lastSee)
+        lock.unlock()
         return text
     }
 
@@ -3999,12 +4219,24 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         let info = streamFrameInfo(sampleBuffer)
         lock.lock()
         frames += 1
+        attachmentKeys = info.keys
         let beforeUnpark = unparkMark < 0 || frames <= unparkMark
+        var line: String?
         if beforeUnpark {
-            remember(info)
-        } else if !moved && showsMotion(info) {
-            moved = true
-            motionDetail = describe(info)
+            remember(info.sample)
+        } else {
+            let verdict = frameShowsMotion(info.sample, baseline, clocks())
+            let described = describe(info.sample, verdict)
+            lastSee = described
+            if !moved && verdict.accept {
+                moved = true
+                motionDetail = described
+            }
+            if seeLogs < 6 || verdict.accept {
+                seeLogs += 1
+                line = described + (loggedKeys ? "" : " keys=\(info.keys)")
+                loggedKeys = true
+            }
         }
         let hit = frames >= target || (wantReady && frames >= 1) || (wantMotion && moved)
         let pending = hit ? continuation : nil
@@ -4014,6 +4246,7 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
             wantMotion = false
         }
         lock.unlock()
+        if let line { trace("frameSee", line + msSinceAddToStage()) }
         pending?.resume()
     }
 
@@ -4057,9 +4290,14 @@ func kickParkedStream(_ app: NSRunningApplication, _ tail: String) -> Bool {
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
     // Front-app getApp keeps the discarded capture after unpark.
     // Switch-park getAXState keeps the shareable-window list. Neither opens a stream here.
-    if (tail == "auto" && front) || (tail == "list" && !front) { return false }
     guard let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return false }
-    if !minimizedFlag(window) && !windowIsParked(window) { return false }
+    let minimized = minimizedFlag(window)
+    // Front-app getApp keeps the discarded capture. Switch-park getAXState (parked, not
+    // minimized, another app front) keeps the shareable-window list. A minimized window
+    // still needs the stream when that app is not front.
+    if tail == "auto" && front { return false }
+    if tail == "list" && !front && !minimized { return false }
+    if !minimized && !windowIsParked(window) { return false }
     retireLiveCapture()
     streamGeneration += 1
     streamStartAt = 0
@@ -4068,6 +4306,7 @@ func kickParkedStream(_ app: NSRunningApplication, _ tail: String) -> Bool {
     let generation = streamGeneration
     let capture = LiveCapture()
     liveCapture = capture
+    streamArmed = true
     Task { @MainActor in
         await capture.open(wid, generation)
     }
@@ -4109,11 +4348,17 @@ func captureReadyAfterUnpark(_ window: AXUIElement) async {
         }
     }
     guard let live = liveCapture, live.hasStream else {
-        trace("captureReady", "miss" + msSinceAddToStage())
+        trace("captureReady", "miss armed=\(streamArmed) live=\(liveCapture != nil)" + msSinceAddToStage())
+        streamArmed = false
         return
     }
     await live.waitForMotion()
-    trace("captureReady", "frame" + live.detail() + msSinceAddToStage())
+    if live.didMove() {
+        trace("captureReady", "frame" + live.detail() + msSinceAddToStage())
+    } else {
+        trace("captureReady", "timeout " + live.timeoutTrace() + msSinceAddToStage())
+    }
+    streamArmed = false
     retireLiveCapture()
 }
 
@@ -4796,6 +5041,15 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         // unpark does not pay stream startup. Front-app and list-only reads do not.
         let tail = text(message["tail"]) ?? ""
         preStreamMain = nil
+        streamArmed = false
+        if let window = focusedWindow(elementApp(app)) {
+            let minimized = minimizedFlag(window)
+            let main = boolAttr(window, "AXMain") == true
+            // A minimized window's focus line is omitted. Reading AXMain after the stream
+            // had already made the window main, which added the line.
+            preStreamMain = minimized ? false : main
+            trace("focusSample", "main=\(main) minimized=\(minimized) use=\(preStreamMain == true)")
+        }
         // Minimised-into-the-strip: that app was already front, so this getAXState pays the same
         // discarded capture as getApp. Switch-park (another app was front) does not.
         let requested = message["warm"] as? Bool == true
@@ -4876,10 +5130,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         // a minimized window AXMain, so getAXState grew a focus line.
         let warming = kickParkedStream(app, tail)
         if warming {
-            preStreamMain = built.snapshot["main"] as? Bool
             await Task.yield()
             await awaitParkedStreamWarm()
         } else {
+            streamArmed = false
             retireLiveCapture()
         }
         trace("treeDone", msSinceAddToStage())
@@ -4898,10 +5152,13 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             if decision["restored"] as? Bool == true {
                 stageWindowPending = true
                 let front = decision["front"] as? Bool == true
+                let minimized = decision["minimized"] as? Bool == true
                 warmFrontRestore = front
-                if liveCapture != nil || (tail == "auto" && !front) || (tail == "list" && front) {
-                    // A stream opened during the walk stays on this path even if front
-                    // flips before the unpark. Dropping it returned the strip tile.
+                trace("unminBranch", "restored=1 front=\(front) tail=\(tail) minimized=\(minimized) armed=\(streamArmed) live=\(liveCapture != nil)")
+                let motion = streamArmed || liveCapture != nil || (tail == "auto" && !front) || (tail == "list" && (front || minimized))
+                if motion {
+                    // A stream opened during the walk stays here even if front flips.
+                    // Dropping it returned the strip tile and never logged captureReady.
                     await captureReadyAfterUnpark(window)
                 } else if tail == "warm" || (tail == "auto" && front) {
                     retireLiveCapture()
@@ -4916,9 +5173,13 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 }
             } else {
                 warmFrontRestore = false
+                trace("unminBranch", "restored=0 armed=\(streamArmed) live=\(liveCapture != nil)")
+                streamArmed = false
                 retireLiveCapture()
             }
         } else {
+            trace("unminBranch", "window=0 armed=\(streamArmed)")
+            streamArmed = false
             retireLiveCapture()
         }
         trace("unparkDone", msSinceGetAppStart() + msSinceAddToStage())
@@ -4927,7 +5188,11 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         decision["ok"] = true
         return decision
     case "screenshot":
-        trace("shotReceived", msSinceAddToStage())
+        trace("shotReceived", "armed=\(streamArmed)" + msSinceAddToStage())
+        if let staged = stagedCapture, addToStageWall > 0, staged.at.timeIntervalSince1970 < addToStageWall {
+            stagedCapture = nil
+            trace("handoff", "stale=1" + msSinceAddToStage())
+        }
         let restoreShot = message["restore"] as? Bool != false
         let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
@@ -5089,6 +5354,37 @@ NSWorkspace.shared.notificationCenter.addObserver(
     noteTerminated(app)
     let id = app.bundleIdentifier ?? ""
     trace("terminated", "id=\(id) pid=\(app.processIdentifier)")
+}
+
+func gitHead() -> String {
+    var dir = FileManager.default.currentDirectoryPath
+    for _ in 0..<8 {
+        let headPath = dir + "/.git/HEAD"
+        if let text = try? String(contentsOfFile: headPath, encoding: .utf8) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("ref:") {
+                let ref = trimmed.dropFirst(4).trimmingCharacters(in: .whitespaces)
+                let refPath = dir + "/.git/" + ref
+                if let sha = try? String(contentsOfFile: refPath, encoding: .utf8) {
+                    return String(sha.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+                }
+            } else if trimmed.count >= 7 {
+                return String(trimmed.prefix(40))
+            }
+        }
+        let parent = (dir as NSString).deletingLastPathComponent
+        if parent == dir { break }
+        dir = parent
+    }
+    return "unknown"
+}
+
+// Baked into this binary. git= is the checkout HEAD when the process starts.
+let driverBuild = "motion-clock-2"
+fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
+
+if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
+    exit(runFrameFilterSelfTest() ? 0 : 1)
 }
 
 let mainLoop = CFRunLoopGetMain()

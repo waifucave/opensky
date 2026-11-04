@@ -24,5 +24,7 @@ jobs:
           node-version: 22
       - name: Compile SkyDriver
         run: swiftc -o "$RUNNER_TEMP/opensky-sky-driver" drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon -framework CoreVideo -framework ScreenCaptureKit
+      - name: Frame filter
+        run: OPENSKY_FRAME_FILTER_TEST=1 "$RUNNER_TEMP/opensky-sky-driver"
       - name: Driver run loop stays on the main thread
         run: OPENSKY_DRIVER="$RUNNER_TEMP/opensky-sky-driver" node scripts/driver-runloop.mjs

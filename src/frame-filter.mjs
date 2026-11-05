@@ -57,20 +57,15 @@ export function frameShowsMotion(frame, baseline, clocks) {
   const rectChanged = baseline?.width != null && baseline?.height != null && width != null && height != null
     && (Math.abs(width - baseline.width) > 1 || Math.abs(height - baseline.height) > 1);
   const scaleChanged = baseline?.scale != null && frame?.scale != null && Math.abs(frame.scale - baseline.scale) > 0.01;
+  const cgChanged = baseline?.cgWidth != null && baseline?.cgHeight != null
+    && frame?.cgWidth != null && frame?.cgHeight != null
+    && (Math.abs(frame.cgWidth - baseline.cgWidth) > 1 || Math.abs(frame.cgHeight - baseline.cgHeight) > 1);
+  if (cgChanged) return { accept: true, reason: "cg", clock: "", display: null, deltaMs: null };
   if (rectChanged || scaleChanged) {
     return { accept: true, reason: rectChanged ? "rect" : "scale", clock: "", display: null, deltaMs: null };
   }
-  const attached = verdictFor(frame?.display, clocks, "attachment");
-  if (attached?.accept || attached?.reason === "before") return attached;
-  // A parsed attachment that is not on either clock must not replace the PTS.
-  const pts = verdictFor(frame?.pts, clocks, "pts");
-  if (pts?.accept || pts?.reason === "before") return pts;
-  const arrived = verdictFor(frame?.arrived, clocks, "host");
-  if (arrived?.accept || arrived?.reason === "before") return arrived;
-  if (frame?.display == null && frame?.pts == null && frame?.arrived == null) {
-    return { accept: false, reason: "same", clock: "", display: null, deltaMs: null };
-  }
-  return { accept: false, reason: "clock", clock: "", display: null, deltaMs: null };
+  // A timestamp after AXAddToStage is not motion. The on-screen size has to change.
+  return { accept: false, reason: "same", clock: "", display: null, deltaMs: null };
 }
 
 function verdictFor(display, clocks, source) {
@@ -91,18 +86,18 @@ function stripTile(axW, axH, cgW, cgH) {
   return !same && (cgW <= 200 || cgH <= 200);
 }
 
-// AXMinimized is minimized. A Stage Manager tile is minimized only when that app is
-// already front. The same tile with another app front is parked, not minimized.
-export function minimizedDecision({ axMinimized, axWidth, axHeight, cgWidth, cgHeight, appIsFront }) {
+// AXMinimized, the Dock minimized list, or SkyLight. A Stage Manager tile is parked
+// whether or not that app is front.
+export function minimizedDecision({
+  axMinimized, inDock, slsMinimized, axWidth, axHeight, cgWidth, cgHeight,
+}) {
   if (axMinimized === true) return { minimized: true, reason: "ax" };
+  if (inDock === true) return { minimized: true, reason: "dock" };
+  if (slsMinimized === true) return { minimized: true, reason: "sls" };
   const axW = Number(axWidth);
   const axH = Number(axHeight);
   const cgW = cgWidth == null ? null : Number(cgWidth);
   const cgH = cgHeight == null ? null : Number(cgHeight);
-  if (stripTile(axW, axH, cgW, cgH)) {
-    return appIsFront
-      ? { minimized: true, reason: "front-strip" }
-      : { minimized: false, reason: "parked" };
-  }
+  if (stripTile(axW, axH, cgW, cgH)) return { minimized: false, reason: "parked" };
   return { minimized: false, reason: "shown" };
 }

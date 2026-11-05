@@ -1397,6 +1397,8 @@ func windowGeometry(_ window: AXUIElement) -> (axW: Int, axH: Int, cgW: Int, cgH
 }
 
 func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
+    dockIDsForScan = dockWindowIDs()
+    defer { dockIDsForScan = nil }
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
     var lines: [String] = []
@@ -1439,14 +1441,52 @@ func windowForRestore(_ app: NSRunningApplication) -> AXUIElement? {
     return focusedWindow(elementApp(app))
 }
 
+func slsMinimized(_ wid: CGWindowID) -> Bool? {
+    guard wid != 0 else { return nil }
+    struct SkyMin {
+        static let call: ((CGWindowID) -> Bool)? = {
+            let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+            guard let connSym = dlsym(sky, "SLSMainConnectionID"),
+                  let sym = dlsym(sky, "SLSWindowIsMinimized") else { return nil }
+            typealias Conn = @convention(c) () -> Int32
+            typealias Fn = @convention(c) (Int32, UInt32) -> Bool
+            let cid = unsafeBitCast(connSym, to: Conn.self)()
+            let fn = unsafeBitCast(sym, to: Fn.self)
+            return { wid in fn(cid, UInt32(wid)) }
+        }()
+    }
+    return SkyMin.call?(wid)
+}
+
+func dockWindowIDs() -> Set<Int> {
+    var ids = Set<Int>()
+    var seen = 0
+    guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return ids }
+    collectDockIDs(AXUIElementCreateApplication(dock.processIdentifier), &ids, 0, &seen)
+    return ids
+}
+
+func collectDockIDs(_ element: AXUIElement, _ ids: inout Set<Int>, _ depth: Int, _ seen: inout Int) {
+    if depth > 4 || seen > 400 { return }
+    seen += 1
+    if let wid = axWindowID(element), wid != 0 { ids.insert(Int(wid)) }
+    for value in windowIdentifierList(element) where value != 0 { ids.insert(value) }
+    for child in children(element) {
+        collectDockIDs(child, &ids, depth + 1, &seen)
+    }
+}
+
 func shelvedRead(_ window: AXUIElement, _ appIsFront: Bool) -> (MinimizedRead, CGWindowID, String) {
     let box = windowGeometry(window)
     let ax = minimizedFlag(window)
-    let decision = minimizedDecision(ax, box.axW, box.axH, box.cgW, box.cgH, appIsFront)
+    let dock = box.wid != 0 && (dockIDsForScan?.contains(Int(box.wid)) ?? false)
+    let sls = slsMinimized(box.wid)
+    let decision = minimizedDecision(ax, dock, sls, box.axW, box.axH, box.cgW, box.cgH)
     let record = box.wid == 0 ? nil : cgWindowRecord(box.wid)
     let layer = record.flatMap { cgLayer($0) }.map(String.init) ?? "none"
     let onScreen = record.map { cgOnScreen($0) } ?? false
-    let text = "wid=\(box.wid) axMin=\(ax) axFrame=\(box.axW)x\(box.axH) cg=\(box.cgW)x\(box.cgH) layer=\(layer) onScreen=\(onScreen) front=\(appIsFront) minimized=\(decision.minimized) reason=\(decision.reason)"
+    let slsText = sls.map { $0 ? "1" : "0" } ?? "none"
+    let text = "wid=\(box.wid) axMin=\(ax) dock=\(dock) sls=\(slsText) axFrame=\(box.axW)x\(box.axH) cg=\(box.cgW)x\(box.cgH) layer=\(layer) onScreen=\(onScreen) front=\(appIsFront) minimized=\(decision.minimized) reason=\(decision.reason)"
     return (decision, box.wid, text)
 }
 
@@ -1578,6 +1618,7 @@ var usedPreStreamMain = false
 /// Measured at the start of the walk, before a stream or AXAddToStage can clear AXMinimized.
 var earlyMinimized: Bool?
 var earlyMinimizedWid: CGWindowID = 0
+var dockIDsForScan: Set<Int>?
 
 func consumePreStreamMain(_ live: Bool) -> Bool {
     if let cached = preStreamMain {
@@ -3853,6 +3894,8 @@ struct MotionSample {
     var width: Double?
     var height: Double?
     var scale: Double?
+    var cgWidth: Double? = nil
+    var cgHeight: Double? = nil
     var displayValue: Double?
     var displayTimescale: Double?
     var ptsValue: Double? = nil
@@ -3864,6 +3907,8 @@ struct MotionBase {
     var width: Double?
     var height: Double?
     var scale: Double?
+    var cgWidth: Double? = nil
+    var cgHeight: Double? = nil
 }
 
 struct MotionClocks {
@@ -3938,25 +3983,16 @@ func frameShowsMotion(_ frame: MotionSample, _ baseline: MotionBase, _ clocks: M
     let rectChanged = baseline.width != nil && baseline.height != nil && frame.width != nil && frame.height != nil
         && (abs(frame.width! - baseline.width!) > 1 || abs(frame.height! - baseline.height!) > 1)
     let scaleChanged = baseline.scale != nil && frame.scale != nil && abs(frame.scale! - baseline.scale!) > 0.01
+    let cgChanged = baseline.cgWidth != nil && baseline.cgHeight != nil && frame.cgWidth != nil && frame.cgHeight != nil
+        && (abs(frame.cgWidth! - baseline.cgWidth!) > 1 || abs(frame.cgHeight! - baseline.cgHeight!) > 1)
+    if cgChanged {
+        return MotionVerdict(accept: true, reason: "cg", clock: "", display: nil, deltaMs: nil)
+    }
     if rectChanged || scaleChanged {
         return MotionVerdict(accept: true, reason: rectChanged ? "rect" : "scale", clock: "", display: nil, deltaMs: nil)
     }
-    if let attached = verdictForTime(frame.displayValue, frame.displayTimescale, clocks),
-       attached.accept || attached.reason == "before" {
-        return attached
-    }
-    if let pts = verdictForTime(frame.ptsValue, frame.ptsTimescale, clocks),
-       pts.accept || pts.reason == "before" {
-        return pts
-    }
-    if let host = verdictForTime(frame.arrived, nil, clocks),
-       host.accept || host.reason == "before" {
-        return host
-    }
-    if frame.displayValue == nil && frame.ptsValue == nil && frame.arrived == nil {
-        return MotionVerdict(accept: false, reason: "same", clock: "", display: nil, deltaMs: nil)
-    }
-    return MotionVerdict(accept: false, reason: "clock", clock: "", display: nil, deltaMs: nil)
+    // A timestamp after AXAddToStage is not motion. The on-screen size has to change.
+    return MotionVerdict(accept: false, reason: "same", clock: "", display: nil, deltaMs: nil)
 }
 
 func runFrameFilterSelfTest() -> Bool {
@@ -3984,19 +4020,22 @@ func runFrameFilterSelfTest() -> Bool {
         MotionBase(width: 23, height: 124, scale: nil),
         clocks
     )
-    check("before", !early.accept && early.reason == "before")
-    let later = frameShowsMotion(
-        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: ticks(addMach + 0.02), displayTimescale: nil),
-        MotionBase(width: 23, height: 124, scale: nil),
-        clocks
-    )
-    check("display", later.accept && later.reason == "display" && later.clock == "mach-ticks")
-    let cmtime = frameShowsMotion(
-        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: (addMach + 0.04) * 1_000_000_000, displayTimescale: 1_000_000_000),
-        MotionBase(width: 23, height: 124, scale: nil),
-        clocks
-    )
-    check("cmtime", cmtime.accept && cmtime.clock == "mach-cmtime")
+    check("before", !early.accept && early.reason == "same")
+    var later = MotionSample(status: 0, width: 170, height: 240, scale: nil, displayValue: ticks(addMach + 0.02), displayTimescale: nil)
+    later.cgWidth = 64
+    later.cgHeight = 127
+    var laterBase = MotionBase(width: 170, height: 240, scale: nil)
+    laterBase.cgWidth = 64
+    laterBase.cgHeight = 127
+    let still = frameShowsMotion(later, laterBase, clocks)
+    check("time-not-motion", !still.accept && still.reason == "same")
+    var moved = later
+    moved.cgWidth = 112
+    moved.cgHeight = 294
+    let cg = frameShowsMotion(moved, laterBase, clocks)
+    check("cg", cg.accept && cg.reason == "cg")
+    let cmtime = resolveTime((addMach + 0.04) * 1_000_000_000, 1_000_000_000, clocks)
+    check("cmtime", cmtime?.name == "mach" && cmtime?.kind == "cmtime")
     for status in [1, 2, 3, 4, 5] {
         let idle = frameShowsMotion(
             MotionSample(status: status, width: 200, height: 400, scale: nil, displayValue: ticks(addMach + 1), displayTimescale: nil),
@@ -4022,13 +4061,9 @@ func runFrameFilterSelfTest() -> Bool {
         MotionBase(width: 23, height: 124, scale: nil),
         clocks
     )
-    check("clock", !neither.accept && neither.reason == "clock")
-    let uptime = frameShowsMotion(
-        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: addUptime + 0.03, displayTimescale: nil),
-        MotionBase(width: 23, height: 124, scale: nil),
-        clocks
-    )
-    check("uptime", uptime.accept && uptime.clock == "uptime-seconds")
+    check("clock", !neither.accept && neither.reason == "same")
+    let uptime = resolveTime(addUptime + 0.03, nil, clocks)
+    check("uptime", uptime?.name == "uptime" && uptime?.kind == "seconds")
     let noTimeGrown = frameShowsMotion(
         MotionSample(status: 0, width: 182, height: 386, scale: nil, displayValue: nil, displayTimescale: nil),
         MotionBase(width: 170, height: 240, scale: nil),
@@ -4041,22 +4076,24 @@ func runFrameFilterSelfTest() -> Bool {
         clocks
     )
     check("no-time-same", !noTimeSame.accept && noTimeSame.reason == "same")
-    check("min-ax", minimizedDecision(true, 610, 860, 610, 860, false).minimized)
-    let parked = minimizedDecision(false, 610, 860, 64, 127, false)
+    check("min-ax", minimizedDecision(true, false, nil, 610, 860, 610, 860).minimized)
+    let parked = minimizedDecision(false, false, nil, 610, 860, 64, 127)
     check("parked", !parked.minimized && parked.reason == "parked")
-    let frontStrip = minimizedDecision(false, 610, 860, 64, 130, true)
-    check("front-strip", frontStrip.minimized && frontStrip.reason == "front-strip")
-    let thumbnail = minimizedDecision(false, 64, 130, 64, 130, false)
+    let frontParked = minimizedDecision(false, false, false, 610, 860, 64, 127)
+    check("front-parked", !frontParked.minimized && frontParked.reason == "parked")
+    let docked = minimizedDecision(false, true, false, 610, 860, 64, 130)
+    check("dock", docked.minimized && docked.reason == "dock")
+    let sls = minimizedDecision(false, false, true, 610, 860, 610, 860)
+    check("sls", sls.minimized && sls.reason == "sls")
+    let thumbnail = minimizedDecision(false, false, nil, 64, 130, 64, 130)
     check("min-thumb", !thumbnail.minimized && thumbnail.reason == "shown")
-    let stage = minimizedDecision(false, 610, 860, 610, 860, true)
+    let stage = minimizedDecision(false, false, nil, 610, 860, 610, 860)
     check("min-stage", !stage.minimized && stage.reason == "shown")
-    var ptsFallback = MotionSample(status: 0, width: 170, height: 240, scale: nil, displayValue: 12, displayTimescale: nil)
-    ptsFallback.ptsValue = ticks(addMach + 0.05)
-    let fell = frameShowsMotion(ptsFallback, MotionBase(width: 170, height: 240, scale: nil), clocks)
-    check("pts-fallback", fell.accept && fell.reason == "display" && fell.clock == "mach-ticks")
-    let tickTime = MotionSample(status: 0, width: 170, height: 240, scale: nil, displayValue: ticks(addMach + 0.04), displayTimescale: 1)
-    let converted = frameShowsMotion(tickTime, MotionBase(width: 170, height: 240, scale: nil), clocks)
-    check("tick-cmtime", converted.accept && converted.clock == "mach-ticks")
+    let tickTime = resolveTime(ticks(addMach + 0.04), 1, clocks)
+    check("tick-cmtime", tickTime?.name == "mach" && tickTime?.kind == "ticks")
+    let badAttachment = resolveTime(12, nil, clocks)
+    let pts = resolveTime(ticks(addMach + 0.05), nil, clocks)
+    check("pts-fallback", badAttachment == nil && pts?.kind == "ticks" && (pts?.seconds ?? 0) > addMach)
     return ok
 }
 
@@ -4071,13 +4108,11 @@ func isStripTile(_ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> Bool {
     return !same && (cgW <= 200 || cgH <= 200)
 }
 
-func minimizedDecision(_ axMinimized: Bool, _ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int, _ appIsFront: Bool) -> MinimizedRead {
+func minimizedDecision(_ axMinimized: Bool, _ inDock: Bool, _ slsMinimized: Bool?, _ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> MinimizedRead {
     if axMinimized { return MinimizedRead(minimized: true, reason: "ax") }
-    if isStripTile(axW, axH, cgW, cgH) {
-        return appIsFront
-            ? MinimizedRead(minimized: true, reason: "front-strip")
-            : MinimizedRead(minimized: false, reason: "parked")
-    }
+    if inDock { return MinimizedRead(minimized: true, reason: "dock") }
+    if slsMinimized == true { return MinimizedRead(minimized: true, reason: "sls") }
+    if isStripTile(axW, axH, cgW, cgH) { return MinimizedRead(minimized: false, reason: "parked") }
     return MinimizedRead(minimized: false, reason: "shown")
 }
 
@@ -4210,6 +4245,9 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     private var wantReady = false
     private var wantMotion = false
     private var moved = false
+    var trackedWindow: CGWindowID = 0
+    private var cgBaseW: Double?
+    private var cgBaseH: Double?
     private var baseline = MotionBase(width: nil, height: nil, scale: nil)
     private var motionDetail = ""
     private var lastSee = ""
@@ -4226,8 +4264,13 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func stamp() {
+        let cg = stagePointSize(trackedWindow)
         lock.lock()
         unparkMark = frames
+        if let cg {
+            cgBaseW = Double(cg.0)
+            cgBaseH = Double(cg.1)
+        }
         lock.unlock()
     }
 
@@ -4367,6 +4410,8 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         var text = " status=" + statusText
         text += " rect=" + pair(sample.width, sample.height)
         text += " ref=" + pair(baseline.width, baseline.height)
+        text += " cg=" + pair(sample.cgWidth, sample.cgHeight)
+        text += " refCg=" + pair(baseline.cgWidth, baseline.cgHeight)
         text += " scale=\(sample.scale.map { String(format: "%.3f", $0) } ?? "none")"
         text += " refScale=\(baseline.scale.map { String(format: "%.3f", $0) } ?? "none")"
         text += " display=\(verdict.display.map { String(format: "%.3f", $0) } ?? "none")"
@@ -4380,6 +4425,7 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     func baselineTrace() -> String {
         lock.lock()
         let text = "rect=" + pair(baseline.width, baseline.height)
+            + " cg=" + pair(cgBaseW, cgBaseH)
             + " scale=\(baseline.scale.map { String(format: "%.3f", $0) } ?? "none")"
             + " frames=\(frames) keys=\(attachmentKeys)"
             + String(format: " addMach=%.3f addUptime=%.3f", addToStageMach, addToStageAt)
@@ -4396,6 +4442,7 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         let info = streamFrameInfo(sampleBuffer)
+        let cgNow = stagePointSize(trackedWindow)
         lock.lock()
         frames += 1
         attachmentKeys = info.keys
@@ -4403,9 +4450,19 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         var line: String?
         if beforeUnpark {
             remember(info.sample)
+            if let cgNow {
+                cgBaseW = Double(cgNow.0)
+                cgBaseH = Double(cgNow.1)
+            }
         } else {
             var sample = info.sample
+            if let cgNow {
+                sample.cgWidth = Double(cgNow.0)
+                sample.cgHeight = Double(cgNow.1)
+            }
             sample.arrived = machSecondsNow()
+            baseline.cgWidth = cgBaseW
+            baseline.cgHeight = cgBaseH
             let verdict = frameShowsMotion(sample, baseline, clocks())
             let described = describe(sample, verdict) + " time=" + info.timeSource + " raw=" + info.rawDisplay + " pts=" + info.ptsText
             lastSee = described
@@ -4433,6 +4490,7 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
 
     @MainActor
     func open(_ wid: CGWindowID, _ generation: Int) async {
+        trackedWindow = wid
         guard generation == streamGeneration else { return }
         guard let listed = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
               let scWindow = listed.windows.first(where: { $0.windowID == wid })
@@ -5329,6 +5387,11 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             decision = restoreMinimizedWindow(window, settle, early)
             if decision["restored"] as? Bool == true {
                 stageWindowPending = true
+                if tail == "list" {
+                    // getAXState keeps the focus line. getApp still omits it when AXMain was false.
+                    decision["omitFocus"] = false
+                    trace("focusUse", "omit=false tail=list")
+                }
                 let front = decision["front"] as? Bool == true
                 let minimized = earlyMinimized ?? (decision["minimized"] as? Bool == true)
                 warmFrontRestore = front
@@ -5558,7 +5621,7 @@ func gitHead() -> String {
 }
 
 // Baked into this binary. git= is the checkout HEAD when the process starts.
-let driverBuild = "motion-clock-4"
+let driverBuild = "motion-clock-5"
 fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
@@ -5569,8 +5632,17 @@ let mainLoop = CFRunLoopGetMain()
 let mainMode = CFRunLoopMode.commonModes.rawValue
 // The node client is our parent. A crash closes its end of the pipe and reparents us;
 // either one has to take the driver down, or the helpers pile up.
+func armExitSignal(_ sig: Int32) -> DispatchSourceSignal {
+    signal(sig, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInteractive))
+    source.setEventHandler { exit(0) }
+    source.resume()
+    return source
+}
+// Retained for the process lifetime. TERM/INT/HUP exit immediately; parent death does too.
+let exitSignals = [armExitSignal(SIGTERM), armExitSignal(SIGINT), armExitSignal(SIGHUP)]
 let driverParent = getppid()
-let parentExit = DispatchSource.makeProcessSource(identifier: driverParent, eventMask: .exit, queue: .global(qos: .userInitiated))
+let parentExit = DispatchSource.makeProcessSource(identifier: driverParent, eventMask: .exit, queue: .global(qos: .userInteractive))
 parentExit.setEventHandler { exit(0) }
 parentExit.resume()
 DispatchQueue.global(qos: .userInitiated).async {

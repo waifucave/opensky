@@ -40,30 +40,36 @@ test("the same rect captured before AXAddToStage is not motion", () => {
     clocks,
   );
   assert.equal(verdict.accept, false);
-  assert.equal(verdict.reason, "before");
+  assert.equal(verdict.reason, "same");
 });
 
-test("the same rect displayed after AXAddToStage is motion", () => {
+test("a timestamp after AXAddToStage is not motion while the on-screen size is unchanged", () => {
   const verdict = frameShowsMotion(
-    { status: 0, width: 23, height: 124, display: ticks(addMach + 0.02) },
-    { width: 23, height: 124 },
+    { status: 0, width: 170, height: 240, cgWidth: 64, cgHeight: 127, display: ticks(addMach + 0.02) },
+    { width: 170, height: 240, cgWidth: 64, cgHeight: 127 },
+    clocks,
+  );
+  assert.equal(verdict.accept, false);
+  assert.equal(verdict.reason, "same");
+});
+
+test("an on-screen size change from the tile is motion even if the timestamp is earlier", () => {
+  const verdict = frameShowsMotion(
+    { status: 0, width: 170, height: 240, cgWidth: 112, cgHeight: 294, display: ticks(addMach - 0.2) },
+    { width: 170, height: 240, cgWidth: 64, cgHeight: 127 },
     clocks,
   );
   assert.equal(verdict.accept, true);
-  assert.equal(verdict.reason, "display");
-  assert.equal(verdict.clock, "mach-ticks");
-  assert.ok(verdict.deltaMs > 0);
+  assert.equal(verdict.reason, "cg");
 });
 
-test("a CMTime dictionary on the mach clock is display time", () => {
-  const verdict = frameShowsMotion(
-    { status: 0, width: 23, height: 124, display: { value: Math.round((addMach + 0.04) * 1e9), timescale: 1e9 } },
-    { width: 23, height: 124 },
+test("a CMTime dictionary on the mach clock resolves as cmtime", () => {
+  const resolved = resolveDisplay(
+    { value: Math.round((addMach + 0.04) * 1e9), timescale: 1e9 },
     clocks,
   );
-  assert.equal(verdict.accept, true);
-  assert.equal(verdict.reason, "display");
-  assert.equal(verdict.clock, "mach-cmtime");
+  assert.equal(resolved.kind, "cmtime");
+  assert.equal(resolved.name, "mach");
 });
 
 test("idle and blank frames are not motion even when the rect changed", () => {
@@ -105,7 +111,7 @@ test("a display value on neither clock is not motion", () => {
     clocks,
   );
   assert.equal(verdict.accept, false);
-  assert.equal(verdict.reason, "clock");
+  assert.equal(verdict.reason, "same");
 });
 
 test("no display time and a changed rect is motion", () => {
@@ -144,12 +150,28 @@ test("a strip thumbnail with another app front is parked, not minimized", () => 
   assert.equal(decision.reason, "parked");
 });
 
-test("a strip thumbnail while that app is front is minimized", () => {
+test("a front app's Stage Manager tile is parked, not minimized", () => {
   const decision = minimizedDecision({
-    axMinimized: false, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 130, appIsFront: true,
+    axMinimized: false, inDock: false, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 127,
+  });
+  assert.equal(decision.minimized, false);
+  assert.equal(decision.reason, "parked");
+});
+
+test("a window in the Dock minimized list is minimized even when another app is front", () => {
+  const decision = minimizedDecision({
+    axMinimized: false, inDock: true, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 130,
   });
   assert.equal(decision.minimized, true);
-  assert.equal(decision.reason, "front-strip");
+  assert.equal(decision.reason, "dock");
+});
+
+test("SkyLight minimized is minimized even when another app is front", () => {
+  const decision = minimizedDecision({
+    axMinimized: false, slsMinimized: true, axWidth: 610, axHeight: 860, cgWidth: 610, cgHeight: 860,
+  });
+  assert.equal(decision.minimized, true);
+  assert.equal(decision.reason, "sls");
 });
 
 test("a window whose accessibility frame is already the thumbnail is not minimized", () => {
@@ -168,64 +190,24 @@ test("an on-stage window is not minimized", () => {
   assert.equal(decision.reason, "shown");
 });
 
-test("mach ticks stored as a CMTime with timescale 1 convert with the timebase", () => {
-  const verdict = frameShowsMotion(
-    {
-      status: 0,
-      width: 170,
-      height: 240,
-      display: { value: ticks(addMach + 0.04), timescale: 1 },
-    },
-    { width: 170, height: 240 },
-    clocks,
-  );
-  assert.equal(verdict.accept, true);
-  assert.equal(verdict.reason, "display");
-  assert.equal(verdict.clock, "mach-ticks");
-  assert.equal(verdict.source, "attachment");
+test("mach ticks stored as a CMTime with timescale 1 convert onto the mach clock", () => {
+  const resolved = resolveDisplay({ value: ticks(addMach + 0.04), timescale: 1 }, clocks);
+  assert.equal(resolved.kind, "ticks");
+  assert.equal(resolved.name, "mach");
+  assert.ok(Math.abs(resolved.seconds - (addMach + 0.04)) < 1e-3);
 });
 
-test("an attachment on neither clock falls back to the PTS", () => {
-  const verdict = frameShowsMotion(
-    {
-      status: 0,
-      width: 170,
-      height: 240,
-      display: 12,
-      pts: ticks(addMach + 0.05),
-    },
-    { width: 170, height: 240 },
-    clocks,
-  );
-  assert.equal(verdict.accept, true);
-  assert.equal(verdict.source, "pts");
-  assert.equal(verdict.clock, "mach-ticks");
-});
-
-test("host arrival is used when neither attachment nor PTS lines up", () => {
-  const verdict = frameShowsMotion(
-    {
-      status: 0,
-      width: 170,
-      height: 240,
-      display: 12,
-      pts: 12,
-      arrived: addMach + 0.02,
-    },
-    { width: 170, height: 240 },
-    clocks,
-  );
-  assert.equal(verdict.accept, true);
-  assert.equal(verdict.source, "host");
-  assert.equal(verdict.clock, "mach-seconds");
+test("an attachment on neither clock falls back to a PTS that does line up", () => {
+  const attached = resolveDisplay(12, clocks);
+  const pts = resolveDisplay(ticks(addMach + 0.05), clocks);
+  assert.equal(attached, null);
+  assert.equal(pts.name, "mach");
+  assert.equal(pts.kind, "ticks");
+  assert.ok(pts.seconds > addMach);
 });
 
 test("uptime seconds are used when that is the nearer clock", () => {
-  const verdict = frameShowsMotion(
-    { status: 0, width: 23, height: 124, display: addUptime + 0.03 },
-    { width: 23, height: 124 },
-    clocks,
-  );
-  assert.equal(verdict.accept, true);
-  assert.equal(verdict.clock, "uptime-seconds");
+  const resolved = resolveDisplay(addUptime + 0.03, clocks);
+  assert.equal(resolved.name, "uptime");
+  assert.equal(resolved.kind, "seconds");
 });

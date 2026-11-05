@@ -136,12 +136,20 @@ test("AXMinimized true is minimized even when the frames match", () => {
   assert.equal(decision.reason, "ax");
 });
 
-test("a strip thumbnail against a large accessibility frame is minimized", () => {
+test("a strip thumbnail with another app front is parked, not minimized", () => {
   const decision = minimizedDecision({
-    axMinimized: false, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 130,
+    axMinimized: false, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 127, appIsFront: false,
+  });
+  assert.equal(decision.minimized, false);
+  assert.equal(decision.reason, "parked");
+});
+
+test("a strip thumbnail while that app is front is minimized", () => {
+  const decision = minimizedDecision({
+    axMinimized: false, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 130, appIsFront: true,
   });
   assert.equal(decision.minimized, true);
-  assert.equal(decision.reason, "strip");
+  assert.equal(decision.reason, "front-strip");
 });
 
 test("a window whose accessibility frame is already the thumbnail is not minimized", () => {
@@ -158,6 +166,58 @@ test("an on-stage window is not minimized", () => {
   });
   assert.equal(decision.minimized, false);
   assert.equal(decision.reason, "shown");
+});
+
+test("mach ticks stored as a CMTime with timescale 1 convert with the timebase", () => {
+  const verdict = frameShowsMotion(
+    {
+      status: 0,
+      width: 170,
+      height: 240,
+      display: { value: ticks(addMach + 0.04), timescale: 1 },
+    },
+    { width: 170, height: 240 },
+    clocks,
+  );
+  assert.equal(verdict.accept, true);
+  assert.equal(verdict.reason, "display");
+  assert.equal(verdict.clock, "mach-ticks");
+  assert.equal(verdict.source, "attachment");
+});
+
+test("an attachment on neither clock falls back to the PTS", () => {
+  const verdict = frameShowsMotion(
+    {
+      status: 0,
+      width: 170,
+      height: 240,
+      display: 12,
+      pts: ticks(addMach + 0.05),
+    },
+    { width: 170, height: 240 },
+    clocks,
+  );
+  assert.equal(verdict.accept, true);
+  assert.equal(verdict.source, "pts");
+  assert.equal(verdict.clock, "mach-ticks");
+});
+
+test("host arrival is used when neither attachment nor PTS lines up", () => {
+  const verdict = frameShowsMotion(
+    {
+      status: 0,
+      width: 170,
+      height: 240,
+      display: 12,
+      pts: 12,
+      arrived: addMach + 0.02,
+    },
+    { width: 170, height: 240 },
+    clocks,
+  );
+  assert.equal(verdict.accept, true);
+  assert.equal(verdict.source, "host");
+  assert.equal(verdict.clock, "mach-seconds");
 });
 
 test("uptime seconds are used when that is the nearer clock", () => {

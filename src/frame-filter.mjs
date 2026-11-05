@@ -12,17 +12,22 @@ export function displayCandidates(display, timebase) {
   if (display == null) return [];
   const numer = timebase?.numer ?? 1;
   const denom = timebase?.denom ?? 1;
+  const fromRaw = (raw) => [
+    { seconds: raw, kind: "seconds" },
+    { seconds: hostSeconds(raw, numer, denom), kind: "ticks" },
+    { seconds: raw / 1e9, kind: "ns" },
+  ];
   if (typeof display === "object") {
     const scale = Number(display.timescale);
-    if (!scale) return [];
-    return [{ seconds: Number(display.value) / scale, kind: "cmtime" }];
+    const value = Number(display.value);
+    if (!Number.isFinite(value)) return [];
+    const out = fromRaw(value);
+    if (scale) out.unshift({ seconds: value / scale, kind: "cmtime" });
+    return out;
   }
   const raw = Number(display);
   if (!Number.isFinite(raw)) return [];
-  return [
-    { seconds: raw, kind: "seconds" },
-    { seconds: hostSeconds(raw, numer, denom), kind: "ticks" },
-  ];
+  return fromRaw(raw);
 }
 
 // Pick the reading that sits on addMach or addUptime. 30s is the same-clock test,
@@ -55,34 +60,49 @@ export function frameShowsMotion(frame, baseline, clocks) {
   if (rectChanged || scaleChanged) {
     return { accept: true, reason: rectChanged ? "rect" : "scale", clock: "", display: null, deltaMs: null };
   }
-  const resolved = resolveDisplay(frame?.display, clocks);
-  // No display time is not a rejection. Rect and scale already had their chance above.
-  // The caller keeps waiting for a later sample.
-  if (frame?.display == null) {
+  const attached = verdictFor(frame?.display, clocks, "attachment");
+  if (attached?.accept || attached?.reason === "before") return attached;
+  // A parsed attachment that is not on either clock must not replace the PTS.
+  const pts = verdictFor(frame?.pts, clocks, "pts");
+  if (pts?.accept || pts?.reason === "before") return pts;
+  const arrived = verdictFor(frame?.arrived, clocks, "host");
+  if (arrived?.accept || arrived?.reason === "before") return arrived;
+  if (frame?.display == null && frame?.pts == null && frame?.arrived == null) {
     return { accept: false, reason: "same", clock: "", display: null, deltaMs: null };
   }
-  if (!resolved) {
-    return { accept: false, reason: "clock", clock: "", display: null, deltaMs: null };
-  }
-  const deltaMs = (resolved.seconds - resolved.ref) * 1000;
-  if (resolved.seconds > resolved.ref) {
-    return { accept: true, reason: "display", clock: `${resolved.name}-${resolved.kind}`, display: resolved.seconds, deltaMs };
-  }
-  return { accept: false, reason: "before", clock: `${resolved.name}-${resolved.kind}`, display: resolved.seconds, deltaMs };
+  return { accept: false, reason: "clock", clock: "", display: null, deltaMs: null };
 }
 
-// AXMinimized wins. Otherwise a strip thumbnail (CG far smaller than the accessibility
-// frame, and at least one side within the strip) is minimized too. A window whose
-// accessibility frame is already the thumbnail is not, on this evidence.
-export function minimizedDecision({ axMinimized, axWidth, axHeight, cgWidth, cgHeight }) {
+function verdictFor(display, clocks, source) {
+  if (display == null) return null;
+  const resolved = resolveDisplay(display, clocks);
+  if (!resolved) return null;
+  const deltaMs = (resolved.seconds - resolved.ref) * 1000;
+  const clock = `${resolved.name}-${resolved.kind}`;
+  if (resolved.seconds > resolved.ref) {
+    return { accept: true, reason: "display", clock, source, display: resolved.seconds, deltaMs };
+  }
+  return { accept: false, reason: "before", clock, source, display: resolved.seconds, deltaMs };
+}
+
+function stripTile(axW, axH, cgW, cgH) {
+  if (!(axW >= 200 && axH >= 200) || cgW == null || cgH == null || !(cgW > 0 && cgH > 0)) return false;
+  const same = Math.abs(cgW - axW) <= 2 && Math.abs(cgH - axH) <= 2;
+  return !same && (cgW <= 200 || cgH <= 200);
+}
+
+// AXMinimized is minimized. A Stage Manager tile is minimized only when that app is
+// already front. The same tile with another app front is parked, not minimized.
+export function minimizedDecision({ axMinimized, axWidth, axHeight, cgWidth, cgHeight, appIsFront }) {
   if (axMinimized === true) return { minimized: true, reason: "ax" };
   const axW = Number(axWidth);
   const axH = Number(axHeight);
   const cgW = cgWidth == null ? null : Number(cgWidth);
   const cgH = cgHeight == null ? null : Number(cgHeight);
-  if (axW >= 200 && axH >= 200 && cgW != null && cgH != null) {
-    const same = Math.abs(cgW - axW) <= 2 && Math.abs(cgH - axH) <= 2;
-    if (!same && (cgW <= 200 || cgH <= 200)) return { minimized: true, reason: "strip" };
+  if (stripTile(axW, axH, cgW, cgH)) {
+    return appIsFront
+      ? { minimized: true, reason: "front-strip" }
+      : { minimized: false, reason: "parked" };
   }
   return { minimized: false, reason: "shown" };
 }

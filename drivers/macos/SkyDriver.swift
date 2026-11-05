@@ -1397,21 +1397,22 @@ func windowGeometry(_ window: AXUIElement) -> (axW: Int, axH: Int, cgW: Int, cgH
 }
 
 func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
     var lines: [String] = []
     var chosen: AXUIElement?
     var chosenRead: (MinimizedRead, CGWindowID, String)?
     for window in windows {
-        let read = shelvedRead(window)
+        let read = shelvedRead(window, front)
         lines.append(read.2)
-        if chosen == nil && read.0.minimized {
+        if chosen == nil && (read.0.minimized || read.0.reason == "parked") {
             chosen = window
             chosenRead = read
         }
     }
     if chosen == nil, let focused = focusedWindow(elementApp(app)) {
         chosen = focused
-        chosenRead = shelvedRead(focused)
+        chosenRead = shelvedRead(focused, front)
     }
     if let read = chosenRead {
         earlyMinimized = read.0.minimized
@@ -1431,25 +1432,28 @@ func windowForRestore(_ app: NSRunningApplication) -> AXUIElement? {
     if earlyMinimizedWid != 0, let match = windows.first(where: { axWindowID($0) == earlyMinimizedWid }) {
         return match
     }
-    if let shelved = windows.first(where: { shelvedRead($0).0.minimized }) {
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    if let shelved = windows.first(where: { shelvedRead($0, front).0.reason == "parked" || shelvedRead($0, front).0.minimized }) {
         return shelved
     }
     return focusedWindow(elementApp(app))
 }
 
-func shelvedRead(_ window: AXUIElement) -> (MinimizedRead, CGWindowID, String) {
+func shelvedRead(_ window: AXUIElement, _ appIsFront: Bool) -> (MinimizedRead, CGWindowID, String) {
     let box = windowGeometry(window)
     let ax = minimizedFlag(window)
-    let decision = minimizedDecision(ax, box.axW, box.axH, box.cgW, box.cgH)
-    let text = "wid=\(box.wid) axMin=\(ax) axFrame=\(box.axW)x\(box.axH) cg=\(box.cgW)x\(box.cgH) minimized=\(decision.minimized) reason=\(decision.reason)"
+    let decision = minimizedDecision(ax, box.axW, box.axH, box.cgW, box.cgH, appIsFront)
+    let record = box.wid == 0 ? nil : cgWindowRecord(box.wid)
+    let layer = record.flatMap { cgLayer($0) }.map(String.init) ?? "none"
+    let onScreen = record.map { cgOnScreen($0) } ?? false
+    let text = "wid=\(box.wid) axMin=\(ax) axFrame=\(box.axW)x\(box.axH) cg=\(box.cgW)x\(box.cgH) layer=\(layer) onScreen=\(onScreen) front=\(appIsFront) minimized=\(decision.minimized) reason=\(decision.reason)"
     return (decision, box.wid, text)
 }
 
 func windowIsParked(_ window: AXUIElement) -> Bool {
-    if let early = earlyMinimized, earlyMinimizedWid != 0, axWindowID(window) == earlyMinimizedWid {
-        return early
-    }
-    return shelvedRead(window).0.minimized
+    if minimizedFlag(window) { return true }
+    let box = windowGeometry(window)
+    return isStripTile(box.axW, box.axH, box.cgW, box.cgH)
 }
 
 func setWindowFrame(_ window: AXUIElement, _ frame: CGRect) {
@@ -3851,6 +3855,9 @@ struct MotionSample {
     var scale: Double?
     var displayValue: Double?
     var displayTimescale: Double?
+    var ptsValue: Double? = nil
+    var ptsTimescale: Double? = nil
+    var arrived: Double? = nil
 }
 
 struct MotionBase {
@@ -3886,16 +3893,22 @@ func hostSeconds(_ ticks: Double, _ numer: Double, _ denom: Double) -> Double {
     ticks * numer / denom / 1_000_000_000
 }
 
-func resolveDisplay(_ frame: MotionSample, _ clocks: MotionClocks) -> DisplayReading? {
-    var options: [(Double, String)] = []
-    if let scale = frame.displayTimescale, scale != 0, let value = frame.displayValue {
-        options.append((value / scale, "cmtime"))
-    } else if let raw = frame.displayValue {
-        options.append((raw, "seconds"))
-        options.append((hostSeconds(raw, clocks.numer, clocks.denom), "ticks"))
+func timeOptions(_ value: Double, _ timescale: Double?, _ clocks: MotionClocks) -> [(Double, String)] {
+    var options: [(Double, String)] = [
+        (value, "seconds"),
+        (hostSeconds(value, clocks.numer, clocks.denom), "ticks"),
+        (value / 1_000_000_000, "ns"),
+    ]
+    if let timescale, timescale != 0 {
+        options.insert((value / timescale, "cmtime"), at: 0)
     }
+    return options
+}
+
+func resolveTime(_ value: Double?, _ timescale: Double?, _ clocks: MotionClocks) -> DisplayReading? {
+    guard let value else { return nil }
     var best: DisplayReading?
-    for option in options {
+    for option in timeOptions(value, timescale, clocks) {
         for (name, ref) in [("mach", clocks.addMach), ("uptime", clocks.addUptime)] {
             let delta = abs(option.0 - ref)
             if best == nil || delta < best!.delta {
@@ -3905,6 +3918,16 @@ func resolveDisplay(_ frame: MotionSample, _ clocks: MotionClocks) -> DisplayRea
     }
     guard let best, best.delta <= 30 else { return nil }
     return best
+}
+
+func verdictForTime(_ value: Double?, _ timescale: Double?, _ clocks: MotionClocks) -> MotionVerdict? {
+    guard let resolved = resolveTime(value, timescale, clocks) else { return nil }
+    let deltaMs = (resolved.seconds - resolved.ref) * 1000
+    let clock = resolved.name + "-" + resolved.kind
+    if resolved.seconds > resolved.ref {
+        return MotionVerdict(accept: true, reason: "display", clock: clock, display: resolved.seconds, deltaMs: deltaMs)
+    }
+    return MotionVerdict(accept: false, reason: "before", clock: clock, display: resolved.seconds, deltaMs: deltaMs)
 }
 
 /// Same rule as src/frame-filter.mjs. Status 0 is SCFrameStatus.complete.
@@ -3918,19 +3941,22 @@ func frameShowsMotion(_ frame: MotionSample, _ baseline: MotionBase, _ clocks: M
     if rectChanged || scaleChanged {
         return MotionVerdict(accept: true, reason: rectChanged ? "rect" : "scale", clock: "", display: nil, deltaMs: nil)
     }
-    // No display time is not a rejection. Rect and scale were already considered.
-    if frame.displayValue == nil {
+    if let attached = verdictForTime(frame.displayValue, frame.displayTimescale, clocks),
+       attached.accept || attached.reason == "before" {
+        return attached
+    }
+    if let pts = verdictForTime(frame.ptsValue, frame.ptsTimescale, clocks),
+       pts.accept || pts.reason == "before" {
+        return pts
+    }
+    if let host = verdictForTime(frame.arrived, nil, clocks),
+       host.accept || host.reason == "before" {
+        return host
+    }
+    if frame.displayValue == nil && frame.ptsValue == nil && frame.arrived == nil {
         return MotionVerdict(accept: false, reason: "same", clock: "", display: nil, deltaMs: nil)
     }
-    guard let resolved = resolveDisplay(frame, clocks) else {
-        return MotionVerdict(accept: false, reason: "clock", clock: "", display: nil, deltaMs: nil)
-    }
-    let deltaMs = (resolved.seconds - resolved.ref) * 1000
-    let clock = resolved.name + "-" + resolved.kind
-    if resolved.seconds > resolved.ref {
-        return MotionVerdict(accept: true, reason: "display", clock: clock, display: resolved.seconds, deltaMs: deltaMs)
-    }
-    return MotionVerdict(accept: false, reason: "before", clock: clock, display: resolved.seconds, deltaMs: deltaMs)
+    return MotionVerdict(accept: false, reason: "clock", clock: "", display: nil, deltaMs: nil)
 }
 
 func runFrameFilterSelfTest() -> Bool {
@@ -4015,13 +4041,22 @@ func runFrameFilterSelfTest() -> Bool {
         clocks
     )
     check("no-time-same", !noTimeSame.accept && noTimeSame.reason == "same")
-    check("min-ax", minimizedDecision(true, 610, 860, 610, 860).minimized)
-    let strip = minimizedDecision(false, 610, 860, 64, 130)
-    check("min-strip", strip.minimized && strip.reason == "strip")
-    let thumbnail = minimizedDecision(false, 64, 130, 64, 130)
+    check("min-ax", minimizedDecision(true, 610, 860, 610, 860, false).minimized)
+    let parked = minimizedDecision(false, 610, 860, 64, 127, false)
+    check("parked", !parked.minimized && parked.reason == "parked")
+    let frontStrip = minimizedDecision(false, 610, 860, 64, 130, true)
+    check("front-strip", frontStrip.minimized && frontStrip.reason == "front-strip")
+    let thumbnail = minimizedDecision(false, 64, 130, 64, 130, false)
     check("min-thumb", !thumbnail.minimized && thumbnail.reason == "shown")
-    let stage = minimizedDecision(false, 610, 860, 610, 860)
+    let stage = minimizedDecision(false, 610, 860, 610, 860, true)
     check("min-stage", !stage.minimized && stage.reason == "shown")
+    var ptsFallback = MotionSample(status: 0, width: 170, height: 240, scale: nil, displayValue: 12, displayTimescale: nil)
+    ptsFallback.ptsValue = ticks(addMach + 0.05)
+    let fell = frameShowsMotion(ptsFallback, MotionBase(width: 170, height: 240, scale: nil), clocks)
+    check("pts-fallback", fell.accept && fell.reason == "display" && fell.clock == "mach-ticks")
+    let tickTime = MotionSample(status: 0, width: 170, height: 240, scale: nil, displayValue: ticks(addMach + 0.04), displayTimescale: 1)
+    let converted = frameShowsMotion(tickTime, MotionBase(width: 170, height: 240, scale: nil), clocks)
+    check("tick-cmtime", converted.accept && converted.clock == "mach-ticks")
     return ok
 }
 
@@ -4030,11 +4065,18 @@ struct MinimizedRead {
     var reason: String
 }
 
-func minimizedDecision(_ axMinimized: Bool, _ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> MinimizedRead {
+func isStripTile(_ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> Bool {
+    guard axW >= 200, axH >= 200, cgW > 0, cgH > 0 else { return false }
+    let same = abs(cgW - axW) <= 2 && abs(cgH - axH) <= 2
+    return !same && (cgW <= 200 || cgH <= 200)
+}
+
+func minimizedDecision(_ axMinimized: Bool, _ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int, _ appIsFront: Bool) -> MinimizedRead {
     if axMinimized { return MinimizedRead(minimized: true, reason: "ax") }
-    if axW >= 200 && axH >= 200 && cgW > 0 && cgH > 0 {
-        let same = abs(cgW - axW) <= 2 && abs(cgH - axH) <= 2
-        if !same && (cgW <= 200 || cgH <= 200) { return MinimizedRead(minimized: true, reason: "strip") }
+    if isStripTile(axW, axH, cgW, cgH) {
+        return appIsFront
+            ? MinimizedRead(minimized: true, reason: "front-strip")
+            : MinimizedRead(minimized: false, reason: "parked")
     }
     return MinimizedRead(minimized: false, reason: "shown")
 }
@@ -4043,6 +4085,8 @@ struct StreamFrameInfo {
     var sample: MotionSample
     var keys: String
     var timeSource: String
+    var rawDisplay: String
+    var ptsText: String
 }
 
 func rectFromAttachment(_ value: Any?) -> CGRect? {
@@ -4091,16 +4135,37 @@ func applyTime(_ value: CMTime, _ sample: inout MotionSample) -> Bool {
     return true
 }
 
+func rawTimeText(_ value: Any?) -> String {
+    guard let value else { return "none" }
+    if let number = value as? NSNumber { return "number=\(number.stringValue)" }
+    if let dict = value as? NSDictionary {
+        let raw = (dict["value"] as? NSNumber)?.stringValue ?? "?"
+        let scale = (dict["timescale"] as? NSNumber)?.stringValue ?? "?"
+        return "cmtime=\(raw)/\(scale)"
+    }
+    if let boxed = value as? NSValue {
+        var time = CMTime.zero
+        boxed.getValue(&time)
+        return "nsvalue=\(time.value)/\(time.timescale) valid=\(time.isValid)"
+    }
+    return "type=\(type(of: value))"
+}
+
 func streamFrameInfo(_ sampleBuffer: CMSampleBuffer) -> StreamFrameInfo {
     var sample = MotionSample(status: nil, width: nil, height: nil, scale: nil, displayValue: nil, displayTimescale: nil)
     var keys = "none"
     var timeSource = "none"
-    // PTS is the fallback clock. An attachment that exists but does not parse must not erase it.
-    if applyTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), &sample) {
+    var rawDisplay = "none"
+    var ptsHolder = MotionSample(status: nil, width: nil, height: nil, scale: nil, displayValue: nil, displayTimescale: nil)
+    if applyTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), &ptsHolder)
+        || applyTime(CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer), &ptsHolder) {
+        sample.ptsValue = ptsHolder.displayValue
+        sample.ptsTimescale = ptsHolder.displayTimescale
         timeSource = "pts"
-    } else if applyTime(CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer), &sample) {
-        timeSource = "outPts"
     }
+    let ptsText = sample.ptsValue.map { value in
+        "\(value)/\(sample.ptsTimescale.map { String($0) } ?? "none")"
+    } ?? "none"
     let array = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as NSArray?
     if let raw = array?.firstObject as? NSDictionary {
         keys = raw.allKeys.map { "\($0)" }.joined(separator: ",")
@@ -4118,7 +4183,8 @@ func streamFrameInfo(_ sampleBuffer: CMSampleBuffer) -> StreamFrameInfo {
             sample.scale = number.doubleValue
         }
         if let attached = field(.displayTime) {
-            var parsed = sample
+            rawDisplay = rawTimeText(attached)
+            var parsed = MotionSample(status: nil, width: nil, height: nil, scale: nil, displayValue: nil, displayTimescale: nil)
             if fillDisplay(attached, &parsed) {
                 sample.displayValue = parsed.displayValue
                 sample.displayTimescale = parsed.displayTimescale
@@ -4128,7 +4194,7 @@ func streamFrameInfo(_ sampleBuffer: CMSampleBuffer) -> StreamFrameInfo {
             }
         }
     }
-    return StreamFrameInfo(sample: sample, keys: keys, timeSource: timeSource)
+    return StreamFrameInfo(sample: sample, keys: keys, timeSource: timeSource, rawDisplay: rawDisplay, ptsText: ptsText)
 }
 
 /// A capture stream opened before AXAddToStage. The parked walk waits until it is up.
@@ -4338,8 +4404,10 @@ final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         if beforeUnpark {
             remember(info.sample)
         } else {
-            let verdict = frameShowsMotion(info.sample, baseline, clocks())
-            let described = describe(info.sample, verdict) + " time=" + info.timeSource
+            var sample = info.sample
+            sample.arrived = machSecondsNow()
+            let verdict = frameShowsMotion(sample, baseline, clocks())
+            let described = describe(sample, verdict) + " time=" + info.timeSource + " raw=" + info.rawDisplay + " pts=" + info.ptsText
             lastSee = described
             if !moved && verdict.accept {
                 moved = true
@@ -4402,7 +4470,8 @@ func kickParkedStream(_ app: NSRunningApplication, _ tail: String) -> Bool {
     guard tail == "auto" || tail == "list" else { return false }
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
     guard let window = windowForRestore(app) ?? focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return false }
-    let fresh = shelvedRead(window).0.minimized
+    let appFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    let fresh = shelvedRead(window, appFront).0.minimized
     let minimized = (earlyMinimized == true && (earlyMinimizedWid == 0 || earlyMinimizedWid == wid)) ? true : fresh
     // Front-app getApp keeps the discarded capture. Switch-park getAXState (parked, not
     // minimized, another app front) keeps the shareable-window list. A minimized window
@@ -5489,7 +5558,7 @@ func gitHead() -> String {
 }
 
 // Baked into this binary. git= is the checkout HEAD when the process starts.
-let driverBuild = "motion-clock-3"
+let driverBuild = "motion-clock-4"
 fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {

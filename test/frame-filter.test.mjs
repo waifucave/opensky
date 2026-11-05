@@ -150,12 +150,22 @@ test("an on-screen Stage Manager tile is parked, including when that app is fron
   assert.equal(decision.reason, "parked");
 });
 
-test("mixed case: minimized while another app is front, CG entry off-screen", () => {
+test("mixed case: minimized while another app is front, CG entry off-screen, app not hidden", () => {
   const decision = minimizedDecision({
-    axMinimized: false, inDock: false, onScreen: false, axWidth: 610, axHeight: 860, cgWidth: 610, cgHeight: 860,
+    axMinimized: false, inDock: false, onScreen: false, appHidden: false,
+    axWidth: 610, axHeight: 860, cgWidth: 610, cgHeight: 860,
   });
   assert.equal(decision.minimized, true);
   assert.equal(decision.reason, "offscreen");
+});
+
+test("a hidden app stays hidden even when its windows are off-screen", () => {
+  const decision = minimizedDecision({
+    axMinimized: false, inDock: false, onScreen: false, appHidden: true,
+    axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 127,
+  });
+  assert.equal(decision.minimized, false);
+  assert.equal(decision.reason, "hidden");
 });
 
 test("mixed case: Dock AXMinimizedWindowDockItem matched by title, another app front", () => {

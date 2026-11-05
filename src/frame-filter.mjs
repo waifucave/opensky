@@ -86,11 +86,12 @@ function stripTile(axW, axH, cgW, cgH) {
   return !same && (cgW <= 200 || cgH <= 200);
 }
 
-// AXMinimized on an AXWindows element, a Dock AXMinimizedWindowDockItem, SkyLight,
-// or a CG entry that is off-screen. An on-screen Stage Manager tile is parked.
+// A hidden app is not minimized. Off-screen means minimized only when the app is showing.
+// An on-screen Stage Manager tile is parked.
 export function minimizedDecision({
-  axMinimized, inDock, slsMinimized, onScreen, axWidth, axHeight, cgWidth, cgHeight,
+  axMinimized, inDock, slsMinimized, onScreen, appHidden, axWidth, axHeight, cgWidth, cgHeight,
 }) {
+  if (appHidden === true) return { minimized: false, reason: "hidden" };
   if (axMinimized === true) return { minimized: true, reason: "ax" };
   if (inDock === true) return { minimized: true, reason: "dock" };
   if (slsMinimized === true) return { minimized: true, reason: "sls" };

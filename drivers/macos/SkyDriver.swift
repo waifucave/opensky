@@ -1565,7 +1565,6 @@ func shelvedRead(_ window: AXUIElement, _ appIsFront: Bool) -> (MinimizedRead, C
     let probe = axMinimizedProbe(window)
     let ax = probe.0
     let title = axString(window, AX.title).trimmingCharacters(in: .whitespacesAndNewlines)
-    let folded = title.lowercased()
     let dockByID = box.wid != 0 && (dockIDsForScan?.contains(Int(box.wid)) ?? false)
     let dockByTitle = dockTitlesForScan?.contains { titlesMatch(title, $0) } ?? false
     let dock = dockByID || dockByTitle

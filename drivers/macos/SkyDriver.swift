@@ -1397,8 +1397,13 @@ func windowGeometry(_ window: AXUIElement) -> (axW: Int, axH: Int, cgW: Int, cgH
 }
 
 func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
-    dockIDsForScan = dockWindowIDs()
-    defer { dockIDsForScan = nil }
+    let dockInfo = dockMinimizedInfo()
+    dockIDsForScan = dockInfo.ids
+    dockTitlesForScan = dockInfo.titles
+    defer {
+        dockIDsForScan = nil
+        dockTitlesForScan = nil
+    }
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
     var lines: [String] = []
@@ -1407,7 +1412,10 @@ func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
     for window in windows {
         let read = shelvedRead(window, front)
         lines.append(read.2)
-        if chosen == nil && (read.0.minimized || read.0.reason == "parked") {
+        if read.0.minimized && chosenRead?.0.minimized != true {
+            chosen = window
+            chosenRead = read
+        } else if chosen == nil && read.0.reason == "parked" {
             chosen = window
             chosenRead = read
         }
@@ -1441,52 +1449,73 @@ func windowForRestore(_ app: NSRunningApplication) -> AXUIElement? {
     return focusedWindow(elementApp(app))
 }
 
-func slsMinimized(_ wid: CGWindowID) -> Bool? {
-    guard wid != 0 else { return nil }
+func slsMinimizedSymbol() -> (name: String, call: ((CGWindowID) -> Bool)?) {
     struct SkyMin {
-        static let call: ((CGWindowID) -> Bool)? = {
+        static let resolved: (name: String, call: ((CGWindowID) -> Bool)?) = {
             let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
-            guard let connSym = dlsym(sky, "SLSMainConnectionID"),
-                  let sym = dlsym(sky, "SLSWindowIsMinimized") else { return nil }
+            guard let connSym = dlsym(sky, "SLSMainConnectionID") else { return ("missing", nil) }
             typealias Conn = @convention(c) () -> Int32
             typealias Fn = @convention(c) (Int32, UInt32) -> Bool
             let cid = unsafeBitCast(connSym, to: Conn.self)()
-            let fn = unsafeBitCast(sym, to: Fn.self)
-            return { wid in fn(cid, UInt32(wid)) }
+            let names = ["SLSWindowIsMinimized", "SLSWindowIsMinimizedInSpace", "CGSWindowIsMinimized", "_SLSWindowIsMinimized"]
+            for name in names {
+                guard let sym = dlsym(sky, name) ?? dlsym(dlopen(nil, RTLD_NOW), name) else { continue }
+                let fn = unsafeBitCast(sym, to: Fn.self)
+                return (name, { wid in fn(cid, UInt32(wid)) })
+            }
+            return ("missing", nil)
         }()
     }
-    return SkyMin.call?(wid)
+    return SkyMin.resolved
 }
 
-func dockWindowIDs() -> Set<Int> {
-    var ids = Set<Int>()
+func slsMinimized(_ wid: CGWindowID) -> Bool? {
+    guard wid != 0 else { return nil }
+    return slsMinimizedSymbol().call?(wid)
+}
+
+struct DockMinimized {
+    var ids: Set<Int> = []
+    var titles: Set<String> = []
+}
+
+func dockMinimizedInfo() -> DockMinimized {
+    var found = DockMinimized()
     var seen = 0
-    guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return ids }
-    collectDockIDs(AXUIElementCreateApplication(dock.processIdentifier), &ids, 0, &seen)
-    return ids
+    guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return found }
+    collectDockMinimized(AXUIElementCreateApplication(dock.processIdentifier), &found, 0, &seen)
+    return found
 }
 
-func collectDockIDs(_ element: AXUIElement, _ ids: inout Set<Int>, _ depth: Int, _ seen: inout Int) {
-    if depth > 4 || seen > 400 { return }
+func collectDockMinimized(_ element: AXUIElement, _ found: inout DockMinimized, _ depth: Int, _ seen: inout Int) {
+    if depth > 6 || seen > 800 { return }
     seen += 1
-    if let wid = axWindowID(element), wid != 0 { ids.insert(Int(wid)) }
-    for value in windowIdentifierList(element) where value != 0 { ids.insert(value) }
+    if let wid = axWindowID(element), wid != 0 { found.ids.insert(Int(wid)) }
+    for value in windowIdentifierList(element) where value != 0 { found.ids.insert(value) }
+    if roleName(element) == "AXDockItem" && axString(element, "AXSubrole") == "AXMinimizedWindowDockItem" {
+        let title = axString(element, AX.title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !title.isEmpty { found.titles.insert(title) }
+    }
     for child in children(element) {
-        collectDockIDs(child, &ids, depth + 1, &seen)
+        collectDockMinimized(child, &found, depth + 1, &seen)
     }
 }
 
 func shelvedRead(_ window: AXUIElement, _ appIsFront: Bool) -> (MinimizedRead, CGWindowID, String) {
     let box = windowGeometry(window)
     let ax = minimizedFlag(window)
-    let dock = box.wid != 0 && (dockIDsForScan?.contains(Int(box.wid)) ?? false)
+    let title = axString(window, AX.title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let dockByID = box.wid != 0 && (dockIDsForScan?.contains(Int(box.wid)) ?? false)
+    let dockByTitle = !title.isEmpty && (dockTitlesForScan?.contains(title) ?? false)
+    let dock = dockByID || dockByTitle
     let sls = slsMinimized(box.wid)
-    let decision = minimizedDecision(ax, dock, sls, box.axW, box.axH, box.cgW, box.cgH)
     let record = box.wid == 0 ? nil : cgWindowRecord(box.wid)
+    let onScreen: Bool? = record.map { cgOnScreen($0) }
+    let decision = minimizedDecision(ax, dock, sls, onScreen, box.axW, box.axH, box.cgW, box.cgH)
     let layer = record.flatMap { cgLayer($0) }.map(String.init) ?? "none"
-    let onScreen = record.map { cgOnScreen($0) } ?? false
+    let onText = onScreen.map { $0 ? "1" : "0" } ?? "none"
     let slsText = sls.map { $0 ? "1" : "0" } ?? "none"
-    let text = "wid=\(box.wid) axMin=\(ax) dock=\(dock) sls=\(slsText) axFrame=\(box.axW)x\(box.axH) cg=\(box.cgW)x\(box.cgH) layer=\(layer) onScreen=\(onScreen) front=\(appIsFront) minimized=\(decision.minimized) reason=\(decision.reason)"
+    let text = "src=AXWindows wid=\(box.wid) axMin=\(ax) dock=\(dock) title=\(title) sls=\(slsText) slsSym=\(slsMinimizedSymbol().name) axFrame=\(box.axW)x\(box.axH) cg=\(box.cgW)x\(box.cgH) layer=\(layer) onScreen=\(onText) front=\(appIsFront) minimized=\(decision.minimized) reason=\(decision.reason)"
     return (decision, box.wid, text)
 }
 
@@ -1619,6 +1648,7 @@ var usedPreStreamMain = false
 var earlyMinimized: Bool?
 var earlyMinimizedWid: CGWindowID = 0
 var dockIDsForScan: Set<Int>?
+var dockTitlesForScan: Set<String>?
 
 func consumePreStreamMain(_ live: Bool) -> Bool {
     if let cached = preStreamMain {
@@ -4076,18 +4106,20 @@ func runFrameFilterSelfTest() -> Bool {
         clocks
     )
     check("no-time-same", !noTimeSame.accept && noTimeSame.reason == "same")
-    check("min-ax", minimizedDecision(true, false, nil, 610, 860, 610, 860).minimized)
-    let parked = minimizedDecision(false, false, nil, 610, 860, 64, 127)
+    check("min-ax", minimizedDecision(true, false, nil, true, 610, 860, 610, 860).minimized)
+    let parked = minimizedDecision(false, false, nil, true, 610, 860, 64, 127)
     check("parked", !parked.minimized && parked.reason == "parked")
-    let frontParked = minimizedDecision(false, false, false, 610, 860, 64, 127)
+    let frontParked = minimizedDecision(false, false, false, true, 610, 860, 64, 127)
     check("front-parked", !frontParked.minimized && frontParked.reason == "parked")
-    let docked = minimizedDecision(false, true, false, 610, 860, 64, 130)
+    let offscreen = minimizedDecision(false, false, nil, false, 610, 860, 610, 860)
+    check("offscreen", offscreen.minimized && offscreen.reason == "offscreen")
+    let docked = minimizedDecision(false, true, false, true, 610, 860, 64, 130)
     check("dock", docked.minimized && docked.reason == "dock")
-    let sls = minimizedDecision(false, false, true, 610, 860, 610, 860)
+    let sls = minimizedDecision(false, false, true, true, 610, 860, 610, 860)
     check("sls", sls.minimized && sls.reason == "sls")
-    let thumbnail = minimizedDecision(false, false, nil, 64, 130, 64, 130)
+    let thumbnail = minimizedDecision(false, false, nil, true, 64, 130, 64, 130)
     check("min-thumb", !thumbnail.minimized && thumbnail.reason == "shown")
-    let stage = minimizedDecision(false, false, nil, 610, 860, 610, 860)
+    let stage = minimizedDecision(false, false, nil, true, 610, 860, 610, 860)
     check("min-stage", !stage.minimized && stage.reason == "shown")
     let tickTime = resolveTime(ticks(addMach + 0.04), 1, clocks)
     check("tick-cmtime", tickTime?.name == "mach" && tickTime?.kind == "ticks")
@@ -4108,10 +4140,11 @@ func isStripTile(_ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> Bool {
     return !same && (cgW <= 200 || cgH <= 200)
 }
 
-func minimizedDecision(_ axMinimized: Bool, _ inDock: Bool, _ slsMinimized: Bool?, _ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> MinimizedRead {
+func minimizedDecision(_ axMinimized: Bool, _ inDock: Bool, _ slsMinimized: Bool?, _ onScreen: Bool?, _ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> MinimizedRead {
     if axMinimized { return MinimizedRead(minimized: true, reason: "ax") }
     if inDock { return MinimizedRead(minimized: true, reason: "dock") }
     if slsMinimized == true { return MinimizedRead(minimized: true, reason: "sls") }
+    if onScreen == false { return MinimizedRead(minimized: true, reason: "offscreen") }
     if isStripTile(axW, axH, cgW, cgH) { return MinimizedRead(minimized: false, reason: "parked") }
     return MinimizedRead(minimized: false, reason: "shown")
 }
@@ -5387,11 +5420,6 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             decision = restoreMinimizedWindow(window, settle, early)
             if decision["restored"] as? Bool == true {
                 stageWindowPending = true
-                if tail == "list" {
-                    // getAXState keeps the focus line. getApp still omits it when AXMain was false.
-                    decision["omitFocus"] = false
-                    trace("focusUse", "omit=false tail=list")
-                }
                 let front = decision["front"] as? Bool == true
                 let minimized = earlyMinimized ?? (decision["minimized"] as? Bool == true)
                 warmFrontRestore = front
@@ -5621,7 +5649,7 @@ func gitHead() -> String {
 }
 
 // Baked into this binary. git= is the checkout HEAD when the process starts.
-let driverBuild = "motion-clock-5"
+let driverBuild = "motion-clock-6"
 fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {

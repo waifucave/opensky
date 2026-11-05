@@ -142,25 +142,25 @@ test("AXMinimized true is minimized even when the frames match", () => {
   assert.equal(decision.reason, "ax");
 });
 
-test("a strip thumbnail with another app front is parked, not minimized", () => {
+test("an on-screen Stage Manager tile is parked, including when that app is front", () => {
   const decision = minimizedDecision({
-    axMinimized: false, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 127, appIsFront: false,
+    axMinimized: false, inDock: false, onScreen: true, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 127,
   });
   assert.equal(decision.minimized, false);
   assert.equal(decision.reason, "parked");
 });
 
-test("a front app's Stage Manager tile is parked, not minimized", () => {
+test("mixed case: minimized while another app is front, CG entry off-screen", () => {
   const decision = minimizedDecision({
-    axMinimized: false, inDock: false, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 127,
+    axMinimized: false, inDock: false, onScreen: false, axWidth: 610, axHeight: 860, cgWidth: 610, cgHeight: 860,
   });
-  assert.equal(decision.minimized, false);
-  assert.equal(decision.reason, "parked");
+  assert.equal(decision.minimized, true);
+  assert.equal(decision.reason, "offscreen");
 });
 
-test("a window in the Dock minimized list is minimized even when another app is front", () => {
+test("mixed case: Dock AXMinimizedWindowDockItem matched by title, another app front", () => {
   const decision = minimizedDecision({
-    axMinimized: false, inDock: true, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 130,
+    axMinimized: false, inDock: true, onScreen: true, axWidth: 610, axHeight: 860, cgWidth: 64, cgHeight: 130,
   });
   assert.equal(decision.minimized, true);
   assert.equal(decision.reason, "dock");
@@ -168,7 +168,7 @@ test("a window in the Dock minimized list is minimized even when another app is 
 
 test("SkyLight minimized is minimized even when another app is front", () => {
   const decision = minimizedDecision({
-    axMinimized: false, slsMinimized: true, axWidth: 610, axHeight: 860, cgWidth: 610, cgHeight: 860,
+    axMinimized: false, slsMinimized: true, onScreen: true, axWidth: 610, axHeight: 860, cgWidth: 610, cgHeight: 860,
   });
   assert.equal(decision.minimized, true);
   assert.equal(decision.reason, "sls");

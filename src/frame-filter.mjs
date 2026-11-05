@@ -86,14 +86,15 @@ function stripTile(axW, axH, cgW, cgH) {
   return !same && (cgW <= 200 || cgH <= 200);
 }
 
-// AXMinimized, the Dock minimized list, or SkyLight. A Stage Manager tile is parked
-// whether or not that app is front.
+// AXMinimized on an AXWindows element, a Dock AXMinimizedWindowDockItem, SkyLight,
+// or a CG entry that is off-screen. An on-screen Stage Manager tile is parked.
 export function minimizedDecision({
-  axMinimized, inDock, slsMinimized, axWidth, axHeight, cgWidth, cgHeight,
+  axMinimized, inDock, slsMinimized, onScreen, axWidth, axHeight, cgWidth, cgHeight,
 }) {
   if (axMinimized === true) return { minimized: true, reason: "ax" };
   if (inDock === true) return { minimized: true, reason: "dock" };
   if (slsMinimized === true) return { minimized: true, reason: "sls" };
+  if (onScreen === false) return { minimized: true, reason: "offscreen" };
   const axW = Number(axWidth);
   const axH = Number(axHeight);
   const cgW = cgWidth == null ? null : Number(cgWidth);

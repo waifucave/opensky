@@ -5,6 +5,13 @@ const ROLES = ["AXGroup", "AXButton", "AXStaticText", "AXTextField", "AXRow", "A
 /** A tree with the helper's full key set (SkyDriver.swift buildTree `nodes.append`). */
 export function syntheticSnapshot(count, { seed = 1, changed = 0 } = {}) {
   let state = seed;
+  // The edit decision has its own sequence, so a changed tree keeps exactly the same shape,
+  // ids and bounds, and only about `changed` of its text values differ.
+  let editState = seed + 7919;
+  const editRand = () => {
+    editState = (editState * 1103515245 + 12345) & 0x7fffffff;
+    return editState / 0x7fffffff;
+  };
   const rand = () => {
     state = (state * 1103515245 + 12345) & 0x7fffffff;
     return state / 0x7fffffff;
@@ -42,7 +49,7 @@ export function syntheticSnapshot(count, { seed = 1, changed = 0 } = {}) {
     const role = ROLES[Math.floor(rand() * ROLES.length)];
     const label = `${role.slice(2)} ${nodes.length}`;
     const value = role === "AXTextField" || role === "AXStaticText"
-      ? `text ${nodes.length}${changed && rand() < changed ? " (edited)" : ""}`
+      ? `text ${nodes.length}${editRand() < changed ? " (edited)" : ""}`
       : null;
     const index = push(role, parent.depth + 1, parent.index, { name: role === "AXStaticText" ? "" : label, value, description: role === "AXImage" ? `image ${nodes.length}` : "" });
     if (role === "AXGroup" || role === "AXScrollArea" || role === "AXRow") parents.push({ index, depth: parent.depth + 1 });

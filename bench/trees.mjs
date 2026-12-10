@@ -14,7 +14,8 @@ import { syntheticSnapshot } from "./synthetic.mjs";
 
 const argv = process.argv.slice(2);
 const N = Number(flag(argv, "n", 30));
-const run = createRun("trees", { N });
+const SIZES = String(flag(argv, "sizes", "500,1600,5000,20000")).split(",").map(Number);
+const run = createRun("trees", { N, SIZES });
 
 function fixtureSnapshots() {
   const dir = path.join(repoRoot, "test/parity");
@@ -76,7 +77,7 @@ for (const { id, snapshot } of fixtureSnapshots()) {
 }
 
 // Synthetic trees, as the helper would send them.
-for (const count of [500, 1600, 5000, 20000]) {
+for (const count of SIZES) {
   const raw = syntheticSnapshot(count);
   const rawChanged = syntheticSnapshot(count, { changed: 0.02 });
   const line = JSON.stringify({ id: 7, ok: true, result: { snapshot: raw } });
@@ -112,7 +113,7 @@ async function socketTransfer(line, n) {
   return samples;
 }
 
-for (const count of [500, 1600, 5000, 20000]) {
+for (const count of SIZES) {
   const line = JSON.stringify({ id: 7, ok: true, result: { snapshot: syntheticSnapshot(count) } });
   run.row(`synthetic ${count} reply over a Unix socket + readline + parse`, await socketTransfer(line, N), { nodes: count, bytes: line.length });
 }

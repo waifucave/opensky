@@ -11,7 +11,7 @@ per-action tree walk), the 10-step task on real apps, and the browser. Those are
 | | ms |
 |---|---|
 | Launch Services, cold (first start of a fresh build) | 688 (base), 530 and 585 (inst), N=1 each |
-| … of which exec → first Swift statement (dyld, frameworks) | ~400–480 (inst boot trace) |
+| … of which exec → first Swift statement (dyld, frameworks) | 386 and 435 (the two inst boot traces) |
 | Launch Services, warm, product connect poll 100 ms | **218** [222] |
 | Launch Services, warm, connect poll 2 ms | **157** [164] |
 | … helper exec → ready (boot trace), warm | 92 (main → ready 56: `connectWindowServer` and NSApplication) |
@@ -33,7 +33,7 @@ per-action tree walk), the 10-step task on real apps, and the browser. Those are
 
 Over stdio the `ping` handler itself takes 3.6 ms (AXIsProcessTrusted and the screen check), against 0.005 ms over the socket. The likely cause is that macOS attributes the child to its parent for these checks. MOSS uses the socket; the Codex plugin uses stdio.
 
-The instrumentation's own cost: socket `ping` 0.086–0.141 ms (inst) against 0.124 ms (base), and `list_apps` 127–148 against 127. These are within the load noise.
+The instrumentation's own cost, measured only on `ping` and `list_apps`: socket `ping` 0.086–0.141 ms (inst) against 0.124 ms (base), and `list_apps` 127–150 against 127. These are within the load noise. Its split on the capture paths (nested accessibility calls, encode and capture) is not exercised until phase B.
 
 ## Script round trip on the memory backend, MOSS mode
 
@@ -47,17 +47,17 @@ The instrumentation's own cost: socket `ping` 0.086–0.141 ms (inst) against 0.
 | in process: getAXState diff | 0.20 | 0.20 |
 | in process: getScreenshot with a 960 KB 1080p JPEG | **3.8** | **2.7** |
 | 10 getAXState in one cell vs 10 cells | 0.82 vs 1.62 | 0.59 vs 1.23 |
-| 10-step task, 10 cells (50 backend calls) / one cell | 8.3 / 7.2 | 6.9 / 6.3 |
+| 10-step task, 10 cells (48 backend calls) / one cell | 8.0 / 7.7 | 5.8 / 5.6 |
 
 Backend requests per call (counted on the memory double posing as macOS, so these are what a Mac's helper gets):
 
 | Call | Requests |
 |---|---|
-| click | 5: `lookup_running`, `ensure_app`, `unminimize`, `click`, `release_keys` |
+| click | 4: `lookup_running`, `ensure_app`, `click`, `release_keys` |
 | typeText, pressKey, scroll | 4 |
 | getAXState | 4, or 5 after an action (`is_loading`) |
 | getApp of an app that is not running | 6, including a `list_apps` |
-| the 10-step task | 50 in total |
+| the 10-step task | 48 in total |
 
 At ~0.1 ms per socket request, the extra requests cost under 1 ms per task. Their helper-side work is measured in phase B.
 
@@ -78,16 +78,18 @@ End to end through the server, worker and dispatch: 3.8 ms (Node) and 2.7 ms (Bu
 | Nodes | JSON.parse of the reply | Socket + readline + parse | sky read after an action (assign + format + diff): Node | Bun |
 |---|---|---|---|---|
 | fixtures (≤38) | — | — | assign ≤0.34, format ≤0.21 | — |
-| 500 | 0.49 | 0.83 | **54** | 44 |
-| 1,600 (the helper's cap) | 1.5 | 2.4 | **505** | 468 |
-| 5,000 | 4.9 | 7.5 | 5,120 | 4,926 |
-| 20,000 | 19 | 30 | 95,883 (N=1) | 83,521 |
+| 500 | 0.49 | 0.83 | **53** | 43 |
+| 1,600 (the helper's cap) | 1.5 | 2.4 | **502** | 493 |
+| 5,000 | 4.9 | 7.5 | 5,126 (N=3) | 5,011 (N=3) |
+| 20,000 | 19 | 30 | fresh assign 36,796 + format 27,497 (N=1) | 29,135 + 24,763 |
+
+The 20,000-node row shows the first read only. Its read-after-an-action sample was taken while the synthetic "2% changed" tree was faulty, and was not re-taken (a single sample takes minutes). The 500, 1,600 and 5,000 rows were re-taken with the fixed tree.
 
 The renderer is quadratic: 3.2× the nodes costs about 10× the time. The JSON and the socket are linear and small. Profile of a 1,600-node read (`profile-tree.mjs`): `ancestorOf` 23%, `childrenOf` 20%, and their callbacks 14% and 7.5%. Both functions scan every node for each lookup (tree.mjs:426, :568), and `insideToolbar` (:572) climbs ancestors through `ancestorOf`.
 
 ## Ranked candidate cuts
 
-1. **Make the renderer linear** (tree.mjs `childrenOf`, `ancestorOf`, `insideToolbar`, `parentOf`: build parent→children and id→node maps once per snapshot). It is paid on every state read after the first, in Node. Evidence: 54 ms at 500 nodes and 505 ms at 1,600, with ~64% of self time in those scans. This is an algorithm fix, not a language one: Bun is only 7–20% faster here. How big real trees get is a phase B number (`walkNodes`).
+1. **Make the renderer linear** (tree.mjs `childrenOf`, `ancestorOf`, `insideToolbar`, `parentOf`: build parent→children and id→node maps once per snapshot). It is paid on every state read after the first, in Node. Evidence: 53 ms at 500 nodes and 502 ms at 1,600, with ~64% of self time in those scans. This is an algorithm fix, not a language one: Bun is only 2–20% faster here. How big real trees get is a phase B number (`walkNodes`).
 2. **Cache Spotlight in `list_apps`** for a few seconds. Evidence: 127–148 ms per call, ~145 ms of it the Spotlight wait. It is paid on every `list_apps` and on every getApp of an app that is not running (sky falls back to `list_apps` when `lookup_running` misses).
 3. **Connect poll after a Launch Services start: 100 ms → a few ms** (driver-client `retryMs`). Evidence: 218 vs 157 ms per helper start, saving 61 ms each time MOSS starts the helper.
 4. **Per-action tree walk in the helper** (WAITS.md, "not a wait"): every click, scroll and type re-walks the whole window to resolve an index. Not measured yet (phase B `walkMs` on click rows). Expected to be the largest per-action cost on big windows.

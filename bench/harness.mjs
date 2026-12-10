@@ -28,6 +28,13 @@ export function memoryMacBackend({ screenshotBytes = null } = {}) {
   const backend = Object.create(memory);
   Object.assign(backend, memory);
   backend.platform = "macos";
+  // Only the methods the real macOS backend has, so sky's optional calls (such as
+  // `unminimize`) are counted as a Mac would send them. Building it opens no connection.
+  const macMethods = new Set(Object.keys(createMacosBackend({ socket: "/nonexistent/bench.sock" })));
+  const controls = new Set(["events", "setLoading", "snapshot", "configure"]);
+  for (const key of Object.keys(backend)) {
+    if (typeof backend[key] === "function" && !macMethods.has(key) && !controls.has(key)) delete backend[key];
+  }
   backend.lookupRunning = async (query) => {
     const apps = await memory.listApps();
     const needle = String(query ?? "").toLowerCase();

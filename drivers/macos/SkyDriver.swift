@@ -188,18 +188,29 @@ func withAsyncSpanLock<T>(_ body: () -> T) -> T {
     return body()
 }
 
+// Open main-actor spans (guarded by asyncSpanLock). While one is open, an off-main span
+// inside it is already counted by the stack and is not added again.
+var mainSpanDepth = 0
+
+/// For a main-actor function: it stays on the main thread across the await, so the
+/// exclusive stack counts it, and accessibility calls or an encode inside it stay their own.
+@MainActor
+func spannedMain<T>(_ kind: SpanKind, _ body: () async -> T) async -> T {
+    spanBegin(kind)
+    withAsyncSpanLock { mainSpanDepth += 1 }
+    let value = await body()
+    withAsyncSpanLock { mainSpanDepth -= 1 }
+    spanEnd()
+    return value
+}
+
+/// For a nonisolated function, which runs off the main thread: wall time, moved out of
+/// `self` when the request finishes.
 func spannedAsync<T>(_ kind: SpanKind, _ body: () async -> T) async -> T {
-    // A main-actor caller stays on the main thread across the await: use the exclusive stack.
-    if Thread.isMainThread {
-        spanBegin(kind)
-        let value = await body()
-        spanEnd()
-        return value
-    }
     let started = spanNowNs()
     let outer = withAsyncSpanLock { () -> Bool in
         asyncSpanDepth += 1
-        return asyncSpanDepth == 1
+        return asyncSpanDepth == 1 && mainSpanDepth == 0
     }
     let value = await body()
     let spent = spanNowNs() - started
@@ -4989,7 +5000,7 @@ func waitForStageContentBody() async {
 
 @MainActor
 func takeStageWindows() async -> SCShareableContent? {
-    await spannedAsync(.capture) { await takeStageWindowsBody() }
+    await spannedMain(.capture) { await takeStageWindowsBody() }
 }
 
 @MainActor
@@ -5055,7 +5066,7 @@ func lockShotSize(_ wid: CGWindowID, _ fallbackW: Int, _ fallbackH: Int) -> (Int
 
 @MainActor
 func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async -> (Data, Int, Int)? {
-    await spannedAsync(.capture) { await captureLiveWindowBody(window, element, wid, fixed) }
+    await spannedMain(.capture) { await captureLiveWindowBody(window, element, wid, fixed) }
 }
 
 @MainActor
@@ -5095,7 +5106,7 @@ func captureLiveWindowBody(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
 
 @MainActor
 func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
-    await spannedAsync(.capture) { await screenshotBody(message, app, tree) }
+    await spannedMain(.capture) { await screenshotBody(message, app, tree) }
 }
 
 @MainActor
@@ -5424,7 +5435,7 @@ func isoDate(_ date: Date) -> String {
 
 @MainActor
 func spotlightApps() async -> [[String: Any]] {
-    await spannedAsync(.wait) { await spotlightAppsBody() }
+    await spannedMain(.wait) { await spotlightAppsBody() }
 }
 
 @MainActor

@@ -1,0 +1,8 @@
+Window: "te.rtf", App: TextEdit.
+0 standard window te.rtf, Secondary Actions: Raise
+	1 scroll bar
+		2 value indicator (settable, float) 0
+		3 decrement arrow button
+		4 increment arrow button
+		5 decrement page button
+		6 increment page button

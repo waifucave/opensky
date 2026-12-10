@@ -1,0 +1,16 @@
+{
+  "id": "stickies-tree",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "Stickies",
+  "windowTitle": "Stickies",
+  "window": "Secondary Actions: Raise, URL: file:///tmp/note.rtfd",
+  "focusedDriverIndex": 6,
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "Stickies", "url": "file:///tmp/note.rtfd", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXButton", "name": "", "identifier": "close", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 2, "role": "AXButton", "name": "", "identifier": "zoom", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 3, "role": "AXButton", "name": "", "identifier": "collapse", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 4, "role": "AXScrollArea", "name": "", "parentIndex": 0, "depth": 1, "actions": ["AXScrollLeftByPage", "AXScrollRightByPage", "AXScrollUpByPage", "AXScrollDownByPage"], "states": []},
+    {"index": 6, "role": "AXTextArea", "name": "", "value": "**Make a note of it!\n**\nStickies lets you", "rich": true, "parentIndex": 4, "depth": 2, "actions": [], "states": ["settable"]}
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "id": "index-gap",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "TextEdit",
+  "windowTitle": "te.rtf",
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "te.rtf", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXTextArea", "name": "", "value": "hello", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 2, "role": "AXGroup", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 3, "role": "AXGroup", "name": "", "parentIndex": 2, "depth": 2, "actions": [], "states": []},
+    {"index": 4, "role": "AXMinimizeButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []}
+  ]
+}

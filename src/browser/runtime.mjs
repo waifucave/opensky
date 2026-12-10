@@ -9,12 +9,11 @@ import { LISTENER_RETRY_CAP_MS } from "./native-host.mjs";
 /** Covers one full host retry gap, then the extension hello. */
 export const EXTENSION_CONNECT_TIMEOUT_MS = LISTENER_RETRY_CAP_MS + 8_000;
 
-const NAMES = ["dot", "iab", "chrome", "edge", "extension", "firefox", "webkit", "chromium"];
+const NAMES = ["chromium", "firefox", "webkit", "chrome", "edge", "extension"];
 
 const DOCS = {
   "bootstrap-troubleshooting": [
-    "opensky starts a local Playwright browser.",
-    "dot and iab are local Chromium stand-ins. They are not the ChatGPT in-app browser.",
+    "opensky starts a local Playwright browser: chromium (the default), firefox or webkit, or Chrome or Edge as chrome and edge.",
     "An explicit browser name never falls back to a different browser.",
     "extension drives the user's Chromium browser through Winter for Chrome.",
     "Install the host with `opensky browser-host install`, then turn on “Let opensky use this browser too” in the Winter popup.",
@@ -66,11 +65,11 @@ class Agent {
       get: (name) => this.#open(name),
       getForUrl: async (url) => {
         if (!url) throw new SkyError("missing_argument", "getForUrl requires a url");
-        const browser = await this.#open("iab");
+        const browser = await this.#open("chromium");
         browser.requestedUrl = url;
         return browser;
       },
-      getDefault: async () => this.#open("iab"),
+      getDefault: async () => this.#open("chromium"),
     };
   }
 
@@ -138,7 +137,7 @@ function specFor(name) {
   if (name === "webkit") return { engine: "webkit", name };
   if (name === "chrome") return { engine: "chromium", channel: "chrome", name };
   if (name === "edge") return { engine: "chromium", channel: "msedge", name };
-  return { engine: "chromium", name, standIn: name === "chromium" ? undefined : name };
+  return { engine: "chromium", name };
 }
 
 class BrowserSession {

@@ -1,0 +1,9 @@
+{
+  app: '/Applications/TextEdit.app',
+  screenshot: {
+    url: 'file:///tmp/com.opensky.cua/TextEdit%20Screenshot%202026-10-31%20at%205.14.02%20PM.jpeg',
+    proto0: Object { __defineGetter__: ƒ __defineGetter__, __defineSetter__: ƒ __defineSetter__, hasOwnProperty: ƒ hasOwnProperty, __lookupGetter__: ƒ __lookupGetter__, __lookupSetter__: ƒ __lookupSetter__, isPrototypeOf: ƒ isPrototypeOf, propertyIsEnumerable: ƒ propertyIsEnumerable, toString: ƒ toString, valueOf: ƒ valueOf, toLocaleString: ƒ toLocaleString }
+  },
+  text: 'There has been no change in the accessibility tree for Window: "te.rtf".',
+  proto0: Object { __defineGetter__: ƒ __defineGetter__, __defineSetter__: ƒ __defineSetter__, hasOwnProperty: ƒ hasOwnProperty, __lookupGetter__: ƒ __lookupGetter__, __lookupSetter__: ƒ __lookupSetter__, isPrototypeOf: ƒ isPrototypeOf, propertyIsEnumerable: ƒ propertyIsEnumerable, toString: ƒ toString, valueOf: ƒ valueOf, toLocaleString: ƒ toLocaleString }
+}

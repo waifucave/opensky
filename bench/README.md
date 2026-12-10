@@ -6,7 +6,7 @@ load average to `bench/results/<name>-<runtime>-<time>.json` (gitignored). They 
 Node (22 or newer) and Bun.
 
 Set `TMPDIR` to a scratch folder first: sky's screenshots and the benchmarks' sockets go under it.
-Nothing here installs anything. All benchmarks refuse to run while `~/moss-dev/BUSY` exists.
+Nothing here installs anything. Fixtures and builds go under `OPENSKY_BENCH_DIR` (default: an `opensky-bench` folder in the temp dir). If `OPENSKY_BENCH_BUSY_FILE` names a file and that file exists, every benchmark refuses to run.
 
 ## Phase A: no screen
 
@@ -14,16 +14,16 @@ Nothing here installs anything. All benchmarks refuse to run while `~/moss-dev/B
 |---|---|---|
 | `helper-start.mjs --app <OpenSky Helper.app> [--cold-label x]` | Launch Services start to the first `ping` reply (cold: the first start of a fresh build; warm: later starts), at the product's 100 ms connect poll and at 2 ms; a stdio spawn to its first reply and to its start-up line; the helper's own `boot` trace (exec → first statement → ready) | no: `ping` with `prompt:false` only; the helper idle-exits by itself |
 | `helper-rtt.mjs --app <…> [--ping 300] [--list 50]` | `ping` over the socket and over stdio; `list_apps` with `runningOnly` false (what sky sends) and true. With an instrumented helper each row is split into helper time, transport and Node parse | no |
-| `trees.mjs [--n 30]` | The renderer (`assignStableIds`, `formatTree`, `diffTrees`) on the parity fixtures and on synthetic trees of 500, 1,600 (the helper's cap), 5,000 and 20,000 nodes; JSON parse and serialize of a tree reply; a reply line through a real Unix socket | no |
+| `trees.mjs [--n 30]` | The renderer (`assignStableIds`, `formatTree`, `diffTrees`) on the trees in `test/trees/` and on synthetic trees of 500, 1,600 (the helper's cap), 5,000 and 20,000 nodes; JSON parse and serialize of a tree reply; a reply line through a real Unix socket | no |
 | `profile-tree.mjs` | A V8 CPU profile of a 1,600-node read, summarized by function | no |
 | `payload.mjs --jpeg <1080p.jpeg>` | Reading the picture, copying it, base64, and the MCP response's JSON | no |
 | `mcp.mjs [--runtime-bin <node or bun>] [--jpeg …]` | The script round trip in MOSS mode on the memory backend. Spawned: spawn → initialize, the first `js` (cold kernel and guide), warm cells, `js_reset`, the first call after a reset. In process: each cell split into the JS layer and the backend, with the backend calls counted (the memory double poses as macOS, so the counts are the requests a Mac's helper would get); 10 calls in one cell vs 10 cells; the 10-step task | no |
 | `make-image.mjs <out.png>` | Writes a 1920×1080 window-like PNG; convert it with `sips -s format jpeg -s formatOptions 80` (the helper's JPEG quality) | no |
 
-The phase A run on Beta:
+The phase A run on a test Mac:
 
 ```bash
-L=~/moss-dev/lanes/spd; export TMPDIR=$L/tmp; BUN=~/moss-dev/tools/bun/1.4.4/bun
+L=${OPENSKY_BENCH_DIR:-${TMPDIR:-/tmp}/opensky-bench}; export TMPDIR=$L/tmp; BUN=bun
 node scripts/build-helper.mjs --dev --sign - --out $L/build/inst
 node bench/helper-start.mjs --app "$L/build/inst/OpenSky Helper.app" --cold-label fresh
 node bench/helper-rtt.mjs --app "$L/build/inst/OpenSky Helper.app" --label inst

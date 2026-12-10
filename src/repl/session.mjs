@@ -2,8 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { createDispatch } from "../cua.mjs";
-import { kernelIntro } from "./docs.mjs";
-import { HOST_MOSS, mossGuide } from "./moss.mjs";
+import { HOST_MOSS, guideFor } from "./moss.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TOKEN_LIMIT = 25_000;
@@ -75,22 +74,6 @@ function capOutput(text, { charLimit } = {}) {
     return `${value.slice(0, charLimit)}\n[output truncated at ${charLimit} characters]`;
   }
   return value;
-}
-
-function policyBody(value) {
-  if (typeof value === "string") return value.trim();
-  if (Array.isArray(value)) return value.map(policyBody).filter(Boolean).join("\n\n");
-  if (value && typeof value === "object") {
-    if (typeof value.content === "string") return value.content.trim();
-    if (typeof value.text === "string") return value.text.trim();
-    return Object.keys(value).map((key) => policyBody(value[key])).filter(Boolean).join("\n\n");
-  }
-  return "";
-}
-
-function withPolicies(intro, meta) {
-  const extra = policyBody(meta?.["openai/confirmation_policies"]);
-  return extra ? `${intro}\n\n${extra}` : intro;
 }
 
 export async function createReplSession(sky, options = {}) {
@@ -229,7 +212,7 @@ export async function createReplSession(sky, options = {}) {
         const osName = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
         const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : process.arch;
         const redacted = redactSource(code);
-        console.error(`${timestampMicros()} ERROR node_repl::diagnostics: node_repl js execution timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
+        console.error(`${timestampMicros()} ERROR opensky: js call timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
         resolve({ timeout: true });
       }, timeoutMs);
       pending.set(id, {
@@ -258,7 +241,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? (moss ? mossGuide() : withPolicies(kernelIntro(), evalOptions.meta)) : null;
+    const intro = needsDocs ? guideFor(options.host) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

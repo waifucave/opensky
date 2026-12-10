@@ -1918,7 +1918,7 @@ var addToStageMach: Double = 0
 var addToStageWall: TimeInterval = 0
 var getAppStartedAt: TimeInterval = 0
 var undoArmed = false
-/// Reactivate the previous app this long after AXAddToStage. The reference lands at ~54–77 ms.
+/// Reactivate the previous app this long after AXAddToStage; the stage settles in about 54–77 ms.
 let undoDelay: TimeInterval = 0.06
 var undoDue: TimeInterval = 0
 
@@ -2021,7 +2021,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
     let omitFocus = !isMain
     trace("shelved", "min=\(minimized) main=\(isMain)")
     trace("focus", "omit=\(omitFocus) main=\(isMain) front=\(targetFront) pre=\(usedPreStreamMain)")
-    // The reference raises first. On a parked window this orders it below the active app and changes nothing visible.
+    // Raise first. On a parked window this orders it below the active app and changes nothing visible.
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
     if let button = stripButton(containing: wid) {
         _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
@@ -3779,6 +3779,7 @@ func isIgnoredCover(_ record: [String: Any], _ frame: CGRect) -> Bool {
     if owner == "systemuiserver" { return true }
     if owner == "window server" && (name.contains("menu") || name == "cursor" || name == "menubar") { return true }
     if owner == "windowmanager" || owner == "window manager" { return true }
+    // Another computer-use app's on-screen cursor overlay, matched by its owner name: it is not content.
     if owner == "chatgpt computer use" && name == "software cursor" { return true }
     let layer = cgLayer(record) ?? 0
     let systemOwner = owner.isEmpty || owner == "window server" || owner == "dock"
@@ -5473,7 +5474,7 @@ func spotlightAppsBody() async -> [[String: Any]]? {
     let gather = SpotlightGather()
     let query = gather.query
     query.searchScopes = [NSMetadataQueryLocalComputerScope]
-    // 30 days is inside the 3–86 day window that reproduced the reference set.
+    // 30 days is inside the 3–86 day window that gave the expected app set in testing.
     // This is Spotlight's ranking predicate, not a client-side date cut.
     let spotlight = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == '*.app' && kMDItemLastUsedDate_Ranking >= $time.today(-30)"
     query.predicate = NSPredicate(fromMetadataQueryString: spotlight) ?? NSPredicate(value: false)
@@ -5719,7 +5720,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let warm = requested || warmFromFront
         if stageWindowPending {
             // Switch-park getAXState. A list kicked at AXAddToStage is joined below.
-            // Starting another one after it had already finished held the return past the reference.
+            // Starting another one after it had already finished held the return back.
             if !warm && stageFetch == nil {
                 kickStageFetch()
             }
@@ -5740,7 +5741,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         if warmFromFront && !requested {
             // Discarded capture first. The accessibility tree is what getAXState still
             // has to do after FigVideoQueue; overlapping it returned at +82..+97,
-            // 22–38 ms before the reference's earliest return.
+            // 22–38 ms sooner than without the overlap.
             if captureWarm == nil, let window = focusedWindow(elementApp(app)),
                let wid = axWindowID(window) {
                 if stageFetch?.content == nil {

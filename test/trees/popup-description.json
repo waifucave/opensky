@@ -1,0 +1,12 @@
+{
+  "id": "popup-description",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "TextEdit",
+  "windowTitle": "te.rtf",
+  "omitFocus": true,
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "te.rtf", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXPopUpButton", "name": "", "description": "typeface", "help": "Choose the typeface", "value": "Helvetica", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 2, "role": "AXPopUpButton", "name": "", "description": "more toolbar items", "parentIndex": 0, "depth": 1, "actions": [], "states": []}
+  ]
+}

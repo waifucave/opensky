@@ -15,13 +15,13 @@ const flags = parseFlags(args[0] && !args[0].startsWith("--") ? args.slice(1) : 
 
 if (command === "help" || flags.help) {
   console.log(`opensky commands
-  repl              cua_repl MCP server on stdio (js, js_reset; turn_ended is a hook)
+  repl              OpenSky's MCP server on stdio (js, js_add_node_module_dir, js_reset; turn_ended is for hooks)
                     --host moss (or OPENSKY_HOST=moss): js and js_reset only, no prompts of its own, native apps only
   doctor            Check the desktop backend
   js --code CODE    Evaluate one script against sky
   loop              OpenRouter tool loop. --model sonnet|deepseek. --mock when you have no key
-  parity            Run the local parity scenarios and write parity-report.json and parity-report.md
-  macos-parity      Same entry as node scripts/macos-parity.mjs
+  contract          Run the behaviour contract on the memory backend and write contract-report.json and contract-report.md
+  macos-smoke       Same entry as node scripts/macos-smoke.mjs: drives TextEdit on this Mac
   browser-host install [--dev] [--dry-run] [--user-data-dir DIR]
                     Install the Winter native-messaging host. This grants nothing by itself.
 
@@ -83,14 +83,14 @@ if (command === "repl") {
   console.log(JSON.stringify({ model: result.model, mock, last: result.messages.at(-1) }, null, 2));
   session?.close();
   await sky?.backend.close?.();
-} else if (command === "parity") {
-  const { runParity } = await import("../parity/run.mjs");
-  const report = await runParity({ backend: flags.backend ?? "memory" });
+} else if (command === "contract") {
+  const { runContractReport } = await import("../contract/run.mjs");
+  const report = await runContractReport({ backend: flags.backend ?? "memory" });
   console.log(report.markdownPath);
   process.exit(report.failed ? 1 : 0);
-} else if (command === "macos-parity") {
-  const { runMacParity } = await import("../scripts/macos-parity.mjs");
-  const code = await runMacParity(process.argv.slice(3));
+} else if (command === "macos-smoke") {
+  const { runMacSmoke } = await import("../scripts/macos-smoke.mjs");
+  const code = await runMacSmoke(process.argv.slice(3));
   process.exit(code);
 } else if (command === "browser-host") {
   if (args[1] !== "install") {

@@ -1,0 +1,15 @@
+{
+  "id": "textedit-bold",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "TextEdit",
+  "windowTitle": "teb.rtf",
+  "focusedDriverIndex": 2,
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "teb.rtf", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXScrollArea", "name": "", "parentIndex": 0, "depth": 1, "actions": ["AXScrollLeftByPage", "AXScrollRightByPage", "AXScrollUpByPage", "AXScrollDownByPage"], "states": []},
+    {"index": 2, "role": "AXTextArea", "name": "", "identifier": "First Text View", "value": "**OPENSKY BOLD SCRATCH**", "rich": true, "parentIndex": 1, "depth": 2, "actions": [], "states": ["settable"]},
+    {"index": 3, "role": "AXScrollBar", "name": "", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 4, "role": "AXScrollBar", "name": "", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 17, "role": "AXStaticText", "name": "", "value": "scratch37c", "rich": true, "parentIndex": 0, "depth": 1, "actions": [], "states": []}
+  ]
+}

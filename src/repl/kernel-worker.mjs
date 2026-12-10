@@ -6,8 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { renderValue } from "./render-value.mjs";
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
-import { apiText, confirmationPolicy } from "./docs.mjs";
-import { HOST_MOSS, confirmationParagraph, mossGuide } from "./moss.mjs";
+import { HOST_MOSS, confirmationParagraph, guideFor } from "./moss.mjs";
 
 const BUILTINS = new Set(builtinModules);
 const EARLY_GLOBALS = ["DisposableStack", "AsyncDisposableStack", "SharedArrayBuffer", "WebAssembly"];
@@ -45,7 +44,6 @@ const latePresent = LATE_GLOBALS.filter((name) => globalThis[name] !== undefined
 const earlyPresent = EARLY_GLOBALS.filter((name) => globalThis[name] !== undefined);
 vm.runInContext(`
 globalThis.console = globalThis.console;
-globalThis.__STATSIG__ = {};
 globalThis.agent = {};
 globalThis.cua = {};
 `, context);
@@ -167,13 +165,10 @@ context.console = {
   error(...args) { this.log(...args); },
 };
 
-const HIDDEN_META = new Set(["codex/sandbox-state-meta"]);
-
 function freezeMeta(meta) {
   const source = meta && typeof meta === "object" ? meta : {};
   const out = {};
   for (const key of Object.keys(source).sort()) {
-    if (HIDDEN_META.has(key)) continue;
     out[key] = freezeValue(source[key]);
   }
   return Object.freeze(out);
@@ -189,8 +184,8 @@ function freezeValue(value) {
   return value;
 }
 
-const codexEnv = Object.freeze({ CUA_REPL_ENABLED_SURFACES: "browser,computer" });
-const mossEnv = Object.freeze({ CUA_REPL_ENABLED_SURFACES: "computer" });
+const codexEnv = Object.freeze({ OPENSKY_SURFACES: "browser,computer" });
+const mossEnv = Object.freeze({ OPENSKY_SURFACES: "computer" });
 
 function installNodeRepl() {
   context.nodeRepl = Object.freeze({
@@ -256,7 +251,7 @@ function makeApp(info) {
       return gate("press_key").then(() => {
         checks.pressKey(key);
         if (modifierOnly(key)) {
-          throw hostError(`Computer Use server error -10005: keyPressIncludedNoNonModifierKeys(${JSON.stringify(key)})`);
+          throw hostError(`pressKey needs a key that is not only modifiers: ${JSON.stringify(key)}`);
         }
         return callHost("app", { appId, method: "pressKey", payload: { key, duration: ((opts ?? {}).durationMs ?? 0) / 1000 } });
       });
@@ -359,13 +354,8 @@ function makeBrowsers() {
 function makeDocumentation() {
   return publish({
     get(name) {
-      if (state.host === HOST_MOSS) {
-        if (name == null || name === "api") return mossGuide();
-        if (name === "confirmation" || name === "confirmation-policy") return confirmationParagraph();
-        throw new Error(`No document named ${name}`);
-      }
-      if (name == null || name === "api") return apiText();
-      if (name === "confirmation" || name === "confirmation-policy") return confirmationPolicy();
+      if (name == null || name === "api") return guideFor(state.host);
+      if (name === "confirmation" || name === "confirmation-policy") return confirmationParagraph();
       throw new Error(`No document named ${name}`);
     },
   });
@@ -432,9 +422,6 @@ function makeTab(info) {
 const cua = makeCua();
 cua.computer = makeComputer();
 cua.browsers = makeBrowsers();
-const importedCua = makeCua();
-importedCua.computer = makeComputer();
-importedCua.browsers = cua.browsers;
 
 context.cua = cua;
 context.agent = publish({
@@ -456,7 +443,7 @@ const checks = vm.runInContext(`({
   },
   computerState(args) {
     if (args == null || typeof args !== "object" || Array.isArray(args) || typeof args.app !== "string") {
-      throw new TypeError("Computer Use app approval requires app to be a plain data property");
+      throw new TypeError("get_app_state needs app as a plain string property");
     }
   },
   getTab(ref) {
@@ -473,30 +460,8 @@ function synthetic(identifier, names, assign) {
   }, { context, identifier });
 }
 
-function skyProxy() {
-  const target = {
-    get target() { return state.target; },
-  };
-  return new Proxy(target, {
-    get(obj, prop) {
-      if (prop === "target" || prop === "then") return obj[prop];
-      if (typeof prop !== "string") return undefined;
-      return async (payload) => callHost("computer", { method: prop, payload: payload ?? {} });
-    },
-  });
-}
-
-const skyObject = skyProxy();
-
-function moduleFor(identifier, build) {
-  if (modules.has(identifier)) return modules.get(identifier);
-  const created = build();
-  modules.set(identifier, created);
-  return created;
-}
-
 async function nativeModule(specifier) {
-  const identifier = `node-repl:${specifier}`;
+  const identifier = `opensky-builtin:${specifier}`;
   if (nativeCache.has(identifier)) return nativeCache.get(identifier);
   const ns = await import(specifier);
   const names = [...new Set(["default", ...Object.keys(ns)])];
@@ -563,11 +528,11 @@ function scriptFile(specifier) {
 }
 
 function unsupportedFile(specifier) {
-  throw new Error(`Unsupported import specifier ${JSON.stringify(specifier)} in node_repl. Only .js and .mjs files are supported.`);
+  throw new Error(`Unsupported import specifier ${JSON.stringify(specifier)} in this runtime. Only .js and .mjs files are supported.`);
 }
 
 function unsupportedSpecifier(specifier) {
-  throw new Error(`Unsupported import specifier ${JSON.stringify(specifier)} in node_repl. Use a package name like "lodash" or "@scope/pkg", or a relative/absolute/file:// .js/.mjs path.`);
+  throw new Error(`Unsupported import specifier ${JSON.stringify(specifier)} in this runtime. Use a package name like "lodash" or "@scope/pkg", or a relative/absolute/file:// .js/.mjs path.`);
 }
 
 function missingModule(specifier) {
@@ -659,23 +624,9 @@ async function dynamicLinker(specifier, referencingModule) {
 
 async function linker(specifier, referencingModule) {
   if (specifier === "node:process" || specifier === "process") {
-    throw new Error(`Importing module ${JSON.stringify(specifier)} is not allowed in node_repl`);
+    throw new Error(`Importing module ${JSON.stringify(specifier)} is not allowed in this runtime`);
   }
   if (specifier === prevUrl && prevModule) return prevModule;
-  if (specifier === "@oai/sky" || specifier === "@oai/sky/service") {
-    return moduleFor(specifier, () => synthetic(specifier, specifier.endsWith("/service") ? ["handleRpc"] : ["sky"], (module) => {
-      if (specifier.endsWith("/service")) {
-        module.setExport("handleRpc", (request) => callHost("rpc", { service: "sky", request }));
-      } else {
-        module.setExport("sky", skyObject);
-      }
-    }));
-  }
-  if (specifier === "@oai/cua") {
-    return moduleFor(specifier, () => synthetic(specifier, ["cua"], (module) => {
-      module.setExport("cua", importedCua);
-    }));
-  }
   const builtin = builtinImport(specifier);
   if (builtin) {
     try {
@@ -746,7 +697,7 @@ function formatSyntax(error, code) {
 
 function classifyError(error) {
   const message = String(error?.message ?? "");
-  if (/not allowed in node_repl|Module not found:|No such built-in module:|Unsupported import specifier |Package subpath /.test(message)) return "import_error";
+  if (/not allowed in this runtime|Module not found:|No such built-in module:|Unsupported import specifier |Package subpath /.test(message)) return "import_error";
   if (error?.name === "SyntaxError") return "syntax_error";
   if (error?.name === "ReferenceError") return "reference_error";
   if (error?.name === "TypeError" || /invalid type|invalid value|invalid params|must be|must include|expected a /i.test(message)) return "type_error";
@@ -821,7 +772,6 @@ parentPort.on("message", async (msg) => {
     state.dirs = msg.dirs ?? [];
     state.host = msg.host ?? null;
     cua.computer.target = state.target;
-    importedCua.computer.target = state.target;
     parentPort.postMessage({ op: "ready" });
     return;
   }

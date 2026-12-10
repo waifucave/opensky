@@ -1,0 +1,28 @@
+{
+  "id": "preview-tree",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "Preview",
+  "windowTitle": "scratch.png",
+  "omitFocus": true,
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "scratch.png", "url": "file:///tmp/scratch.png", "identifier": "document", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXScrollArea", "name": "", "parentIndex": 0, "depth": 1, "actions": ["AXScrollLeftByPage"], "states": []},
+    {"index": 2, "role": "AXImage", "name": "scratch.png", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 5, "role": "AXToolbar", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 20, "role": "AXMenuButton", "name": "", "description": "View", "help": "Choose sidebar display", "parentIndex": 5, "depth": 2, "actions": [], "states": []},
+    {"index": 21, "role": "AXGroup", "name": "", "parentIndex": 5, "depth": 2, "actions": [], "states": []},
+    {"index": 22, "role": "AXGroup", "name": "", "description": "Zoom", "parentIndex": 21, "depth": 3, "actions": [], "states": []},
+    {"index": 6, "role": "AXButton", "subrole": "AXSegment", "name": "", "description": "zoom out", "help": "Scale document down", "details": "Zoom Out", "parentIndex": 22, "depth": 4, "actions": [], "states": []},
+    {"index": 7, "role": "AXButton", "subrole": "AXSegment", "name": "", "description": "zoom to actual size", "help": "Display at actual size", "details": "Actual Size", "parentIndex": 22, "depth": 4, "actions": [], "states": ["disabled"]},
+    {"index": 8, "role": "AXButton", "subrole": "AXSegment", "name": "", "description": "zoom in", "help": "Scale document up", "details": "Zoom In", "parentIndex": 22, "depth": 4, "actions": [], "states": []},
+    {"index": 23, "role": "AXGroup", "name": "", "help": "Highlights and Notes", "parentIndex": 5, "depth": 2, "actions": [], "states": []},
+    {"index": 10, "role": "AXRadioGroup", "name": "", "description": "Highlight Selection", "parentIndex": 23, "depth": 3, "actions": [], "states": ["disabled"]},
+    {"index": 12, "role": "AXRadioButton", "name": "", "description": "highlight", "value": "0", "parentIndex": 10, "depth": 4, "actions": [], "states": ["disabled"]},
+    {"index": 24, "role": "AXMenuButton", "name": "", "parentIndex": 10, "depth": 4, "actions": [], "states": []},
+    {"index": 25, "role": "AXButton", "name": "", "description": "Remove Background", "help": "Remove Background", "parentIndex": 5, "depth": 2, "actions": [], "states": []},
+    {"index": 14, "role": "AXGroup", "name": "", "help": "Search documents and file names for text", "parentIndex": 5, "depth": 2, "actions": [], "states": []},
+    {"index": 15, "role": "AXButton", "subrole": "AXSearchField", "name": "", "description": "Search", "parentIndex": 14, "depth": 3, "actions": [], "states": ["disabled"]},
+    {"index": 16, "role": "AXPopUpButton", "name": "", "description": "more toolbar items", "parentIndex": 5, "depth": 2, "actions": [], "states": []},
+    {"index": 9, "role": "AXCloseButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []}
+  ]
+}

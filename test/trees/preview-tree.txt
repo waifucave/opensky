@@ -1,0 +1,16 @@
+Window: "scratch.png", App: Preview.
+0 standard window scratch.png, URL: file:///tmp/scratch.png, ID: document, Secondary Actions: Raise
+	1 scroll area
+		2 image scratch.png
+	3 toolbar
+		4 (disabled) Highlight Selection
+			5 radio button (disabled) Description: highlight, Value: 0
+		6 button (disabled) Search
+		7 pop up button more toolbar items
+		8 menu button Description: View, Help: Choose sidebar display
+		9 container Zoom
+			10 button Description: zoom out, Help: Scale document down, Details: Zoom Out
+			11 button (disabled) Description: zoom to actual size, Help: Display at actual size, Details: Actual Size
+			12 button Description: zoom in, Help: Scale document up, Details: Zoom In
+		13 button Description: Remove Background
+	14 close button

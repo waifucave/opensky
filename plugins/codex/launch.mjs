@@ -14,7 +14,7 @@ if (!existsSync(cli)) {
 }
 
 function browserBackendEnabled() {
-  const surfaces = process.env.CUA_REPL_ENABLED_SURFACES;
+  const surfaces = process.env.OPENSKY_SURFACES;
   if (surfaces == null || surfaces === "") return false;
   return surfaces.split(",").map((part) => part.trim()).includes("browser");
 }

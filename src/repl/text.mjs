@@ -1,5 +1,6 @@
-// MOSS mode's model-facing text. Every string in this file is shown to a model and published.
-// moss.mjs owns the wiring; this file owns the words.
+// OpenSky's model-facing text, for both hosts. Every string in this file is shown to a model and published.
+// moss.mjs owns the wiring; this file owns the words. MOSS mode uses the base text as it is; Codex mode
+// adds its own tool descriptions, its end-of-turn rules and one line on browsers.
 
 /** The MCP server's `instructions` in the initialize result. */
 export const SERVER_INSTRUCTIONS = "OpenSky operates the native apps on this Mac through JavaScript you send to the js tool. Start with one js call that opens an app, and read the guide that comes back with it.";
@@ -79,13 +80,13 @@ export function confirmationText({ handoff, confirm, preapproval, allow }) {
   ].join("\n\n");
 }
 
-const GUIDE = `## OpenSky on this Mac
+const GUIDE_TEMPLATE = `## OpenSky on this Mac
 
 You drive native apps through \`cua\`. Every call returns a promise: \`await\` it. Element lists and pictures print themselves; use \`nodeRepl.write(value)\` for anything else.
 
 ### Finding apps
 - \`cua.listApps()\`: apps you can open, with name, bundle id and running state.
-- \`cua.getState()\`: \`{ apps, browsers }\`; browsers is empty here.
+@@STATE@@
 - \`cua.getApp(name)\`: takes the app's name, its bundle id or the path to it. Opens a closed app without bringing it forward, prints its element list and returns a handle to keep in a top-level const.
 
 ### Reading a window
@@ -111,13 +112,37 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 - Prefer element numbers; use a point, from a fresh picture, only for what the list lacks.
 - After an action, the next read waits briefly (under half a second) while the app reports loading; slow content may need another read.
 - Clicks, scrolls, drags and field edits reach the app without bringing it forward. Typing, keys and paste go to its focused element: a text field is edited in the background, other key presses arrive only when the app is in front. Otherwise the call fails and sends nothing.
-- After every call, held keys are released and a clipboard left changed by a cut-off paste is restored.
+@@CLEANUP@@
 - If an app refuses, a dialog blocks the way, or the result is unclear, stop and tell the user what you saw.
 - A \`const\`, \`let\`, \`function\` or \`class\` starting a line is kept for later calls, one name per line; destructured names are not. Kept names are read-only later; declare one again to change it.
 - \`nodeRepl.cwd\`, \`homeDir\` and \`tmpDir\` are path strings. There is no \`process\` or \`require\`; use \`await import("node:fs")\`. Building code from strings is blocked.
 - A result shows element lists first, then pictures, then your written text.`;
 
+const MOSS_LINES = {
+  state: "- `cua.getState()`: `{ apps, browsers }`; browsers is empty here.",
+  cleanup: "- After every call, held keys are released and a clipboard left changed by a cut-off paste is restored.",
+};
+
+const CODEX_LINES = {
+  state: "- `cua.getState()`: `{ apps, browsers }`; browsers cannot be used from a js call yet.",
+  cleanup: "- When the turn ends, held keys are released and a clipboard left changed by a cut-off paste is restored.\n- The first action on an app asks the user through the host's approval prompt; if they decline, the call fails.",
+};
+
+function guideBody(lines) {
+  return GUIDE_TEMPLATE.replace("@@STATE@@", lines.state).replace("@@CLEANUP@@", lines.cleanup);
+}
+
+/** Codex mode only: the one line on browsers. */
+export const BROWSER_SECTION = "Browsers are not available in a js call yet; use another tool for web pages.";
+
+/** Codex mode's own tool and field descriptions; the js tool and its fields share MOSS mode's text. */
+export const CODEX_JS_RESET_DESCRIPTION = "Start the JavaScript runtime over: every name kept from earlier js calls is dropped and the next js call returns the guide again. Apps stay open as they are.";
+export const ADD_MODULE_DIR_DESCRIPTION = "Make the packages in a node_modules folder importable from later js calls. It stays registered after js_reset.";
+export const ADD_MODULE_DIR_FIELD = "Absolute path of a folder named node_modules.";
+export const TURN_ENDED_DESCRIPTION = "Called by the plugin's hooks when a turn stops: held keys are released and a clipboard left changed by a cut-off paste is restored. A repeat for the same session and turn does nothing.";
+
 /** The guide returned by the first `js` call and the first call after `js_reset`. */
-export function guideText({ confirmation }) {
-  return `${GUIDE}\n\n${confirmation}`;
+export function guideText({ confirmation, host } = {}) {
+  if (host === "codex") return `${guideBody(CODEX_LINES)}\n\n${BROWSER_SECTION}\n\n${confirmation}`;
+  return `${guideBody(MOSS_LINES)}\n\n${confirmation}`;
 }

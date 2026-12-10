@@ -1,0 +1,18 @@
+Window: "Chess", App: Chess.
+0 standard window Chess, Secondary Actions: Raise
+	1 container
+		2 text board
+	3 close button
+	4 full screen button
+	5 minimize button
+	6 menu button (disabled) document actions
+7 menu bar
+	8 Chess
+	9 Game
+	10 Edit
+	11 View
+	12 Moves
+	13 Window
+	14 Help
+
+The focused UI element is 1 container

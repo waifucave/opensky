@@ -93,10 +93,15 @@ export function createRun(name, meta = {}) {
   };
 }
 
-/** Phase rules: refuse while ~/moss-dev/BUSY exists. */
+/** The folder benchmarks put their fixtures and builds in: OPENSKY_BENCH_DIR, or a folder in the temp dir. */
+export function workDir() {
+  return process.env.OPENSKY_BENCH_DIR || path.join(os.tmpdir(), "opensky-bench");
+}
+
+/** Refuse to run while the file named by OPENSKY_BENCH_BUSY_FILE exists (a machine's "busy" sign). */
 export function refuseIfBusy() {
-  const busy = path.join(os.homedir(), "moss-dev", "BUSY");
-  if (existsSync(busy)) {
+  const busy = process.env.OPENSKY_BENCH_BUSY_FILE;
+  if (busy && existsSync(busy)) {
     console.error(`${busy} exists: the machine is busy, nothing runs.`);
     process.exit(3);
   }

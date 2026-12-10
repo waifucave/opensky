@@ -1,0 +1,19 @@
+{
+  "id": "textedit-order",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "TextEdit",
+  "windowTitle": "te.rtf",
+  "window": "URL: file:///tmp/te.rtf, Secondary Actions: Raise",
+  "focusedDriverIndex": 2,
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "te.rtf", "url": "file:///tmp/te.rtf", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXScrollArea", "name": "", "parentIndex": 0, "depth": 1, "actions": ["AXScrollLeftByPage"], "states": []},
+    {"index": 2, "role": "AXTextArea", "name": "", "identifier": "First Text View", "value": "hello\nthere", "parentIndex": 1, "depth": 2, "actions": [], "states": ["settable"]},
+    {"index": 3, "role": "AXMenuButton", "name": "", "description": "list style", "help": "Choose a list style", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 4, "role": "AXCloseButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 5, "role": "AXFullScreenButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 6, "role": "AXMinimizeButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 7, "role": "AXMenuButton", "name": "", "description": "document actions", "parentIndex": 0, "depth": 1, "actions": [], "states": ["disabled"]},
+    {"index": 8, "role": "AXImage", "name": "te.rtf", "parentIndex": 0, "depth": 1, "actions": [], "states": []}
+  ]
+}

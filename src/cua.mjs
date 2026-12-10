@@ -50,7 +50,7 @@ export function createDispatch(sky, hooks = {}) {
     }
     if (typeof hooks.elicit !== "function") throw new Error(ELICIT_UNAVAILABLE);
     const allowed = await hooks.elicit(params);
-    if (allowed === false) throw new Error(`The user declined Computer Use for "${found.displayName || query}".`);
+    if (allowed === false) throw new Error(`The user declined OpenSky for "${found.displayName || query}".`);
     return found;
   }
 
@@ -349,7 +349,7 @@ export function createDispatch(sky, hooks = {}) {
     if (method === "list_apps") return { value: await listApps() };
     if (method === "get_app_state") {
       if (payload == null || typeof payload !== "object" || typeof payload.app !== "string") {
-        throw new Error("Computer Use app approval requires app to be a plain data property");
+        throw new Error("get_app_state needs app as a plain string property");
       }
       const state = await appState(payload.app, { disableDiffing: payload.disableDiff });
       let image = null;

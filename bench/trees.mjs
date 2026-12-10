@@ -1,6 +1,6 @@
 // Tree cost in Node: JSON parse and serialize of a tree reply as the helper sends it, a reply
 // line through a real Unix socket and readline, and the renderer (assignStableIds, formatTree,
-// diffTrees) for the parity fixtures and synthetic trees of 500, 1,600 (the helper's cap),
+// diffTrees) for the trees in test/trees and synthetic trees of 500, 1,600 (the helper's cap),
 // 5,000 and 20,000 nodes.
 //   node bench/trees.mjs [--n 30]
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -18,7 +18,7 @@ const SIZES = String(flag(argv, "sizes", "500,1600,5000,20000")).split(",").map(
 const run = createRun("trees", { N, SIZES });
 
 function fixtureSnapshots() {
-  const dir = path.join(repoRoot, "test/parity");
+  const dir = path.join(repoRoot, "test/trees");
   const out = [];
   for (const name of readdirSync(dir).filter((file) => file.endsWith(".json")).sort()) {
     const fixture = JSON.parse(readFileSync(path.join(dir, name), "utf8"));
@@ -71,7 +71,7 @@ async function renderRows(label, raw, rawChanged, count) {
   }
 }
 
-// Parity fixtures.
+// The trees in test/trees.
 for (const { id, snapshot } of fixtureSnapshots()) {
   await renderRows(`fixture ${id}`, snapshot, null, snapshot.nodes.length);
 }

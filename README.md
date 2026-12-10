@@ -1,6 +1,8 @@
 # opensky
 
-opensky is a computer-use library for an agent harness. The primary API is a `sky` object in a persistent Node REPL. The same methods run on macOS, Windows, Linux, and a local browser. A second adapter accepts OpenAI computer-use actions and runs them on that same machinery.
+OpenSky is a computer-use library for agent hosts. Its main API is a `sky` object driven from a persistent JavaScript REPL, which OpenSky serves over MCP to two hosts: MOSS, and Codex as a plugin. The same methods run on macOS, Windows, Linux, and a local browser. A second adapter takes actions in the common computer-tool format and runs them on the same machinery.
+
+On a Mac, **OpenSky Helper** is the app that holds the Accessibility and Screen Recording permissions.
 
 ## Install
 
@@ -23,7 +25,7 @@ npm run build:helper -- --dev        # com.waifucave.opensky.helper.dev, "OpenSk
 npm run build:helper -- --out <dir> --sign "<identity>" --keychain <file>
 ```
 
-The bundle id is `com.waifucave.opensky.helper`; the code-signing identifier is the same, and the build prints the designated requirement at the end. `--no-hardened` drops the hardened runtime. `node scripts/macos-parity.mjs` still compiles the old bare binary for its comparison run.
+The bundle id is `com.waifucave.opensky.helper`; the code-signing identifier is the same, and the build prints the designated requirement at the end. `--no-hardened` drops the hardened runtime. `node scripts/macos-smoke.mjs` compiles the old bare binary for its run.
 
 With nothing configured the Node backend starts the helper as a stdio child, preferring `build/OpenSky Helper.app/Contents/MacOS/opensky-helper` and falling back to the old bare binary. If neither exists it fails with `driver_missing` and names `npm run build:helper`.
 
@@ -63,13 +65,13 @@ node src/cli.mjs doctor --backend memory
 node src/cli.mjs js --code 'await sky.list_apps()'
 node src/cli.mjs repl
 node src/cli.mjs loop --model sonnet --mock
-node src/cli.mjs parity
-node scripts/macos-parity.mjs
+node src/cli.mjs contract
+node scripts/macos-smoke.mjs
 ```
 
 `loop` calls `https://openrouter.ai/api/v1/chat/completions`. The key is `OPENROUTER_API_KEY`. Without a key, pass `--mock`. `--model sonnet` is `anthropic/claude-sonnet-5.5`. `--model deepseek` is `deepseek/deepseek-v4.1-flash-1017` (the 17 October 2026 snapshot). The unversioned id `deepseek/deepseek-v4.1-flash` is an older snapshot and is not the default.
 
-`--schema js` is the default and exposes the `js` tool. `--schema openai` exposes one `computer` function whose actions use the public computer-use names. `--schema anthropic` exposes member tools and translates the ones that have an OpenAI action. `zoom`, `cursor_position`, `left_mouse_down`, and `left_mouse_up` are refused.
+`--schema js` is the default and exposes the `js` tool. `--schema openai` exposes one `computer` function whose actions use the public computer-use names. `--schema anthropic` exposes member tools and translates the ones that have a computer-tool action. `zoom`, `cursor_position`, `left_mouse_down`, and `left_mouse_up` are refused.
 
 ## sky
 
@@ -91,7 +93,7 @@ node scripts/macos-parity.mjs
 
 `app` is a display name, a path, or a bundle id. Coordinates are pixels of that window's screenshot, origin at the top left. A point outside the window throws `out_of_bounds`.
 
-On macOS, a bare named key or a single character is the character on the current layout, not a US key position. `equal` inserts `=`, `slash` inserts `/`, and `?`, `!`, and `é` insert those characters. An explicit `shift+` named key is the physical US key. `shift+slash` produces `_` on a Portuguese keyboard, which is what the reference helper returns, and `?` on a US keyboard. `shift+equal` is the physical equal key, not the `=` character. The reference helper uses US positions for every name and rejects `é`, `=`, `/`, `?`, and `!`. This driver accepts those characters when they are bare names.
+On macOS, a bare named key or a single character is the character on the current layout, not a US key position. `equal` inserts `=`, `slash` inserts `/`, and `?`, `!`, and `é` insert those characters. An explicit `shift+` named key is the physical US key. `shift+slash` produces `_` on a Portuguese keyboard and `?` on a US keyboard. `shift+equal` is the physical equal key, not the `=` character. Bare characters such as `é`, `=`, `/`, `?`, and `!` are accepted as key names.
 
 Clicks, scrolling, dragging, and accessibility edits are delivered to the target app in the background. They do not activate that app. Key and Unicode events are posted with `CGEvent.postToPid` only, and only when that app is frontmost and its focused element belongs to it. There is no HID tap and no session tap. A background app with no settable focused text and no matching keypad button fails with `no_focused_element` and posts nothing. A posted character that does not change the target's value or selection fails with `type_failed`. Return, Enter, Escape, Tab, arrows, and function keys sent to a non-text focused element do not need a value change. A browser address field is filled through accessibility only when it is focused, or the text looks like a URL, or the text ends with a newline.
 
@@ -101,9 +103,14 @@ After an action, the next `get_app_state` returns immediately when the app is no
 
 Confirmation categories are not inferred from pixels. Pass `category` on an action. Handoff and confirm categories throw `confirmation_required` unless `setPolicyHook` returns `{ allow: true }`. Preapproval categories pass only when that id is in `preapproved`.
 
-Inside the REPL, `import("@oai/sky")` and `import("@oai/cua")` resolve to this package. Those aliases exist only in the opensky REPL. The npm name is `opensky`. The cell global is `cua`, not `sky`.
+Inside the REPL the cell global is `cua`; there is no `sky` global and no package to import for it. The npm name is `opensky`.
 
-The REPL speaks MCP on stdio as `cua_repl`, protocol `2025-06-18`, with server info name `rmcp`. It accepts Content-Length frames and newline-delimited JSON, and it answers in the framing the client used. `tools/list` returns `js`, `js_reset`, `js_add_node_module_dir`, and `turn_ended`. Codex hides the last two with `enabled_tools` and `_meta.ui.visibility`. On darwin, `repl` uses the macOS backend. Codex and Claude Code hook configs in `plugins/` call `turn_ended` on Stop, Interrupt, and SubagentStop. A `js` cell runs as one evaluation. The default limit is 30 seconds. On timeout the kernel resets. The first cell in a kernel, and the first after a reset or timeout, starts with opensky's own API and confirmation text. `nodeRepl.env` contains only `CUA_REPL_ENABLED_SURFACES`. Output is capped at 25000 tokens.
+`opensky repl` is an MCP server on stdio named `opensky` (`serverInfo` is `{ name: "opensky", version }` from package.json), protocol `2025-06-18`. It accepts Content-Length frames and newline-delimited JSON, and it answers in the framing the client used. It has two host modes, and both use the text in `src/repl/text.mjs`:
+
+- Codex mode, the default: `tools/list` returns `js`, `js_add_node_module_dir`, `js_reset`, and `turn_ended`. The Codex plugin enables `js`, `js_reset`, and `turn_ended`, and `turn_ended` is hidden from the model with `_meta.ui.visibility`. Its Stop, Interrupt, and SubagentStop hooks call `turn_ended`, which releases held keys and restores a clipboard that a cut-off paste changed. The first action on each app asks the user through an MCP form elicitation; its Codex interop fields let Codex remember the answer for the session. The guide adds one line saying browsers are not available in a `js` call yet.
+- MOSS mode (`--host moss` or `OPENSKY_HOST=moss`): only `js` and `js_reset`, no prompts of its own, native apps only, and the end-of-turn work after every call.
+
+On darwin, `repl` uses the macOS backend. A `js` cell runs as one evaluation. The default limit is 30 seconds. On timeout the kernel resets. The first cell in a kernel, and the first after a reset or timeout, starts with the guide and the confirmation rules. `nodeRepl.env` contains only `OPENSKY_SURFACES`. Output is capped at 25000 tokens.
 
 ## Browser
 
@@ -114,7 +121,13 @@ const browser = await agent.browsers.get("chromium");
 const tab = await browser.tabs.new();
 ```
 
-Names are `dot`, `iab`, `chrome`, `edge`, `extension`, `firefox`, `webkit`, and `chromium`. An explicit name never falls back to another browser. `dot` and `iab` are local Chromium stand-ins, not the ChatGPT in-app browser. `getDefault()` opens `iab`. Playwright screenshots use CSS pixels, so a `deviceScaleFactor` of 2 does not change the PNG size.
+`setupBrowserRuntime()` is a Node library call, separate from the `cua` calls in the REPL. Its `browsers.get(name)` opens one of:
+
+- `chromium`, `firefox`, or `webkit`: Playwright's own engines, each in a fresh headless context. `getDefault()` and `getForUrl(url)` open `chromium`.
+- `chrome` or `edge`: the installed Chrome or Edge through Playwright's channels. If it is not installed the call fails.
+- `extension`: the user's own Chromium browser through Winter for Chrome and the native host that `opensky browser-host install` sets up (below). It drives only tabs it opened.
+
+An explicit name never falls back to another browser. A tab can `goto(url)`, `click({ selector })` or `click({ x, y })`, `type`, `press`, `scroll`, `screenshot()`, `snapshot()` (numbered page text), `content()`, and `close()`; `tab.playwright` is the Playwright page. A `js` call in the REPL does not reach this runtime yet, and the Codex-mode guide says only that browsers are not available there. Playwright screenshots use CSS pixels, so a `deviceScaleFactor` of 2 does not change the PNG size.
 
 `extension` does not ship a Chrome extension. It reuses Winter for Chrome. The extension connects only while its popup switch “Let opensky use this browser too” is on. That switch is off by default. opensky drives only tabs it opened, in a group named “opensky · …”, and it never calls the view-moving `tabs.present` method. Page reads run in an isolated world named `winter`. Clicks, typing, scrolling, and screenshots go through the extension's allowlisted CDP methods. There is no main-world JavaScript. A screenshot asks Winter to hide its overlay first, then shows the border, cursor, and working pill again after the PNG is taken. The capture is the visual viewport, so a scrolled page is not cropped from the document origin. Each tab keeps the viewport size from its own attach. `snapshot`, selectors, and `content` walk open shadow roots. A selector can cross those boundaries, including `>` into a shadow child. `snapshot` keeps at most 2000 nodes. Headings and paragraphs in the main article come first, with their text, ahead of link lists and ahead of navigation, headers, and footers. Hidden, script, style, and svg nodes are skipped, and nameless layout wrappers are not recorded. A Wikipedia check should fail when no paragraph names the subject. `tabs.new` waits for the document to settle so the title is filled in.
 
@@ -139,29 +152,23 @@ node src/cli.mjs browser-host install --user-data-dir /path/to/chrome-profile
 
 The browser starts the host. The host connects to the opensky process on `~/.opensky/run/browser.sock` (mode `0600`; dev is `~/.opensky-dev/run/browser.sock`; Windows uses `\\.\pipe\opensky-browser`). On Linux the host checks `SO_PEERCRED`, and on macOS `LOCAL_PEERPID`, and it requires the runtime's pid and token. Installing the manifest does not let the extension in. Quit the browser and open it again after installing so it reloads the host list. Then turn on the Winter popup switch.
 
-## OpenAI actions
+## Computer-tool actions
 
-The secondary adapter accepts `click`, `double_click`, `drag`, `keypress`, `move`, `screenshot`, `scroll`, `type`, and `wait`. Positive `scroll_y` scrolls down. One wheel click is 100 pixels. The returned screenshot stays at the declared width and height. Device pixels are `model pixel * scale`.
+The secondary adapter (`--schema openai`, `src/openai/`) takes the computer-use action format of OpenAI's public Responses API, listed under Sources. It accepts `click`, `double_click`, `drag`, `keypress`, `move`, `screenshot`, `scroll`, `type`, and `wait`. Positive `scroll_y` scrolls down. One wheel click is 100 pixels. The returned screenshot stays at the declared width and height. Device pixels are `model pixel * scale`.
 
 Pending safety checks must be echoed in `acknowledged_safety_checks` or the call throws before any input. GA output uses `computer_screenshot` and `detail: "original"`. Preview output uses `input_image` and, for a browser, `current_url`.
 
 `move` has no sky method. `applyOpenAIActions` reports it as a gap and still runs the other actions. `back` and `forward` buttons throw on the browser.
 
-## Parity on your Mac
+## Smoke run on your Mac
 
 One command:
 
 ```bash
-node scripts/macos-parity.mjs
+node scripts/macos-smoke.mjs
 ```
 
-It installs dependencies if needed, compiles the helper, asks for Accessibility and Screen Recording, runs our backend against TextEdit, and then runs the bundled Codex CLI:
-
-`/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`
-
-Each reference task is `codex exec --json --skip-git-repo-check --ephemeral --enable computer_use --sandbox danger-full-access` with a prompt that names one sky method and TextEdit. TextEdit does not need to be open. `get_app_state` and each action launch it in the background when it is not running, then wait up to 5 seconds for a window that is no longer loading. A failed step is recorded in the report instead of aborting the run. The script writes `parity-report.json` and `parity-report.md`.
-
-The script does not read `auth.json`, does not copy tokens, and strips `OPENAI_API_KEY`, `CODEX_API_KEY`, and `OPENAI_API_TOKEN` from the child. The CLI still uses the ChatGPT session already signed in on that Mac, because that is the normal `codex exec` path. Override the binary with `--codex /path/to/codex` or `OPENSKY_CODEX`. Skip the model calls with `--skip-reference`. Each reference task times out after 180 seconds unless `OPENSKY_REFERENCE_TIMEOUT_MS` is set.
+It installs dependencies if needed, compiles the helper, asks for Accessibility and Screen Recording, and drives TextEdit through each sky method with OpenSky's macOS backend. TextEdit does not need to be open. `get_app_state` and each action launch it in the background when it is not running, then wait up to 5 seconds for a window that is no longer loading. A failed step is recorded in the report instead of aborting the run. The script writes `macos-smoke-report.json` and `macos-smoke-report.md`.
 
 TextEdit may keep a document that contains the marker. The script does not close your other documents.
 
@@ -171,7 +178,7 @@ TextEdit may keep a document that contains the marker. The script does not close
 npm test
 ```
 
-`test/contract.test.mjs` covers the sky contract, the REPL, the OpenAI adapter, and browser selection rules on the memory double. `test/extension-host.test.mjs` speaks the Winter native-messaging protocol to a fake extension. `test/linux.test.mjs` drives a GTK fixture when `DISPLAY` is set. `test/browser.test.mjs` launches Playwright. macOS and Windows are not executed on this Linux VM.
+`test/contract.test.mjs` covers the sky contract, the REPL, the computer-tool adapter, and browser selection rules on the memory double. `test/trees.test.mjs` renders every accessibility tree in `test/trees/` and compares it with the golden `.txt` next to it; after an intended renderer change, `OPENSKY_UPDATE_GOLDEN=1 node --test test/trees.test.mjs` writes them again. `test/extension-host.test.mjs` speaks the Winter native-messaging protocol to a fake extension. `test/linux.test.mjs` drives a GTK fixture when `DISPLAY` is set. `test/browser.test.mjs` launches Playwright. The macOS and Windows backends need a real machine; CI builds and checks the macOS helper.
 
 Install browsers before the browser test:
 
@@ -182,13 +189,11 @@ npx playwright install chromium-headless-shell
 
 ## Gaps
 
-- The ChatGPT helper cannot run on this Linux VM. The Mac script is the comparison.
-- Codex's open-source tree configures computer use and names the REPL tools. It does not contain the sky driver. Behavior here follows the public method list, not a decompile.
 - Linux input is XTest through xdotool after the window is activated. A grab by the window manager can still see a Super chord. ydotool is detected and then refused.
 - Windows implements launch, tree, click, drag, scroll, type, and clipboard. `set_value`, `select_text`, `perform_secondary_action`, and screenshot return `not_wired`. `press_key` uses SendKeys, which is not per-window.
 - Anthropic `zoom`, cursor position, and mouse down or up are refused.
 - OpenRouter's public Messages schema used for this work did not list a native computer tool. Claude is given function tools, not a claim of native computer-tool passthrough.
-- macOS screenshots initialize CoreGraphics before ScreenCaptureKit. Capture uses the accessibility window's `CGWindowID` and that `SCWindow` only. A Stage Manager thumbnail of that same window is used when the full backing is blank or ScreenCaptureKit rejects the independent capture. An on-screen window is also tried as a display crop that includes only that window (`SCContentFilter(display:including:)`), cropped to its frame, so other windows are excluded. If that capture fails, a display-wide crop of the same frame is used only when `CGWindowListCopyWindowInfo` with `optionOnScreenAboveWindow` shows nothing overlapping it. A higher-layer window that overlaps, including a panel from the same app, also covers it. The Dock, Notification Center, menu bar, cursor, and Control Center do not. A Software Cursor window is ignored only when ChatGPT Computer Use owns it. WindowManager windows do not cover the target. A window from any other app still does, including one titled Software Cursor or Stage Manager. When that list cannot be read, the crop is skipped and no pixels are returned. Before any capture, a window whose own on-screen size is at most 140 points while the reported size is at least 200 points is not visible. That result is final: a later capture does not replace it, including when the crop fallback is the path that would have run. Action indexes use the elements from the last `get_app_state`. A skipped crop reports `The window is covered by another window.` when another window covers the frame, or `Could not determine whether the window is covered.` when the overlap cannot be determined. When ScreenCaptureKit has already rejected the window, that covered reason is appended after `Fallback:` and the rejection stays. The first capture error stays in `screenshot.error` and starts with `Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter)`. The window's layer, on-screen state, frame size, and sharing state follow. A later failure is appended after `Fallback:`. A blank image sets `screenshot.error` instead of returning white. `CGWindowListCreateImage` is not called. That path is not executed here.
+- macOS screenshots initialize CoreGraphics before ScreenCaptureKit. Capture uses the accessibility window's `CGWindowID` and that `SCWindow` only. A Stage Manager thumbnail of that same window is used when the full backing is blank or ScreenCaptureKit rejects the independent capture. An on-screen window is also tried as a display crop that includes only that window (`SCContentFilter(display:including:)`), cropped to its frame, so other windows are excluded. If that capture fails, a display-wide crop of the same frame is used only when `CGWindowListCopyWindowInfo` with `optionOnScreenAboveWindow` shows nothing overlapping it. A higher-layer window that overlaps, including a panel from the same app, also covers it. The Dock, Notification Center, menu bar, cursor, and Control Center do not. A Software Cursor window is ignored only when it belongs to the one known computer-use app whose cursor overlay `src/capture-error.mjs` names. WindowManager windows do not cover the target. A window from any other app still does, including one titled Software Cursor or Stage Manager. When that list cannot be read, the crop is skipped and no pixels are returned. Before any capture, a window whose own on-screen size is at most 140 points while the reported size is at least 200 points is not visible. That result is final: a later capture does not replace it, including when the crop fallback is the path that would have run. Action indexes use the elements from the last `get_app_state`. A skipped crop reports `The window is covered by another window.` when another window covers the frame, or `Could not determine whether the window is covered.` when the overlap cannot be determined. When ScreenCaptureKit has already rejected the window, that covered reason is appended after `Fallback:` and the rejection stays. The first capture error stays in `screenshot.error` and starts with `Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter)`. The window's layer, on-screen state, frame size, and sharing state follow. A later failure is appended after `Fallback:`. A blank image sets `screenshot.error` instead of returning white. `CGWindowListCreateImage` is not called. That path is not executed here.
 - The browser host is tested with a fake extension that speaks the native-messaging protocol. A real Winter for Chrome install, the popup consent switch, the extension's CDP allowlist, macOS `LOCAL_PEERPID`, and the Windows named-pipe ACL were not run here. Screenshot device pixels on a real Chrome tab are therefore unverified. The clip asks for CSS pixels at scale 1.
 
 ## Sources
@@ -197,4 +202,4 @@ Public OpenAI guides: [computer use](https://developers.openai.com/api/docs/guid
 
 OpenRouter model list: `https://openrouter.ai/api/v1/models`. Sonnet 5.5 id `anthropic/claude-sonnet-5.5`. DeepSeek V4.1 Flash current snapshot `deepseek/deepseek-v4.1-flash-1017`.
 
-Codex CLI flags were read from the Apache-2.0 tree `codex-rs/exec/src/cli.rs` and `codex-rs/utils/cli/src/shared_options.rs`. See NOTICE.
+The Codex plugin format and the `turn_ended` hook shape were checked against the Apache-2.0 Codex CLI. See NOTICE.

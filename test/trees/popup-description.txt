@@ -1,0 +1,4 @@
+Window: "te.rtf", App: TextEdit.
+0 standard window te.rtf, Secondary Actions: Raise
+	1 pop up button Description: typeface, Help: Choose the typeface, Value: Helvetica
+	2 pop up button more toolbar items

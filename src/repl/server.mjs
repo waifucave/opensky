@@ -1,9 +1,8 @@
 import { register } from "node:module";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
-import { JS_TOOL_DESCRIPTION } from "./js-description.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
-import { HOST_MOSS, MOSS_SERVER_INSTRUCTIONS, mossTools, packageVersion } from "./moss.mjs";
+import { HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
@@ -11,14 +10,6 @@ if (!globalThis.__openskyLoaderRegistered) {
 }
 
 const OUTPUT_TOKEN_LIMIT = 25_000;
-
-function sortedKeys(value) {
-  if (Array.isArray(value)) return value.map(sortedKeys);
-  if (!value || typeof value !== "object") return value;
-  const out = {};
-  for (const key of Object.keys(value).sort()) out[key] = sortedKeys(value[key]);
-  return out;
-}
 
 export function encodeMessage(message, framing = "content-length") {
   const body = Buffer.from(JSON.stringify(message));
@@ -32,7 +23,7 @@ function headerStarts(buf) {
 }
 
 /**
- * Codex speaks newline-delimited JSON. The LSP Content-Length framing still works.
+ * Newline-delimited JSON and Content-Length framing are both accepted.
  * The second argument tells the caller which framing the message used.
  */
 export function createFrameParser(onMessage) {
@@ -71,69 +62,8 @@ export function createFrameParser(onMessage) {
   };
 }
 
-const TOOLS = [
-  {
-    name: "js",
-    description: JS_TOOL_DESCRIPTION,
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["code"],
-      properties: {
-        code: { type: "string", description: "Source for one cell in the persistent cua_repl kernel." },
-        timeout_ms: {
-          type: "integer",
-          minimum: 1,
-          description: "How many milliseconds the cell may run. Omitted calls stop at 30000.",
-        },
-        title: { type: "string", minLength: 1, maxLength: 80, description: "A short label, for the user, of what this cell does." },
-      },
-    },
-  },
-  {
-    name: "js_add_node_module_dir",
-    description: "Register a node_modules directory so later cells can import its packages. The registration survives js_reset.",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["path"],
-      properties: {
-        path: {
-          type: "string",
-          minLength: 1,
-          description: "Absolute filesystem path of the node_modules directory to register.",
-        },
-      },
-    },
-  },
-  {
-    name: "js_reset",
-    description: "Drop every binding in the persistent JavaScript session. The next js call starts a fresh runtime for the enabled surfaces. Open browser tabs and native apps stay open, and their contents stay as they are.",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  },
-  {
-    name: "turn_ended",
-    description: "Tell trusted libraries that this Codex turn is over. A second notice for the same session and turn is ignored.",
-    annotations: { idempotentHint: true },
-    _meta: { ui: { visibility: [] } },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["hook_event_name", "session_id", "turn_id"],
-      properties: {
-        hook_event_name: { type: "string", minLength: 1 },
-        session_id: { type: "string", minLength: 1 },
-        turn_id: { type: "string", minLength: 1 },
-      },
-    },
-  },
-];
-
 export function listedTools(host) {
-  return host === HOST_MOSS ? mossTools() : TOOLS;
+  return host === HOST_MOSS ? mossTools() : codexTools();
 }
 
 export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host } = {}) {
@@ -158,7 +88,6 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   });
   let framing = "content-length";
   const finishedTurns = new Set();
-  const claims = new Map();
   sky.overlay = sky.overlay ?? { active: false };
   const send = (message) => output.write(encodeMessage(message, framing));
   ask = async (params) => {
@@ -200,27 +129,14 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     if (message.method === "notifications/initialized" || message.method === "notifications/cancelled") return;
     if (message.method === "initialize") {
       elicitSupported = !moss && Boolean(message.params?.capabilities?.elicitation);
-      if (moss) {
-        send({
-          jsonrpc: "2.0",
-          id: message.id,
-          result: {
-            protocolVersion: "2025-06-18",
-            capabilities: { tools: { listChanged: true } },
-            serverInfo: { name: "opensky", version: packageVersion() },
-            instructions: MOSS_SERVER_INSTRUCTIONS,
-          },
-        });
-        return;
-      }
       send({
         jsonrpc: "2.0",
         id: message.id,
         result: {
           protocolVersion: "2025-06-18",
-          capabilities: { experimental: { "codex/sandbox-state-meta": {} }, tools: { listChanged: true } },
-          serverInfo: { name: "rmcp", version: "1.5.0" },
-          instructions: "UI automation through cua_repl using the initialized cua API.",
+          capabilities: { tools: { listChanged: true } },
+          serverInfo: { name: "opensky", version: packageVersion() },
+          instructions: moss ? MOSS_SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS,
         },
       });
       return;
@@ -277,7 +193,6 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
         return {
           content: [{ type: "text", text: "js expects non-empty JavaScript source" }],
           isError: true,
-          ...(moss ? {} : { _meta: { "codex/telemetry": { error_code: "execution_rejected" } } }),
         };
       }
       const callMeta = message.params?._meta ?? {};
@@ -286,7 +201,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           code: args.code,
           title: args.title,
           timeout_ms: args.timeout_ms,
-          description: JS_TOOL_DESCRIPTION,
+          description: MOSS_JS_DESCRIPTION,
           meta: callMeta,
         }));
       }
@@ -298,14 +213,6 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       sky.currentCallMeta = null;
       if (!moss && (evaluated.touched.apps.length || evaluated.touched.browsers.length)) {
         await sky.setOverlay?.(true);
-        const meta = message.params?._meta ?? {};
-        const sessionId = meta.sessionId ?? meta["x-codex-turn-metadata"]?.session_id ?? null;
-        if (sessionId) {
-          const claim = claims.get(sessionId) ?? { apps: new Set(), tabs: new Set() };
-          for (const app of evaluated.touched.apps) claim.apps.add(app);
-          for (const browser of evaluated.touched.browsers) claim.tabs.add(browser);
-          claims.set(sessionId, claim);
-        }
       }
       const content = [];
       if (evaluated.intro) content.push({ type: "text", text: evaluated.intro });
@@ -333,39 +240,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
         });
       }
       if (writeText.length) content.push({ type: "text", text: writeText.join("") });
-      if (moss) {
-        if (!content.length) content.push({ type: "text", text: "" });
-        return { content, isError: evaluated.isError };
-      }
-      const meta = {};
-      const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
-      if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;
-      const sequence = evaluated.touched.sequence ?? [];
-      const last = sequence[sequence.length - 1];
-      if (last?.kind === "browser") {
-        meta["codex/toolSurface"] = {
-          backend: "chrome",
-          browserFamily: "chrome",
-          browserId: last.id,
-          kind: "browserUse",
-        };
-      } else if (last?.kind === "app") {
-        meta["codex/toolSurface"] = {
-          app: { appId: last.id, kind: "appId" },
-          kind: "computerUse",
-        };
-      } else if (evaluated.invalidApp) {
-        meta["codex/toolSurface"] = { app: null, kind: "computerUse" };
-      }
-      if (evaluated.touched.browsers.length) {
-        meta["codex/browserUse"] = true;
-        meta.browser_use = {};
-      }
-      if (evaluated.isError) {
-        meta["codex/telemetry"] = { error_code: evaluated.errorKind || evaluated.errorCode || "unknown" };
-      }
       if (!content.length) content.push({ type: "text", text: "" });
-      return { content, isError: evaluated.isError, _meta: sortedKeys(meta) };
+      return { content, isError: evaluated.isError };
     }
     if (name === "js_reset") {
       await session.reset();
@@ -375,7 +251,6 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       const key = `${args.session_id}\0${args.turn_id}`;
       if (!finishedTurns.has(key)) {
         finishedTurns.add(key);
-        claims.delete(args.session_id);
         await sky.setOverlay?.(false);
         await sky.turnEnded(args);
       }

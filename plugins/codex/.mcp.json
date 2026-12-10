@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "cua_repl": {
+    "opensky": {
       "command": "node",
       "args": ["./launch.mjs"],
       "cwd": ".",

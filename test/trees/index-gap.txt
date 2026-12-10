@@ -1,0 +1,4 @@
+Window: "te.rtf", App: TextEdit.
+0 standard window te.rtf, Secondary Actions: Raise
+	1 text entry area Value: hello
+	2 minimize button

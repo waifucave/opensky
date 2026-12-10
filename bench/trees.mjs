@@ -38,28 +38,34 @@ function fixtureSnapshots() {
 
 const newTable = () => ({ byKey: new Map(), nextId: 0 });
 
+// The renderer grows faster than linearly, so the big trees get fewer samples and no warm-up:
+// N up to 1,600 nodes, 3 at 5,000, 1 at 20,000.
+const samplesFor = (count) => (count <= 1600 ? N : count <= 5000 ? 3 : 1);
+
 async function renderRows(label, raw, rawChanged, count) {
   const extra = { nodes: count };
-  const assign = await sample(N, () => assignStableIds(raw, newTable()), { warmup: 2 });
+  const n = samplesFor(count);
+  const warm = (w) => (count > 1600 ? 0 : w);
+  const assign = await sample(n, () => assignStableIds(raw, newTable()), { warmup: warm(2) });
   run.row(`${label} assignStableIds (fresh)`, assign, { ...extra, msPerNode: assign[0] / count });
   const table = newTable();
   const first = assignStableIds(raw, table);
-  const format = await sample(N, () => formatTree(first, {}), { warmup: 2 });
+  const format = await sample(n, () => formatTree(first, {}), { warmup: warm(2) });
   run.row(`${label} formatTree`, format, extra);
   const text = formatTree(first, {});
   run.note(`${label} rendered chars`, text.length);
   if (rawChanged) {
-    const reassign = await sample(N, () => assignStableIds(rawChanged, table), { warmup: 1 });
+    const reassign = await sample(n, () => assignStableIds(rawChanged, table), { warmup: warm(1) });
     run.row(`${label} assignStableIds (second read, known ids)`, reassign, extra);
     const second = assignStableIds(rawChanged, table);
-    const diff = await sample(N, () => diffTrees(first, second, {}), { warmup: 2 });
+    const diff = await sample(n, () => diffTrees(first, second, {}), { warmup: warm(2) });
     run.row(`${label} diffTrees (2% values changed)`, diff, extra);
     // What sky.get_app_state does after an action: assign, a full format to compare, and the diff.
-    const whole = await sample(N, () => {
+    const whole = await sample(n, () => {
       const snap = assignStableIds(rawChanged, table);
       formatTree(snap, {});
       diffTrees(first, snap, {});
-    }, { warmup: 1 });
+    }, { warmup: warm(1) });
     run.row(`${label} sky read after an action (assign+format+diff)`, whole, { ...extra, msPerNode: whole.sort((a, b) => a - b)[Math.floor(whole.length / 2)] / count });
   }
 }

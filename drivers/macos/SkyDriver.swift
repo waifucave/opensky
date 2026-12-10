@@ -5433,13 +5433,43 @@ func isoDate(_ date: Date) -> String {
     ISO8601DateFormatter().string(from: date)
 }
 
-@MainActor
-func spotlightApps() async -> [[String: Any]] {
-    await spannedMain(.wait) { await spotlightAppsBody() }
+// MARK: - Spotlight cache
+//
+// `list_apps` asks Spotlight for apps used in the last 30 days (installed apps with their
+// last-used date and use count). The query takes ~130-150 ms, so its result is kept. Running
+// apps are never cached: `listApps` reads NSWorkspace on every call. The kept result is
+// dropped when an app launches, quits or comes to the front (any of which can change
+// last-used dates, use counts and the order), and after `spotlightCacheSeconds` at most,
+// which bounds what no notification announces: an app installed, removed or renamed, and
+// Spotlight's own index catching up. A query that did not finish is never kept.
+let spotlightCacheSeconds: TimeInterval = 10
+var spotlightCache: (items: [[String: Any]], at: TimeInterval)? = nil
+var spotlightGeneration = 0
+
+func invalidateSpotlightCache() {
+    spotlightGeneration += 1
+    spotlightCache = nil
 }
 
 @MainActor
-func spotlightAppsBody() async -> [[String: Any]] {
+func spotlightApps() async -> [[String: Any]] {
+    await spannedMain(.wait) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let kept = spotlightCache, now - kept.at >= 0, now - kept.at < spotlightCacheSeconds {
+            return kept.items
+        }
+        let generation = spotlightGeneration
+        let asked = now
+        guard let items = await spotlightAppsBody() else { return [] }
+        // An app launched, quit or came forward while the query ran: answer with it, keep nothing.
+        if generation == spotlightGeneration { spotlightCache = (items, asked) }
+        return items
+    }
+}
+
+/// Nil when the query could not start or did not finish in time (the reply then lists no recent apps).
+@MainActor
+func spotlightAppsBody() async -> [[String: Any]]? {
     let gather = SpotlightGather()
     let query = gather.query
     query.searchScopes = [NSMetadataQueryLocalComputerScope]
@@ -5448,7 +5478,7 @@ func spotlightAppsBody() async -> [[String: Any]] {
     let spotlight = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == '*.app' && kMDItemLastUsedDate_Ranking >= $time.today(-30)"
     query.predicate = NSPredicate(fromMetadataQueryString: spotlight) ?? NSPredicate(value: false)
     query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
-    if !gather.start() { return [] }
+    if !gather.start() { return nil }
     let deadline = Date().addingTimeInterval(1.5)
     while !gather.box.done && Date() < deadline {
         await Task.yield()
@@ -5456,7 +5486,7 @@ func spotlightAppsBody() async -> [[String: Any]] {
         try? await Task.sleep(nanoseconds: 20_000_000)
     }
     gather.stop()
-    if !gather.box.done { return [] }
+    if !gather.box.done { return nil }
     var items: [[String: Any]] = []
     for index in 0..<query.resultCount {
         guard let item = query.result(at: index) as? NSMetadataItem else { continue }
@@ -6031,6 +6061,11 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
 }
 
 connectWindowServer()
+for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
+    NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+        invalidateSpotlightCache()
+    }
+}
 NSWorkspace.shared.notificationCenter.addObserver(
     forName: NSWorkspace.didTerminateApplicationNotification,
     object: nil,

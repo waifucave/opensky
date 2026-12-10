@@ -6,7 +6,7 @@ import { SkyError } from "../errors.mjs";
 
 // Measurement hook. A client whose `onReply` is a function calls it once per reply with
 // { cmd, ms, parseMs, bytes, timing }: the round trip seen here, the JSON.parse time of the
-// reply line, its length, and the helper's own split (present when the helper runs with
+// reply line, its length in bytes, and the helper's own split (present when the helper runs with
 // OPENSKY_TIMING=1). Nothing is measured while `onReply` is unset.
 function parseReply(client, line) {
   if (typeof client.onReply !== "function") return { message: JSON.parse(line), parseMs: 0 };
@@ -15,15 +15,22 @@ function parseReply(client, line) {
   return { message, parseMs: performance.now() - started };
 }
 
-function reportReply(client, pending, message, parseMs, bytes) {
+// Runs after the request is settled; a hook that throws is the measurement's problem, not the
+// request's, so it is caught here.
+function reportReply(client, pending, message, parseMs, line) {
   if (typeof client.onReply !== "function" || pending.sentAt == null) return;
-  client.onReply({
-    cmd: pending.cmd,
-    ms: performance.now() - pending.sentAt,
-    parseMs,
-    bytes,
-    timing: message.timing ?? null,
-  });
+  const ms = performance.now() - pending.sentAt;
+  try {
+    client.onReply({
+      cmd: pending.cmd,
+      ms,
+      parseMs,
+      bytes: Buffer.byteLength(line),
+      timing: message.timing ?? null,
+    });
+  } catch {
+    // Ignored on purpose.
+  }
 }
 
 export class DriverClient {
@@ -58,9 +65,9 @@ export class DriverClient {
       const pending = this.pending.get(message.id);
       if (!pending) return;
       this.pending.delete(message.id);
-      reportReply(this, pending, message, parseMs, line.length);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
+      reportReply(this, pending, message, parseMs, line);
     });
     this.child.on("exit", (code) => {
       for (const pending of this.pending.values()) {
@@ -126,6 +133,9 @@ export function launchHelperApp({ app, socketPath, dataDir, idleExit = 300 }) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const RETRY_FIRST_MS = 5;
+const RETRY_MAX_MS = 50;
+const RETRY_FAST_MS = 500;
 
 // The same request/close surface as DriverClient, over a Unix socket to a helper app that
 // something else (or this client, through Launch Services) started.
@@ -138,7 +148,10 @@ export class SocketClient {
     this.launcher = options.launcher ?? launchHelperApp;
     this.connectFn = options.connect ?? ((socketPath) => net.createConnection(socketPath));
     this.launchWaitMs = options.launchWaitMs ?? 10000;
-    this.retryMs = options.retryMs ?? 100;
+    // Null: poll the socket every 5 ms for the first 500 ms after a launch (a warm helper
+    // listens ~150 ms after `open` starts; a failed connect costs well under a millisecond),
+    // then back off by half each try to 50 ms. A fixed 100 ms poll added up to 100 ms.
+    this.retryMs = options.retryMs ?? null;
     this.socket = null;
     this.connecting = null;
     this.pending = new Map();
@@ -182,6 +195,8 @@ export class SocketClient {
       throw new SkyError("driver_unavailable", `The OpenSky helper did not start: could not launch ${this.appPath} (${error?.message ?? error}).`);
     }
     const deadline = Date.now() + this.launchWaitMs;
+    let delay = this.retryMs ?? RETRY_FIRST_MS;
+    const launchedAt = Date.now();
     for (;;) {
       try {
         return await this.connectOnce();
@@ -194,7 +209,8 @@ export class SocketClient {
           throw new SkyError("driver_unavailable", `The OpenSky helper did not start: nothing listened at ${this.socketPath} within ${Math.round(this.launchWaitMs / 1000)} s of launching ${this.appPath}.`);
         }
       }
-      await sleep(this.retryMs);
+      await sleep(delay);
+      if (this.retryMs == null && Date.now() - launchedAt >= RETRY_FAST_MS) delay = Math.min(RETRY_MAX_MS, Math.ceil(delay * 1.5));
     }
   }
 
@@ -232,9 +248,9 @@ export class SocketClient {
       const pending = mine.get(message.id);
       if (!pending) return;
       mine.delete(message.id);
-      reportReply(this, pending, message, parseMs, line.length);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
+      reportReply(this, pending, message, parseMs, line);
     });
     socket.on("error", () => {});
     socket.on("close", () => {

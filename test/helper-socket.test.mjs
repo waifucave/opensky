@@ -124,3 +124,25 @@ test("a socket in the environment selects the socket client", () => {
   assert.equal(client.socketPath, "/tmp/x.sock");
   assert.equal(client.appPath, "/Apps/H.app");
 });
+
+test("a launcher whose open failed stops the wait at once", async () => {
+  const { sock, done } = scratch();
+  const handle = { failure: null };
+  const client = new SocketClient({
+    socketPath: sock,
+    appPath: "/Apps/X.app",
+    launchWaitMs: 30000,
+    retryMs: 20,
+    launcher: async () => {
+      setTimeout(() => { handle.failure = "open exited with 1"; }, 50);
+      return handle;
+    },
+  });
+  const started = Date.now();
+  try {
+    await assert.rejects(client.request("ping"), (error) => error.code === "driver_unavailable" && /open exited with 1/.test(error.message));
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    done();
+  }
+});

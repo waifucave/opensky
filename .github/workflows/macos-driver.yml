@@ -36,7 +36,7 @@ jobs:
         run: OPENSKY_FRAME_FILTER_TEST=1 "$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper"
       - name: Driver run loop stays on the main thread
         run: OPENSKY_DRIVER="$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" node scripts/driver-runloop.mjs
-      - name: Helper answers over its socket
+      - name: Helper answers over its socket (list_apps must return apps)
         run: |
           BIN="$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper"
           SOCK="$RUNNER_TEMP/h.sock"
@@ -46,7 +46,9 @@ jobs:
           test -S "$SOCK"
           echo "socket mode: $(stat -f %Lp "$SOCK")"
           test "$(stat -f %Lp "$SOCK")" = "600"
-          node scripts/helper-socket-check.mjs "$SOCK" --probe
+          node scripts/helper-socket-check.mjs "$SOCK" --probe | tee "$RUNNER_TEMP/probe.txt"
+          grep -q "first connection: list_apps count>0=true" "$RUNNER_TEMP/probe.txt"
+          grep -q "second connection: list_apps count>0=true" "$RUNNER_TEMP/probe.txt"
           kill -TERM "$PID"
           for i in $(seq 1 50); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
           if kill -0 "$PID" 2>/dev/null; then echo "helper did not exit on SIGTERM"; kill -KILL "$PID"; exit 1; fi

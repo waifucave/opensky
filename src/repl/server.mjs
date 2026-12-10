@@ -1,12 +1,23 @@
 import { register } from "node:module";
 import { createReplSession } from "./session.mjs";
+import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
+import { JS_TOOL_DESCRIPTION } from "./js-description.mjs";
+import { InvalidParams, validateToolArgs } from "./validate.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
   register("./loader.mjs", import.meta.url);
 }
 
-const OUTPUT_LIMIT = 100_000;
+const OUTPUT_TOKEN_LIMIT = 25_000;
+
+function sortedKeys(value) {
+  if (Array.isArray(value)) return value.map(sortedKeys);
+  if (!value || typeof value !== "object") return value;
+  const out = {};
+  for (const key of Object.keys(value).sort()) out[key] = sortedKeys(value[key]);
+  return out;
+}
 
 export function encodeMessage(message, framing = "content-length") {
   const body = Buffer.from(JSON.stringify(message));
@@ -62,50 +73,98 @@ export function createFrameParser(onMessage) {
 const TOOLS = [
   {
     name: "js",
-    description: "Evaluate one JavaScript cell in the persistent computer-use REPL. The whole cell runs in order, including top-level await and multiple lines. Bindings persist until js_reset. sky is the computer-use API. nodeRepl.write(text) returns text, and nodeRepl.emitImage({ bytes, mimeType }) returns an image. nodeRepl.cwd, nodeRepl.homeDir, nodeRepl.tmpDir, and nodeRepl.env are the process environment. timeout_ms overrides the 30 second limit. code, script, and source are the same field.",
+    description: JS_TOOL_DESCRIPTION,
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: "object",
+      additionalProperties: false,
+      required: ["code"],
       properties: {
-        title: { type: "string", description: "Short label for the cell. It is not evaluated." },
-        code: { type: "string", description: "JavaScript source. Multi-line cells and await are one evaluation." },
-        script: { type: "string", description: "Alias of code." },
-        source: { type: "string", description: "Alias of code." },
-        timeout_ms: { type: "number", description: "How long to wait for this cell, in milliseconds. The default is 30000." },
-      },
-    },
-  },
-  {
-    name: "js_reset",
-    description: "Clear REPL bindings and sky's accessibility diff memory. sky and nodeRepl are restored. nodeRepl.cwd, nodeRepl.homeDir, nodeRepl.tmpDir, and nodeRepl.env remain available.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "turn_ended",
-    description: "Call when the model turn ends. Releases held keys and restores a clipboard left dirty by an interrupted paste. Pass hook_event_name, session_id, and turn_id when the host provides them.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        hook_event_name: { type: "string" },
-        session_id: { type: "string" },
-        turn_id: { type: "string" },
+        code: { type: "string", description: "Source for one cell in the persistent cua_repl kernel." },
+        timeout_ms: {
+          type: "integer",
+          minimum: 1,
+          description: "How many milliseconds the cell may run. Omitted calls stop at 30000.",
+        },
+        title: { type: "string", minLength: 1, maxLength: 80, description: "A short label, for the user, of what this cell does." },
       },
     },
   },
   {
     name: "js_add_node_module_dir",
-    description: "Add a directory that later import() calls in js cells can resolve packages from. The directory is searched as <dir>/node_modules/<name> and as a direct module file.",
+    description: "Register a node_modules directory so later cells can import its packages. The registration survives js_reset.",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: "object",
-      properties: { path: { type: "string", description: "Absolute directory to add to module resolution." } },
+      additionalProperties: false,
       required: ["path"],
+      properties: {
+        path: {
+          type: "string",
+          minLength: 1,
+          description: "Absolute filesystem path of the node_modules directory to register.",
+        },
+      },
+    },
+  },
+  {
+    name: "js_reset",
+    description: "Drop every binding in the persistent JavaScript session. The next js call starts a fresh runtime for the enabled surfaces. Open browser tabs and native apps stay open, and their contents stay as they are.",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "turn_ended",
+    description: "Tell trusted libraries that this Codex turn is over. A second notice for the same session and turn is ignored.",
+    annotations: { idempotentHint: true },
+    _meta: { ui: { visibility: [] } },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["hook_event_name", "session_id", "turn_id"],
+      properties: {
+        hook_event_name: { type: "string", minLength: 1 },
+        session_id: { type: "string", minLength: 1 },
+        turn_id: { type: "string", minLength: 1 },
+      },
     },
   },
 ];
 
-export async function attachMcp({ input, output, sky, outputCharLimit = OUTPUT_LIMIT }) {
-  const session = await createReplSession(sky, { outputCharLimit });
+export function listedTools() {
+  return TOOLS;
+}
+
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit } = {}) {
+  let elicitSupported = false;
+  let elicitSeq = 0;
+  const elicitWaiters = new Map();
+  let ask = async () => {
+    throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
+  };
+  const session = await createReplSession(sky, {
+    outputCharLimit,
+    tokenLimit: OUTPUT_TOKEN_LIMIT,
+    elicit: elicit ?? ((params) => ask(params)),
+  });
   let framing = "content-length";
+  const finishedTurns = new Set();
+  const claims = new Map();
+  sky.overlay = sky.overlay ?? { active: false };
   const send = (message) => output.write(encodeMessage(message, framing));
+  ask = async (params) => {
+    if (!elicitSupported) {
+      throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
+    }
+    const id = elicitSeq++;
+    const response = await new Promise((resolve) => {
+      elicitWaiters.set(id, resolve);
+      send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
+    });
+    const failure = elicitationOutcome(response, params?._meta?.tool_params_display?.[0]?.value);
+    if (failure) throw failure;
+    return true;
+  };
   const parser = createFrameParser(async (message, meta) => {
     if (meta?.framing) framing = meta.framing;
     try {
@@ -123,74 +182,181 @@ export async function attachMcp({ input, output, sky, outputCharLimit = OUTPUT_L
   input.on("data", (chunk) => parser(chunk));
 
   async function handle(message) {
+    if (message.id != null && message.method == null && elicitWaiters.has(message.id)) {
+      const resolve = elicitWaiters.get(message.id);
+      elicitWaiters.delete(message.id);
+      resolve(message);
+      return;
+    }
     if (message.method === "notifications/initialized" || message.method === "notifications/cancelled") return;
     if (message.method === "initialize") {
+      elicitSupported = Boolean(message.params?.capabilities?.elicitation);
       send({
         jsonrpc: "2.0",
         id: message.id,
         result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "opensky-repl", version: "0.1.0" },
+          protocolVersion: "2025-06-18",
+          capabilities: { experimental: { "codex/sandbox-state-meta": {} }, tools: { listChanged: true } },
+          serverInfo: { name: "rmcp", version: "1.5.0" },
+          instructions: "UI automation through cua_repl using the initialized cua API.",
         },
       });
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: TOOLS } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools() } });
+      return;
+    }
+    if (message.method === "ping") {
+      send({ jsonrpc: "2.0", id: message.id, result: {} });
+      return;
+    }
+    if (message.method === "resources/list") {
+      send({ jsonrpc: "2.0", id: message.id, result: { resources: [] } });
+      return;
+    }
+    if (message.method === "prompts/list") {
+      send({ jsonrpc: "2.0", id: message.id, result: { prompts: [] } });
       return;
     }
     if (message.method === "tools/call") {
       const name = message.params?.name;
       const args = message.params?.arguments ?? {};
-      const result = await callTool(name, args);
-      send({ jsonrpc: "2.0", id: message.id, result });
+      try {
+        if (name === "js" || name === "js_reset" || name === "turn_ended" || name === "js_add_node_module_dir") {
+          validateToolArgs(name, args);
+        }
+        const result = await callTool(name, args, message);
+        send({ jsonrpc: "2.0", id: message.id, result });
+      } catch (error) {
+        if (error instanceof InvalidParams || error?.rpcCode === -32602) {
+          send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error.message } });
+          return;
+        }
+        throw error;
+      }
       return;
     }
     if (message.id != null) {
       send({
         jsonrpc: "2.0",
         id: message.id,
-        error: { code: -32601, message: `Unknown method ${message.method}` },
+        error: { code: -32601, message: String(message.method ?? "") },
       });
     }
   }
 
-  async function callTool(name, args) {
+  async function callTool(name, args, message) {
     if (name === "js") {
-      const code = args.code ?? args.script ?? args.source;
-      if (typeof code !== "string") {
-        return { content: [{ type: "text", text: "js requires code" }], isError: true };
+      if (args.code === "") {
+        return {
+          content: [{ type: "text", text: "js expects non-empty JavaScript source" }],
+          isError: true,
+          _meta: { "codex/telemetry": { error_code: "execution_rejected" } },
+        };
       }
-      const timeout = Number(args.timeout_ms);
-      const evaluated = await session.eval(code, {
-        timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : undefined,
+      const callMeta = message.params?._meta ?? {};
+      if (elicitSupported) {
+        await ask(jsElicitation({
+          code: args.code,
+          title: args.title,
+          timeout_ms: args.timeout_ms,
+          description: JS_TOOL_DESCRIPTION,
+          meta: callMeta,
+        }));
+      }
+      sky.currentCallMeta = callMeta;
+      const evaluated = await session.eval(args.code, {
+        timeoutMs: args.timeout_ms,
+        meta: callMeta,
       });
+      sky.currentCallMeta = null;
+      if (evaluated.touched.apps.length || evaluated.touched.browsers.length) {
+        await sky.setOverlay?.(true);
+        const meta = message.params?._meta ?? {};
+        const sessionId = meta.sessionId ?? meta["x-codex-turn-metadata"]?.session_id ?? null;
+        if (sessionId) {
+          const claim = claims.get(sessionId) ?? { apps: new Set(), tabs: new Set() };
+          for (const app of evaluated.touched.apps) claim.apps.add(app);
+          for (const browser of evaluated.touched.browsers) claim.tabs.add(browser);
+          claims.set(sessionId, claim);
+        }
+      }
       const content = [];
-      if (evaluated.text) content.push({ type: "text", text: evaluated.text });
-      for (const image of evaluated.images) {
+      if (evaluated.intro) content.push({ type: "text", text: evaluated.intro });
+      const pieces = Array.isArray(evaluated.output) && (evaluated.output.length || !evaluated.text)
+        ? evaluated.output
+        : [
+          ...(evaluated.emits ?? []),
+          ...(evaluated.text ? [{ type: "text", text: evaluated.text, kind: "write" }] : []),
+          ...(evaluated.images ?? []).map((image) => ({ type: "image", ...image })),
+        ];
+      const emitText = [];
+      const writeText = [];
+      const images = [];
+      for (const item of pieces) {
+        if (item?.type === "image") images.push(item);
+        else if (item?.kind === "write") writeText.push(item.text ?? "");
+        else if (item?.text) emitText.push(item.text);
+      }
+      if (emitText.length) content.push({ type: "text", text: emitText.join("") });
+      for (const item of images) {
         content.push({
           type: "image",
-          data: Buffer.from(image.bytes).toString("base64"),
-          mimeType: image.mimeType,
+          data: Buffer.from(item.bytes ?? []).toString("base64"),
+          mimeType: item.mimeType ?? "image/jpeg",
         });
       }
+      if (writeText.length) content.push({ type: "text", text: writeText.join("") });
+      const meta = {};
+      const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
+      if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;
+      const sequence = evaluated.touched.sequence ?? [];
+      const last = sequence[sequence.length - 1];
+      if (last?.kind === "browser") {
+        meta["codex/toolSurface"] = {
+          backend: "chrome",
+          browserFamily: "chrome",
+          browserId: last.id,
+          kind: "browserUse",
+        };
+      } else if (last?.kind === "app") {
+        meta["codex/toolSurface"] = {
+          app: { appId: last.id, kind: "appId" },
+          kind: "computerUse",
+        };
+      } else if (evaluated.invalidApp) {
+        meta["codex/toolSurface"] = { app: null, kind: "computerUse" };
+      }
+      if (evaluated.touched.browsers.length) {
+        meta["codex/browserUse"] = true;
+        meta.browser_use = {};
+      }
+      if (evaluated.isError) {
+        meta["codex/telemetry"] = { error_code: evaluated.errorKind || evaluated.errorCode || "unknown" };
+      }
       if (!content.length) content.push({ type: "text", text: "" });
-      return { content, isError: evaluated.isError };
+      return { content, isError: evaluated.isError, _meta: sortedKeys(meta) };
     }
     if (name === "js_reset") {
-      session.reset();
-      return { content: [{ type: "text", text: "reset" }], isError: false };
+      await session.reset();
+      return { content: [{ type: "text", text: "js kernel reset" }], isError: false };
     }
     if (name === "turn_ended") {
-      const result = await sky.turnEnded(args);
-      return { content: [{ type: "text", text: JSON.stringify(result) }], isError: false };
+      const key = `${args.session_id}\0${args.turn_id}`;
+      if (!finishedTurns.has(key)) {
+        finishedTurns.add(key);
+        claims.delete(args.session_id);
+        await sky.setOverlay?.(false);
+        await sky.turnEnded(args);
+      }
+      return { content: [{ type: "text", text: "{}" }], isError: false };
     }
     if (name === "js_add_node_module_dir") {
-      const dirs = session.addModuleDir(args.path);
-      return { content: [{ type: "text", text: JSON.stringify({ dirs }) }], isError: false };
+      await session.addModuleDir(args.path);
+      return { content: [{ type: "text", text: "true" }], isError: false };
     }
-    return { content: [{ type: "text", text: `Unknown tool ${name}` }], isError: true };
+    return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
   }
 
   return {

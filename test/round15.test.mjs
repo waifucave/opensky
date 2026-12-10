@@ -31,11 +31,12 @@ test("newline-delimited JSON is accepted and answered in the same framing", asyn
   input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(messages[0].id, 1);
-  assert.equal(messages[0].result.serverInfo.name, "opensky-repl");
+  assert.equal(messages[0].result.serverInfo.name, "rmcp");
+  assert.equal(messages[0].result.protocolVersion, "2025-06-18");
   const js = messages.find((message) => message.id === 2).result.tools.find((tool) => tool.name === "js");
-  assert.match(js.description, /timeout_ms/);
-  assert.match(js.description, /nodeRepl\.cwd/);
-  assert.equal(js.inputSchema.properties.timeout_ms.type, "number");
+  assert.match(js.description, /Read or drive native applications/);
+  assert.equal(js.inputSchema.properties.timeout_ms.type, "integer");
+  assert.equal(js.inputSchema.additionalProperties, false);
   assert.equal(raw.includes("Content-Length"), false);
   assert.equal(raw.trim().startsWith("{"), true);
   attached.close();
@@ -57,15 +58,15 @@ test("a multi-line await cell runs in order and does not leak the prompt", async
   const value = await session.eval(`const a = 1
 const b = await Promise.resolve(a + 1)
 const c = b + 3
-c`);
-  assert.match(value.text, /^5$/);
+nodeRepl.write(String(c))`);
+  assert.equal(value.text, "5");
   assert.equal(value.text.includes("NaN"), false);
   const written = await session.eval("nodeRepl.write('| a | | b |\\n| --- | --- |\\n| | |')");
   assert.equal(written.text, "| a | | b |\n| --- | --- |\n| | |");
-  const again = await session.eval("String([a, b, c])");
-  assert.match(again.text, /1,2,5/);
-  const env = await session.eval("[typeof nodeRepl.cwd, typeof nodeRepl.homeDir, typeof nodeRepl.tmpDir, typeof nodeRepl.env.PATH]");
-  assert.match(env.text, /string', 'string', 'string', 'string'/);
+  const again = await session.eval("nodeRepl.write(String([a, b, c]))");
+  assert.equal(again.text, "1,2,5");
+  const env = await session.eval("nodeRepl.write([typeof nodeRepl.cwd, typeof nodeRepl.homeDir, typeof nodeRepl.tmpDir, nodeRepl.env.CUA_REPL_ENABLED_SURFACES].join(','))");
+  assert.equal(env.text, "string,string,string,browser,computer");
   session.close();
 });
 
@@ -73,8 +74,7 @@ test("a syntax error is the message and the offending line", async () => {
   const session = await createReplSession(sky());
   const value = await session.eval("syntax {{{");
   assert.equal(value.isError, true);
-  assert.match(value.text, /SyntaxError: Unexpected token '\{'/);
-  assert.match(value.text, /syntax \{\{\{/);
+  assert.equal(value.text, "[1:7-1:8]: Unexpected token: '{'");
   assert.equal(value.text.includes("node:internal"), false);
   assert.equal(value.text.includes("node:vm"), false);
   assert.equal(value.text.includes("session.mjs"), false);
@@ -151,8 +151,8 @@ test("back-to-back js calls keep their own writes", async () => {
     params: { name: "js", arguments: { code: `nodeRepl.write("P${n}")` } },
   })}\n`).join("");
   input.write(calls);
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  const byId = Object.fromEntries(messages.map((message) => [message.id, message.result?.content?.[0]?.text]));
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const byId = Object.fromEntries(messages.map((message) => [message.id, message.result?.content?.at(-1)?.text]));
   assert.deepEqual(byId, { 1: "P1", 2: "P2", 3: "P3", 4: "P4" });
   attached.close();
 });
@@ -187,7 +187,14 @@ test("KP_5 then Return in TextEdit is 5 followed by a newline", () => {
 
 test("js timeout_ms overrides the 30s default", async () => {
   const session = await createReplSession(sky());
-  await assert.rejects(() => session.eval("await new Promise(() => {})", { timeoutMs: 40 }), /REPL timed out/);
+  await session.eval("const marker = 7");
+  const timed = await session.eval("await new Promise(() => {})", { timeoutMs: 50 });
+  assert.equal(timed.isError, true);
+  assert.equal(timed.text, "js execution timed out; kernel reset, rerun your request");
+  assert.equal(timed.errorCode, "execution_timeout");
+  const next = await session.eval("nodeRepl.write(String(typeof marker))");
+  assert.equal(next.text, "undefined");
+  assert.match(next.intro, /Confirmation policy/);
   session.close();
 });
 

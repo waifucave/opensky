@@ -5,10 +5,26 @@ on:
   pull_request:
 
 jobs:
+  test:
+    name: npm test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm test
   swiftc:
     name: macOS driver
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
       - name: Compile SkyDriver
         run: swiftc -o "$RUNNER_TEMP/opensky-sky-driver" drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon -framework CoreVideo -framework ScreenCaptureKit
+      - name: Frame filter
+        run: OPENSKY_FRAME_FILTER_TEST=1 "$RUNNER_TEMP/opensky-sky-driver"
+      - name: Driver run loop stays on the main thread
+        run: OPENSKY_DRIVER="$RUNNER_TEMP/opensky-sky-driver" node scripts/driver-runloop.mjs

@@ -1,0 +1,67 @@
+{
+  "name": "opensky",
+  "mcp_servers": {
+    "cua_repl": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/launch.mjs"],
+      "enabled_tools": ["js", "js_reset", "turn_ended"],
+      "omit_tools_from": ["code_mode", "deferred"],
+      "startup_timeout_sec": 120,
+      "tools": {
+        "js": {
+          "output_token_limit": 25000
+        }
+      }
+    }
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "cua_repl",
+            "tool": "turn_ended",
+            "input": {
+              "hook_event_name": "${hook_event_name}",
+              "session_id": "${session_id}",
+              "turn_id": "${turn_id}"
+            }
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "cua_repl",
+            "tool": "turn_ended",
+            "input": {
+              "hook_event_name": "${hook_event_name}",
+              "session_id": "${session_id}",
+              "turn_id": "${turn_id}"
+            }
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "cua_repl",
+            "tool": "turn_ended",
+            "input": {
+              "hook_event_name": "${hook_event_name}",
+              "session_id": "${agent_id}",
+              "turn_id": "${turn_id}"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

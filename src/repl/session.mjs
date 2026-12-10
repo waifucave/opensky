@@ -1,18 +1,14 @@
-import { homedir, tmpdir } from "node:os";
-import repl from "node:repl";
-import { PassThrough } from "node:stream";
-import { inspect } from "node:util";
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import { Worker } from "node:worker_threads";
+import { createDispatch } from "../cua.mjs";
+import { kernelIntro } from "./docs.mjs";
 
-const PROMPT = "\n__OPENSKY_READY__\n";
-const DEFAULT_LIMIT = 100_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
+const TOKEN_LIMIT = 25_000;
+const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
-function formatValue(value) {
-  if (value === undefined) return "";
-  return inspect(value, { colors: false, depth: 6, maxArrayLength: 100, maxStringLength: 20_000 });
-}
-
-/** Drop Node-internal frames. Keep the message and the cell line that failed. */
+/** Drop Node-internal frames. Kept for callers that still trim a stack. */
 export function trimCellError(text) {
   const lines = String(text ?? "").split("\n");
   const kept = [];
@@ -27,149 +23,271 @@ export function trimCellError(text) {
   return kept.join("\n").trim();
 }
 
-export async function createReplSession(sky, options = {}) {
-  const limit = options.outputCharLimit ?? DEFAULT_LIMIT;
-  const input = new PassThrough();
-  const output = new PassThrough();
-  let buffer = "";
-  output.on("data", (chunk) => {
-    buffer += chunk.toString();
-  });
-  const images = [];
-  const writes = [];
-  const nodeRepl = {
-    get cwd() {
-      return process.cwd();
-    },
-    get homeDir() {
-      return homedir();
-    },
-    get tmpDir() {
-      return tmpdir();
-    },
-    get env() {
-      return process.env;
-    },
-    write(text) {
-      writes.push(String(text));
-    },
-    emitImage(image) {
-      images.push({
-        bytes: image.bytes,
-        mimeType: image.mimeType ?? "image/png",
-      });
-    },
-  };
-  const server = repl.start({
-    prompt: PROMPT,
-    input,
-    output,
-    terminal: false,
-    useGlobal: false,
-    ignoreUndefined: true,
-    preview: false,
-  });
-  globalThis.__openskySky = sky;
-  server.context.sky = sky;
-  server.context.nodeRepl = nodeRepl;
-  globalThis.__openskyModuleDirs = globalThis.__openskyModuleDirs ?? [];
-  if (!buffer.includes("__OPENSKY_READY__")) await new Promise((resolve) => setTimeout(resolve, 0));
+const REDACT_KEYWORDS = new Set("await async new return const let var function if else for while do switch case break continue try catch finally throw typeof instanceof in of class extends super this yield import export from default delete void true false null undefined".split(" "));
 
-  function bindContext() {
-    server.context.sky = sky;
-    server.context.nodeRepl = nodeRepl;
-    globalThis.__openskySky = sky;
+function bindingNames(text) {
+  const names = [];
+  if (!text) return names;
+  for (const part of text.split(",")) {
+    const cleaned = part.trim().replace(/^\.\.\./, "").replace(/=[\s\S]*$/, "").trim();
+    for (const match of cleaned.matchAll(/[A-Za-z_$][\w$]*/g)) names.push(match[0]);
+  }
+  return names;
+}
+
+/** Rename local bindings only. Globals, member names, and whitespace stay. */
+export function redactSource(code) {
+  const stripped = String(code).replace(/(['"`])(?:\\.|(?!\1)[\s\S])*?\1/g, "$1$1");
+  const locals = new Set();
+  const add = (name) => {
+    if (name && !REDACT_KEYWORDS.has(name)) locals.add(name);
+  };
+  for (const match of stripped.matchAll(/\b(?:const|let|var)\s+(\{[^}]*\}|\[[^\]]*\]|[A-Za-z_$][\w$]*)/g)) {
+    for (const name of bindingNames(match[1])) add(name);
+  }
+  for (const match of stripped.matchAll(/\bfunction\b\s*([A-Za-z_$][\w$]*)?\s*\(([^)]*)\)/g)) {
+    add(match[1]);
+    for (const name of bindingNames(match[2])) add(name);
+  }
+  for (const match of stripped.matchAll(/\(([^)]*)\)\s*=>/g)) {
+    for (const name of bindingNames(match[1])) add(name);
+  }
+  for (const match of stripped.matchAll(/(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*=>/g)) add(match[1]);
+  for (const match of stripped.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) add(match[1]);
+  for (const match of stripped.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)/g)) add(match[1]);
+  const names = new Map();
+  return stripped.replace(/[A-Za-z_$][\w$]*/g, (name) => {
+    if (!locals.has(name)) return name;
+    if (!names.has(name)) names.set(name, `id${names.size}`);
+    return names.get(name);
+  });
+}
+
+function timestampMicros(date = new Date()) {
+  const extra = String(Number(process.hrtime.bigint() % 1000n)).padStart(3, "0");
+  return date.toISOString().replace(/(\.\d{3})Z$/, `$1${extra}Z`);
+}
+
+function capOutput(text, { charLimit } = {}) {
+  const value = String(text ?? "");
+  if (charLimit != null && value.length > charLimit) {
+    return `${value.slice(0, charLimit)}\n[output truncated at ${charLimit} characters]`;
+  }
+  return value;
+}
+
+function policyBody(value) {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) return value.map(policyBody).filter(Boolean).join("\n\n");
+  if (value && typeof value === "object") {
+    if (typeof value.content === "string") return value.content.trim();
+    if (typeof value.text === "string") return value.text.trim();
+    return Object.keys(value).map((key) => policyBody(value[key])).filter(Boolean).join("\n\n");
+  }
+  return "";
+}
+
+function withPolicies(intro, meta) {
+  const extra = policyBody(meta?.["openai/confirmation_policies"]);
+  return extra ? `${intro}\n\n${extra}` : intro;
+}
+
+export async function createReplSession(sky, options = {}) {
+  const moduleDirs = [];
+  let needsDocs = true;
+  let worker = null;
+  let seq = 0;
+  let readyResolve = null;
+  const pending = new Map();
+  const touched = { sequence: [] };
+  const dispatch = createDispatch(sky, {
+    async elicit(query) {
+      if (typeof options.elicit === "function") return options.elicit(query);
+      throw new Error(ELICIT_UNAVAILABLE);
+    },
+    noteApp(id) { touched.sequence.push({ kind: "app", id: String(id) }); },
+    noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
+  });
+
+  function failPending(error) {
+    for (const [id, item] of pending) {
+      pending.delete(id);
+      item.reject(error);
+    }
+  }
+
+  function onMessage(msg) {
+    if (msg.op === "ready") {
+      readyResolve?.();
+      readyResolve = null;
+      return;
+    }
+    if (msg.op === "host") {
+      dispatch.dispatch(msg.name, msg.args).then(
+        (value) => {
+          try {
+            worker?.postMessage({ op: "host-result", id: msg.id, ok: true, value });
+          } catch {
+            // The worker may already have been reset after a timeout.
+          }
+        },
+        (error) => {
+          try {
+            worker?.postMessage({
+              op: "host-result",
+              id: msg.id,
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          } catch {
+            // The worker may already have been reset after a timeout.
+          }
+        },
+      );
+      return;
+    }
+    if (msg.op === "result" || msg.op === "reset-done") {
+      const item = pending.get(msg.id);
+      if (!item) return;
+      pending.delete(msg.id);
+      item.resolve(msg);
+    }
+  }
+
+  function spawn() {
+    worker = new Worker(new URL("./kernel-worker.mjs", import.meta.url), {
+      execArgv: ["--experimental-vm-modules", "--disable-warning=ExperimentalWarning"],
+    });
+    worker.on("message", onMessage);
+    worker.on("error", (error) => failPending(error));
+    const ready = new Promise((resolve) => {
+      readyResolve = resolve;
+    });
+    worker.postMessage({ op: "init", target: sky.target, dirs: [...moduleDirs] });
+    return ready;
+  }
+
+  let ready = spawn();
+  await ready;
+
+  async function resetKernel() {
+    const id = ++seq;
+    const done = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+    worker.postMessage({ op: "reset", id });
+    await done;
+    sky.resetSession();
+    needsDocs = true;
+  }
+
+  async function evaluate(code, evalOptions = {}) {
+    sky.resetCaptureOrdinal?.();
+    const id = ++seq;
+    const timeoutMs = evalOptions.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    touched.sequence.length = 0;
+    const started = Date.now();
+    const timeout = await new Promise((resolve, reject) => {
+      const timer = setTimeout(async () => {
+        pending.delete(id);
+        const dead = worker;
+        worker = null;
+        await dead?.terminate();
+        ready = spawn();
+        await ready;
+        sky.resetSession();
+        needsDocs = true;
+        const osName = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
+        const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : process.arch;
+        const redacted = redactSource(code);
+        console.error(`${timestampMicros()} ERROR node_repl::diagnostics: node_repl js execution timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
+        resolve({ timeout: true });
+      }, timeoutMs);
+      pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {} });
+    });
+    const durationMs = Date.now() - started;
+    if (timeout.timeout) {
+      return {
+        text: "js execution timed out; kernel reset, rerun your request",
+        images: [],
+        emits: [],
+        output: [{ type: "text", text: "js execution timed out; kernel reset, rerun your request", kind: "write" }],
+        isError: true,
+        errorCode: "execution_timeout",
+        intro: null,
+        durationMs,
+        touched: { sequence: [], apps: [], browsers: [] },
+      };
+    }
+    const intro = needsDocs ? withPolicies(kernelIntro(), evalOptions.meta) : null;
+    needsDocs = Boolean(timeout.rewrite);
+    const text = capOutput(timeout.text ?? "", {
+      charLimit: options.outputCharLimit,
+      tokenLimit: options.tokenLimit ?? TOKEN_LIMIT,
+    });
+    return {
+      text,
+      images: timeout.images ?? [],
+      emits: timeout.emits ?? [],
+      output: timeout.output ?? [],
+      isError: Boolean(timeout.isError),
+        errorCode: timeout.isError ? (timeout.errorKind === "syntax_error" ? "unknown" : "unknown") : null,
+        errorKind: timeout.errorKind ?? (timeout.isError ? "unknown" : null),
+        invalidApp: Boolean(timeout.invalidApp),
+      intro,
+      durationMs,
+      touched: {
+        sequence: touched.sequence.map((item) => ({ ...item })),
+        apps: touched.sequence.filter((item) => item.kind === "app").map((item) => item.id),
+        browsers: touched.sequence.filter((item) => item.kind === "browser").map((item) => item.id),
+      },
+    };
   }
 
   let evalQueue = Promise.resolve();
 
-  async function evaluate(code, evalOptions = {}) {
-    const localWrites = [];
-    const localImages = [];
-    const previousWrite = nodeRepl.write.bind(nodeRepl);
-    const previousImage = nodeRepl.emitImage.bind(nodeRepl);
-    nodeRepl.write = (text) => {
-      localWrites.push(String(text));
-    };
-    nodeRepl.emitImage = (image) => {
-      localImages.push({
-        bytes: image.bytes,
-        mimeType: image.mimeType ?? "image/png",
-      });
-    };
-    writes.length = 0;
-    images.length = 0;
-    try {
-      const timeoutMs = evalOptions.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-      const from = buffer.length;
-      const outcome = await new Promise((resolve) => {
-        let settled = false;
-        const finish = (value) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          output.off("data", onData);
-          resolve(value);
-        };
-        const timer = setTimeout(() => finish({ timeout: true }), timeoutMs);
-        const onData = () => {
-          const chunk = buffer.slice(from);
-          if (!chunk.includes("Uncaught")) return;
-          if (!chunk.includes("__OPENSKY_READY__") && !chunk.endsWith("> ")) return;
-          const errorText = chunk.split("__OPENSKY_READY__")[0].replace(/>\s*$/g, "").trim();
-          finish({ errorText });
-        };
-        output.on("data", onData);
-        server.eval(String(code), server.context, "opensky-cell.js", (error, value) => {
-          output.off("data", onData);
-          if (error) {
-            const detail = error instanceof Error ? error.stack || error.message : String(error);
-            finish({ errorText: trimCellError(detail.startsWith("Uncaught") ? detail : `Uncaught ${detail}`) });
-            return;
-          }
-          finish({ value });
-        });
-      });
-      if (outcome.timeout) throw new Error("REPL timed out");
-      const printed = outcome.errorText
-        ? trimCellError(outcome.errorText)
-        : formatValue(outcome.value);
-      const combined = [...localWrites, printed].filter((part) => part != null && part !== "").join("\n");
-      const truncated = combined.length > limit;
-      const text = truncated
-        ? `${combined.slice(0, limit)}\n[output truncated at ${limit} characters]`
-        : combined;
-      const isError = outcome.errorText != null || /^(Uncaught|Thrown:)/m.test(text);
-      return { text, images: localImages, isError, truncated };
-    } finally {
-      nodeRepl.write = previousWrite;
-      nodeRepl.emitImage = previousImage;
-    }
-  }
-
   return {
     sky,
-    /**
-     * Cells run one at a time. Each cell keeps its own write buffer, so
-     * back-to-back js calls cannot mix nodeRepl.write output.
-     */
+    tokenLimit: TOKEN_LIMIT,
     eval(code, evalOptions = {}) {
       const run = evalQueue.then(() => evaluate(code, evalOptions));
       evalQueue = run.then(() => undefined, () => undefined);
       return run;
     },
-    addModuleDir(dir) {
-      globalThis.__openskyModuleDirs.push(dir);
-      return [...globalThis.__openskyModuleDirs];
+    async addModuleDir(dir) {
+      const resolved = path.resolve(String(dir ?? ""));
+      let directory = false;
+      try {
+        directory = (await stat(resolved)).isDirectory();
+      } catch {
+        directory = false;
+      }
+      if (path.basename(resolved) !== "node_modules" || !directory) {
+        const error = new Error("js_add_node_module_dir: path must name a node_modules directory");
+        error.rpcCode = -32602;
+        throw error;
+      }
+      moduleDirs.push(resolved);
+      worker.postMessage({ op: "dirs", dirs: [...moduleDirs] });
+      return [...moduleDirs];
     },
     reset() {
-      server.resetContext();
-      bindContext();
-      sky.resetSession();
+      const run = evalQueue.then(() => resetKernel());
+      evalQueue = run.then(() => undefined, () => undefined);
+      return run;
     },
-    close() {
-      server.close();
-      input.end();
+    async close() {
+      const current = worker;
+      worker = null;
+      await current?.terminate();
     },
   };
 }

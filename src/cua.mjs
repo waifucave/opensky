@@ -1,0 +1,381 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { readChromeProfileName } from "./browser/chrome-profile.mjs";
+import { appElicitation } from "./repl/elicit.mjs";
+import { plainError } from "./repl/model-error.mjs";
+import { handleTrustedRpc } from "./repl/services.mjs";
+
+const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
+
+function finitePair(value, label) {
+  if (!Array.isArray(value) || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) {
+    throw new Error(`${label} must include finite x and y coordinates`);
+  }
+  return { x: value[0], y: value[1] };
+}
+
+async function readShot(screenshot) {
+  if (!screenshot?.url) {
+    throw new Error(screenshot?.error || "Could not capture the window.");
+  }
+  const bytes = await readFile(fileURLToPath(screenshot.url));
+  const mimeType = screenshot.url.endsWith(".png") ? "image/png" : "image/jpeg";
+  return { bytes: new Uint8Array(bytes), mimeType, url: screenshot.url };
+}
+
+export function createDispatch(sky, hooks = {}) {
+  const extensionInstanceId = randomUUID();
+  const discoveredProfile = readChromeProfileName();
+  const tabs = new Map();
+  let tabSeq = 0;
+  const browsers = new Map();
+
+  async function approve(query, action, options = {}) {
+    const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
+    if (!found) throw new Error(`Invalid app: ${query}`);
+    const params = appElicitation({
+      action,
+      appId: found.id,
+      appName: found.displayName || query,
+      meta: sky.currentCallMeta,
+    });
+    if (typeof hooks.ask === "function") {
+      await hooks.ask(params);
+      return found;
+    }
+    if (typeof hooks.elicit !== "function") throw new Error(ELICIT_UNAVAILABLE);
+    const allowed = await hooks.elicit(params);
+    if (allowed === false) throw new Error(`The user declined Computer Use for "${found.displayName || query}".`);
+    return found;
+  }
+
+  function noteApp(appId) {
+    hooks.noteApp?.(appId);
+  }
+
+  function noteBrowser(browserId) {
+    hooks.noteBrowser?.(browserId);
+  }
+
+  async function listApps() {
+    const apps = await sky.list_apps();
+    return apps.map((app) => ({
+      displayName: app.displayName,
+      id: app.id,
+      isRunning: Boolean(app.isRunning),
+      lastUsedDate: typeof app.lastUsedDate === "number" ? app.lastUsedDate : null,
+      useCount: app.useCount == null ? null : app.useCount,
+    }));
+  }
+
+  async function listBrowsers() {
+    return [...browsers.values()].map(publicBrowser);
+  }
+
+  function publicBrowser(browser, withTabs = false) {
+    const row = {
+      family: browser.family,
+      id: browser.id,
+      metadata: { extensionInstanceId: browser.metadata?.extensionInstanceId },
+      name: browser.name,
+      profileName: browser.profileName || discoveredProfile,
+      type: browser.type,
+    };
+    if (withTabs) row.tabs = [];
+    return row;
+  }
+
+  function publicTab(tab) {
+    if (!tab) return null;
+    return { id: tab.id, url: tab.url, title: tab.title };
+  }
+
+  async function ensureBrowser(id) {
+    const browser = browsers.get(String(id));
+    if (!browser) throw new Error(`Browser is not available: ${id}`);
+    noteBrowser(browser.id);
+    return browser;
+  }
+
+  function attachExtensionBrowser(pageFactory, info = {}) {
+    const id = String(info.id ?? "1");
+    const browser = {
+      id,
+      family: info.family ?? "chrome",
+      name: info.name ?? "Chrome",
+      profileName: info.profileName ?? "",
+      type: info.type ?? "extension",
+      metadata: info.metadata ?? { extensionInstanceId: info.extensionInstanceId ?? extensionInstanceId },
+      tabIds: [],
+      pageFactory,
+    };
+    browsers.set(id, browser);
+    return browser;
+  }
+
+  if (!browsers.has("1")) {
+    browsers.set("1", {
+      id: "1",
+      family: "chrome",
+      name: "Chrome",
+      profileName: discoveredProfile,
+      type: "extension",
+      metadata: { extensionInstanceId },
+      tabIds: [],
+      pageFactory: null,
+    });
+  }
+
+  async function createTab(browserId, url) {
+    const browser = await ensureBrowser(browserId);
+    const id = `tab-${++tabSeq}`;
+    let page = null;
+    if (typeof browser.pageFactory === "function") {
+      page = await browser.pageFactory(url);
+    }
+    const tab = {
+      id,
+      browserId: browser.id,
+      url: url ?? page?.url ?? "about:blank",
+      title: page?.title ?? "",
+      page,
+      deliverable: false,
+      handoff: false,
+    };
+    tabs.set(id, tab);
+    browser.tabIds.push(id);
+    noteBrowser(browser.id);
+    return tab;
+  }
+
+  function requireTab(ref) {
+    const id = typeof ref === "string" ? ref : ref?.id ?? ref?.tabId;
+    const tab = id ? tabs.get(String(id)) : null;
+    if (!tab) throw new Error("Tab not found in browser 1.");
+    noteBrowser(tab.browserId);
+    return tab;
+  }
+
+  async function appState(app, options = {}) {
+    if (options.approve !== false) await approve(app, options.action || "get_app_state");
+    sky.touchAppId = null;
+    try {
+      const state = await sky.get_app_state({
+        app,
+        disableDiff: Boolean(options.disableDiffing),
+        showBounds: Boolean(options.showBounds),
+        capture: options.capture,
+        unpark: options.unpark,
+        hold: options.hold === true,
+      });
+      noteApp(sky.touchAppId || sky.lastResolvedAppId || app);
+      return state;
+    } catch (error) {
+      if (sky.touchAppId) noteApp(sky.touchAppId);
+      throw plainError(error, app);
+    }
+  }
+
+  async function shotFor(app, approveShot = true) {
+    const state = await appState(app, { capture: true, approve: approveShot });
+    const image = await readShot(state.screenshot);
+    return { state, image };
+  }
+
+  async function callSky(method, args, query, approved = false) {
+    if (args?.app && !approved) await approve(args.app, method);
+    sky.touchAppId = null;
+    try {
+      const value = await sky[method](args);
+      if (args?.app) noteApp(sky.touchAppId || sky.lastResolvedAppId || args.app);
+      return value;
+    } catch (error) {
+      if (sky.touchAppId) noteApp(sky.touchAppId);
+      throw plainError(error, query ?? args?.app);
+    }
+  }
+
+  return {
+    attachExtensionBrowser,
+    async dispatch(name, args = {}) {
+      if (name === "listApps" || name === "list_apps") return { value: await listApps() };
+      if (name === "getState") {
+        const apps = await listApps();
+        const listed = [...browsers.values()].map((browser) => publicBrowser(browser, true));
+        for (const browser of listed) noteBrowser(browser.id);
+        return { value: { apps, browsers: listed } };
+      }
+      if (name === "getApp") {
+        const state = await appState(args.target, { capture: false, hold: true });
+      noteApp(sky.lastResolvedAppId || args.target);
+      return {
+          value: { appId: args.target, path: state.app, text: state.text },
+          emits: [{ type: "text", text: state.text }],
+        };
+      }
+      if (name === "app") return appCall(args);
+      if (name === "computer") return computerCall(args);
+      if (name === "listBrowsers") return { value: await listBrowsers() };
+      if (name === "getBrowser") {
+        const browser = await ensureBrowser(args.id);
+        return { value: publicBrowser(browser) };
+      }
+      if (name === "createBrowserTab") {
+        const tab = await createTab(args.browserId, args.url);
+        return { value: { id: tab.id, browserId: tab.browserId, url: tab.url } };
+      }
+      if (name === "getTab") {
+        const tab = requireTab(args.ref);
+        return { value: { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title } };
+      }
+      if (name === "listTabs") {
+        return { value: [...tabs.values()].map(publicTab) };
+      }
+      if (name === "tab") return tabCall(args);
+      if (name === "rpc") {
+        try {
+          const value = await handleTrustedRpc(sky, args.service, args.request);
+          return { value: value ?? null };
+        } catch (error) {
+          throw plainError(error);
+        }
+      }
+      throw new Error(`Unknown cua call ${name}`);
+    },
+  };
+
+  async function appCall(args) {
+    const app = args.appId;
+    const method = args.method;
+    const payload = args.payload ?? {};
+    if (method === "approve") {
+      const found = await approve(app, payload.action || "click");
+      noteApp(found.id);
+      return { value: null };
+    }
+    if (method === "getAXState") {
+      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, action: "get_app_state", hold: false });
+      const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
+      return { value: state.text, emits };
+    }
+    if (method === "getScreenshot") {
+      await approve(app, "get_app_state", { allowCache: true });
+      const shot = await sky.captureFresh(app, { count: false });
+      if (shot?.skip) return { value: null, emits: [] };
+      noteApp(sky.lastResolvedAppId || app);
+      const image = await readShot(shot);
+      const emits = payload.emit === false ? [] : [{ type: "image", ...image }];
+      return { value: image, emits };
+    }
+    if (method === "getAXStateAndScreenshot") {
+      await approve(app, "get_app_state");
+      const shot = await sky.captureFresh(app);
+      if (shot?.skip) {
+        const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
+        noteApp(sky.lastResolvedAppId || app);
+        const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
+        return { value: { state: state.text, screenshot: null }, emits };
+      }
+      const image = await readShot(shot);
+      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
+      noteApp(sky.lastResolvedAppId || app);
+      const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
+      return { value: { state: state.text, screenshot: image }, emits };
+    }
+    if (method === "click") {
+      await callSky("click", { app, ...payload }, app, true);
+      return { value: null };
+    }
+    if (method === "drag") {
+      await callSky("drag", { app, ...payload }, app, true);
+      return { value: null };
+    }
+    if (method === "scroll") {
+      await callSky("scroll", { app, ...payload }, app, true);
+      return { value: null };
+    }
+    if (method === "selectText") {
+      await callSky("select_text", { app, ...payload }, app, true);
+      return { value: null };
+    }
+    if (method === "setValue") {
+      await callSky("set_value", { app, ...payload }, app, true);
+      return { value: null };
+    }
+    if (method === "paste") {
+      await callSky("paste", { app, ...payload }, app, true);
+      return { value: null };
+    }
+    if (method === "pressKey") {
+      await callSky("press_key", { app, ...payload }, app, true);
+      return { value: null };
+    }
+    if (method === "typeText") {
+      if (payload.element_index != null) await callSky("click", { app, element_index: payload.element_index }, app, true);
+      await callSky("type_text", { app, text: payload.text }, app, true);
+      return { value: null };
+    }
+    if (method === "performSecondaryAction") {
+      await callSky("perform_secondary_action", { app, ...payload }, app, true);
+      return { value: null };
+    }
+    throw new Error(`Unknown app method ${method}`);
+  }
+
+  async function computerCall(args) {
+    const method = args.method;
+    const payload = args.payload ?? {};
+    if (method === "target") return { value: sky.target };
+    if (method === "list_apps") return { value: await listApps() };
+    if (method === "get_app_state") {
+      if (payload == null || typeof payload !== "object" || typeof payload.app !== "string") {
+        throw new Error("Computer Use app approval requires app to be a plain data property");
+      }
+      const state = await appState(payload.app, { disableDiffing: payload.disableDiff });
+      let image = null;
+      if (state.screenshot?.url) image = await readShot(state.screenshot);
+      else if (state.screenshot?.error) throw new Error(state.screenshot.error);
+      return {
+        value: {
+          app: state.app,
+          screenshot: {
+            url: image?.url ?? state.screenshot?.url ?? null,
+          },
+          text: state.text,
+        },
+      };
+    }
+    const skyMethod = method;
+    await callSky(skyMethod, payload, payload.app);
+    return { value: null };
+  }
+
+  async function tabCall(args) {
+    const tab = requireTab(args.tabId);
+    const method = args.method;
+    const payload = args.payload ?? {};
+    const page = tab.page;
+    if (method === "goto" && page?.goto) {
+      await page.goto(payload.url);
+      tab.url = payload.url;
+    } else if (method === "back" && page?.back) await page.back();
+    else if (method === "forward" && page?.forward) await page.forward();
+    else if (method === "reload" && page?.reload) await page.reload();
+    else if (method === "close") {
+      await page?.close?.();
+      tabs.delete(tab.id);
+    } else if (method === "paste") {
+      if (page?.type) await page.type(payload.text ?? "");
+    } else if (method === "pressKey") {
+      if (page?.press) await page.press(payload.key);
+    } else if (method === "typeText") {
+      if (page?.type) await page.type(payload.text ?? "");
+    } else if (method === "markDeliverable") tab.deliverable = true;
+    else if (method === "markHandoff") tab.handoff = true;
+    else if (!["paste", "pressKey", "typeText", "goto", "back", "forward", "reload", "close", "markDeliverable", "markHandoff"].includes(method)) {
+      throw new Error(`Unknown tab method ${method}`);
+    }
+    return { value: null };
+  }
+}

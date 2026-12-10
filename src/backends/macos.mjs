@@ -34,20 +34,54 @@ export function createMacosBackend(options = {}) {
     async permissions(prompt = true) {
       return client.request("ping", { prompt });
     },
-    async listApps() {
-      const result = await client.request("list_apps");
+    async listApps(options = {}) {
+      const result = await client.request("list_apps", { runningOnly: options.all !== true });
       return result.apps;
+    },
+    async setOverlay(active) {
+      return client.request("overlay", { active: Boolean(active) });
     },
     async ensureApp(query) {
       const result = await client.request("ensure_app", { query });
       return result.app;
     },
-    async tree(app) {
-      const result = await client.request("tree", { query: app.id });
+    async appTerminated(app) {
+      const result = await client.request("app_terminated", {
+        pid: app?.pid,
+        query: app?.displayName || app?.id || "",
+      });
+      return result.terminated === true;
+    },
+    async lookupRunning(query) {
+      const result = await client.request("lookup_running", { query });
+      return result.app || null;
+    },
+    async tree(app, options = {}) {
+      const result = await client.request("tree", {
+        query: app.id,
+        stage: options.stage === true,
+        warm: options.warm === true,
+        tail: options.tail ?? "",
+      });
       return result.snapshot;
     },
-    async screenshot({ app, path: file }) {
-      return client.request("screenshot", { query: app.id, path: file }, 20000);
+    async restoreMinimized(app, options = {}) {
+      return client.request("unminimize", {
+        query: app.id,
+        settle: options.settle !== false,
+        early: options.early === true,
+        tail: options.tail ?? "",
+      });
+    },
+    async settleRestored(app) {
+      return client.request("settle_window", { query: app.id });
+    },
+    async screenshot({ app, path: file, restore = true }) {
+      return client.request("screenshot", {
+        query: app.id,
+        path: file,
+        restore,
+      }, 20000);
     },
     async click({ app, x, y, button, count, key, duration, elementIndex, accessibilityOnly }) {
       return client.request("click", {

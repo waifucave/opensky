@@ -83,6 +83,16 @@ export function parkedWindow(onScreenW, onScreenH, reportedW, reportedH) {
   return isStageManagerThumbnail(onScreenW, onScreenH, reportedW, reportedH);
 }
 
+/**
+ * AXAddToStage makes the target app front. Hand focus back only when another
+ * app was front (parked by switching apps). A minimised window's app is already
+ * front, and a window with AXMinimized set should stay with its app.
+ */
+export function undoStripFocusSteal({ minimized, targetIsFront }) {
+  if (minimized) return false;
+  return !targetIsFront;
+}
+
 export function settleCapture(current, next) {
   if (current && String(current.error ?? "").includes(NOT_VISIBLE)) {
     return { data: null, error: NOT_VISIBLE, width: current.width, height: current.height };

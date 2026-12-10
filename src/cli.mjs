@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 import { createSky } from "./sky.mjs";
+import { defaultBackendName } from "./backends/index.mjs";
 import { Computer, createMemoryDisplay } from "./openai/computer.mjs";
 import { anthropicToActions } from "./openai/anthropic.mjs";
 import { anthropicTools, computerTool, jsTool } from "./openai/schema.mjs";
 import { resolveModel, runLoop } from "./loop.mjs";
 import { createReplSession } from "./repl/session.mjs";
 import { serveStdio } from "./repl/server.mjs";
-import { runParity } from "../parity/run.mjs";
-import { installBrowserHost } from "./browser/host-manifest.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0] && !args[0].startsWith("--") ? args[0] : "help";
@@ -15,7 +14,7 @@ const flags = parseFlags(args[0] && !args[0].startsWith("--") ? args.slice(1) : 
 
 if (command === "help" || flags.help) {
   console.log(`opensky commands
-  repl              MCP REPL on stdio (js, js_reset, turn_ended, js_add_node_module_dir)
+  repl              cua_repl MCP server on stdio (js, js_reset; turn_ended is a hook)
   doctor            Check the desktop backend
   js --code CODE    Evaluate one script against sky
   loop              OpenRouter tool loop. --model sonnet|deepseek. --mock when you have no key
@@ -33,7 +32,7 @@ if (command === "help" || flags.help) {
 const backendName = flags.backend ?? (command === "loop" || command === "js" ? "memory" : undefined);
 
 if (command === "repl") {
-  const sky = await createSky({ backendName: backendName ?? "memory" });
+  const sky = await createSky({ backendName: backendName ?? defaultBackendName() });
   await serveStdio(sky);
 } else if (command === "doctor") {
   const sky = await createSky({ backendName });
@@ -70,6 +69,7 @@ if (command === "repl") {
   session?.close();
   await sky?.backend.close?.();
 } else if (command === "parity") {
+  const { runParity } = await import("../parity/run.mjs");
   const report = await runParity({ backend: flags.backend ?? "memory" });
   console.log(report.markdownPath);
   process.exit(report.failed ? 1 : 0);
@@ -87,6 +87,7 @@ if (command === "repl") {
     console.error("Usage: opensky browser-host install [--dev] [--dry-run] [--user-data-dir DIR]");
     process.exit(2);
   }
+  const { installBrowserHost } = await import("./browser/host-manifest.mjs");
   const result = await installBrowserHost({
     dev: Boolean(flags.dev),
     dryRun: Boolean(flags["dry-run"] || flags.dryRun),

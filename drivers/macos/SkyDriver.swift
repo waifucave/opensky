@@ -45,8 +45,13 @@ func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = ni
     if ok { payload["result"] = result ?? [:] }
     if let error { payload["error"] = error }
     guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-    FileHandle.standardOutput.write(data)
-    FileHandle.standardOutput.write(Data([0x0A]))
+    do {
+        try FileHandle.standardOutput.write(contentsOf: data)
+        try FileHandle.standardOutput.write(contentsOf: Data([0x0A]))
+    } catch {
+        exit(0)
+    }
+    fflush(stdout)
 }
 
 func fail(_ code: String, _ message: String) throws -> Never {
@@ -125,8 +130,36 @@ let backgroundBundles: Set<String> = [
 
 func running() -> [NSRunningApplication] {
     NSWorkspace.shared.runningApplications.filter { app in
-        app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
+        !app.isTerminated && app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
     }
+}
+
+let terminatedLock = NSLock()
+var terminatedPids = Set<pid_t>()
+var terminatedNames = Set<String>()
+
+func noteTerminated(_ app: NSRunningApplication) {
+    terminatedLock.lock()
+    terminatedPids.insert(app.processIdentifier)
+    if let id = app.bundleIdentifier?.lowercased(), !id.isEmpty { terminatedNames.insert(id) }
+    if let name = app.localizedName?.lowercased(), !name.isEmpty { terminatedNames.insert(name) }
+    if let path = app.bundleURL?.path.lowercased(), !path.isEmpty { terminatedNames.insert(path) }
+    terminatedLock.unlock()
+}
+
+/// A cached pid or name from before quit. A live process is not terminated, even if the name quit earlier and was relaunched.
+func cachedAppIsTerminated(_ pid: pid_t, _ query: String) -> Bool {
+    if pid > 0 {
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            return app.isTerminated
+        }
+        return true
+    }
+    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    terminatedLock.lock()
+    let known = terminatedNames.contains(folded) || terminatedNames.contains(query.lowercased())
+    terminatedLock.unlock()
+    return known
 }
 
 func publicApp(_ app: NSRunningApplication) -> [String: Any] {
@@ -235,6 +268,41 @@ private final class LaunchBox: @unchecked Sendable {
     let semaphore = DispatchSemaphore(value: 0)
 }
 
+/// Spotlight's finish callback is a main-queue block. Building it outside a MainActor function
+/// keeps that block from capturing main-actor state.
+final class SpotlightGather: @unchecked Sendable {
+    let query = NSMetadataQuery()
+    fileprivate let box = LaunchBox()
+    private var token: NSObjectProtocol?
+
+    func start() -> Bool {
+        let query = self.query
+        let box = self.box
+        token = NotificationCenter.default.addObserver(
+            forName: .NSMetadataQueryDidFinishGathering,
+            object: query,
+            queue: .main
+        ) { _ in
+            query.disableUpdates()
+            box.done = true
+            box.semaphore.signal()
+        }
+        if !query.start() {
+            stop()
+            return false
+        }
+        return true
+    }
+
+    func stop() {
+        query.stop()
+        if let token {
+            NotificationCenter.default.removeObserver(token)
+            self.token = nil
+        }
+    }
+}
+
 func elementApp(_ app: NSRunningApplication) -> AXUIElement {
     AXUIElementCreateApplication(app.processIdentifier)
 }
@@ -302,6 +370,7 @@ func friendlyAction(_ name: String) -> String {
     case "axscrolltovisible", "scroll to visible": return "scroll to visible"
     case "axzoomwindow", "zoom": return "zoom"
     case "axopen", "open": return "open"
+    case "axcopy", "copy": return "copy"
     case "axdelete", "delete": return "delete"
     case "axminimize", "minimize": return "minimize"
     case "axclose", "close": return "close"
@@ -324,6 +393,7 @@ func axActionName(_ name: String) -> String {
     case "scroll to visible": return "AXScrollToVisible"
     case "zoom": return "AXZoomWindow"
     case "open": return "AXOpen"
+    case "copy": return "AXCopy"
     case "delete": return "AXDelete"
     case "minimize": return "AXMinimize"
     case "close": return "AXClose"
@@ -347,12 +417,212 @@ func displayValue(_ element: AXUIElement) -> Any {
     guard let raw = axCopy(element, AX.value) else { return NSNull() }
     if let value = raw as? String { return value }
     if let value = raw as? NSNumber { return value.stringValue }
+    if let value = raw as? NSAttributedString { return value.string }
     return NSNull()
+}
+
+func axFontName(in attrs: [NSAttributedString.Key: Any]) -> String {
+    if let font = attrs[.font] as? NSFont { return font.fontName }
+    for (_, value) in attrs {
+        if let font = value as? NSFont { return font.fontName }
+        if let dict = value as? [String: Any], let name = dict["AXFontName"] as? String { return name }
+        if let dict = value as? NSDictionary, let name = dict["AXFontName"] as? String { return name }
+    }
+    return ""
+}
+
+func emphasis(of name: String) -> (bold: Bool, italic: Bool) {
+    let folded = name.lowercased()
+    return (folded.contains("bold"), folded.contains("italic") || folded.contains("oblique"))
+}
+
+func emphasis(of attrs: [NSAttributedString.Key: Any]) -> (bold: Bool, italic: Bool) {
+    let named = emphasis(of: axFontName(in: attrs))
+    if named.bold || named.italic { return named }
+    if let intent = attrs[NSAttributedString.Key("NSInlinePresentationIntent")] as? NSNumber {
+        let bits = intent.intValue
+        return (bits & 2 != 0, bits & 1 != 0)
+    }
+    return (false, false)
+}
+
+func asAttributedString(_ raw: CFTypeRef?) -> NSAttributedString? {
+    guard let raw else { return nil }
+    if let value = raw as? NSAttributedString { return value }
+    return nil
+}
+
+func parameterizedValue(_ element: AXUIElement, _ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyParameterizedAttributeValue(element, name as CFString, parameter, &value) == .success else { return nil }
+    return value
+}
+
+func rangeValue(_ range: CFRange) -> AXValue? {
+    var copy = range
+    return AXValueCreate(.cfRange, &copy)
+}
+
+/// Stickies exposes bold as font traits on AXAttributedStringForRange, not as AXAttributedString.
+func attributedText(_ element: AXUIElement) -> NSAttributedString? {
+    if let direct = asAttributedString(axCopy(element, "AXAttributedString")) { return direct }
+    if let value = asAttributedString(axCopy(element, AX.value)) { return value }
+    let plain = axString(element, AX.value) as NSString
+    let spans: [CFRange]
+    if plain.length > 0 {
+        spans = [CFRange(location: 0, length: plain.length)]
+    } else if let visible = axCopy(element, "AXVisibleCharacterRange"), CFGetTypeID(visible) == AXValueGetTypeID() {
+        var range = CFRange()
+        if AXValueGetValue(visible as! AXValue, .cfRange, &range), range.length > 0 {
+            spans = [range]
+        } else {
+            spans = []
+        }
+    } else {
+        spans = []
+    }
+    for span in spans {
+        guard let parameter = rangeValue(span) else { continue }
+        for name in ["AXAttributedStringForRange", "AXStringForRange"] {
+            if let found = asAttributedString(parameterizedValue(element, name, parameter)) { return found }
+        }
+    }
+    return nil
+}
+
+/// Rich text (Stickies) becomes markdown. A plain string (TextEdit) stays a Value.
+func splitTrailingNewlines(_ piece: String) -> (String, String) {
+    var body = piece
+    var trailing = ""
+    while true {
+        if body.hasSuffix("\r\n") {
+            body.removeLast(2)
+            trailing = "\r\n" + trailing
+        } else if body.hasSuffix("\n") || body.hasSuffix("\r") {
+            trailing = String(body.removeLast()) + trailing
+        } else {
+            break
+        }
+    }
+    return (body, trailing)
+}
+
+func styledPiece(_ piece: String, _ style: (bold: Bool, italic: Bool)) -> String {
+    if !style.bold && !style.italic { return piece }
+    let marker = style.bold && style.italic ? "***" : (style.bold ? "**" : "*")
+    let (body, trailing) = splitTrailingNewlines(piece)
+    if trailing.isEmpty { return marker + body + marker }
+    // Stickies keeps the first newline inside the markers and the extra one outside.
+    let inside = trailing.hasPrefix("\r\n") ? "\r\n" : String(trailing.prefix(1))
+    let outside = String(trailing.dropFirst(inside.count))
+    return marker + body + inside + marker + outside
+}
+
+/// TextEdit splits a styled run at each newline, so the break sits outside the markers.
+func splitStyledAtNewlines(_ piece: String, _ marker: String) -> String {
+    var out = ""
+    var body = ""
+    func flush() {
+        if body.isEmpty { return }
+        out += marker + body + marker
+        body = ""
+    }
+    var index = piece.startIndex
+    while index < piece.endIndex {
+        let ch = piece[index]
+        if ch == "\r" || ch == "\n" {
+            flush()
+            let next = piece.index(after: index)
+            if ch == "\r", next < piece.endIndex, piece[next] == "\n" {
+                out += "\r\n"
+                index = piece.index(after: next)
+                continue
+            }
+            out.append(ch)
+        } else {
+            body.append(ch)
+        }
+        index = piece.index(after: index)
+    }
+    flush()
+    return out
+}
+
+func owningBundleIdentifier(_ element: AXUIElement) -> String {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(element, &pid) == .success else { return "" }
+    return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+}
+
+func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
+    guard let attributed = attributedText(element), attributed.length > 0 else { return nil }
+    let splitNewlines = owningBundleIdentifier(element) == "com.apple.TextEdit"
+    var rich = false
+    var out = ""
+    attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
+        let piece = attributed.attributedSubstring(from: range).string
+        let style = emphasis(of: attrs)
+        if style.bold || style.italic { rich = true }
+        if splitNewlines && (style.bold || style.italic) {
+            let marker = style.bold && style.italic ? "***" : (style.bold ? "**" : "*")
+            out += splitStyledAtNewlines(piece, marker)
+        } else {
+            out += styledPiece(piece, style)
+        }
+    }
+    if !rich { return nil }
+    return (out, true)
+}
+
+func userInputLabel(_ element: AXUIElement) -> String {
+    guard let raw = axCopy(element, "AXUserInputLabels") else { return "" }
+    if let list = raw as? [String] { return list.first ?? "" }
+    if let list = raw as? NSArray, let first = list.firstObject as? String { return first }
+    return ""
+}
+
+/// Preview's zoom segments answer AXValueDescription when asked directly. The name is absent from AXAttributeNames.
+func detailLabel(_ element: AXUIElement, _ inToolbar: Bool) -> String {
+    let labels = userInputLabel(element)
+    if !labels.isEmpty || !inToolbar { return labels }
+    return axString(element, "AXValueDescription")
+}
+
+func axDumpEnabled() -> Bool {
+    if ProcessInfo.processInfo.environment["OPENSKY_DUMP_AX"] == "1" { return true }
+    return CommandLine.arguments.contains("--dump-ax")
+}
+
+func dumpAccessibility(_ element: AXUIElement, _ info: AxSnapshot, _ toolbar: Bool) {
+    let role = info.role
+    let interesting = role == "AXScrollArea" || role == "AXTextArea" || role == "AXTextField" || toolbar
+    if !interesting { return }
+    fputs("opensky ax \(role) title=\(info.title) desc=\(info.detail) help=\(info.help) sub=\(info.subrole) id=\(info.identifier) labels=\(userInputLabel(element)) value=\(String(describing: info.value).prefix(120))\n", stderr)
+    if role == "AXScrollArea" {
+        fputs("opensky ax actions \(actions(element).joined(separator: ","))\n", stderr)
+    }
+    if role == "AXTextArea" || role == "AXTextField" {
+        var names: CFArray?
+        if AXUIElementCopyAttributeNames(element, &names) == .success, let list = names as? [String] {
+            fputs("opensky ax attrs \(list.joined(separator: ","))\n", stderr)
+        }
+        guard let attributed = attributedText(element) else {
+            fputs("opensky ax attributed none\n", stderr)
+            return
+        }
+        attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
+            let piece = attributed.attributedSubstring(from: range).string.replacingOccurrences(of: "\n", with: "\\n")
+            let fontName = axFontName(in: attrs)
+            fputs("opensky ax run \(range.location)+\(range.length) font=\(fontName.isEmpty ? "-" : fontName) \(piece.prefix(80))\n", stderr)
+        }
+    }
 }
 
 func urlString(_ element: AXUIElement) -> String {
     if let value = axCopy(element, AX.url) as? String { return value }
     if let value = axCopy(element, AX.url) as? URL { return value.absoluteString }
+    if let document = axCopy(element, "AXDocument") as? String, !document.isEmpty { return document }
+    if let document = axCopy(element, "AXDocument") as? URL { return document.absoluteString }
     return ""
 }
 
@@ -517,12 +787,13 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
     let value: Any
     if let text = valueRaw as? String { value = text }
     else if let number = valueRaw as? NSNumber { value = number.stringValue }
+    else if let text = valueRaw as? NSAttributedString { value = text.string }
     else { value = NSNull() }
     let urlRaw = item(6)
     let url: String
-    if let text = urlRaw as? String { url = text }
+    if let text = urlRaw as? String, !text.isEmpty { url = text }
     else if let link = urlRaw as? URL { url = link.absoluteString }
-    else { url = "" }
+    else { url = urlString(element) }
     return AxSnapshot(
         role: item(0) as? String ?? "",
         title: item(1) as? String ?? "",
@@ -546,54 +817,40 @@ func wantsActions(_ role: String) -> Bool {
     switch role {
     case "AXButton", "AXMenuItem", "AXMenuBarItem", "AXTextField", "AXTextArea", "AXCheckBox",
          "AXPopUpButton", "AXRadioButton", "AXSlider", "AXComboBox", "AXSearchField", "AXMenu",
-         "AXIncrementor":
+         "AXIncrementor", "AXColorWell", "AXScrollArea":
         return true
     default:
         return false
     }
 }
 
-func childPriority(_ element: AXUIElement) -> Int {
+func isChromeElement(_ element: AXUIElement) -> Bool {
+    let subrole = axString(element, "AXSubrole")
     let role = roleName(element)
-    if role.contains("LandmarkNavigation") || role.contains("LandmarkBanner") { return 4 }
-    if role.contains("Landmark") { return 0 }
-    switch role {
-    case "AXHeading", "AXStaticText", "AXTextArea", "AXTextField", "AXToolbar", "AXWebArea":
-        return 0
-    case "AXLink":
-        return 5
-    case "AXTable", "AXOutline", "AXList":
-        return 4
-    case "AXGroup", "AXScrollArea", "AXSplitGroup":
-        let sample = children(element).prefix(8)
-        var links = 0
-        var prose = 0
-        for child in sample {
-            let childRole = roleName(child)
-            if childRole == "AXLink" || childRole == "AXTable" || childRole == "AXList" { links += 1 }
-            if childRole == "AXStaticText" || childRole == "AXHeading" || childRole == "AXTextArea" { prose += 1 }
-        }
-        if links >= 3 && links > prose { return 4 }
-        return 1
-    default:
-        return 1
-    }
+    let chrome: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
+    return chrome.contains(subrole) || chrome.contains(role)
 }
 
-func contentRank(_ role: String, _ name: String) -> Int {
-    let foldedRole = role.lowercased()
-    let foldedName = name.lowercased()
-    if foldedRole.contains("toolbar") || foldedRole.contains("heading") { return 0 }
-    if foldedRole.contains("landmarkmain") || foldedName == "main" || foldedName == "article" || foldedName.contains("main content") {
-        return 1
+/// Keep accessibility order. A toolbar moves to sit immediately before the window buttons.
+func orderedSiblings(_ kids: [AXUIElement]) -> [AXUIElement] {
+    guard let firstChrome = kids.firstIndex(where: isChromeElement) else { return kids }
+    var before: [AXUIElement] = []
+    var chrome: [AXUIElement] = []
+    var after: [AXUIElement] = []
+    var toolbars: [AXUIElement] = []
+    for (offset, element) in kids.enumerated() {
+        if roleName(element) == "AXToolbar" {
+            toolbars.append(element)
+            continue
+        }
+        if isChromeElement(element) {
+            chrome.append(element)
+            continue
+        }
+        if offset < firstChrome { before.append(element) }
+        else { after.append(element) }
     }
-    if foldedRole.contains("landmarknavigation") || foldedRole.contains("landmarkbanner")
-        || foldedName.contains("navigation") || foldedName.contains("table of contents") || foldedName.contains("appearance") {
-        return 4
-    }
-    if foldedRole == "axtable" || foldedRole == "axoutline" || foldedRole == "axlist" { return 5 }
-    if foldedRole == "axlink" { return 6 }
-    return 2
+    return before + toolbars + chrome + after
 }
 
 func onScreen(_ frame: CGRect?, _ window: CGRect) -> Bool {
@@ -660,7 +917,7 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
     var nodes: [[String: Any]] = []
     var elements: [AXUIElement] = []
     let deadline = Date().addingTimeInterval(treeBudgetSeconds)
-    func add(_ element: AXUIElement, _ info: AxSnapshot, _ depth: Int, _ parent: Int?) -> Int {
+    func add(_ element: AXUIElement, _ info: AxSnapshot, _ depth: Int, _ parent: Int?, _ inToolbar: Bool = false) -> Int {
         let rect = info.frame ?? frame
         let index = nodes.count
         elements.append(element)
@@ -678,17 +935,28 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
                 nodeStates.append("settable")
             }
         }
+        var storedValue = info.value
+        var rich = false
+        if info.role == "AXTextArea" {
+            if let markdown = attributedMarkdown(element) {
+                storedValue = markdown.text
+                rich = markdown.rich
+            }
+        }
         nodes.append([
             "index": index,
             "role": info.role,
-            "name": info.title.isEmpty ? info.detail : info.title,
+            "name": info.title,
             "description": info.detail,
             "help": info.help,
             "identifier": info.identifier,
             "subrole": info.subrole,
+            "roleDescription": axString(element, "AXRoleDescription"),
             "orientation": info.orientation,
             "url": info.url,
-            "value": info.value,
+            "value": storedValue,
+            "rich": rich,
+            "details": detailLabel(element, inToolbar),
             "bounds": [
                 "x": Int(rect.minX - frame.minX),
                 "y": Int(rect.minY - frame.minY),
@@ -700,16 +968,17 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
             "depth": depth,
             "parentIndex": parent as Any,
         ])
+        if axDumpEnabled() { dumpAccessibility(element, info, inToolbar || info.role == "AXToolbar") }
         return index
     }
-    func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool) {
+    func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool, _ inToolbar: Bool = false) {
         if nodes.count >= maxNodes || Date() >= deadline { return }
         let info = readSnapshot(element)
         let web = inWeb || info.role == "AXWebArea"
         let listLike = info.role == "AXRow" || info.role == "AXCell" || info.role == "AXOutlineRow"
         // Off-screen web content stays in the tree. Lists outside the page still keep on-screen rows.
         if depth > 0 && listLike && !web && !onScreen(info.frame, frame) { return }
-        let index = add(element, info, depth, parent)
+        let index = add(element, info, depth, parent, inToolbar || info.role == "AXToolbar")
         if info.role == "AXLink" && (!info.title.isEmpty || !info.detail.isEmpty) { return }
         let collapsed = info.disclosed == false || (info.role == "AXRow" && info.expanded == false)
         let kids = info.children
@@ -725,22 +994,11 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
                 let childFrame = axFrame(child)
                 if !web && !onScreen(childFrame, frame) { continue }
                 seen += 1
-                walk(child, depth + 1, index, web)
+                walk(child, depth + 1, index, web, inToolbar || info.role == "AXToolbar")
             }
             return
         }
-        let ordered: [AXUIElement]
-        if depth < 3 && kids.count > 1 && kids.count <= 40 {
-            let ranked = kids.enumerated().map { offset, element in
-                (offset, element, childPriority(element))
-            }
-            ordered = ranked.sorted { left, right in
-                if left.2 != right.2 { return left.2 < right.2 }
-                return left.0 < right.0
-            }.map { $0.1 }
-        } else {
-            ordered = kids
-        }
+        let ordered = depth < 3 ? orderedSiblings(kids) : kids
         var rows = 0
         var links = 0
         for child in ordered {
@@ -756,41 +1014,51 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
                 if rows > rowCap && !web { continue }
                 if !web && !onScreen(axFrame(child), frame) { continue }
             }
-            walk(child, depth + 1, index, web)
-        }
-    }
-    let menuCap = min(64, maxNodes)
-    if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu) {
-        if nodes.count < menuCap {
-            let barIndex = add(bar, readSnapshot(bar), 0, nil)
-            func walkOpen(_ element: AXUIElement, _ depth: Int, _ parent: Int, _ cap: Int) {
-                if nodes.count >= cap { return }
-                let info = readSnapshot(element)
-                let index = add(element, info, depth, parent)
-                if info.role != "AXMenu" && !menuOpen(element) && !menuRemembered(element, app.processIdentifier) { return }
-                for child in info.children {
-                    walkOpen(child, depth + 1, index, cap)
-                }
-            }
-            for item in children(bar) where roleName(item) == "AXMenuBarItem" {
-                if nodes.count >= menuCap { break }
-                let itemIndex = add(item, readSnapshot(item), 1, barIndex)
-                let open = menuOpen(item) || menuRemembered(item, app.processIdentifier)
-                if !open { continue }
-                let openCap = min(nodes.count + 200, maxNodes)
-                for child in children(item) {
-                    walkOpen(child, 2, itemIndex, openCap)
-                }
-            }
+            walk(child, depth + 1, index, web, inToolbar || info.role == "AXToolbar")
         }
     }
     walk(window, 0, nil, false)
+    if let rawMenu = axCopy(root, AX.menuBar), let bar = axElementValue(rawMenu), nodes.count < maxNodes {
+        let barIndex = add(bar, readSnapshot(bar), 0, nil)
+        func walkOpen(_ element: AXUIElement, _ depth: Int, _ parent: Int, _ cap: Int) {
+            if nodes.count >= cap { return }
+            let info = readSnapshot(element)
+            let index = add(element, info, depth, parent)
+            if info.role != "AXMenu" && !menuOpen(element) && !menuRemembered(element, app.processIdentifier) { return }
+            for child in info.children {
+                walkOpen(child, depth + 1, index, cap)
+            }
+        }
+        for item in children(bar) where roleName(item) == "AXMenuBarItem" {
+            if nodes.count >= maxNodes { break }
+            if axString(item, AX.title) == "Apple" { continue }
+            let itemIndex = add(item, readSnapshot(item), 1, barIndex)
+            let open = menuOpen(item) || menuRemembered(item, app.processIdentifier)
+            if !open { continue }
+            let openCap = min(nodes.count + 200, maxNodes)
+            for child in children(item) {
+                walkOpen(child, 2, itemIndex, openCap)
+            }
+        }
+    }
     var focusedIndex: Any = NSNull()
     var selected = ""
-    if let rawFocused = axCopy(root, AX.focusedUIElement), let focusedElement = axElementValue(rawFocused) {
+    if let rawFocused = axCopy(root, AX.focusedUIElement), var focusedElement = axElementValue(rawFocused) {
         selected = selectionText(focusedElement)
-        if let match = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) }) {
-            focusedIndex = match
+        var original = true
+        var guardCount = 0
+        while guardCount < 12 {
+            let inTree = elements.firstIndex(where: { CFEqual($0 as CFTypeRef, focusedElement as CFTypeRef) })
+            let marked = boolAttr(focusedElement, "AXFocused") == true
+            let editable = original && isTextEntry(focusedElement) && valueIsSettable(focusedElement)
+            if let inTree {
+                if marked || editable { focusedIndex = inTree }
+                break
+            }
+            guard let parentRaw = axCopy(focusedElement, AX.parent), let parent = axElementValue(parentRaw) else { break }
+            focusedElement = parent
+            original = false
+            guardCount += 1
         }
     }
     if selected.isEmpty { selected = selectionText(window) }
@@ -801,6 +1069,11 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
         "pid": Int(app.processIdentifier),
         "focusedIndex": focusedIndex,
         "selectedText": selected,
+        "minimized": minimizedFlag(window),
+        "parked": windowIsParked(window),
+        "hidden": app.isHidden,
+        "frontmost": app.isActive,
+        "main": boolAttr(window, "AXMain") == true,
         "window": [
             "screenX": Int(frame.minX),
             "screenY": Int(frame.minY),
@@ -1104,7 +1377,663 @@ func isNavigationKey(_ name: String) -> Bool {
     }
 }
 
+func minimizedFlag(_ window: AXUIElement) -> Bool {
+    guard let raw = axCopy(window, "AXMinimized") else { return false }
+    if let flag = raw as? Bool { return flag }
+    if let number = raw as? NSNumber { return number.boolValue }
+    if CFGetTypeID(raw) == CFBooleanGetTypeID() {
+        return CFBooleanGetValue(unsafeBitCast(raw, to: CFBoolean.self))
+    }
+    return false
+}
+
+func windowGeometry(_ window: AXUIElement) -> (axW: Int, axH: Int, cgW: Int, cgH: Int, wid: CGWindowID) {
+    let frame = axFrame(window)
+    let axW = Int((frame?.width ?? 0).rounded())
+    let axH = Int((frame?.height ?? 0).rounded())
+    let wid = axWindowID(window) ?? 0
+    let cg = wid == 0 ? nil : stagePointSize(wid)
+    return (axW, axH, cg?.0 ?? 0, cg?.1 ?? 0, wid)
+}
+
+func appIsHidden(_ app: NSRunningApplication) -> Bool {
+    if app.isHidden { return true }
+    return boolAttr(AXUIElementCreateApplication(app.processIdentifier), "AXHidden") == true
+}
+
+func axMinimizedProbe(_ window: AXUIElement) -> (Bool, String) {
+    var value: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value)
+    if err != .success { return (false, "err=\(err.rawValue)") }
+    guard let value else { return (false, "nil") }
+    let typeName = (CFCopyTypeIDDescription(CFGetTypeID(value)) as String?) ?? "?"
+    if let flag = value as? Bool { return (flag, "\(typeName)=\(flag)") }
+    if let number = value as? NSNumber { return (number.boolValue, "\(typeName)=\(number)") }
+    if CFGetTypeID(value) == CFBooleanGetTypeID() {
+        let flag = CFBooleanGetValue(unsafeBitCast(value, to: CFBoolean.self))
+        return (flag, "CFBoolean=\(flag)")
+    }
+    return (false, "\(typeName)=unparsed")
+}
+
+func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
+    let dockInfo = dockMinimizedInfo()
+    dockIDsForScan = dockInfo.ids
+    dockTitlesForScan = dockInfo.titles
+    defer {
+        dockIDsForScan = nil
+        dockTitlesForScan = nil
+    }
+    trace("dockScan", dockInfo.items.isEmpty ? "n=0" : dockInfo.items.joined(separator: " | "))
+    earlyHidden = appIsHidden(app)
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
+    var lines: [String] = []
+    var chosen: AXUIElement?
+    var chosenRead: (MinimizedRead, CGWindowID, String)?
+    for window in windows {
+        let read = shelvedRead(window, front)
+        lines.append(read.2)
+        if read.0.minimized && chosenRead?.0.minimized != true {
+            chosen = window
+            chosenRead = read
+        } else if chosen == nil && read.0.reason == "parked" {
+            chosen = window
+            chosenRead = read
+        }
+    }
+    if chosen == nil, let focused = focusedWindow(elementApp(app)) {
+        chosen = focused
+        chosenRead = shelvedRead(focused, front)
+    }
+    if let read = chosenRead {
+        earlyMinimized = read.0.minimized
+        earlyMinimizedWid = read.1
+        let main = chosen.map { boolAttr($0, "AXMain") == true } ?? false
+        if earlyHidden {
+            earlyMinimized = false
+            preStreamMain = true
+        } else {
+            preStreamMain = read.0.minimized ? false : main
+        }
+        trace("focusSample", "main=\(main) hidden=\(earlyHidden) minimized=\(earlyMinimized == true) reason=\(earlyHidden ? "hidden" : read.0.reason) use=\(preStreamMain == true) \(read.2)")
+        trace("shelvedScan", "n=\(windows.count) " + lines.joined(separator: " | "))
+    } else {
+        trace("shelvedScan", "n=0")
+    }
+    return chosen
+}
+
+func windowForRestore(_ app: NSRunningApplication) -> AXUIElement? {
+    let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
+    if earlyMinimizedWid != 0, let match = windows.first(where: { axWindowID($0) == earlyMinimizedWid }) {
+        return match
+    }
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    if let shelved = windows.first(where: { shelvedRead($0, front).0.reason == "parked" || shelvedRead($0, front).0.minimized }) {
+        return shelved
+    }
+    return focusedWindow(elementApp(app))
+}
+
+func slsMinimizedSymbol() -> (name: String, call: ((CGWindowID) -> Bool)?) {
+    struct SkyMin {
+        static let resolved: (name: String, call: ((CGWindowID) -> Bool)?) = {
+            let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+            guard let connSym = dlsym(sky, "SLSMainConnectionID") else { return ("missing", nil) }
+            typealias Conn = @convention(c) () -> Int32
+            typealias Fn = @convention(c) (Int32, UInt32) -> Bool
+            let cid = unsafeBitCast(connSym, to: Conn.self)()
+            let names = [
+                "SLSWindowIsMinimized",
+                "SLSWindowIsMinimizedInSpace",
+                "SLSWindowGetMinimized",
+                "SLSGetWindowIsMinimized",
+                "SLSWindowIsMiniaturized",
+                "CGSWindowIsMinimized",
+                "CGSIsWindowMinimized",
+                "_SLSWindowIsMinimized",
+                "_CGSWindowIsMinimized",
+                "SLSManagedWindowIsMinimized",
+            ]
+            for name in names {
+                guard let sym = dlsym(sky, name) ?? dlsym(dlopen(nil, RTLD_NOW), name) else { continue }
+                let fn = unsafeBitCast(sym, to: Fn.self)
+                return (name, { wid in fn(cid, UInt32(wid)) })
+            }
+            return ("missing", nil)
+        }()
+    }
+    return SkyMin.resolved
+}
+
+func slsMinimized(_ wid: CGWindowID) -> Bool? {
+    guard wid != 0 else { return nil }
+    return slsMinimizedSymbol().call?(wid)
+}
+
+struct DockMinimized {
+    var ids: Set<Int> = []
+    var titles: Set<String> = []
+    var items: [String] = []
+}
+
+func dockMinimizedInfo() -> DockMinimized {
+    var found = DockMinimized()
+    var seen = 0
+    guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return found }
+    collectDockMinimized(AXUIElementCreateApplication(dock.processIdentifier), &found, 0, &seen)
+    return found
+}
+
+func collectDockMinimized(_ element: AXUIElement, _ found: inout DockMinimized, _ depth: Int, _ seen: inout Int) {
+    if depth > 6 || seen > 800 { return }
+    seen += 1
+    let role = roleName(element)
+    let sub = axString(element, "AXSubrole")
+    let title = axString(element, AX.title).trimmingCharacters(in: .whitespacesAndNewlines)
+    let described = axString(element, "AXDescription").trimmingCharacters(in: .whitespacesAndNewlines)
+    if found.items.count < 24 && (role == "AXDockItem" || role == "AXList" || sub.lowercased().contains("minimized")) {
+        found.items.append("\(role)/\(sub)/\(title)")
+    }
+    if let wid = axWindowID(element), wid != 0 { found.ids.insert(Int(wid)) }
+    for value in windowIdentifierList(element) where value != 0 { found.ids.insert(value) }
+    let minimizedItem = role == "AXDockItem" && sub.lowercased().contains("minimized")
+    if minimizedItem {
+        for name in [title, described] {
+            let folded = name.lowercased()
+            if !folded.isEmpty { found.titles.insert(folded) }
+        }
+    }
+    for child in children(element) {
+        collectDockMinimized(child, &found, depth + 1, &seen)
+    }
+}
+
+func titlesMatch(_ windowTitle: String, _ dockTitle: String) -> Bool {
+    let window = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let dock = dockTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if window.isEmpty || dock.isEmpty { return false }
+    if window == dock { return true }
+    let stem = (window as NSString).deletingPathExtension.lowercased()
+    if !stem.isEmpty && stem == dock { return true }
+    return false
+}
+
+func shelvedRead(_ window: AXUIElement, _ appIsFront: Bool) -> (MinimizedRead, CGWindowID, String) {
+    let box = windowGeometry(window)
+    let probe = axMinimizedProbe(window)
+    let ax = probe.0
+    let title = axString(window, AX.title).trimmingCharacters(in: .whitespacesAndNewlines)
+    let dockByID = box.wid != 0 && (dockIDsForScan?.contains(Int(box.wid)) ?? false)
+    let dockByTitle = dockTitlesForScan?.contains { titlesMatch(title, $0) } ?? false
+    let dock = dockByID || dockByTitle
+    let sls = slsMinimized(box.wid)
+    let record = box.wid == 0 ? nil : cgWindowRecord(box.wid)
+    let onScreen: Bool? = record.map { cgOnScreen($0) }
+    let decision = minimizedDecision(ax, dock, sls, onScreen, false, box.axW, box.axH, box.cgW, box.cgH)
+    let layer = record.flatMap { cgLayer($0) }.map(String.init) ?? "none"
+    let onText = onScreen.map { $0 ? "1" : "0" } ?? "none"
+    let slsText = sls.map { $0 ? "1" : "0" } ?? "none"
+    let text = "src=AXWindows wid=\(box.wid) axMin=\(ax) axProbe=\(probe.1) dock=\(dock) title=\(title) sls=\(slsText) slsSym=\(slsMinimizedSymbol().name) axFrame=\(box.axW)x\(box.axH) cg=\(box.cgW)x\(box.cgH) layer=\(layer) onScreen=\(onText) front=\(appIsFront) minimized=\(decision.minimized) reason=\(decision.reason)"
+    return (decision, box.wid, text)
+}
+
+func windowIsParked(_ window: AXUIElement) -> Bool {
+    if minimizedFlag(window) { return true }
+    let box = windowGeometry(window)
+    return isStripTile(box.axW, box.axH, box.cgW, box.cgH)
+}
+
+func setWindowFrame(_ window: AXUIElement, _ frame: CGRect) {
+    var origin = frame.origin
+    var size = frame.size
+    if let point = AXValueCreate(.cgPoint, &origin) {
+        _ = AXUIElementSetAttributeValue(window, AX.position as CFString, point)
+    }
+    if let box = AXValueCreate(.cgSize, &size) {
+        _ = AXUIElementSetAttributeValue(window, AX.size as CFString, box)
+    }
+}
+
+func cgWindowOnStage(_ wid: CGWindowID) -> Bool {
+    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return false }
+    return bounds.width >= 200 && bounds.height >= 200
+}
+
+func cgWindowSize(_ wid: CGWindowID) -> String {
+    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return "missing" }
+    return "\(Int(bounds.width.rounded()))x\(Int(bounds.height.rounded()))"
+}
+
+func axParent(_ element: AXUIElement) -> AXUIElement? {
+    guard let raw = axCopy(element, AX.parent), let parent = axElementValue(raw) else { return nil }
+    return parent
+}
+
+func waitOnStage(_ wid: CGWindowID, _ seconds: Double) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if cgWindowOnStage(wid) { return true }
+        pump(0.05)
+    }
+    return cgWindowOnStage(wid)
+}
+
+func orderWindowOnStage(_ wid: CGWindowID) -> String {
+    let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+    guard let connectionSymbol = dlsym(sky, "SLSMainConnectionID") ?? dlsym(dlopen(nil, RTLD_NOW), "SLSMainConnectionID") else {
+        return "SLSMainConnectionID symbol missing"
+    }
+    typealias ConnectionFn = @convention(c) () -> Int32
+    let connection = unsafeBitCast(connectionSymbol, to: ConnectionFn.self)()
+    guard let orderSymbol = dlsym(sky, "CGSOrderWindow") ?? dlsym(dlopen(nil, RTLD_NOW), "CGSOrderWindow") else {
+        return "CGSOrderWindow symbol missing \(cgWindowSize(wid))"
+    }
+    typealias OrderFn = @convention(c) (Int32, UInt32, Int32, UInt32) -> Int32
+    let order = unsafeBitCast(orderSymbol, to: OrderFn.self)
+    let status = order(connection, UInt32(wid), 1, 0)
+    return "CGSOrderWindow status \(status) \(cgWindowSize(wid))"
+}
+
+/// Pull a Stage Manager strip window back onto the stage at its accessibility size.
+/// Does not activate the owning app, and leaves the window on stage when it succeeds.
+func stageParkedWindow(_ window: AXUIElement, _ wid: CGWindowID, _ axFrame: CGRect) -> Bool {
+    captureNote("stage parked window without activating \(cgWindowSize(wid))")
+    raiseMinimized(window)
+    captureNote("AXMinimized=false \(cgWindowSize(wid))")
+    if waitOnStage(wid, 0.2) { captureNote("window on stage"); return true }
+    if let app = axParent(window) {
+        _ = AXUIElementSetAttributeValue(app, "AXMainWindow" as CFString, window)
+        captureNote("AXMain \(cgWindowSize(wid))")
+        if waitOnStage(wid, 0.3) { captureNote("window on stage"); return true }
+    }
+    _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
+    captureNote("AXRaise \(cgWindowSize(wid))")
+    if waitOnStage(wid, 0.3) { captureNote("window on stage"); return true }
+    captureNote(orderWindowOnStage(wid))
+    if waitOnStage(wid, 0.4) { captureNote("window on stage"); return true }
+    captureNote("stage restore failed \(cgWindowSize(wid))")
+    return false
+}
+
+func stagePointSize(_ wid: CGWindowID) -> (Int, Int)? {
+    guard let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]) else { return nil }
+    return (Int(bounds.width.rounded()), Int(bounds.height.rounded()))
+}
+
+struct PendingUndo {
+    var app: NSRunningApplication
+    var ownerPid: pid_t
+    var wid: CGWindowID
+}
+
+var pendingUndo: PendingUndo?
+var addToStageAt: TimeInterval = 0
+var addToStageMach: Double = 0
+var addToStageWall: TimeInterval = 0
+var getAppStartedAt: TimeInterval = 0
+var undoArmed = false
+/// Reactivate the previous app this long after AXAddToStage. The reference lands at ~54–77 ms.
+let undoDelay: TimeInterval = 0.06
+var undoDue: TimeInterval = 0
+
+struct StagedCapture {
+    var window: SCWindow
+    var element: AXUIElement
+    var wid: CGWindowID
+    var at: Date
+}
+
+var stagedCapture: StagedCapture?
+var stageWindowPending = false
+var stageFetch: ShareBox?
+var captureWarm: ShareBox?
+/// Stream opened while the window is still parked, so AXAddToStage does not pay stream startup.
+var liveCapture: LiveCapture?
+/// Set for this walk even if the stream object is cleared before the unpark branch.
+var streamArmed = false
+var streamGeneration = 0
+var streamStartAt: TimeInterval = 0
+var streamStartTraced = false
+/// Set for the AXAddToStage that belongs to the current stream generation.
+var stageNoted = false
+/// Set when a restore's target app was already front (minimised into the strip). The next
+/// tree pays the same discarded capture warm-up as getApp. Switch-park leaves this false.
+var warmFrontRestore = false
+/// AXMain from the accessibility walk, before a capture stream can make the window main.
+var preStreamMain: Bool?
+var usedPreStreamMain = false
+/// Measured at the start of the walk, before a stream or AXAddToStage can clear AXMinimized.
+var earlyMinimized: Bool?
+var earlyMinimizedWid: CGWindowID = 0
+var earlyHidden = false
+var dockIDsForScan: Set<Int>?
+var dockTitlesForScan: Set<String>?
+
+func consumePreStreamMain(_ live: Bool) -> Bool {
+    if let cached = preStreamMain {
+        preStreamMain = nil
+        usedPreStreamMain = true
+        return cached
+    }
+    usedPreStreamMain = false
+    return live
+}
+
+/// Bring a strip or minimised window back. A WindowManager strip item is added with AXAddToStage.
+/// That replaces the AXMinimized true/false toggle. A classic minimised window with no strip item
+/// is unminimised with AXMinimized=false.
+/// The focus decision is taken from this pre-restore snapshot. Only a getApp read omits the
+/// focus line, and only when AXMain was false. The focus undo is deferred so it does not
+/// delay captureStart.
+func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ early: Bool = false) -> [String: Any] {
+    if earlyHidden {
+        return ["omitFocus": false, "main": false, "front": false, "restored": false, "minimized": false, "parked": false]
+    }
+    // getAXState of a window whose app is already front. The full window list was
+    // running before AXAddToStage and pushing motion to 74–80 ms (ref 49–60).
+    // Switch-park and getApp keep that list first.
+    if early, let wid = axWindowID(window) {
+        let previous = NSWorkspace.shared.frontmostApplication
+        var ownerPid: pid_t = 0
+        AXUIElementGetPid(window, &ownerPid)
+        if previous?.processIdentifier == ownerPid, let button = stripButton(containing: wid) {
+            let minimized = minimizedFlag(window)
+            let isMain = consumePreStreamMain(boolAttr(window, "AXMain") == true)
+            let omitFocus = !isMain
+            trace("shelved", "min=\(minimized) main=\(isMain)")
+            trace("focus", "omit=\(omitFocus) main=\(isMain) front=true pre=\(usedPreStreamMain)")
+            _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
+            _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
+            noteAddToStage()
+            trace("addToStage", "wid=\(wid)")
+            trace("unpark", "addToStage" + msSinceGetAppStart())
+            if settle { waitUntilCGMatchesAX(window, wid) }
+            return ["omitFocus": omitFocus, "main": isMain, "front": true, "restored": true, "minimized": minimized, "parked": true]
+        }
+    }
+    let liveMinimized = minimizedFlag(window)
+    let widForEarly = axWindowID(window) ?? 0
+    let minimized = (earlyMinimized == true && (earlyMinimizedWid == 0 || earlyMinimizedWid == widForEarly)) ? true : liveMinimized
+    let parked = windowIsParked(window) || minimized
+    let unchanged = ["omitFocus": false, "main": false, "front": false, "restored": false, "minimized": minimized, "parked": parked] as [String: Any]
+    if !minimized && !parked {
+        preStreamMain = nil
+        return unchanged
+    }
+    guard let wid = axWindowID(window) else {
+        preStreamMain = nil
+        if minimized {
+            _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+        }
+        return unchanged
+    }
+    let previous = NSWorkspace.shared.frontmostApplication
+    var ownerPid: pid_t = 0
+    AXUIElementGetPid(window, &ownerPid)
+    let isMain = consumePreStreamMain(boolAttr(window, "AXMain") == true)
+    let targetFront = previous?.processIdentifier == ownerPid
+    let omitFocus = !isMain
+    trace("shelved", "min=\(minimized) main=\(isMain)")
+    trace("focus", "omit=\(omitFocus) main=\(isMain) front=\(targetFront) pre=\(usedPreStreamMain)")
+    // The reference raises first. On a parked window this orders it below the active app and changes nothing visible.
+    _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
+    if let button = stripButton(containing: wid) {
+        _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
+        // Minimised into the strip: that app is already front, so this does not run and it stays front.
+        // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
+        noteAddToStage()
+        trace("addToStage", "wid=\(wid)")
+        trace("unpark", "addToStage" + msSinceGetAppStart())
+        if !minimized, let previous, previous.processIdentifier != ownerPid {
+            pendingUndo = PendingUndo(app: previous, ownerPid: ownerPid, wid: wid)
+            // Arm the undo now. It fires on a short delay, not when the capture returns.
+            armUndo()
+        }
+        if settle {
+            waitUntilCGMatchesAX(window, wid)
+        }
+        return ["omitFocus": omitFocus, "main": isMain, "front": targetFront, "restored": true, "minimized": minimized, "parked": parked]
+    }
+    if minimized {
+        _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+        trace("unpark", "minimized" + msSinceGetAppStart())
+        if settle { waitUntilCGMatchesAX(window, wid) }
+    }
+    return ["omitFocus": omitFocus, "main": isMain, "front": targetFront, "restored": true, "minimized": minimized, "parked": parked]
+}
+
+func windowIdentifierList(_ element: AXUIElement) -> [Int] {
+    guard let raw = axCopy(element, "AXWindowsIDs") else { return [] }
+    if let values = raw as? [Int] { return values }
+    if let values = raw as? [NSNumber] { return values.map { $0.intValue } }
+    guard let values = raw as? NSArray else { return [] }
+    return values.compactMap { item in (item as? NSNumber)?.intValue }
+}
+
+/// WindowManager: application, AXGroup, AXList, AXButton. The button's AXWindowsIDs holds CG window ids.
+func stripButton(containing wid: CGWindowID) -> AXUIElement? {
+    let target = Int(wid)
+    guard target != 0,
+          let manager = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.WindowManager").first
+    else { return nil }
+    let application = AXUIElementCreateApplication(manager.processIdentifier)
+    for group in children(application) where roleName(group) == "AXGroup" {
+        for list in children(group) where roleName(list) == "AXList" {
+            for button in children(list) where roleName(button) == "AXButton" {
+                if windowIdentifierList(button).contains(target) { return button }
+            }
+        }
+    }
+    return nil
+}
+
+func reactivatePrevious(_ app: NSRunningApplication) {
+    // activateIgnoringOtherApps is NSApplication.ActivationOptions raw value 2.
+    // SetFrontProcess does not hop to the main thread, so a capture holding that thread
+    // cannot stall the undo for the length of the screenshot.
+    typealias GetFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32
+    typealias SetFn = @convention(c) (UnsafeMutableRawPointer) -> Int32
+    if let getSym = dlsym(dlopen(nil, RTLD_NOW), "GetProcessForPID"),
+       let setSym = dlsym(dlopen(nil, RTLD_NOW), "SetFrontProcess") {
+        let getPID = unsafeBitCast(getSym, to: GetFn.self)
+        let setFront = unsafeBitCast(setSym, to: SetFn.self)
+        var psn = (high: UInt32(0), low: UInt32(0))
+        let status = withUnsafeMutablePointer(to: &psn) { pointer -> Int32 in
+            let raw = UnsafeMutableRawPointer(pointer)
+            let found = getPID(app.processIdentifier, raw)
+            if found != 0 { return found }
+            return setFront(raw)
+        }
+        if status == 0 { return }
+    }
+    _ = app.activate(options: NSApplication.ActivationOptions(rawValue: 2))
+}
+
+func msSinceAddToStage() -> String {
+    guard addToStageAt > 0 else { return "" }
+    return String(format: " dt=%.0f", (ProcessInfo.processInfo.systemUptime - addToStageAt) * 1000)
+}
+
+func machSecondsNow() -> Double {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    let ticks = Double(mach_absolute_time())
+    let denom = Double(max(info.denom, 1))
+    return ticks * Double(info.numer) / denom / 1_000_000_000
+}
+
+func timebaseParts() -> (numer: Double, denom: Double) {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    return (Double(info.numer), Double(max(info.denom, 1)))
+}
+
+func noteAddToStage() {
+    addToStageAt = ProcessInfo.processInfo.systemUptime
+    addToStageMach = machSecondsNow()
+    addToStageWall = Date().timeIntervalSince1970
+    stageNoted = true
+    liveCapture?.stamp()
+    if let live = liveCapture {
+        trace("frameBase", live.baselineTrace())
+    } else {
+        trace("frameBase", String(format: "rect=none frames=0 addMach=%.3f addUptime=%.3f", addToStageMach, addToStageAt))
+    }
+    traceStreamStartIfNeeded()
+}
+
+func markStreamStart(_ generation: Int) {
+    guard generation == streamGeneration else { return }
+    streamStartAt = ProcessInfo.processInfo.systemUptime
+    traceStreamStartIfNeeded()
+}
+
+func traceStreamStartIfNeeded() {
+    guard stageNoted, streamStartAt > 0, !streamStartTraced else { return }
+    streamStartTraced = true
+    trace("streamStart", String(format: "dt=%.0f", (streamStartAt - addToStageAt) * 1000))
+}
+
+func msSinceGetAppStart() -> String {
+    guard getAppStartedAt > 0 else { return "" }
+    return String(format: " since=%.0f", (ProcessInfo.processInfo.systemUptime - getAppStartedAt) * 1000)
+}
+
+/// A Stage Manager thumbnail, such as 64×129. A window that is already leaving the strip
+/// (111×312) is not one: one side has opened up.
+func isStripTile(_ size: (Int, Int)) -> Bool {
+    size.0 <= 200 && size.1 <= 200
+}
+
+func armUndo() {
+    guard let pending = pendingUndo, !undoArmed else { return }
+    undoArmed = true
+    let origin = addToStageAt > 0 ? addToStageAt : ProcessInfo.processInfo.systemUptime
+    undoDue = origin + undoDelay
+    let app = pending.app
+    let ownerPid = pending.ownerPid
+    trace("undoBegin", "pid=\(ownerPid)" + msSinceAddToStage())
+    // Not the capture run loop. A blocked main thread was holding this until captureStart.
+    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + undoDelay) {
+        reactivatePrevious(app)
+        trace("undoEnd", "pid=\(ownerPid)" + msSinceAddToStage())
+        let loop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) {
+            if pendingUndo?.ownerPid == ownerPid {
+                pendingUndo = nil
+                undoArmed = false
+                undoDue = 0
+            }
+        }
+        CFRunLoopWakeUp(loop)
+    }
+}
+
+func finishPendingUndo() {
+    if pendingUndo != nil && !undoArmed { armUndo() }
+}
+
+func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ wid: CGWindowID) {
+    let deadline = Date().addingTimeInterval(1)
+    while Date() < deadline {
+        pump(0.004)
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPid {
+            traceCG("targetFront", wid)
+            reactivatePrevious(previous)
+            traceCG("undo", wid)
+            return
+        }
+    }
+    trace("undoTimeout", "pid=\(ownerPid)")
+}
+
+/// Trace lines are `opensky trace t=<seconds since boot> wall=<unix> <event> <detail>`.
+/// `OPENSKY_TRACE=1` prints them on stderr. `OPENSKY_TRACE_FILE=<path>` appends the same lines.
+/// Events:
+/// - `shelved min=<bool> main=<bool>` before AXRaise. Minimised windows are `main=false`. Parked-by-switching is `main=true`.
+/// - `focus omit=<bool> main=<bool> front=<bool>` from that same pre-restore snapshot. Only the getApp read that restored a `main=false` window omits the focus line.
+/// - `windowList ready=<bool>` when the ScreenCaptureKit list returns, before AXAddToStage.
+/// - `addToStage cg=<w>x<h>` is the origin for the `dt=<ms>` fields below.
+/// - `scWindow hit=<bool> n=<count>` after the prefetched list is searched, before AXAddToStage.
+/// - `streamStart dt=<ms>` when the capture stream is started. Negative when that is before AXAddToStage.
+/// - `handoff dt=<ms>` immediately after AXAddToStage, before any capture work.
+/// - `undoBegin dt=<ms>` when the focus undo is armed. A global queue fires it `undoDelay` later, not the capture loop.
+/// - `liveFrame ax=<w>x<h> cg=<w>x<h> dt=<ms>` AX size and a fresh CGWindowListCopyWindowInfo read at capture time.
+/// - `filter px=<w>x<h> dt=<ms>` after the content filter is built. `px` is points × backing scale.
+/// - `captureStart cg=<w>x<h> px=<w>x<h> dt=<ms>` immediately before SCScreenshotManager.captureImage.
+/// - `captureRetry cg=<w>x<h>` when that frame is still a strip tile. One retry, then the image is returned.
+/// - `undoEnd pid=<pid> cg=<w>x<h> dt=<ms>` when the previous app is reactivated, about 60 ms after addToStage.
+/// - `targetFront cg=<w>x<h>`
+/// - `undo cg=<w>x<h> dt=<ms>`
+/// - `undoTimeout pid=<pid>`
+/// - `captureEnd cg=<w>x<h> image=<w>x<h> reported=<w>x<h> dt=<ms>`
+/// - `captureMiss wid=<id>`
+func traceOn() -> Bool {
+    ProcessInfo.processInfo.environment["OPENSKY_TRACE"] == "1"
+}
+
+func trace(_ event: String, _ detail: String = "") {
+    let line = String(format: "opensky trace t=%.3f wall=%.3f ", ProcessInfo.processInfo.systemUptime, Date().timeIntervalSince1970) + event + " " + detail + "\n"
+    if traceOn() {
+        fputs(line, stderr)
+    }
+    guard let path = ProcessInfo.processInfo.environment["OPENSKY_TRACE_FILE"], !path.isEmpty else { return }
+    guard let data = line.data(using: .utf8) else { return }
+    if !FileManager.default.fileExists(atPath: path) {
+        FileManager.default.createFile(atPath: path, contents: nil)
+    }
+    guard let handle = FileHandle(forWritingAtPath: path) else { return }
+    do {
+        try handle.seekToEnd()
+        try handle.write(contentsOf: data)
+        try handle.close()
+    } catch {
+        try? handle.close()
+    }
+}
+
+func traceCG(_ event: String, _ wid: CGWindowID) {
+    if let size = stagePointSize(wid) {
+        trace(event, "cg=\(size.0)x\(size.1)")
+    } else {
+        trace(event, "cg=missing")
+    }
+}
+
+func waitUntilCGMatchesAX(_ window: AXUIElement, _ wid: CGWindowID) {
+    let deadline = Date().addingTimeInterval(1.5)
+    while Date() < deadline {
+        guard let frame = axFrame(window), let size = stagePointSize(wid) else {
+            pump(0.02)
+            continue
+        }
+        let width = Int(frame.width.rounded())
+        let height = Int(frame.height.rounded())
+        if abs(size.0 - width) <= 2 && abs(size.1 - height) <= 2 { return }
+        pump(0.02)
+    }
+}
+
+func raiseMinimized(_ window: AXUIElement) {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return }
+    let minimized: Bool
+    if let flag = value as? Bool {
+        minimized = flag
+    } else if let number = value as? NSNumber {
+        minimized = number.boolValue
+    } else {
+        return
+    }
+    if minimized {
+        _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
+    }
+}
+
 func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
+    raiseMinimized(tree.windowElement)
     clearRecentCaret()
     if try performedAccessibilityClick(message, tree) { return }
     if message["accessibilityOnly"] as? Bool == true {
@@ -2052,10 +2981,36 @@ func postCommandV(_ app: NSRunningApplication) throws {
     try postKey(9, false, .maskCommand, app)
 }
 
+func firstTextArea(_ element: AXUIElement, _ depth: Int) -> AXUIElement? {
+    if depth > 6 { return nil }
+    if roleName(element) == "AXTextArea" && valueIsSettable(element) { return element }
+    for child in children(element).prefix(30) {
+        if let found = firstTextArea(child, depth + 1) { return found }
+    }
+    return nil
+}
+
+func waitForOwnedText(_ app: NSRunningApplication) -> AXUIElement? {
+    let first = Date().addingTimeInterval(0.4)
+    while Date() < first {
+        if let focused = ownedFocusedText(app) { return focused }
+        pump(0.05)
+    }
+    if let window = focusedWindow(elementApp(app)), let area = firstTextArea(window, 0) {
+        focusElement(area, app)
+    }
+    let second = Date().addingTimeInterval(0.3)
+    while Date() < second {
+        if let focused = ownedFocusedText(app) { return focused }
+        pump(0.05)
+    }
+    return ownedFocusedText(app)
+}
+
 func deliverPaste(_ app: NSRunningApplication) throws {
     let rich = pasteboardHTML()
     if !rich.isEmpty {
-        guard let focused = ownedFocusedText(app) else {
+        guard let focused = waitForOwnedText(app) else {
             try fail("no_focused_element", "No focused text element in the target app")
         }
         focusElement(focused, app)
@@ -2352,6 +3307,37 @@ func imageIsBlank(_ image: CGImage) -> Bool {
     return blank
 }
 
+/// Retag pixels with the main display profile. ImageIO then writes that profile into an APP2 ICC segment.
+/// The profile's description is "Display". The samples themselves are unchanged.
+func imageTaggedWithDisplayProfile(_ image: CGImage) -> CGImage {
+    let space = CGDisplayCopyColorSpace(CGMainDisplayID())
+    guard let data = image.dataProvider?.data,
+          let provider = CGDataProvider(data: data) else { return image }
+    let info = CGBitmapInfo(rawValue: image.bitmapInfo.rawValue | image.alphaInfo.rawValue)
+    return CGImage(
+        width: image.width,
+        height: image.height,
+        bitsPerComponent: image.bitsPerComponent,
+        bitsPerPixel: image.bitsPerPixel,
+        bytesPerRow: image.bytesPerRow,
+        space: space,
+        bitmapInfo: info,
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: image.shouldInterpolate,
+        intent: image.renderingIntent
+    ) ?? image
+}
+
+func jpegEncoded(_ image: CGImage) -> Data? {
+    let tagged = imageTaggedWithDisplayProfile(image)
+    let data = NSBitmapImageRep(cgImage: tagged).representation(using: .jpeg, properties: [.compressionFactor: 0.80])
+    if let data {
+        trace("jpeg", "w=\(image.width) h=\(image.height) bytes=\(data.count)")
+    }
+    return data
+}
+
 func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     let targetW = max(width, 1)
     let targetH = max(height, 1)
@@ -2365,14 +3351,21 @@ func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
         space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: bitmapInfo
     ) {
+        // Keep the captured aspect. Short frames sit at the top; the remainder is white.
+        let srcW = max(CGFloat(image.width), 1)
+        let srcH = max(CGFloat(image.height), 1)
+        let fit = min(CGFloat(targetW) / srcW, CGFloat(targetH) / srcH)
+        let drawW = srcW * fit
+        let drawH = srcH * fit
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
         context.interpolationQuality = .medium
-        context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(targetW), height: CGFloat(targetH)))
-        if let copy = context.makeImage(),
-           let data = NSBitmapImageRep(cgImage: copy).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+        context.draw(image, in: CGRect(x: 0, y: CGFloat(targetH) - drawH, width: drawW, height: drawH))
+        if let copy = context.makeImage(), let data = jpegEncoded(copy) {
             return data
         }
     }
-    return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+    return jpegEncoded(image)
 }
 
 final class CapturedShot: @unchecked Sendable {
@@ -2601,7 +3594,7 @@ func coveredCropMessage(_ coverage: String) -> String? {
 }
 
 @MainActor
-func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true) async throws -> CGImage {
+func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool = false, _ ignoreShadows: Bool = true, _ scaleToFit: Bool = true) async throws -> CGImage {
     let filter: SCContentFilter
     let config = SCStreamConfiguration()
     config.width = max(pixelW, 1)
@@ -2610,7 +3603,7 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
     config.showsCursor = false
     config.capturesAudio = false
     config.pixelFormat = kCVPixelFormatType_32BGRA
-    config.scalesToFit = true
+    config.scalesToFit = scaleToFit
     if thumbnail, let display {
         filter = SCContentFilter(display: display, including: [window])
         let width = max(window.frame.width, 1)
@@ -2666,9 +3659,9 @@ func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect
 }
 
 @MainActor
-func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "") async -> (CGImage?, String?) {
+func captureOne(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ display: SCDisplay?, _ thumbnail: Bool, _ flipY: Bool, _ ignoreShadows: Bool = true, _ facts: String = "", _ scaleToFit: Bool = true) async -> (CGImage?, String?) {
     do {
-        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows), nil)
+        return (try await captureConfigured(window, pixelW, pixelH, display, thumbnail, flipY, ignoreShadows, scaleToFit), nil)
     } catch {
         return (nil, withWindowFacts(captureFailure(error), facts))
     }
@@ -2683,7 +3676,134 @@ func captureCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pix
     }
 }
 
-func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, String?, Int, Int) {
+typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+
+func captureWindowBacking(_ wid: CGWindowID, nominal: Bool = false) -> CGImage? {
+    guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage") else { return nil }
+    let create = unsafeBitCast(symbol, to: WindowImageFn.self)
+    let list: UInt32 = 1 << 3
+    // nominal is kCGWindowImageNominalResolution (1 << 4). The default path keeps
+    // boundsIgnoreFraming | bestResolution.
+    let imageOptions: UInt32 = nominal ? ((1 << 0) | (1 << 4)) : ((1 << 0) | (1 << 3))
+    return create(.null, list, UInt32(wid), imageOptions)?.takeRetainedValue()
+}
+
+func contentRect(_ image: CGImage) -> CGRect {
+    let width = image.width
+    let height = image.height
+    let full = CGRect(x: 0, y: 0, width: width, height: height)
+    if width < 2 || height < 2 { return full }
+    let step = max(1, max(width, height) / 160)
+    let sampleW = max(1, (width + step - 1) / step)
+    let sampleH = max(1, (height + step - 1) / step)
+    var pixels = [UInt8](repeating: 255, count: sampleW * sampleH * 4)
+    let rect: CGRect? = pixels.withUnsafeMutableBytes { raw in
+        guard let context = CGContext(
+            data: raw.baseAddress,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+        var minX = sampleW
+        var minY = sampleH
+        var maxX = 0
+        var maxY = 0
+        var index = 0
+        var pixel = 0
+        while index + 2 < raw.count {
+            let red = Int(raw[index])
+            let green = Int(raw[index + 1])
+            let blue = Int(raw[index + 2])
+            if red < 248 || green < 248 || blue < 248 {
+                let x = pixel % sampleW
+                let y = pixel / sampleW
+                minX = min(minX, x)
+                minY = min(minY, y)
+                maxX = max(maxX, x + 1)
+                maxY = max(maxY, y + 1)
+            }
+            index += 4
+            pixel += 1
+        }
+        if maxX <= minX || maxY <= minY { return full }
+        return CGRect(x: minX * step, y: minY * step, width: (maxX - minX) * step, height: (maxY - minY) * step).intersection(full)
+    }
+    return rect ?? full
+}
+
+func croppedContent(_ image: CGImage) -> CGImage {
+    let rect = contentRect(image)
+    let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    if rect.width >= full.width * 0.9 && rect.height >= full.height * 0.9 { return image }
+    return image.cropping(to: rect) ?? image
+}
+
+/// Tight bounds of pixels that are not the capture padding. A near-white edge row or column is padding.
+func opaqueBounds(_ image: CGImage) -> CGRect {
+    let width = image.width
+    let height = image.height
+    let full = CGRect(x: 0, y: 0, width: width, height: height)
+    if width < 2 || height < 2 { return full }
+    var pixels = [UInt8](repeating: 255, count: width * height * 4)
+    let found: CGRect? = pixels.withUnsafeMutableBytes { raw in
+        guard let context = CGContext(
+            data: raw.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .none
+        context.draw(image, in: full)
+        func content(_ pixel: Int) -> Bool {
+            let index = pixel * 4
+            if index + 2 >= raw.count { return false }
+            return Int(raw[index]) < 250 || Int(raw[index + 1]) < 250 || Int(raw[index + 2]) < 250
+        }
+        var minX = width
+        var minY = height
+        var maxX = 0
+        var maxY = 0
+        var pixel = 0
+        let count = width * height
+        while pixel < count {
+            if content(pixel) {
+                let x = pixel % width
+                let y = pixel / width
+                minX = min(minX, x)
+                minY = min(minY, y)
+                maxX = max(maxX, x + 1)
+                maxY = max(maxY, y + 1)
+            }
+            pixel += 1
+        }
+        if maxX <= minX || maxY <= minY { return full }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+    return found ?? full
+}
+
+func cropOpaque(_ image: CGImage) -> CGImage {
+    let rect = opaqueBounds(image)
+    let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    if rect.equalTo(full) { return image }
+    return image.cropping(to: rect) ?? image
+}
+
+func captureNote(_ message: String) {
+    let line = "opensky capture: \(message)\n"
+    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+}
+
+@MainActor
+func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) async -> (Data?, String?, Int, Int) {
     connectWindowServer()
     let box = CapturedShot()
     let axW = max(Int(axFrame.width), 1)
@@ -2709,14 +3829,16 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 box.message = "Window \(wid) is not a document window."
                 return
             }
-            if onScreenStrip(window, record, axW, axH) {
-                box.data = nil
-                box.message = "The window is not visible."
-                return
-            }
-            let scale = backingScale(axFrame)
-            let fullW = max(Int((axFrame.width * scale).rounded()), 1)
-            let fullH = max(Int((axFrame.height * scale).rounded()), 1)
+            let parked = onScreenStrip(window, record, axW, axH)
+            let liveW = max(Int(window.frame.width.rounded()), 1)
+            let liveH = max(Int(window.frame.height.rounded()), 1)
+            // While a strip window is growing, AX stays at the final frame. Use the live
+            // frame at this moment so the JPEG matches the animation, not 610×860.
+            let growing = abs(liveW - axW) > 2 || abs(liveH - axH) > 2
+            let basis = (parked || growing) ? window.frame : axFrame
+            let scale = backingScale(basis)
+            let fullW = max(Int((basis.width * scale).rounded()), 1)
+            let fullH = max(Int((basis.height * scale).rounded()), 1)
             let shareArea = max(window.frame.width, 1) * max(window.frame.height, 1)
             let axArea = max(axFrame.width, 1) * max(axFrame.height, 1)
             let sidebar = axArea > 10_000 && shareArea < axArea * 0.75
@@ -2728,11 +3850,6 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
             let thumbPointW = max(Int(window.frame.width.rounded()), 1)
             let thumbPointH = max(Int(window.frame.height.rounded()), 1)
             func keep(_ image: CGImage, _ pointW: Int, _ pointH: Int) -> Bool {
-                if captureSaysNotVisible(box.message) || stripThumbnail(pointW, pointH, axW, axH) {
-                    box.data = nil
-                    box.message = "The window is not visible."
-                    return false
-                }
                 if imageIsBlank(image) { return false }
                 box.data = jpegData(image, pointW, pointH)
                 if box.data == nil {
@@ -2749,16 +3866,26 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 guard let image = shot.0 else { return false }
                 return keep(image, pointW, pointH)
             }
-            if sidebar {
+            if sidebar && !parked {
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
             }
-            if kept(await captureOne(window, fullW, fullH, nil, false, false, true, facts), axW, axH) { return }
+            if parked, let backing = captureWindowBacking(window.windowID) {
+                let image = croppedContent(backing)
+                captureNote("CGWindowListCreateImage boundsIgnoreFraming|bestResolution \(image.width)x\(image.height)")
+                if !growing && image.width >= 200 && image.height >= 200 {
+                    if keep(image, axW, axH) { return }
+                } else if keep(image, liveW, liveH) { return }
+            }
+            let pointW = max(Int(basis.width.rounded()), 1)
+            let pointH = max(Int(basis.height.rounded()), 1)
+            if kept(await captureOne(window, fullW, fullH, nil, false, false, true, facts, !parked), pointW, pointH) { return }
             if box.message?.lowercased().contains("invalid parameter") == true {
-                if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts), axW, axH) { return }
+                if kept(await captureOne(window, fullW, fullH, nil, false, false, false, facts, !parked), pointW, pointH) { return }
             }
             var blockedCrop: String?
-            if let screen, let rect = displayCropRect(window, axFrame, screen) {
+            let cropSource: CGRect? = parked ? window.frame : displayCropRect(window, axFrame, screen)
+            if let screen, let rect = cropSource {
                 let cropScale = backingScale(rect)
                 let cropW = max(Int((rect.width * cropScale).rounded()), 1)
                 let cropH = max(Int((rect.height * cropScale).rounded()), 1)
@@ -2766,7 +3893,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                 let cropPointH = max(Int(rect.height.rounded()), 1)
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, true), cropPointW, cropPointH) { return }
                 if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, true), cropPointW, cropPointH) { return }
-                let coverage = windowCoverage(wid, rect)
+                let coverage = parked ? "window-only" : windowCoverage(wid, rect)
                 if coverage == "clear" {
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, false, facts, false), cropPointW, cropPointH) { return }
                     if kept(await captureCrop(screen, window, rect, cropW, cropH, true, facts, false), cropPointW, cropPointH) { return }
@@ -2774,14 +3901,9 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
                     blockedCrop = coveredCropMessage(coverage)
                 }
             }
-            if !sidebar {
+            if !sidebar && !parked {
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, false, true, facts), thumbPointW, thumbPointH) { return }
                 if kept(await captureOne(window, thumbW, thumbH, screen, true, true, true, facts), thumbPointW, thumbPointH) { return }
-            }
-            if captureSaysNotVisible(box.message) {
-                box.data = nil
-                box.message = "The window is not visible."
-                return
             }
             box.data = nil
             if let blockedCrop {
@@ -2794,7 +3916,10 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) -> (Data?, S
     }
     let deadline = Date().addingTimeInterval(12)
     while !box.done && Date() < deadline {
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        // Yield so the MainActor capture task runs. A nested run loop inside this command never did.
+        await Task.yield()
+        if box.done { break }
+        try? await Task.sleep(nanoseconds: 4_000_000)
     }
     if !box.done { return (nil, "Screen capture timed out.", axW, axH) }
     return (box.data, box.message, box.width, box.height)
@@ -2810,10 +3935,896 @@ func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String:
     ]
 }
 
-func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) -> [String: Any] {
+final class ShareBox: @unchecked Sendable {
+    var content: SCShareableContent?
+    var done = false
+}
+
+@MainActor
+func prefetchShareableWindows() async -> SCShareableContent? {
+    try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+}
+
+func kickStageFetch() {
+    let box = ShareBox()
+    stageFetch = box
+    Task { @MainActor in
+        box.content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        box.done = true
+    }
+}
+
+func kickCaptureWarmup(_ window: SCWindow) {
+    let box = ShareBox()
+    captureWarm = box
+    Task { @MainActor in
+        defer { box.done = true }
+        // FigVideoQueue setup. The pixels are discarded; getScreenshot reads the size later.
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let config = SCStreamConfiguration()
+        config.width = 320
+        config.height = 240
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        _ = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        trace("captureWarm", msSinceAddToStage())
+    }
+}
+
+func awaitShareBox(_ box: ShareBox) async {
+    let deadline = Date().addingTimeInterval(3)
+    while !box.done && Date() < deadline {
+        await Task.yield()
+        if box.done { break }
+        try? await Task.sleep(nanoseconds: 4_000_000)
+    }
+}
+
+struct MotionSample {
+    var status: Int?
+    var width: Double?
+    var height: Double?
+    var scale: Double?
+    var cgWidth: Double? = nil
+    var cgHeight: Double? = nil
+    var displayValue: Double?
+    var displayTimescale: Double?
+    var ptsValue: Double? = nil
+    var ptsTimescale: Double? = nil
+    var arrived: Double? = nil
+}
+
+struct MotionBase {
+    var width: Double?
+    var height: Double?
+    var scale: Double?
+    var cgWidth: Double? = nil
+    var cgHeight: Double? = nil
+}
+
+struct MotionClocks {
+    var addMach: Double
+    var addUptime: Double
+    var numer: Double
+    var denom: Double
+}
+
+struct MotionVerdict {
+    var accept: Bool
+    var reason: String
+    var clock: String
+    var display: Double?
+    var deltaMs: Double?
+}
+
+struct DisplayReading {
+    var seconds: Double
+    var ref: Double
+    var name: String
+    var kind: String
+    var delta: Double
+}
+
+func hostSeconds(_ ticks: Double, _ numer: Double, _ denom: Double) -> Double {
+    ticks * numer / denom / 1_000_000_000
+}
+
+func timeOptions(_ value: Double, _ timescale: Double?, _ clocks: MotionClocks) -> [(Double, String)] {
+    var options: [(Double, String)] = [
+        (value, "seconds"),
+        (hostSeconds(value, clocks.numer, clocks.denom), "ticks"),
+        (value / 1_000_000_000, "ns"),
+    ]
+    if let timescale, timescale != 0 {
+        options.insert((value / timescale, "cmtime"), at: 0)
+    }
+    return options
+}
+
+func resolveTime(_ value: Double?, _ timescale: Double?, _ clocks: MotionClocks) -> DisplayReading? {
+    guard let value else { return nil }
+    var best: DisplayReading?
+    for option in timeOptions(value, timescale, clocks) {
+        for (name, ref) in [("mach", clocks.addMach), ("uptime", clocks.addUptime)] {
+            let delta = abs(option.0 - ref)
+            if best == nil || delta < best!.delta {
+                best = DisplayReading(seconds: option.0, ref: ref, name: name, kind: option.1, delta: delta)
+            }
+        }
+    }
+    guard let best, best.delta <= 30 else { return nil }
+    return best
+}
+
+func verdictForTime(_ value: Double?, _ timescale: Double?, _ clocks: MotionClocks) -> MotionVerdict? {
+    guard let resolved = resolveTime(value, timescale, clocks) else { return nil }
+    let deltaMs = (resolved.seconds - resolved.ref) * 1000
+    let clock = resolved.name + "-" + resolved.kind
+    if resolved.seconds > resolved.ref {
+        return MotionVerdict(accept: true, reason: "display", clock: clock, display: resolved.seconds, deltaMs: deltaMs)
+    }
+    return MotionVerdict(accept: false, reason: "before", clock: clock, display: resolved.seconds, deltaMs: deltaMs)
+}
+
+/// Same rule as src/frame-filter.mjs. Status 0 is SCFrameStatus.complete.
+func frameShowsMotion(_ frame: MotionSample, _ baseline: MotionBase, _ clocks: MotionClocks) -> MotionVerdict {
+    if let status = frame.status, status != 0 {
+        return MotionVerdict(accept: false, reason: "status", clock: "", display: nil, deltaMs: nil)
+    }
+    let rectChanged = baseline.width != nil && baseline.height != nil && frame.width != nil && frame.height != nil
+        && (abs(frame.width! - baseline.width!) > 1 || abs(frame.height! - baseline.height!) > 1)
+    let scaleChanged = baseline.scale != nil && frame.scale != nil && abs(frame.scale! - baseline.scale!) > 0.01
+    let cgChanged = baseline.cgWidth != nil && baseline.cgHeight != nil && frame.cgWidth != nil && frame.cgHeight != nil
+        && (abs(frame.cgWidth! - baseline.cgWidth!) > 1 || abs(frame.cgHeight! - baseline.cgHeight!) > 1)
+    if cgChanged {
+        return MotionVerdict(accept: true, reason: "cg", clock: "", display: nil, deltaMs: nil)
+    }
+    if rectChanged || scaleChanged {
+        return MotionVerdict(accept: true, reason: rectChanged ? "rect" : "scale", clock: "", display: nil, deltaMs: nil)
+    }
+    // A timestamp after AXAddToStage is not motion. The on-screen size has to change.
+    return MotionVerdict(accept: false, reason: "same", clock: "", display: nil, deltaMs: nil)
+}
+
+func runFrameFilterSelfTest() -> Bool {
+    let numer = 125.0
+    let denom = 3.0
+    let addMach = 500_000.0
+    let addUptime = 120_000.0
+    let clocks = MotionClocks(addMach: addMach, addUptime: addUptime, numer: numer, denom: denom)
+    func ticks(_ seconds: Double) -> Double { seconds * 1_000_000_000 * denom / numer }
+    var ok = true
+    func check(_ name: String, _ condition: Bool) {
+        if !condition {
+            ok = false
+            fputs("frame filter fail \(name)\n", stderr)
+        }
+    }
+    let grown = frameShowsMotion(
+        MotionSample(status: 0, width: 140, height: 330, scale: nil, displayValue: ticks(addMach - 0.2), displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("rect", grown.accept && grown.reason == "rect")
+    let early = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: ticks(addMach - 0.03), displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("before", !early.accept && early.reason == "same")
+    var later = MotionSample(status: 0, width: 170, height: 240, scale: nil, displayValue: ticks(addMach + 0.02), displayTimescale: nil)
+    later.cgWidth = 64
+    later.cgHeight = 127
+    var laterBase = MotionBase(width: 170, height: 240, scale: nil)
+    laterBase.cgWidth = 64
+    laterBase.cgHeight = 127
+    let still = frameShowsMotion(later, laterBase, clocks)
+    check("time-not-motion", !still.accept && still.reason == "same")
+    var moved = later
+    moved.cgWidth = 112
+    moved.cgHeight = 294
+    let cg = frameShowsMotion(moved, laterBase, clocks)
+    check("cg", cg.accept && cg.reason == "cg")
+    let cmtime = resolveTime((addMach + 0.04) * 1_000_000_000, 1_000_000_000, clocks)
+    check("cmtime", cmtime?.name == "mach" && cmtime?.kind == "cmtime")
+    for status in [1, 2, 3, 4, 5] {
+        let idle = frameShowsMotion(
+            MotionSample(status: status, width: 200, height: 400, scale: nil, displayValue: ticks(addMach + 1), displayTimescale: nil),
+            MotionBase(width: 23, height: 124, scale: nil),
+            clocks
+        )
+        check("status\(status)", !idle.accept && idle.reason == "status")
+    }
+    let unknown = frameShowsMotion(
+        MotionSample(status: nil, width: 80, height: 244, scale: nil, displayValue: nil, displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("unknown", unknown.accept && unknown.reason == "rect")
+    let scaled = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: 1, displayValue: ticks(addMach - 1), displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: 2),
+        clocks
+    )
+    check("scale", scaled.accept && scaled.reason == "scale")
+    let neither = frameShowsMotion(
+        MotionSample(status: 0, width: 23, height: 124, scale: nil, displayValue: 12, displayTimescale: nil),
+        MotionBase(width: 23, height: 124, scale: nil),
+        clocks
+    )
+    check("clock", !neither.accept && neither.reason == "same")
+    let uptime = resolveTime(addUptime + 0.03, nil, clocks)
+    check("uptime", uptime?.name == "uptime" && uptime?.kind == "seconds")
+    let noTimeGrown = frameShowsMotion(
+        MotionSample(status: 0, width: 182, height: 386, scale: nil, displayValue: nil, displayTimescale: nil),
+        MotionBase(width: 170, height: 240, scale: nil),
+        clocks
+    )
+    check("no-time-rect", noTimeGrown.accept && noTimeGrown.reason == "rect")
+    let noTimeSame = frameShowsMotion(
+        MotionSample(status: 0, width: 170, height: 240, scale: nil, displayValue: nil, displayTimescale: nil),
+        MotionBase(width: 170, height: 240, scale: nil),
+        clocks
+    )
+    check("no-time-same", !noTimeSame.accept && noTimeSame.reason == "same")
+    check("min-ax", minimizedDecision(true, false, nil, true, false, 610, 860, 610, 860).minimized)
+    let parked = minimizedDecision(false, false, nil, true, false, 610, 860, 64, 127)
+    check("parked", !parked.minimized && parked.reason == "parked")
+    let frontParked = minimizedDecision(false, false, false, true, false, 610, 860, 64, 127)
+    check("front-parked", !frontParked.minimized && frontParked.reason == "parked")
+    let offscreen = minimizedDecision(false, false, nil, false, false, 610, 860, 610, 860)
+    check("offscreen", offscreen.minimized && offscreen.reason == "offscreen")
+    let hidden = minimizedDecision(false, false, nil, false, true, 610, 860, 64, 127)
+    check("hidden", !hidden.minimized && hidden.reason == "hidden")
+    let docked = minimizedDecision(false, true, false, true, false, 610, 860, 64, 130)
+    check("dock", docked.minimized && docked.reason == "dock")
+    let sls = minimizedDecision(false, false, true, true, false, 610, 860, 610, 860)
+    check("sls", sls.minimized && sls.reason == "sls")
+    let thumbnail = minimizedDecision(false, false, nil, true, false, 64, 130, 64, 130)
+    check("min-thumb", !thumbnail.minimized && thumbnail.reason == "shown")
+    let stage = minimizedDecision(false, false, nil, true, false, 610, 860, 610, 860)
+    check("min-stage", !stage.minimized && stage.reason == "shown")
+    let tickTime = resolveTime(ticks(addMach + 0.04), 1, clocks)
+    check("tick-cmtime", tickTime?.name == "mach" && tickTime?.kind == "ticks")
+    let badAttachment = resolveTime(12, nil, clocks)
+    let pts = resolveTime(ticks(addMach + 0.05), nil, clocks)
+    check("pts-fallback", badAttachment == nil && pts?.kind == "ticks" && (pts?.seconds ?? 0) > addMach)
+    return ok
+}
+
+struct MinimizedRead {
+    var minimized: Bool
+    var reason: String
+}
+
+func isStripTile(_ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> Bool {
+    guard axW >= 200, axH >= 200, cgW > 0, cgH > 0 else { return false }
+    let same = abs(cgW - axW) <= 2 && abs(cgH - axH) <= 2
+    return !same && (cgW <= 200 || cgH <= 200)
+}
+
+func minimizedDecision(_ axMinimized: Bool, _ inDock: Bool, _ slsMinimized: Bool?, _ onScreen: Bool?, _ appHidden: Bool, _ axW: Int, _ axH: Int, _ cgW: Int, _ cgH: Int) -> MinimizedRead {
+    if appHidden { return MinimizedRead(minimized: false, reason: "hidden") }
+    if axMinimized { return MinimizedRead(minimized: true, reason: "ax") }
+    if inDock { return MinimizedRead(minimized: true, reason: "dock") }
+    if slsMinimized == true { return MinimizedRead(minimized: true, reason: "sls") }
+    if onScreen == false { return MinimizedRead(minimized: true, reason: "offscreen") }
+    if isStripTile(axW, axH, cgW, cgH) { return MinimizedRead(minimized: false, reason: "parked") }
+    return MinimizedRead(minimized: false, reason: "shown")
+}
+
+struct StreamFrameInfo {
+    var sample: MotionSample
+    var keys: String
+    var timeSource: String
+    var rawDisplay: String
+    var ptsText: String
+}
+
+func rectFromAttachment(_ value: Any?) -> CGRect? {
+    guard let value else { return nil }
+    if let value = value as? NSValue { return value.rectValue }
+    if let dict = value as? NSDictionary, let rect = CGRect(dictionaryRepresentation: dict as CFDictionary) {
+        return rect
+    }
+    return nil
+}
+
+func fillDisplay(_ value: Any?, _ sample: inout MotionSample) -> Bool {
+    if let time = value as? CMTime, time.isValid, time.timescale != 0 {
+        sample.displayValue = Double(time.value)
+        sample.displayTimescale = Double(time.timescale)
+        return true
+    }
+    if let value = value as? NSValue {
+        var time = CMTime.zero
+        value.getValue(&time)
+        if time.isValid, time.timescale != 0 {
+            sample.displayValue = Double(time.value)
+            sample.displayTimescale = Double(time.timescale)
+            return true
+        }
+    }
+    if let dict = value as? NSDictionary,
+       let raw = (dict["value"] as? NSNumber)?.doubleValue,
+       let scale = (dict["timescale"] as? NSNumber)?.doubleValue, scale != 0 {
+        sample.displayValue = raw
+        sample.displayTimescale = scale
+        return true
+    }
+    if let number = value as? NSNumber {
+        sample.displayValue = number.doubleValue
+        sample.displayTimescale = nil
+        return true
+    }
+    return false
+}
+
+func applyTime(_ value: CMTime, _ sample: inout MotionSample) -> Bool {
+    guard value.isValid, value.timescale != 0 else { return false }
+    sample.displayValue = Double(value.value)
+    sample.displayTimescale = Double(value.timescale)
+    return true
+}
+
+func rawTimeText(_ value: Any?) -> String {
+    guard let value else { return "none" }
+    if let number = value as? NSNumber { return "number=\(number.stringValue)" }
+    if let dict = value as? NSDictionary {
+        let raw = (dict["value"] as? NSNumber)?.stringValue ?? "?"
+        let scale = (dict["timescale"] as? NSNumber)?.stringValue ?? "?"
+        return "cmtime=\(raw)/\(scale)"
+    }
+    if let boxed = value as? NSValue {
+        var time = CMTime.zero
+        boxed.getValue(&time)
+        return "nsvalue=\(time.value)/\(time.timescale) valid=\(time.isValid)"
+    }
+    return "type=\(type(of: value))"
+}
+
+func streamFrameInfo(_ sampleBuffer: CMSampleBuffer) -> StreamFrameInfo {
+    var sample = MotionSample(status: nil, width: nil, height: nil, scale: nil, displayValue: nil, displayTimescale: nil)
+    var keys = "none"
+    var timeSource = "none"
+    var rawDisplay = "none"
+    var ptsHolder = MotionSample(status: nil, width: nil, height: nil, scale: nil, displayValue: nil, displayTimescale: nil)
+    if applyTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), &ptsHolder)
+        || applyTime(CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer), &ptsHolder) {
+        sample.ptsValue = ptsHolder.displayValue
+        sample.ptsTimescale = ptsHolder.displayTimescale
+        timeSource = "pts"
+    }
+    let ptsText = sample.ptsValue.map { value in
+        "\(value)/\(sample.ptsTimescale.map { String($0) } ?? "none")"
+    } ?? "none"
+    let array = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as NSArray?
+    if let raw = array?.firstObject as? NSDictionary {
+        keys = raw.allKeys.map { "\($0)" }.joined(separator: ",")
+        func field(_ key: SCStreamFrameInfo) -> Any? {
+            raw.object(forKey: key.rawValue) ?? raw.object(forKey: key.rawValue as NSString)
+        }
+        if let number = field(.status) as? NSNumber {
+            sample.status = number.intValue
+        }
+        if let rect = rectFromAttachment(field(.contentRect)) ?? rectFromAttachment(field(.boundingRect)) {
+            sample.width = Double(rect.width)
+            sample.height = Double(rect.height)
+        }
+        if let number = field(.scaleFactor) as? NSNumber ?? field(.contentScale) as? NSNumber {
+            sample.scale = number.doubleValue
+        }
+        if let attached = field(.displayTime) {
+            rawDisplay = rawTimeText(attached)
+            var parsed = MotionSample(status: nil, width: nil, height: nil, scale: nil, displayValue: nil, displayTimescale: nil)
+            if fillDisplay(attached, &parsed) {
+                sample.displayValue = parsed.displayValue
+                sample.displayTimescale = parsed.displayTimescale
+                timeSource = "attachment"
+            } else if timeSource == "none" {
+                timeSource = "attachment-unparsed"
+            }
+        }
+    }
+    return StreamFrameInfo(sample: sample, keys: keys, timeSource: timeSource, rawDisplay: rawDisplay, ptsText: ptsText)
+}
+
+/// A capture stream opened before AXAddToStage. The parked walk waits until it is up.
+/// After the unpark, getApp waits for a frame that is not the pre-unpark picture.
+final class LiveCapture: NSObject, SCStreamOutput, @unchecked Sendable {
+    private let lock = NSLock()
+    private var frames = 0
+    private var unparkMark = -1
+    private var target = Int.max
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var failed = false
+    private var ready = false
+    private var wantReady = false
+    private var wantMotion = false
+    private var moved = false
+    var trackedWindow: CGWindowID = 0
+    private var cgBaseW: Double?
+    private var cgBaseH: Double?
+    private var baseline = MotionBase(width: nil, height: nil, scale: nil)
+    private var motionDetail = ""
+    private var lastSee = ""
+    private var seeLogs = 0
+    private var loggedKeys = false
+    private var attachmentKeys = "none"
+    private var stream: SCStream?
+
+    var hasStream: Bool {
+        lock.lock()
+        let open = stream != nil
+        lock.unlock()
+        return open
+    }
+
+    func stamp() {
+        let cg = stagePointSize(trackedWindow)
+        lock.lock()
+        unparkMark = frames
+        if let cg {
+            cgBaseW = Double(cg.0)
+            cgBaseH = Double(cg.1)
+        }
+        lock.unlock()
+    }
+
+    func unparkFrames() -> Int {
+        lock.lock()
+        let mark = unparkMark
+        lock.unlock()
+        return mark
+    }
+
+    func fail() {
+        lock.lock()
+        failed = true
+        wantReady = false
+        wantMotion = false
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume()
+    }
+
+    func finish() {
+        lock.lock()
+        wantReady = false
+        wantMotion = false
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume()
+    }
+
+    func detail() -> String {
+        lock.lock()
+        let text = motionDetail
+        lock.unlock()
+        return text
+    }
+
+    func didMove() -> Bool {
+        lock.lock()
+        let value = moved
+        lock.unlock()
+        return value
+    }
+
+    func takeStream() -> SCStream? {
+        lock.lock()
+        let current = stream
+        stream = nil
+        lock.unlock()
+        return current
+    }
+
+    func storeStream(_ opened: SCStream) {
+        lock.lock()
+        stream = opened
+        lock.unlock()
+    }
+
+    func signalReady() {
+        lock.lock()
+        ready = true
+        let pending = wantReady ? continuation : nil
+        if pending != nil {
+            continuation = nil
+            wantReady = false
+        }
+        lock.unlock()
+        pending?.resume()
+    }
+
+    /// Parked walk: the stream's pipeline is up. A frame is enough, and so is startCapture returning.
+    func waitUntilReady() async {
+        await parkedWait {
+            self.wantReady = true
+        } done: {
+            self.failed || self.ready || self.frames >= 1
+        }
+    }
+
+    func wait(until count: Int) async {
+        await parkedWait {
+            self.target = count
+        } done: {
+            self.failed || self.frames >= count
+        }
+    }
+
+    /// The next sample after AXAddToStage is still the strip. Wait until a frame's own
+    /// attachments say the window has moved.
+    func waitForMotion() async {
+        await parkedWait {
+            self.wantMotion = true
+        } done: {
+            self.failed || self.moved
+        }
+    }
+
+    private func parkedWait(_ arm: @escaping () -> Void, done: @escaping () -> Bool) async {
+        let sleeper = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if Task.isCancelled { return }
+            self?.finish()
+        }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if done() {
+                lock.unlock()
+                c.resume()
+                return
+            }
+            arm()
+            continuation = c
+            lock.unlock()
+        }
+        sleeper.cancel()
+    }
+
+    func clocks() -> MotionClocks {
+        let parts = timebaseParts()
+        return MotionClocks(addMach: addToStageMach, addUptime: addToStageAt, numer: parts.numer, denom: parts.denom)
+    }
+
+    func remember(_ sample: MotionSample) {
+        if let width = sample.width { baseline.width = width }
+        if let height = sample.height { baseline.height = height }
+        if let scale = sample.scale { baseline.scale = scale }
+    }
+
+    func pair(_ width: Double?, _ height: Double?) -> String {
+        guard let width, let height else { return "none" }
+        return "\(Int(width.rounded()))x\(Int(height.rounded()))"
+    }
+
+    func describe(_ sample: MotionSample, _ verdict: MotionVerdict) -> String {
+        let statusText = sample.status.map { String($0) } ?? "none"
+        var text = " status=" + statusText
+        text += " rect=" + pair(sample.width, sample.height)
+        text += " ref=" + pair(baseline.width, baseline.height)
+        text += " cg=" + pair(sample.cgWidth, sample.cgHeight)
+        text += " refCg=" + pair(baseline.cgWidth, baseline.cgHeight)
+        text += " scale=\(sample.scale.map { String(format: "%.3f", $0) } ?? "none")"
+        text += " refScale=\(baseline.scale.map { String(format: "%.3f", $0) } ?? "none")"
+        text += " display=\(verdict.display.map { String(format: "%.3f", $0) } ?? "none")"
+        text += " clock=\(verdict.clock.isEmpty ? "none" : verdict.clock)"
+        text += String(format: " addMach=%.3f addUptime=%.3f", addToStageMach, addToStageAt)
+        text += " deltaMs=\(verdict.deltaMs.map { String(format: "%.0f", $0) } ?? "none")"
+        text += " accept=\(verdict.accept ? 1 : 0) reason=\(verdict.reason)"
+        return text
+    }
+
+    func baselineTrace() -> String {
+        lock.lock()
+        let text = "rect=" + pair(baseline.width, baseline.height)
+            + " cg=" + pair(cgBaseW, cgBaseH)
+            + " scale=\(baseline.scale.map { String(format: "%.3f", $0) } ?? "none")"
+            + " frames=\(frames) keys=\(attachmentKeys)"
+            + String(format: " addMach=%.3f addUptime=%.3f", addToStageMach, addToStageAt)
+        lock.unlock()
+        return text
+    }
+
+    func timeoutTrace() -> String {
+        lock.lock()
+        let text = "frames=\(frames) ref=" + pair(baseline.width, baseline.height) + " last=" + (lastSee.isEmpty ? "none" : lastSee)
+        lock.unlock()
+        return text
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        let info = streamFrameInfo(sampleBuffer)
+        let cgNow = stagePointSize(trackedWindow)
+        lock.lock()
+        frames += 1
+        attachmentKeys = info.keys
+        let beforeUnpark = unparkMark < 0 || frames <= unparkMark
+        var line: String?
+        if beforeUnpark {
+            remember(info.sample)
+            if let cgNow {
+                cgBaseW = Double(cgNow.0)
+                cgBaseH = Double(cgNow.1)
+            }
+        } else {
+            var sample = info.sample
+            if let cgNow {
+                sample.cgWidth = Double(cgNow.0)
+                sample.cgHeight = Double(cgNow.1)
+            }
+            sample.arrived = machSecondsNow()
+            baseline.cgWidth = cgBaseW
+            baseline.cgHeight = cgBaseH
+            let verdict = frameShowsMotion(sample, baseline, clocks())
+            let described = describe(sample, verdict) + " time=" + info.timeSource + " raw=" + info.rawDisplay + " pts=" + info.ptsText
+            lastSee = described
+            if !moved && verdict.accept {
+                moved = true
+                motionDetail = described
+            }
+            if seeLogs < 6 || verdict.accept {
+                seeLogs += 1
+                line = described + (loggedKeys ? "" : " keys=\(info.keys)")
+                loggedKeys = true
+            }
+        }
+        let hit = frames >= target || (wantReady && frames >= 1) || (wantMotion && moved)
+        let pending = hit ? continuation : nil
+        if pending != nil {
+            continuation = nil
+            wantReady = false
+            wantMotion = false
+        }
+        lock.unlock()
+        if let line { trace("frameSee", line + msSinceAddToStage()) }
+        pending?.resume()
+    }
+
+    @MainActor
+    func open(_ wid: CGWindowID, _ generation: Int) async {
+        trackedWindow = wid
+        guard generation == streamGeneration else { return }
+        guard let listed = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+              let scWindow = listed.windows.first(where: { $0.windowID == wid })
+        else {
+            fail()
+            return
+        }
+        guard generation == streamGeneration else { return }
+        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let config = SCStreamConfiguration()
+        config.width = 320
+        config.height = 240
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        let opened = SCStream(filter: filter, configuration: config, delegate: nil)
+        try? opened.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue.global(qos: .userInteractive))
+        storeStream(opened)
+        markStreamStart(generation)
+        try? await opened.startCapture()
+        if generation != streamGeneration {
+            try? await opened.stopCapture()
+            return
+        }
+        signalReady()
+    }
+}
+
+/// Switch-park getApp, and a minimized getAXState, need a stream that is already
+/// delivering frames when AXAddToStage runs. Front-app getApp keeps its discarded
+/// capture. Switch-park getAXState keeps the shareable-window list.
+func kickParkedStream(_ app: NSRunningApplication, _ tail: String) -> Bool {
+    if earlyHidden { return false }
+    guard tail == "auto" || tail == "list" else { return false }
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    guard let window = windowForRestore(app) ?? focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return false }
+    let appFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    let fresh = shelvedRead(window, appFront).0.minimized
+    let minimized = (earlyMinimized == true && (earlyMinimizedWid == 0 || earlyMinimizedWid == wid)) ? true : fresh
+    // Front-app getApp keeps the discarded capture. Switch-park getAXState (parked, not
+    // minimized, another app front) keeps the shareable-window list. A minimized window
+    // still needs the stream when that app is not front.
+    if tail == "auto" && front { return false }
+    if tail == "list" && !front && !minimized { return false }
+    if !minimized && !windowIsParked(window) { return false }
+    retireLiveCapture()
+    streamGeneration += 1
+    streamStartAt = 0
+    streamStartTraced = false
+    stageNoted = false
+    let generation = streamGeneration
+    let capture = LiveCapture()
+    liveCapture = capture
+    streamArmed = true
+    Task { @MainActor in
+        await capture.open(wid, generation)
+    }
+    return true
+}
+
+func awaitParkedStreamWarm() async {
+    guard let live = liveCapture else { return }
+    await live.waitUntilReady()
+}
+
+func retireLiveCapture() {
+    guard let live = liveCapture else { return }
+    liveCapture = nil
+    streamGeneration += 1
+    live.fail()
+    if let stream = live.takeStream() {
+        Task { try? await stream.stopCapture() }
+    }
+}
+
+/// The next frame from the stream that was already running before the unpark.
+/// A stream that is not warm yet is started here and still has to deliver a frame.
+/// Returning on the shareable-window list alone was early and produced an empty frame.
+func captureReadyAfterUnpark(_ window: AXUIElement) async {
+    if liveCapture?.hasStream != true {
+        liveCapture?.fail()
+        liveCapture = nil
+        streamGeneration += 1
+        streamStartAt = 0
+        streamStartTraced = false
+        let generation = streamGeneration
+        let capture = LiveCapture()
+        liveCapture = capture
+        if let wid = axWindowID(window) {
+            await capture.open(wid, generation)
+        } else {
+            capture.fail()
+        }
+    }
+    guard let live = liveCapture, live.hasStream else {
+        trace("captureReady", "miss armed=\(streamArmed) live=\(liveCapture != nil)" + msSinceAddToStage())
+        streamArmed = false
+        return
+    }
+    await live.waitForMotion()
+    if live.didMove() {
+        trace("captureReady", "frame" + live.detail() + msSinceAddToStage())
+    } else {
+        trace("captureReady", "timeout " + live.timeoutTrace() + msSinceAddToStage())
+    }
+    streamArmed = false
+    retireLiveCapture()
+}
+
+func warmAfterUnpark(_ window: AXUIElement) async {
+    if stageFetch == nil { kickStageFetch() }
+    await waitForStageContent()
+    guard let wid = axWindowID(window),
+          let listed = stageFetch?.content,
+          let scWindow = shareableWindow(listed, wid) else { return }
+    kickCaptureWarmup(scWindow)
+    if let box = captureWarm {
+        await awaitShareBox(box)
+        captureWarm = nil
+    }
+}
+
+func waitForStageContent() async {
+    let deadline = Date().addingTimeInterval(0.5)
+    while stageFetch != nil && stageFetch?.content == nil && stageFetch?.done != true && Date() < deadline {
+        await Task.yield()
+        if stageFetch?.content != nil || stageFetch?.done == true { break }
+        try? await Task.sleep(nanoseconds: 2_000_000)
+    }
+}
+
+@MainActor
+func takeStageWindows() async -> SCShareableContent? {
+    if let box = stageFetch {
+        let deadline = Date().addingTimeInterval(1.5)
+        while !box.done && Date() < deadline {
+            await Task.yield()
+            if box.done { break }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        stageFetch = nil
+        if let content = box.content { return content }
+    }
+    return await prefetchShareableWindows()
+}
+
+struct LiveFrame {
+    var image: CGImage
+    var pointW: Int
+    var pointH: Int
+}
+
+func shareableWindow(_ content: SCShareableContent, _ wid: CGWindowID) -> SCWindow? {
+    content.windows.first { $0.windowID == wid }
+}
+
+/// The output size is the CGWindowList frame from when the screenshot request arrived.
+/// The captured window keeps its aspect and sits at the top; any shortfall is white along the bottom.
+@MainActor
+func captureLiveConfigured(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async throws -> LiveFrame {
+    let anchor = axFrame(element) ?? .zero
+    let screen = NSScreen.screens.first { $0.frame.intersects(anchor) } ?? NSScreen.main
+    let scale = max(screen?.backingScaleFactor ?? 2, 1)
+    let pixelW = max(Int((CGFloat(fixed.0) * scale).rounded()), 1)
+    let pixelH = max(Int((CGFloat(fixed.1) * scale).rounded()), 1)
+    let filter = SCContentFilter(desktopIndependentWindow: window)
+    trace("filter", "px=\(pixelW)x\(pixelH)" + msSinceAddToStage())
+    let config = SCStreamConfiguration()
+    config.width = pixelW
+    config.height = pixelH
+    config.scalesToFit = true
+    config.preservesAspectRatio = true
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.ignoreShadowsSingleWindow = true
+    trace("captureStart", "cg=\(wid) px=\(pixelW)x\(pixelH)" + msSinceAddToStage())
+    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    let cropped = cropOpaque(image)
+    trace("liveFrame", "image=\(cropped.width)x\(cropped.height) reported=\(fixed.0)x\(fixed.1)" + msSinceAddToStage())
+    return LiveFrame(image: cropped, pointW: fixed.0, pointH: fixed.1)
+}
+
+/// One read, at send. A parked get_app_state keeps the strip tile this returns.
+func lockShotSize(_ wid: CGWindowID, _ fallbackW: Int, _ fallbackH: Int) -> (Int, Int) {
+    let live = stagePointSize(wid) ?? (fallbackW, fallbackH)
+    let width = max(live.0, 1)
+    let height = max(live.1, 1)
+    trace("shotSize", "cg=\(width)x\(height)" + msSinceAddToStage())
+    return (width, height)
+}
+
+@MainActor
+func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async -> (Data, Int, Int)? {
+    func store(_ frame: LiveFrame) -> (Data, Int, Int)? {
+        guard let encoded = jpegData(frame.image, frame.pointW, frame.pointH) else {
+            trace("captureEnd", "encodeFailed image=\(frame.image.width)x\(frame.image.height)")
+            return nil
+        }
+        trace("captureEnd", "reported=\(frame.pointW)x\(frame.pointH) image=\(frame.image.width)x\(frame.image.height)" + msSinceAddToStage())
+        return (encoded, frame.pointW, frame.pointH)
+    }
+    trace("handoff", "wid=\(wid)" + msSinceAddToStage())
+    var retried = false
+    do {
+        var frame = try await captureLiveConfigured(window, element, wid, fixed)
+        if isStripTile((frame.image.width, frame.image.height)) {
+            retried = true
+            trace("captureRetry", "cg=\(frame.pointW)x\(frame.pointH)" + msSinceAddToStage())
+            if let again = try? await captureLiveConfigured(window, element, wid, fixed) {
+                frame = again
+            }
+        }
+        return store(frame)
+    } catch {
+        let message = captureFailure(error)
+        trace("captureEnd", "error=\(message)")
+        if !retried {
+            trace("captureRetry", "error=1" + msSinceAddToStage())
+            if let frame = try? await captureLiveConfigured(window, element, wid, fixed) {
+                return store(frame)
+            }
+        }
+        return nil
+    }
+}
+
+@MainActor
+func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
     connectWindowServer()
-    let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpg"
-    let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpg" : requested
+    let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
+    let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
     let width = max(Int(tree.window.width), 1)
     let height = max(Int(tree.window.height), 1)
     let title = (tree.snapshot["windowTitle"] as? String) ?? ""
@@ -2826,7 +4837,27 @@ func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: Built
     if !CGPreflightScreenCaptureAccess() {
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
-    let (data, captureMessage, shotW, shotH) = captureIndependentWindow(wid, tree.window)
+    let frame = tree.window
+    let restoreShot = message["restore"] as? Bool != false
+    if restoreShot && windowIsParked(tree.windowElement) {
+        // Un-park first. The size is the CG frame once the request is in, and the capture scales into it.
+        _ = restoreMinimizedWindow(tree.windowElement, false)
+        let axBox = axFrame(tree.windowElement)
+        let fixed = lockShotSize(wid, Int(axBox?.width.rounded() ?? CGFloat(width)), Int(axBox?.height.rounded() ?? CGFloat(height)))
+        let listed = await prefetchShareableWindows()
+        trace("windowList", "ready=\(listed != nil)")
+        let scWindow = listed.flatMap { shareableWindow($0, wid) }
+        trace("scWindow", "hit=\(scWindow != nil) n=\(listed?.windows.count ?? 0)")
+        if let scWindow, let shot = await captureLiveWindow(scWindow, tree.windowElement, wid, fixed) {
+            do {
+                try shot.0.write(to: URL(fileURLWithPath: path))
+            } catch {
+                return screenshotError("Could not write the screenshot.", shot.1, shot.2)
+            }
+            return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+        }
+    }
+    let (data, captureMessage, shotW, shotH) = await captureIndependentWindow(wid, frame)
     guard let data else {
         return screenshotError(singleFault(captureMessage ?? "Could not capture window \(wid)."), width, height)
     }
@@ -3113,42 +5144,30 @@ func isoDate(_ date: Date) -> String {
     ISO8601DateFormatter().string(from: date)
 }
 
-func spotlightApps() -> [[String: Any]] {
-    let query = NSMetadataQuery()
+@MainActor
+func spotlightApps() async -> [[String: Any]] {
+    let gather = SpotlightGather()
+    let query = gather.query
     query.searchScopes = [NSMetadataQueryLocalComputerScope]
-    query.predicate = NSPredicate(format: "kMDItemContentTypeTree == %@", "com.apple.application-bundle")
+    // 30 days is inside the 3–86 day window that reproduced the reference set.
+    // This is Spotlight's ranking predicate, not a client-side date cut.
+    let spotlight = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == '*.app' && kMDItemLastUsedDate_Ranking >= $time.today(-30)"
+    query.predicate = NSPredicate(fromMetadataQueryString: spotlight) ?? NSPredicate(value: false)
     query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
-    let box = LaunchBox()
-    let token = NotificationCenter.default.addObserver(
-        forName: .NSMetadataQueryDidFinishGathering,
-        object: query,
-        queue: .main
-    ) { _ in
-        query.disableUpdates()
-        box.done = true
-        box.semaphore.signal()
-    }
-    if !query.start() {
-        NotificationCenter.default.removeObserver(token)
-        return []
-    }
+    if !gather.start() { return [] }
     let deadline = Date().addingTimeInterval(1.5)
-    if Thread.isMainThread {
-        while !box.done && Date() < deadline {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
-        }
-    } else {
-        _ = box.semaphore.wait(timeout: .now() + 1.5)
+    while !gather.box.done && Date() < deadline {
+        await Task.yield()
+        if gather.box.done { break }
+        try? await Task.sleep(nanoseconds: 20_000_000)
     }
-    query.stop()
-    NotificationCenter.default.removeObserver(token)
-    if !box.done { return [] }
+    gather.stop()
+    if !gather.box.done { return [] }
     var items: [[String: Any]] = []
-    let limit = min(query.resultCount, 40)
-    for index in 0..<limit {
+    for index in 0..<query.resultCount {
         guard let item = query.result(at: index) as? NSMetadataItem else { continue }
         let path = item.value(forAttribute: "kMDItemPath") as? String ?? ""
-        if !path.hasSuffix(".app") { continue }
+        if !path.hasSuffix(".app") || path.contains(".app/") { continue }
         let bundle = Bundle(url: URL(fileURLWithPath: path))
         let id = bundle?.bundleIdentifier
             ?? (item.value(forAttribute: "kMDItemCFBundleIdentifier") as? String)
@@ -3158,14 +5177,14 @@ func spotlightApps() -> [[String: Any]] {
         let name = (item.value(forAttribute: "kMDItemDisplayName") as? String)
             ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
             ?? fallback
-        let count = (item.value(forAttribute: "kMDItemUseCount") as? NSNumber)?.intValue ?? 0
+        let count = item.value(forAttribute: "kMDItemUseCount") as? NSNumber
         var entry: [String: Any] = [
             "id": id,
             "displayName": name,
             "path": path,
             "isRunning": false,
-            "useCount": count,
         ]
+        if let count { entry["useCount"] = count.intValue }
         if let date = item.value(forAttribute: "kMDItemLastUsedDate") as? Date {
             entry["lastUsedDate"] = isoDate(date)
         }
@@ -3174,8 +5193,44 @@ func spotlightApps() -> [[String: Any]] {
     return items
 }
 
-func listApps() -> [[String: Any]] {
-    let recent = spotlightApps()
+func suppressesUsage(_ bundle: Bundle?) -> Bool {
+    guard let info = bundle?.infoDictionary else { return false }
+    func flag(_ key: String) -> Bool {
+        if let value = info[key] as? Bool { return value }
+        if let value = info[key] as? NSNumber { return value.boolValue }
+        if let value = info[key] as? String {
+            let folded = value.lowercased()
+            return folded == "1" || folded == "true" || folded == "yes"
+        }
+        return false
+    }
+    return flag("LSUIElement") || flag("LSBackgroundOnly")
+}
+
+func isBrowserBundle(_ id: String) -> Bool {
+    let browsers: Set<String> = [
+        "com.apple.safari",
+        "org.mozilla.firefox",
+        "com.microsoft.edgemac",
+        "com.brave.browser",
+        "com.operasoftware.opera",
+        "com.vivaldi.vivaldi",
+        "company.thebrowser.browser",
+        "org.chromium.chromium",
+        "com.google.chrome.canary",
+        "com.google.chrome.dev",
+        "com.google.chrome.beta",
+    ]
+    return browsers.contains(id.lowercased())
+}
+
+func isCoreServicesHelper(_ path: String) -> Bool {
+    path.contains("/System/Library/CoreServices/") || path.contains("/System/Library/PrivateFrameworks/")
+}
+
+@MainActor
+func listApps(_ runningOnly: Bool = true) async -> [[String: Any]] {
+    let recent = await spotlightApps()
     var byPath: [String: [String: Any]] = [:]
     for item in recent {
         if let path = item["path"] as? String, !path.isEmpty { byPath[path] = item }
@@ -3186,29 +5241,36 @@ func listApps() -> [[String: Any]] {
         let path = app.bundleURL?.path ?? ""
         if !path.isEmpty { seen.insert(path) }
         var entry = publicApp(app)
-        if let extra = byPath[path] {
-            entry["useCount"] = extra["useCount"] ?? 0
+        if !suppressesUsage(app.bundleURL.flatMap { Bundle(url: $0) }), let extra = byPath[path] {
+            if let count = extra["useCount"] { entry["useCount"] = count }
             if let date = extra["lastUsedDate"] { entry["lastUsedDate"] = date }
-        } else {
-            entry["useCount"] = 0
         }
         apps.append(entry)
     }
-    for item in recent {
-        let path = item["path"] as? String ?? ""
-        if path.isEmpty || seen.contains(path) { continue }
-        apps.append(item)
+    if !runningOnly {
+        for item in recent {
+            guard let path = item["path"] as? String, !path.isEmpty, !seen.contains(path) else { continue }
+            if item["lastUsedDate"] == nil { continue }
+            let bundle = Bundle(url: URL(fileURLWithPath: path))
+            let id = (item["id"] as? String) ?? bundle?.bundleIdentifier ?? ""
+            if isBrowserBundle(id) || isCoreServicesHelper(path) { continue }
+            if suppressesUsage(bundle) { continue }
+            seen.insert(path)
+            apps.append(item)
+        }
     }
     apps.sort { left, right in
         let leftRunning = (left["isRunning"] as? Bool ?? false) ? 1 : 0
         let rightRunning = (right["isRunning"] as? Bool ?? false) ? 1 : 0
         if leftRunning != rightRunning { return leftRunning > rightRunning }
-        let leftCount = left["useCount"] as? Int ?? 0
-        let rightCount = right["useCount"] as? Int ?? 0
-        if leftCount != rightCount { return leftCount > rightCount }
-        let leftDate = left["lastUsedDate"] as? String ?? ""
-        let rightDate = right["lastUsedDate"] as? String ?? ""
-        if leftDate != rightDate { return leftDate > rightDate }
+        let leftDate = left["lastUsedDate"] as? String
+        let rightDate = right["lastUsedDate"] as? String
+        if (leftDate == nil) != (rightDate == nil) { return leftDate != nil }
+        if let leftDate, let rightDate, leftDate != rightDate { return leftDate > rightDate }
+        let leftCount = left["useCount"] as? Int
+        let rightCount = right["useCount"] as? Int
+        if (leftCount == nil) != (rightCount == nil) { return leftCount != nil }
+        if let leftCount, let rightCount, leftCount != rightCount { return leftCount > rightCount }
         return (left["displayName"] as? String ?? "") < (right["displayName"] as? String ?? "")
     }
     var seenIds = Set<String>()
@@ -3224,9 +5286,66 @@ func listApps() -> [[String: Any]] {
     return unique
 }
 
-func handle(_ message: [String: Any]) throws -> [String: Any] {
+var overlayPanel: NSPanel?
+
+func driverIsMainThread() -> Bool {
+    Thread.isMainThread
+}
+
+func setOverlay(_ active: Bool) {
+    // The panel is AppKit. This runs on the main thread via CFRunLoopPerformBlock, not DispatchQueue.main.
+    if !Thread.isMainThread {
+        trace("overlay", "offmain=1")
+    }
+    if !active {
+        overlayPanel?.orderOut(nil)
+        return
+    }
+    NSApplication.shared.setActivationPolicy(.accessory)
+    if overlayPanel == nil {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 80, y: 80, width: 66, height: 20),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "Window"
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.backgroundColor = NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.86, alpha: 0.95)
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        overlayPanel = panel
+    }
+    overlayPanel?.orderFrontRegardless()
+}
+
+@MainActor
+func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
     switch cmd {
+    case "overlay":
+        setOverlay(message["active"] as? Bool ?? false)
+        return ["ok": true, "main": driverIsMainThread()]
+    case "main_actor_ping":
+        let box = ShareBox()
+        let started = Date()
+        Task { @MainActor in
+            box.done = true
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while !box.done && Date() < deadline {
+            await Task.yield()
+            if box.done { break }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        return ["ok": box.done, "main": driverIsMainThread(), "ms": Int(Date().timeIntervalSince(started) * 1000)]
+    case "app_terminated":
+        let pid = pid_t(number(message["pid"]) ?? 0)
+        let query = text(message["query"]) ?? ""
+        return ["terminated": cachedAppIsTerminated(pid, query)]
     case "ping":
         let prompt = message["prompt"] as? Bool ?? false
         let trusted: Bool
@@ -3244,18 +5363,219 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
         }
         return ["platform": "macos", "accessibility": trusted, "screenRecording": screen]
     case "list_apps":
-        return ["apps": listApps()]
+        let runningOnly = message["runningOnly"] as? Bool ?? true
+        return ["apps": await listApps(runningOnly)]
     case "ensure_app":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return ["app": publicApp(app)]
+    case "lookup_running":
+        let query = text(message["query"]) ?? ""
+        if let app = running().first(where: { match($0, query) }) {
+            return ["app": publicApp(app)]
+        }
+        return ["app": NSNull()]
     case "tree":
+        finishPendingUndo()
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        // The parked walk runs before AXAddToStage. Start the capture stream here so the
+        // unpark does not pay stream startup. Front-app and list-only reads do not.
+        let tail = text(message["tail"]) ?? ""
+        preStreamMain = nil
+        streamArmed = false
+        earlyMinimized = nil
+        earlyMinimizedWid = 0
+        if tail == "auto" || tail == "list" {
+            _ = rememberShelved(app)
+        }
+        // Minimised-into-the-strip: that app was already front, so this getAXState pays the same
+        // discarded capture as getApp. Switch-park (another app was front) does not.
+        let requested = message["warm"] as? Bool == true
+        let warmFromFront = warmFrontRestore
+        warmFrontRestore = false
+        let warm = requested || warmFromFront
+        if stageWindowPending {
+            // Switch-park getAXState. A list kicked at AXAddToStage is joined below.
+            // Starting another one after it had already finished held the return past the reference.
+            if !warm && stageFetch == nil {
+                kickStageFetch()
+            }
+            // getApp keeps the list after AXAddToStage and lets the warm-up overlap the tree.
+            // Waiting for that list first pulled minpre forward by 50–80 ms.
+            // A front-app getAXState does wait, so its discarded capture can start.
+            if warmFromFront && !requested && stageFetch != nil && stageFetch?.content == nil {
+                await waitForStageContent()
+            }
+            await Task.yield()
+            await Task.yield()
+            if warm, let content = stageFetch?.content, let window = focusedWindow(elementApp(app)),
+               let wid = axWindowID(window), let scWindow = shareableWindow(content, wid) {
+                kickCaptureWarmup(scWindow)
+                await Task.yield()
+            }
+        }
+        if warmFromFront && !requested {
+            // Discarded capture first. The accessibility tree is what getAXState still
+            // has to do after FigVideoQueue; overlapping it returned at +82..+97,
+            // 22–38 ms before the reference's earliest return.
+            if captureWarm == nil, let window = focusedWindow(elementApp(app)),
+               let wid = axWindowID(window) {
+                if stageFetch?.content == nil {
+                    await waitForStageContent()
+                }
+                if let listed = stageFetch?.content, let scWindow = shareableWindow(listed, wid) {
+                    kickCaptureWarmup(scWindow)
+                }
+            }
+            if let warmBox = captureWarm {
+                await awaitShareBox(warmBox)
+                captureWarm = nil
+            }
+        }
         let built = try buildTree(app)
         publishTree(built)
+        if requested && captureWarm == nil, let window = focusedWindow(elementApp(app)),
+           let wid = axWindowID(window) {
+            let listed: SCShareableContent?
+            if let ready = stageFetch?.content {
+                listed = ready
+            } else {
+                listed = await takeStageWindows()
+            }
+            if let listed, let scWindow = shareableWindow(listed, wid) {
+                kickCaptureWarmup(scWindow)
+            }
+        }
+        if !(warmFromFront && !requested), let warmBox = captureWarm {
+            await awaitShareBox(warmBox)
+            captureWarm = nil
+        }
+        if stageWindowPending {
+            stageWindowPending = false
+            if let window = focusedWindow(elementApp(app)) {
+                let listed = await takeStageWindows()
+                trace("windowList", "ready=\(listed != nil)")
+                let wid = axWindowID(window)
+                if let listed, let wid, let scWindow = shareableWindow(listed, wid) {
+                    stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
+                    trace("scWindow", "hit=1")
+                } else {
+                    trace("scWindow", "hit=0")
+                }
+            }
+        }
+        // The walk above is the pre-stream snapshot. Opening the stream first was making
+        // a minimized window AXMain, so getAXState grew a focus line.
+        let warming = kickParkedStream(app, tail)
+        if warming {
+            await Task.yield()
+            await awaitParkedStreamWarm()
+        } else {
+            streamArmed = false
+            retireLiveCapture()
+        }
+        trace("treeDone", msSinceAddToStage())
+        trace("getAppReturn", "driver" + msSinceAddToStage())
         return ["snapshot": built.snapshot]
+    case "unminimize":
+        trace("getAppStart", "driver")
+        getAppStartedAt = ProcessInfo.processInfo.systemUptime
+        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        let settle = message["settle"] as? Bool ?? true
+        let early = message["early"] as? Bool == true
+        let tail = text(message["tail"]) ?? ""
+        var decision: [String: Any] = ["ok": true, "omitFocus": false, "main": false, "front": false, "restored": false]
+        if let window = windowForRestore(app) {
+            decision = restoreMinimizedWindow(window, settle, early)
+            if decision["restored"] as? Bool == true {
+                stageWindowPending = true
+                let front = decision["front"] as? Bool == true
+                let minimized = earlyMinimized ?? (decision["minimized"] as? Bool == true)
+                warmFrontRestore = front
+                trace("unminBranch", "restored=1 front=\(front) tail=\(tail) minimized=\(minimized) armed=\(streamArmed) live=\(liveCapture != nil)")
+                let motion = streamArmed || liveCapture != nil || (tail == "auto" && !front) || (tail == "list" && (front || minimized))
+                if motion {
+                    // A stream opened during the walk stays here even if front flips.
+                    // Dropping it returned the strip tile and never logged captureReady.
+                    await captureReadyAfterUnpark(window)
+                } else if tail == "warm" || (tail == "auto" && front) {
+                    retireLiveCapture()
+                    await warmAfterUnpark(window)
+                } else if tail == "list" {
+                    retireLiveCapture()
+                    if stageFetch == nil { kickStageFetch() }
+                    await waitForStageContent()
+                } else {
+                    retireLiveCapture()
+                    kickStageFetch()
+                }
+            } else {
+                warmFrontRestore = false
+                trace("unminBranch", "restored=0 armed=\(streamArmed) live=\(liveCapture != nil)")
+                streamArmed = false
+                retireLiveCapture()
+            }
+        } else {
+            trace("unminBranch", "window=0 armed=\(streamArmed)")
+            streamArmed = false
+            retireLiveCapture()
+        }
+        trace("unparkDone", msSinceGetAppStart() + msSinceAddToStage())
+        // dt is ms after AXAddToStage. The window's first motion is a few ms after that.
+        trace("getAppReturn", "unminimize" + msSinceAddToStage())
+        decision["ok"] = true
+        return decision
     case "screenshot":
+        trace("shotReceived", "armed=\(streamArmed)" + msSinceAddToStage())
+        if let staged = stagedCapture, addToStageWall > 0, staged.at.timeIntervalSince1970 < addToStageWall {
+            stagedCapture = nil
+            trace("handoff", "stale=1" + msSinceAddToStage())
+        }
+        let restoreShot = message["restore"] as? Bool != false
+        let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
+        let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
+        if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
+            let stagedWindow = staged.window
+            let stagedElement = staged.element
+            let stagedWid = staged.wid
+            stagedCapture = nil
+            let axBox = axFrame(stagedElement)
+            let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
+            trace("handoff", "staged=1" + msSinceAddToStage())
+            if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid, fixed) {
+                do {
+                    try shot.0.write(to: URL(fileURLWithPath: path))
+                    return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+                } catch {
+                    return screenshotError("Could not write the screenshot.", shot.1, shot.2)
+                }
+            }
+        }
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        return screenshot(message, app, try buildTree(app))
+        if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
+            if restoreShot && windowIsParked(window) {
+                _ = restoreMinimizedWindow(window, false)
+            }
+            let axBox = axFrame(window)
+            let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
+            trace("handoff", "fresh=1" + msSinceAddToStage())
+            let listed = await takeStageWindows()
+            if let listed, let scWindow = shareableWindow(listed, wid),
+               let shot = await captureLiveWindow(scWindow, window, wid, fixed) {
+                do {
+                    try shot.0.write(to: URL(fileURLWithPath: path))
+                    return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+                } catch {
+                    return screenshotError("Could not write the screenshot.", shot.1, shot.2)
+                }
+            }
+        }
+        return await screenshot(message, app, try buildTree(app))
+    case "settle_window":
+        let app = try resolve(text(message["query"]) ?? "", launch: false)
+        if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
+            waitUntilCGMatchesAX(window, wid)
+        }
+        return ["ok": true]
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try click(message, app, try buildTree(app))
@@ -3343,21 +5663,94 @@ func handle(_ message: [String: Any]) throws -> [String: Any] {
     }
 }
 
-connectWindowServer()
-
-while let line = readLine() {
+@MainActor
+func processCommandLine(_ line: String) async {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty { continue }
+    if trimmed.isEmpty { return }
     guard let data = trimmed.data(using: .utf8),
           let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         emit(nil, false, error: ["code": "bad_json", "message": "Invalid JSON"])
-        continue
+        return
     }
     do {
-        emit(message["id"], true, result: try handle(message))
+        emit(message["id"], true, result: try await handle(message))
     } catch let error as DriverError {
         emit(message["id"], false, error: ["code": error.code, "message": error.message])
     } catch {
         emit(message["id"], false, error: ["code": "driver_error", "message": error.localizedDescription])
     }
 }
+
+connectWindowServer()
+NSWorkspace.shared.notificationCenter.addObserver(
+    forName: NSWorkspace.didTerminateApplicationNotification,
+    object: nil,
+    queue: nil
+) { note in
+    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+    noteTerminated(app)
+    let id = app.bundleIdentifier ?? ""
+    trace("terminated", "id=\(id) pid=\(app.processIdentifier)")
+}
+
+func gitHead() -> String {
+    var dir = FileManager.default.currentDirectoryPath
+    for _ in 0..<8 {
+        let headPath = dir + "/.git/HEAD"
+        if let text = try? String(contentsOfFile: headPath, encoding: .utf8) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("ref:") {
+                let ref = trimmed.dropFirst(4).trimmingCharacters(in: .whitespaces)
+                let refPath = dir + "/.git/" + ref
+                if let sha = try? String(contentsOfFile: refPath, encoding: .utf8) {
+                    return String(sha.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+                }
+            } else if trimmed.count >= 7 {
+                return String(trimmed.prefix(40))
+            }
+        }
+        let parent = (dir as NSString).deletingLastPathComponent
+        if parent == dir { break }
+        dir = parent
+    }
+    return "unknown"
+}
+
+// Baked into this binary. git= is the checkout HEAD when the process starts.
+let driverBuild = "motion-clock-7"
+fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
+
+if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
+    exit(runFrameFilterSelfTest() ? 0 : 1)
+}
+
+let mainLoop = CFRunLoopGetMain()
+let mainMode = CFRunLoopMode.commonModes.rawValue
+// The node client is our parent. A crash closes its end of the pipe and reparents us;
+// either one has to take the driver down, or the helpers pile up.
+func armExitSignal(_ sig: Int32) -> DispatchSourceSignal {
+    signal(sig, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInteractive))
+    source.setEventHandler { exit(0) }
+    source.resume()
+    return source
+}
+// Retained for the process lifetime. TERM/INT/HUP exit immediately; parent death does too.
+let exitSignals = [armExitSignal(SIGTERM), armExitSignal(SIGINT), armExitSignal(SIGHUP)]
+let driverParent = getppid()
+let parentExit = DispatchSource.makeProcessSource(identifier: driverParent, eventMask: .exit, queue: .global(qos: .userInteractive))
+parentExit.setEventHandler { exit(0) }
+parentExit.resume()
+DispatchQueue.global(qos: .userInitiated).async {
+    while let line = readLine() {
+        let copy = line
+        CFRunLoopPerformBlock(mainLoop, mainMode) {
+            Task { @MainActor in
+                await processCommandLine(copy)
+            }
+        }
+        CFRunLoopWakeUp(mainLoop)
+    }
+    exit(0)
+}
+CFRunLoopRun()

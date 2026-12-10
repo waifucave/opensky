@@ -19,6 +19,11 @@ function buildSnapshot(app) {
     windowTitle: app.nodes[0]?.name ?? app.displayName,
     focusedIndex: app.focusedIndex,
     selectedText: selected,
+    minimized: app.minimized === true,
+    parked: app.parked === true,
+    hidden: app.hidden === true,
+    frontmost: app.frontmost === true,
+    main: app.main === true,
     nodes,
   };
 }
@@ -122,6 +127,26 @@ export function createMemoryBackend() {
       const { width, height } = snapshot.window;
       return { bytes: solidPng(width, height), width, height, fileWritten: false };
     },
+    async unminimize(app) {
+      const found = requireApp(app);
+      found.minimized = false;
+      found.hidden = false;
+    },
+    async restoreMinimized(app) {
+      const found = requireApp(app);
+      const wasMain = found.main === true;
+      const wasFront = found.frontmost === true;
+      const minimized = Boolean(found.minimized);
+      const parked = Boolean(found.parked);
+      const restored = minimized || parked;
+      const omitFocus = restored ? !wasMain : false;
+      found.minimized = false;
+      found.parked = false;
+      found.hidden = false;
+      record("restore_minimized", { app: found.id });
+      return { omitFocus, main: wasMain, front: wasFront, restored, minimized, parked };
+    },
+    async settleRestored() {},
     async click({ app, x, y, button, count, key, duration, elementIndex }) {
       const found = requireApp(app);
       found.focused = true;
@@ -238,6 +263,11 @@ export function createMemoryBackend() {
     snapshot(query) {
       const app = resolve(query);
       return app ? buildSnapshot(app) : null;
+    },
+    configure(query, patch) {
+      const app = resolve(query);
+      if (!app) throw new SkyError("app_not_found", `No app matches ${query}`);
+      Object.assign(app, patch);
     },
   };
 }

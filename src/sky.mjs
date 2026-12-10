@@ -1,3 +1,4 @@
+import { appendFileSync, existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,7 +8,30 @@ import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from ".
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
-import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree } from "./tree.mjs";
+import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
+import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole } from "./tree.mjs";
+
+function traceJs(event) {
+  if (process.env.OPENSKY_TRACE !== "1" && !process.env.OPENSKY_TRACE_FILE) return;
+  const line = `opensky trace t=js wall=${(Date.now() / 1000).toFixed(3)} ${event}\n`;
+  if (process.env.OPENSKY_TRACE === "1") process.stderr.write(line);
+  const file = process.env.OPENSKY_TRACE_FILE;
+  if (file) {
+    try { appendFileSync(file, line); } catch { /* the driver trace is the one that must survive */ }
+  }
+}
+
+function screenshotStamp(ms) {
+  const date = new Date(ms);
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  let hours = date.getHours();
+  const suffix = hours >= 12 ? "PM" : "AM";
+  hours = hours % 12 || 12;
+  const minute = String(date.getMinutes()).padStart(2, "0");
+  const second = String(date.getSeconds()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day} at ${hours}.${minute}.${second} ${suffix}`;
+}
 
 const BUTTONS = new Set(["left", "right", "middle", "l", "r", "m"]);
 const HIDDEN_APPS = new Set([
@@ -44,7 +68,13 @@ export class Sky {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.policyHook = options.policyHook ?? null;
     this.preapproved = options.preapproved ?? [];
-    this.shotDir = options.shotDir ?? path.join(tmpdir(), "opensky-shots");
+    // Tests pin a directory. The default follows the reference layout: the first
+    // screenshot of a cell sits directly in the service directory (15-returns has
+    // no `<n>/`), and a later screenshot in that same cell uses `/2/`, `/3/`, …
+    // (12-notvisible's second capture). The counter resets at each cell.
+    this.fixedShotDir = options.shotDir ?? null;
+    this.captureRoot = options.captureRoot ?? path.join(tmpdir(), "com.opensky.cua");
+    this.captureOrdinal = 0;
     this.usage = new Map();
     this.trees = new Map();
     this.idTables = new Map();
@@ -52,6 +82,7 @@ export class Sky {
     this.captureFailures = 0;
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
+    this.clickedFocus = new Map();
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
@@ -61,60 +92,230 @@ export class Sky {
     this.policyHook = hook;
   }
 
+  resetCaptureOrdinal() {
+    this.captureOrdinal = 0;
+  }
+
+  #captureDir(options = {}) {
+    if (this.fixedShotDir) return this.fixedShotDir;
+    // getScreenshot does not consume the ordinal. 12-notvisible's get_app_state
+    // is /2/ because only the later captures are counted; 15-returns is the first.
+    if (options.count === false) {
+      const next = this.captureOrdinal + 1;
+      if (next <= 1) return this.captureRoot;
+      return path.join(this.captureRoot, String(next));
+    }
+    this.captureOrdinal += 1;
+    if (this.captureOrdinal <= 1) return this.captureRoot;
+    return path.join(this.captureRoot, String(this.captureOrdinal));
+  }
+
   resetSession() {
     this.trees.clear();
     this.idTables.clear();
     this.previousTextRead.clear();
     this.lastActionAt.clear();
+    this.clickedFocus?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
   }
 
+  remembersApp(query) {
+    const cached = this.resolvedApp;
+    if (!cached) return null;
+    const needle = String(query ?? "");
+    const folded = needle.toLowerCase();
+    if (cached.id === needle || cached.path === needle || String(cached.displayName ?? "").toLowerCase() === folded) return cached;
+    return null;
+  }
+
+  // The name cache is a snapshot. After quit it still says isRunning, so ask the driver
+  // (or honor isTerminated) before reuse. A dead entry is dropped and the lookup continues.
+  async forgetIfQuit(query) {
+    const cached = this.remembersApp(query);
+    if (!cached) return null;
+    let terminated = cached.isTerminated === true || cached.isRunning === false;
+    if (!terminated && typeof this.backend.appTerminated === "function") {
+      terminated = await this.backend.appTerminated(cached);
+    }
+    if (terminated) {
+      this.resolvedApp = null;
+      return null;
+    }
+    return cached;
+  }
+
+  beginUnpark(query, options = {}) {
+    if (this.backend.platform !== "macos" || typeof this.backend.restoreMinimized !== "function") return null;
+    traceJs("getAppStart");
+    const pending = this.backend.restoreMinimized({ id: String(query ?? "") }, {
+      settle: false,
+      early: options.early === true,
+    });
+    pending.catch(() => {});
+    return pending;
+  }
+
+  async lookupApp(query, options = {}) {
+    if (options.allowCache) {
+      const cached = await this.forgetIfQuit(query);
+      if (cached) return cached;
+    }
+    if (typeof this.backend.lookupRunning === "function") {
+      const live = await this.backend.lookupRunning(query);
+      if (live?.id) {
+        this.resolvedApp = live;
+        return live;
+      }
+    }
+    if (!options.allowCache) await this.forgetIfQuit(query);
+    const apps = await this.backend.listApps?.({ all: true }) ?? [];
+    const needle = String(query ?? "");
+    const folded = needle.toLowerCase();
+    const found = apps.find((app) => app.id === needle || app.path === needle || String(app.displayName ?? "").toLowerCase() === folded);
+    if (found) {
+      this.resolvedApp = found;
+      return found;
+    }
+    if (needle.startsWith("/") || /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(needle)) {
+      return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false };
+    }
+    return null;
+  }
+
+  async setOverlay(active) {
+    this.overlay = { active: Boolean(active), cursor: Boolean(active), border: Boolean(active), pill: Boolean(active) };
+    await this.backend.setOverlay?.(Boolean(active));
+  }
+
   async list_apps() {
-    const apps = await this.backend.listApps();
-    return apps
+    const apps = await this.backend.listApps({ all: true });
+    const listed = apps
       .filter((app) => !HIDDEN_APPS.has(app.id))
       .map((app) => {
         const usage = this.usage.get(app.id) ?? {};
-        const driverCount = Number(app.useCount) || 0;
         const sessionCount = usage.useCount ?? 0;
+        const driverCount = app.useCount == null ? null : Number(app.useCount);
+        const useCount = driverCount == null && !sessionCount ? null : Math.max(driverCount ?? 0, sessionCount);
         return {
           id: app.id,
           displayName: app.displayName,
           path: app.path,
           isRunning: Boolean(app.isRunning),
-          lastUsedDate: usage.lastUsedDate ?? app.lastUsedDate ?? null,
-          useCount: Math.max(driverCount, sessionCount),
+          lastUsedDate: cocoaDay(usage.lastUsedDate ?? app.lastUsedDate),
+          useCount,
         };
-      })
-      .sort((a, b) => (
-        b.useCount - a.useCount
-        || String(b.lastUsedDate ?? "").localeCompare(String(a.lastUsedDate ?? ""))
-        || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""))
-      ));
+      });
+    return orderListedApps(listed.filter((app) => !isOmittedNonRunning(app)));
   }
 
   async get_app_state(args) {
     const query = required(args?.app, "app");
-    const app = await this.backend.ensureApp(query, { background: true });
+    const capture = args?.capture !== false;
+    const macos = this.backend.platform === "macos" && this.backend.restoreMinimized;
+    // A state read with capture:false (getApp / getAXState) walks the tree, then unparks.
+    // The walk is recorded before any capture stream, so a minimized getAXState keeps the
+    // focus line it had. Switch-park getApp and a minimized getAXState then open the stream
+    // and, after the unpark, wait for a frame that shows the window has moved.
+    // Front-app getApp still warms after the unpark. Plain get_app_state does not unpark.
+    const restoreTail = args?.capture === false ? (args?.hold === true ? "auto" : "list") : "";
+    let app = this.remembersApp(query);
+    if (!app || app.isRunning === false) {
+      app = await this.backend.ensureApp(query, { background: true });
+    }
+    this.resolvedApp = app;
+    this.lastResolvedAppId = app.id;
+    this.touchAppId = app.id;
     await this.#settle(app.id);
-    const raw = await this.backend.tree(app);
+    // Only this restoring read omits the focus line, and only when AXMain was false
+    // before the restore. A later getAXState keeps the line. getScreenshot does not
+    // stamp a flag onto that later read.
+    let deferFocus = false;
+    let shotAhead = null;
+    let raw;
+    if (macos && restoreTail) {
+      traceJs("getAppStart");
+      raw = await this.backend.tree(app, { stage: true, warm: false, tail: restoreTail });
+      let decision = null;
+      try {
+        decision = await this.backend.restoreMinimized(app, { settle: false, tail: restoreTail });
+      } catch { decision = null; }
+      if (decision?.restored === true) {
+        deferFocus = decision.omitFocus === true;
+        raw = {
+          ...raw,
+          minimized: decision.minimized === true,
+          parked: decision.parked === true,
+          main: decision.main === true,
+        };
+      }
+      if (!capture) traceJs("getAppReturn js");
+    } else if (macos) {
+      raw = await this.backend.tree(app, { stage: true, warm: false });
+    } else {
+      raw = await this.backend.tree(app);
+      if ((raw.minimized || raw.parked) && this.backend.restoreMinimized) {
+        const wasMain = raw.main === true;
+        let omitFocus = !wasMain;
+        if (this.backend.platform === "macos") {
+          shotAhead = await this.#screenshot(app, raw);
+          raw = await this.backend.tree(app);
+        } else if (capture) {
+          const decision = await this.backend.restoreMinimized(app, { settle: false });
+          if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
+          shotAhead = await this.#screenshot(app, raw);
+          await this.backend.settleRestored?.(app);
+          raw = await this.backend.tree(app);
+        } else {
+          const decision = await this.backend.restoreMinimized(app, { settle: true });
+          if (typeof decision?.omitFocus === "boolean") omitFocus = decision.omitFocus;
+          raw = await this.backend.tree(app);
+        }
+        deferFocus = omitFocus;
+      }
+    }
     const previous = this.previousTextRead.get(app.id);
+    const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus };
+    const shelved = raw.minimized || raw.parked;
+    if (deferFocus && previous?.snapshot && !args?.disableDiff) {
+      const rendered = diffTrees(
+        { ...previous.snapshot, focusedIndex: null },
+        { ...previous.snapshot, focusedIndex: null },
+        { ...treeOptions, omitFocus: true },
+      );
+      return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText, Boolean(previous.read), shotAhead);
+    }
     const forceFull = previous ? !previous.read : false;
-    const renumber = Boolean(args?.disableDiff) || forceFull || !previous;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
+    if (!deferFocus && !Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
+      snapshot.focusedIndex = previous.snapshot.focusedIndex;
+    }
     this.trees.set(app.id, snapshot);
-    const screenshot = await this.#screenshot(app, snapshot);
-    const treeOptions = { showBounds: Boolean(args?.showBounds) };
     const full = formatTree(snapshot, treeOptions);
-    const rendered = renumber
-      ? { kind: "full", text: full }
-      : diffTrees(previous.snapshot, snapshot, treeOptions);
+    const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
+    let rendered;
+    if (!previous || args?.disableDiff || forceFull) {
+      rendered = { kind: "full", text: full };
+    } else if (same) {
+      rendered = diffTrees(snapshot, snapshot, treeOptions);
+    } else {
+      rendered = diffTrees(previous.snapshot, snapshot, treeOptions);
+    }
+    return this.#stateFrom(app, snapshot, rendered, args, full, Boolean(previous?.read) && same, shotAhead);
+  }
+
+  async #stateFrom(app, snapshot, rendered, args, fullText, initialRead = false, shotAhead = null) {
+    const screenshot = shotAhead
+      ?? (args?.capture === false
+        ? { url: null, width: snapshot.window?.width ?? 0, height: snapshot.window?.height ?? 0 }
+        : await this.#screenshot(app, snapshot, {
+            restore: this.backend.platform === "macos" ? false : undefined,
+          }));
     const state = {
       app: app.path || app.id,
       screenshot,
     };
-    let read = false;
+    let read = Boolean(initialRead);
     Object.defineProperty(state, "text", {
       enumerable: true,
       get() {
@@ -124,6 +325,7 @@ export class Sky {
     });
     this.previousTextRead.set(app.id, {
       snapshot,
+      fullText: fullText ?? rendered.text,
       get read() {
         return read;
       },
@@ -134,6 +336,7 @@ export class Sky {
 
   async click(args) {
     const app = await this.#app(args?.app);
+    await this.backend.unminimize?.(app);
     await this.#guard("click", args);
     const button = args.mouse_button ?? "left";
     if (!BUTTONS.has(button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${button}`);
@@ -155,6 +358,7 @@ export class Sky {
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
     });
+    if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
   }
 
@@ -280,7 +484,8 @@ export class Sky {
       selectionType,
     });
     this.#markAction(app.id);
-    return selected ?? null;
+    if (!selected) return null;
+    return { caret: selected.caret, end: selected.end, start: selected.start };
   }
 
   async set_value(args) {
@@ -318,6 +523,8 @@ export class Sky {
 
   async #app(query) {
     const app = await this.backend.ensureApp(required(query, "app"), { background: true });
+    this.lastResolvedAppId = app.id;
+    this.touchAppId = app.id;
     if (!this.trees.has(app.id)) {
       this.trees.set(app.id, assignStableIds(await this.backend.tree(app), this.#idTable(app.id)));
     }
@@ -413,7 +620,7 @@ export class Sky {
   #noteUse(appId) {
     const usage = this.usage.get(appId) ?? { useCount: 0 };
     usage.useCount += 1;
-    usage.lastUsedDate = new Date(this.now()).toISOString();
+    usage.lastUsedDate = this.now();
     this.usage.set(appId, usage);
   }
 
@@ -444,7 +651,20 @@ export class Sky {
     return table;
   }
 
-  async #screenshot(app, snapshot) {
+  async captureFresh(query, options = {}) {
+    traceJs("captureFresh");
+    const app = await this.forgetIfQuit(query) ?? await this.backend.ensureApp(query, { background: true });
+    this.resolvedApp = app;
+    this.lastResolvedAppId = app.id;
+    this.touchAppId = app.id;
+    if (this.backend.platform !== "macos") {
+      const state = await this.get_app_state({ app: app.id, capture: true });
+      return state.screenshot;
+    }
+    return this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
+  }
+
+  async #screenshot(app, snapshot, options = {}) {
     if (this.forceScreenshotError) {
       this.captureFailures += 1;
       const raw = String(this.forceScreenshotError);
@@ -455,18 +675,36 @@ export class Sky {
         error: freshScreenshotError(raw),
       };
     }
-    await mkdir(this.shotDir, { recursive: true });
-    const ext = this.target === "mac" ? "jpg" : "png";
-    const file = path.join(this.shotDir, `${app.id.replace(/[^\w.-]+/g, "_")}-${this.now()}.${ext}`);
+    traceJs("shotSend");
+    const shotDir = this.#captureDir(options);
+    await mkdir(shotDir, { recursive: true });
+    const ext = this.target === "mac" ? "jpeg" : "png";
+    const label = String(app.displayName || app.appName || "Window").replace(/[\\/:]/g, "-");
+    const stamp = screenshotStamp(this.now());
+    let file = path.join(shotDir, `${label} Screenshot ${stamp}.${ext}`);
+    if (existsSync(file)) file = path.join(shotDir, `${label} Screenshot ${stamp} ${this.now()}.${ext}`);
     let image;
     try {
-      image = await this.backend.screenshot({ app, snapshot, path: file });
+      image = await this.backend.screenshot({
+        app,
+        snapshot,
+        path: file,
+        restore: options.restore,
+      });
     } catch (error) {
       return {
         url: null,
         width: snapshot.window?.width ?? 0,
         height: snapshot.window?.height ?? 0,
         error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (image?.skipped === true) {
+      return {
+        url: null,
+        width: image.width ?? snapshot.window?.width ?? 0,
+        height: image.height ?? snapshot.window?.height ?? 0,
+        skip: true,
       };
     }
     if (image?.error && image.fileWritten !== true) {
@@ -491,6 +729,32 @@ function freshScreenshotError(value) {
   if (!text) return "Could not capture the window.";
   if (text.includes("CGS_REQUIRE_INIT")) return "CoreGraphics was not initialized (CGS_REQUIRE_INIT).";
   return fitCaptureError(text);
+}
+
+const COCOA_EPOCH_MS = Date.UTC(2001, 0, 1);
+
+function normalizeTree(text) {
+  return String(text ?? "")
+    .replace(/\n+The focused UI element is[\s\S]*$/, "")
+    .replace(/(^|\n)(\t*)\d+\s/g, "$1$2");
+}
+
+function cocoaDay(value) {
+  if (value == null || value === "") return null;
+  if (typeof value === "number" && value > 0 && value < 1e11) return Math.floor(value / 86400) * 86400;
+  const ms = usedAt(value);
+  if (ms == null) return null;
+  const seconds = Math.floor((ms - COCOA_EPOCH_MS) / 1000);
+  return Math.floor(seconds / 86400) * 86400;
+}
+
+function usedAt(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
 }
 
 function driverIndex(node) {

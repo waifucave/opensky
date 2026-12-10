@@ -2,12 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const alias = new URL("./oai-sky.mjs", import.meta.url);
-
 export async function resolve(specifier, context, nextResolve) {
-  if (specifier === "@oai/sky") {
-    return { url: alias.href, shortCircuit: true };
-  }
   const dirs = globalThis.__openskyModuleDirs ?? [];
   if (dirs.length && !specifier.startsWith(".") && !specifier.includes(":") && !specifier.startsWith("/")) {
     for (const dir of dirs) {

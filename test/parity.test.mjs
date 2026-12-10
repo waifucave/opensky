@@ -217,7 +217,6 @@ test("golden parity fixtures stay green", async () => {
   const afterRestore = await clicked.get_app_state({ app: "Notes", capture: false });
   assert.match(afterRestore.text, /The focused UI element is/);
 
-  const imports = loaded.find((item) => item.id === "imports");
 
   const repl = loaded.find((item) => item.id === "repl");
   assert.equal(
@@ -277,27 +276,19 @@ test("golden parity fixtures stay green", async () => {
   const session = await createReplSession(new Sky(createMemoryBackend(), { sleep: async () => {}, now: () => 0 }), { elicit: async () => true });
   const lengths = await session.eval("const app = await cua.getApp('Notes'); nodeRepl.write([app.getAXState.length, app.click.length, app.scroll.length].join(','))");
   const meta = await session.eval("nodeRepl.write(Object.keys(nodeRepl.requestMeta).join(','))", {
-    meta: { "codex/sandbox-state-meta": { leaked: true }, callId: "c" },
+    meta: { callId: "c" },
   });
-  const skyMod = await session.eval("const mod = await import('@oai/sky'); nodeRepl.write(Object.keys(mod).sort().join(','))");
-  const cuaMod = await session.eval("const cuaNs = await import('@oai/cua'); nodeRepl.write(Object.keys(cuaNs).sort().join(','))");
   const badArgs = await session.eval("const app = await cua.getApp('Notes'); await app.click('no')");
   await session.close();
-  assert.equal(skyMod.text, imports.sky.join(","));
-  assert.equal(cuaMod.text, imports.cua.join(","));
   assert.equal(badArgs.errorKind, "type_error");
   assert.equal(lengths.text, `${repl.methodLengths.getAXState},${repl.methodLengths.click},${repl.methodLengths.scroll}`);
-  assert.equal(meta.text.split(",").includes(repl.hiddenMeta), false);
+  assert.equal(meta.text, "callId");
   const byId = (id) => messages.find((message) => message.id === id);
   const texts = (id) => (byId(id)?.result?.content ?? []).filter((item) => item.type === "text").map((item) => item.text);
   assert.equal(texts(1).filter((text) => text === repl.consoleText).length, 1);
   assert.equal(texts(1).includes("a") && texts(1).includes("b"), false);
   assert.equal(texts(2).includes(repl.timeoutText), true);
   assert.equal(byId(2).result.isError, true);
-  assert.equal(byId(5).result._meta["codex/toolSurface"].app, null);
-  assert.deepEqual(Object.keys(byId(5).result._meta["codex/toolSurface"]), repl.toolSurfaceKeys);
-  assert.equal(byId(2).result._meta["codex/toolSurface"], undefined);
-  assert.deepEqual(Object.keys(byId(5).result._meta), Object.keys(byId(5).result._meta).sort());
   const input2 = new PassThrough();
   const output2 = new PassThrough();
   const messages2 = [];
@@ -319,11 +310,9 @@ test("golden parity fixtures stay green", async () => {
   while (!messages2.some((message) => message.id === 1) && Date.now() < surfaceDeadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  const surfaces = loaded.find((item) => item.id === "surfaces");
   const first = messages2.find((message) => message.id === 1).result;
-  assert.equal(first._meta["codex/toolSurface"].kind, "browserUse");
-  assert.equal(first._meta["codex/browserUse"], true);
-  assert.deepEqual(first._meta.browser_use, {});
+  assert.equal(first.isError, false);
+  assert.equal(first._meta, undefined);
   input2.write(encodeMessage({
     jsonrpc: "2.0",
     id: 3,
@@ -353,14 +342,12 @@ test("golden parity fixtures stay green", async () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const earlierBrowser = messages2.find((message) => message.id === 3).result;
-  assert.equal(earlierBrowser._meta["codex/toolSurface"].kind, "computerUse");
-  assert.equal(earlierBrowser._meta["codex/toolSurface"].app.appId, surfaces.appId);
-  assert.equal(earlierBrowser._meta["codex/browserUse"], true);
-  assert.deepEqual(earlierBrowser._meta.browser_use, {});
+  assert.equal(earlierBrowser.isError, false);
+  assert.equal(earlierBrowser._meta, undefined);
   for (const id of [4, 6, 7]) {
     const result = messages2.find((message) => message.id === id).result;
     assert.equal(result.isError, true);
-    assert.equal(result._meta["codex/toolSurface"], undefined, String(id));
+    assert.equal(result._meta, undefined, String(id));
   }
   input2.write(encodeMessage({
     jsonrpc: "2.0",
@@ -374,11 +361,7 @@ test("golden parity fixtures stay green", async () => {
   }
   const failed = messages2.find((message) => message.id === 2).result;
   assert.equal(failed.isError, true);
-  assert.equal(failed._meta["codex/telemetry"].error_code, "type_error");
-  assert.equal(failed._meta["codex/toolSurface"].kind, "computerUse");
-  assert.equal(failed._meta["codex/toolSurface"].app.appId, surfaces.appId);
-  assert.equal(failed._meta.browser_use, undefined);
-  assert.deepEqual(Object.keys(failed._meta), Object.keys(failed._meta).sort());
+  assert.equal(failed._meta, undefined);
   attached2.close();
 });
 

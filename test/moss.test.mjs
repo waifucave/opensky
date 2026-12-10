@@ -153,11 +153,11 @@ test("browser surfaces are refused with a plain message", async () => {
     assert.match(textOf(state), /\[\]/);
     for (const code of [
       "await cua.getBrowser('chrome')",
-      "await cua.getBrowser({ id: 'iab' })",
+      "await cua.getBrowser({ id: 'chromium' })",
       "await cua.createBrowserTab('chrome', 'https://example.com/')",
       "await cua.getTab({ url: 'https://example.com/' }, { browser: 'x' })",
       "await cua.browsers.get('extension')",
-      "await agent.browsers.get('mcpapps')",
+      "await agent.browsers.get('webkit')",
       "await nodeRepl.rpc('browser', { type: 'x' })",
     ]) {
       const refused = await mcp.js(code);
@@ -166,7 +166,7 @@ test("browser surfaces are refused with a plain message", async () => {
     }
     const listed = await mcp.js("nodeRepl.write(JSON.stringify([await cua.listBrowsers(), await cua.listTabs()]))");
     assert.match(textOf(listed), /\[\[\],\[\]\]/);
-    const surfaces = await mcp.js("nodeRepl.write(nodeRepl.env.CUA_REPL_ENABLED_SURFACES)");
+    const surfaces = await mcp.js("nodeRepl.write(nodeRepl.env.OPENSKY_SURFACES)");
     assert.match(textOf(surfaces), /computer$/);
   } finally {
     mcp.close();
@@ -210,11 +210,11 @@ test("the host comes from the flag or OPENSKY_HOST", () => {
   assert.throws(() => resolveHost("other", {}), /Unknown host/);
 });
 
-test("Codex mode is unchanged", async () => {
+test("Codex mode says it is opensky and keeps its four tools", async () => {
   const mcp = await connect({ host: null });
   try {
-    assert.deepEqual(mcp.init.result.serverInfo, { name: "rmcp", version: "1.5.0" });
-    assert.ok(mcp.init.result.capabilities.experimental["codex/sandbox-state-meta"]);
+    assert.deepEqual(mcp.init.result.serverInfo, { name: "opensky", version: packageVersion() });
+    assert.equal(mcp.init.result.capabilities.experimental, undefined);
     const list = await mcp.request("tools/list");
     assert.deepEqual(list.result.tools.map((tool) => tool.name), ["js", "js_add_node_module_dir", "js_reset", "turn_ended"]);
   } finally {

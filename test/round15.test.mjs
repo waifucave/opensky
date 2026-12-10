@@ -31,7 +31,7 @@ test("newline-delimited JSON is accepted and answered in the same framing", asyn
   input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(messages[0].id, 1);
-  assert.equal(messages[0].result.serverInfo.name, "rmcp");
+  assert.equal(messages[0].result.serverInfo.name, "opensky");
   assert.equal(messages[0].result.protocolVersion, "2025-06-18");
   const js = messages.find((message) => message.id === 2).result.tools.find((tool) => tool.name === "js");
   assert.match(js.description, /operates native Mac apps/);
@@ -65,7 +65,7 @@ nodeRepl.write(String(c))`);
   assert.equal(written.text, "| a | | b |\n| --- | --- |\n| | |");
   const again = await session.eval("nodeRepl.write(String([a, b, c]))");
   assert.equal(again.text, "1,2,5");
-  const env = await session.eval("nodeRepl.write([typeof nodeRepl.cwd, typeof nodeRepl.homeDir, typeof nodeRepl.tmpDir, nodeRepl.env.CUA_REPL_ENABLED_SURFACES].join(','))");
+  const env = await session.eval("nodeRepl.write([typeof nodeRepl.cwd, typeof nodeRepl.homeDir, typeof nodeRepl.tmpDir, nodeRepl.env.OPENSKY_SURFACES].join(','))");
   assert.equal(env.text, "string,string,string,browser,computer");
   session.close();
 });

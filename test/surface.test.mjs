@@ -106,15 +106,15 @@ test("the kernel sandbox drops sky and process and blocks code generation", asyn
   const names = await session.eval("nodeRepl.write([typeof cua, typeof agent, typeof sky, typeof process, typeof require, typeof module, typeof exports, typeof __filename, typeof __dirname, typeof tmpDir].join(','))");
   assert.equal(names.text, "object,object,undefined,undefined,undefined,undefined,undefined,undefined,undefined,string");
   assert.match(names.intro, /### Steps that need the user/);
-  const frozen = await session.eval("nodeRepl.write(String(Object.isFrozen(nodeRepl)) + ' ' + nodeRepl.env.CUA_REPL_ENABLED_SURFACES + ' ' + Object.keys(nodeRepl.env).join(','))");
-  assert.equal(frozen.text, "true browser,computer CUA_REPL_ENABLED_SURFACES");
+  const frozen = await session.eval("nodeRepl.write(String(Object.isFrozen(nodeRepl)) + ' ' + nodeRepl.env.OPENSKY_SURFACES + ' ' + Object.keys(nodeRepl.env).join(','))");
+  assert.equal(frozen.text, "true browser,computer OPENSKY_SURFACES");
   assert.equal(frozen.intro, null);
   const generated = await session.eval("try { eval('1') } catch (e) { nodeRepl.write(e.message) }");
   assert.equal(generated.text, "Code generation from strings disallowed for this context");
   const blocked = await session.eval("try { await import('node:process') } catch (e) { nodeRepl.write(e.message) }");
-  assert.equal(blocked.text, 'Importing module "node:process" is not allowed in node_repl');
+  assert.equal(blocked.text, 'Importing module "node:process" is not allowed in this runtime');
   const bareProcess = await session.eval("try { await import('process') } catch (e) { nodeRepl.write(e.message) }");
-  assert.equal(bareProcess.text, 'Importing module "process" is not allowed in node_repl');
+  assert.equal(bareProcess.text, 'Importing module "process" is not allowed in this runtime');
   const crypto = await session.eval("const { randomUUID } = await import('node:crypto'); nodeRepl.write(typeof randomUUID)");
   assert.equal(crypto.text, "function");
   const bareCrypto = await session.eval("const { webcrypto } = await import('crypto'); nodeRepl.write(typeof webcrypto)");
@@ -126,16 +126,16 @@ test("the kernel sandbox drops sky and process and blocks code generation", asyn
   const missingPackage = await session.eval("try { await import('lodash') } catch (e) { nodeRepl.write(e.message) }");
   assert.equal(missingPackage.text, "Module not found: lodash");
   const hosts = await session.eval("try { await import('file:///etc/hosts') } catch (e) { nodeRepl.write(e.message) }");
-  assert.equal(hosts.text, 'Unsupported import specifier "file:///etc/hosts" in node_repl. Only .js and .mjs files are supported.');
+  assert.equal(hosts.text, 'Unsupported import specifier "file:///etc/hosts" in this runtime. Only .js and .mjs files are supported.');
   const dir = await mkdtemp(path.join(tmpdir(), "opensky-imp-"));
   const modFile = path.join(dir, "marker.mjs");
   await writeFile(modFile, "export const marker = 7;\n");
   const loaded = await session.eval(`const mod = await import(${JSON.stringify(pathToFileURL(modFile).href)}); nodeRepl.write(String(mod.marker))`);
   assert.equal(loaded.text, "7");
   const dataUrl = await session.eval("try { await import('data:text/javascript,export default 1') } catch (e) { nodeRepl.write(e.message) }");
-  assert.equal(dataUrl.text, 'Unsupported import specifier "data:text/javascript,export default 1" in node_repl. Use a package name like "lodash" or "@scope/pkg", or a relative/absolute/file:// .js/.mjs path.');
+  assert.equal(dataUrl.text, 'Unsupported import specifier "data:text/javascript,export default 1" in this runtime. Use a package name like "lodash" or "@scope/pkg", or a relative/absolute/file:// .js/.mjs path.');
   const remote = await session.eval("try { await import('https://example.com/x.mjs') } catch (e) { nodeRepl.write(e.message) }");
-  assert.equal(remote.text, 'Unsupported import specifier "https://example.com/x.mjs" in node_repl. Use a package name like "lodash" or "@scope/pkg", or a relative/absolute/file:// .js/.mjs path.');
+  assert.equal(remote.text, 'Unsupported import specifier "https://example.com/x.mjs" in this runtime. Use a package name like "lodash" or "@scope/pkg", or a relative/absolute/file:// .js/.mjs path.');
   const absDir = await mkdtemp(path.join(tmpdir(), "osk-impt-"));
   const absolute = path.join(absDir, "m1.mjs");
   await writeFile(absolute, "export const v = 4;\n");
@@ -148,7 +148,7 @@ test("the kernel sandbox drops sky and process and blocks code generation", asyn
   const fromHttp = await session.eval(`const httpMod = await import(${JSON.stringify(nestedHttp)}); nodeRepl.write(httpMod.kind)`);
   assert.equal(fromHttp.text, "function");
   const fromProc = await session.eval(`try { await import(${JSON.stringify(nestedProc)}) } catch (e) { nodeRepl.write(e.message) }`);
-  assert.equal(fromProc.text, 'Importing module "node:process" is not allowed in node_repl');
+  assert.equal(fromProc.text, 'Importing module "node:process" is not allowed in this runtime');
   const nm = path.join(absDir, "node_modules");
   const pkg = path.join(nm, "oskpkg");
   await mkdir(pkg, { recursive: true });
@@ -172,9 +172,9 @@ test("the kernel sandbox drops sky and process and blocks code generation", asyn
   await writeFile(cjsFile, "module.exports = 1;\n");
   await writeFile(jsonFile, "{}\n");
   const cjsPath = await session.eval(`try { await import(${JSON.stringify(cjsFile)}) } catch (e) { nodeRepl.write(e.message) }`);
-  assert.equal(cjsPath.text, `Unsupported import specifier ${JSON.stringify(cjsFile)} in node_repl. Only .js and .mjs files are supported.`);
+  assert.equal(cjsPath.text, `Unsupported import specifier ${JSON.stringify(cjsFile)} in this runtime. Only .js and .mjs files are supported.`);
   const jsonPath = await session.eval(`try { await import(${JSON.stringify(jsonFile)}) } catch (e) { nodeRepl.write(e.message) }`);
-  assert.equal(jsonPath.text, `Unsupported import specifier ${JSON.stringify(jsonFile)} in node_repl. Only .js and .mjs files are supported.`);
+  assert.equal(jsonPath.text, `Unsupported import specifier ${JSON.stringify(jsonFile)} in this runtime. Only .js and .mjs files are supported.`);
   await session.eval("const out = 1");
   const redeclared = await session.eval("const out = 2; nodeRepl.write(String(out))");
   assert.match(redeclared.text, /Warning: out was declared with const; use let for reassignable variables\.\n2/);
@@ -214,15 +214,13 @@ test("cua errors are plain messages and a bad getApp is in realm", async () => {
   const badApp = await session.eval("try { await cua.getApp(1) } catch (e) { nodeRepl.write([e instanceof Error, e.message].join('|')) }");
   assert.equal(badApp.text, "true|macOS getApp requires an app name, path, or bundle ID.");
   const badState = await session.eval("try { await cua.computer.get_app_state({}) } catch (e) { nodeRepl.write(e.message) }");
-  assert.equal(badState.text, "Computer Use app approval requires app to be a plain data property");
+  assert.equal(badState.text, "get_app_state needs app as a plain string property");
   const missing = await session.eval("try { await cua.getApp('NoSuchApp12345') } catch (e) { nodeRepl.write([e instanceof Error, e.message].join('|')) }");
   assert.equal(missing.text, "false|Invalid app: NoSuchApp12345");
   const clicked = await session.eval("try { const app = await cua.getApp('Notes'); await app.click(99999) } catch (e) { nodeRepl.write([e instanceof Error, e.message].join('|')) }");
-  assert.equal(clicked.text, "false|Computer Use server error -10005: 99999 is an invalid element ID");
+  assert.equal(clicked.text, "false|99999 is not an element number in the latest list");
   const rpc = await session.eval("try { await nodeRepl.rpc('nope', {}) } catch (e) { nodeRepl.write(e.message) }");
   assert.equal(rpc.text, "Trusted RPC service is not configured: nope");
-  const separate = await session.eval("const mod = await import('@oai/cua'); nodeRepl.write(String(mod.cua !== cua))");
-  assert.equal(separate.text, "true");
   const listed = await session.eval("const apps = await cua.listApps(); nodeRepl.write(String(typeof apps[0].lastUsedDate))");
   assert.equal(listed.text, "number");
   const state = await session.eval("const s = await cua.computer.get_app_state({ app: 'Notes' }); nodeRepl.write([typeof s.app, typeof s.screenshot.url, typeof s.text, Object.keys(s).sort().join(',')].join('|'))");
@@ -239,15 +237,12 @@ test("cua errors are plain messages and a bad getApp is in realm", async () => {
 test("cell output keeps stacks, skips truncation, and honors emit false", async () => {
   const session = await createReplSession(sky(), { elicit: async () => true });
   try {
-    const intro = await session.eval("nodeRepl.write('ready')", {
-      meta: { "openai/confirmation_policies": { computer_use: "POLICY-FROM-CLIENT" } },
-    });
+    const intro = await session.eval("nodeRepl.write('ready')");
     assert.match(intro.intro, /## OpenSky on this Mac/);
     assert.match(intro.intro, /### Finding apps/);
     assert.match(intro.intro, /### Acting/);
     assert.match(intro.intro, /### Browsers/);
     assert.match(intro.intro, /### Steps that need the user/);
-    assert.match(intro.intro, /POLICY-FROM-CLIENT/);
     assert.equal(intro.intro.includes("Example 1"), false);
     const printed = await session.eval("nodeRepl.write('a'); nodeRepl.write('b'); console.log('c')");
     assert.equal(printed.text, "abc");
@@ -272,7 +267,7 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     } else {
       const placed = await session.eval("globalThis.__sig = 1; globalThis.__shape = 2; globalThis.__err = 3; globalThis.__try = 4; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write(String(names.indexOf('cua') < names.indexOf('__sig') && names.indexOf('__sig') < names.indexOf('global') && names.includes('revive') === false))");
       assert.equal(placed.text, "true");
-      const later = await session.eval("globalThis.__later = 1; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write([names.indexOf('__STATSIG__') < names.indexOf('cua'), names.indexOf('cua') < names.indexOf('__sig'), names.indexOf('__sig') < names.indexOf('__later'), names.indexOf('__later') < names.indexOf('global')].join('|'))");
+      const later = await session.eval("globalThis.__later = 1; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write([names.indexOf('agent') < names.indexOf('cua'), names.indexOf('cua') < names.indexOf('__sig'), names.indexOf('__sig') < names.indexOf('__later'), names.indexOf('__later') < names.indexOf('global')].join('|'))");
       assert.equal(later.text, "true|true|true|true");
     }
     const realm = await session.eval("const realmApp = await cua.getApp('Notes'); const state = await cua.getState(); nodeRepl.write([realmApp.click instanceof Function, state.browsers instanceof Array, state.apps instanceof Array, state.browsers[0].tabs instanceof Array, state.browsers[0].tabs.length].join('|'))");
@@ -281,7 +276,7 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     assert.equal(ordered.output[0].text, "before");
     assert.match(ordered.output[1].text, /Window:/);
     assert.equal(ordered.output[2].text, "after");
-    const order = ["console", "SharedArrayBuffer", "WebAssembly", "__STATSIG__", "agent", "cua", "global", "Buffer", "URL", "atob", "btoa", "nodeRepl", "tmpDir"];
+    const order = ["console", "SharedArrayBuffer", "WebAssembly", "agent", "cua", "global", "Buffer", "URL", "atob", "btoa", "nodeRepl", "tmpDir"];
     const positions = order.map((name) => names.text.split(",").indexOf(name));
     assert.equal(positions.every((index) => index >= 0), true);
     if (!process.versions.bun) assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
@@ -303,7 +298,7 @@ test("null code is a JSON-RPC type error and empty code is rejected", async () =
   const rejected = await call(sky(), "js", { code: "" });
   assert.equal(rejected.result.isError, true);
   assert.equal(rejected.result.content[0].text, "js expects non-empty JavaScript source");
-  assert.equal(rejected.result._meta["codex/telemetry"].error_code, "execution_rejected");
+  assert.equal(rejected.result._meta, undefined);
   const invalid = await call(sky(), "js", { code: null });
   assert.equal(invalid.error.code, -32602);
   assert.equal(invalid.error.message, "js: invalid type: null, expected a string");

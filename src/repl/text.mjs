@@ -137,7 +137,7 @@ export const BROWSER_SECTION = `### Browsers
 OpenSky's browser backend is a Node library, \`setupBrowserRuntime()\` in the opensky package, separate from the \`cua\` calls here. Its \`browsers.get(name)\` opens one of:
 - \`chromium\`, \`firefox\` or \`webkit\`: Playwright's own engines, each in a fresh profile. \`chromium\` is the default.
 - \`chrome\` or \`edge\`: the installed Chrome or Edge through Playwright. If it is not installed the call fails; it never switches to another browser.
-- \`extension\`: the user's own Chromium browser, through the OpenSky browser extension and the native host that \`opensky browser-host install\` sets up. It works only on tabs it opened itself.
+- \`extension\`: the user's own Chromium browser, through the Winter for Chrome extension and the native host that \`opensky browser-host install\` sets up. It works only on tabs it opened itself.
 A tab there can go to a URL, click a selector or a point, type, press keys, scroll, take a screenshot and return a numbered snapshot of the page.
 
 Inside a js call none of this is wired up yet: \`cua.getState()\` lists a browser entry, but tabs made from it load nothing. Use another tool for web pages.`;

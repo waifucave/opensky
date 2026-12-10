@@ -3,7 +3,7 @@ export function modelMessage(error, query) {
   const code = error?.code;
   if (code === "element_not_found") {
     const id = /element_index (-?\d+)/.exec(message)?.[1] ?? "0";
-    return `Computer Use server error -10005: ${id} is an invalid element ID`;
+    return `${id} is not an element number in the latest list`;
   }
   if (code === "invalid_argument" && message.includes("element_index must be an integer")) {
     return "elementIndex must be an integer";
@@ -11,7 +11,7 @@ export function modelMessage(error, query) {
   if (code === "invalid_argument" && message.startsWith("direction must")) {
     return "direction must be up, down, left, or right";
   }
-  if (code === "key_not_found") return `Computer Use server error -10005: ${message}`;
+  if (code === "key_not_found") return `Unknown key: ${message}`;
   if (code === "missing_argument" && message.includes("element_index or both x and y")) {
     return "coordinate must include finite x and y coordinates";
   }

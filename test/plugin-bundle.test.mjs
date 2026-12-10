@@ -43,7 +43,7 @@ test("the marketplace manifest is local and the server starts from another cwd",
     await cp(root, copy, { recursive: true });
     const plugin = path.resolve(copy, sourcePath);
     const mcp = JSON.parse(await readFile(path.join(plugin, ".mcp.json"), "utf8"));
-    const server = mcp.mcpServers.cua_repl;
+    const server = mcp.mcpServers.opensky;
     const pluginManifest = JSON.parse(await readFile(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"));
     assert.equal(server.cwd, ".");
     assert.deepEqual(server.args, ["./launch.mjs"]);

@@ -1,7 +1,7 @@
 {
   "name": "opensky",
   "version": "0.1.0",
-  "description": "Computer use through the cua_repl JavaScript runtime.",
+  "description": "Computer use through OpenSky's JavaScript runtime.",
   "mcpServers": "./.mcp.json",
   "hooks": {
     "hooks": {
@@ -10,7 +10,7 @@
           "hooks": [
             {
               "type": "mcp_tool",
-              "server": "cua_repl",
+              "server": "opensky",
               "tool": "turn_ended",
               "input": {
                 "hook_event_name": "${hook_event_name}",
@@ -26,7 +26,7 @@
           "hooks": [
             {
               "type": "mcp_tool",
-              "server": "cua_repl",
+              "server": "opensky",
               "tool": "turn_ended",
               "input": {
                 "hook_event_name": "${hook_event_name}",
@@ -42,7 +42,7 @@
           "hooks": [
             {
               "type": "mcp_tool",
-              "server": "cua_repl",
+              "server": "opensky",
               "tool": "turn_ended",
               "input": {
                 "hook_event_name": "${hook_event_name}",

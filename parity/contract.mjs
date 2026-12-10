@@ -63,7 +63,6 @@ export const BEHAVIORS = [
   "repl.persist",
   "repl.js_reset",
   "repl.turn_ended",
-  "repl.alias",
   "repl.output_limit",
   "repl.tools",
   "browser.explicit_no_fallback",
@@ -945,14 +944,6 @@ export async function runContract() {
     session.close();
   });
 
-  await check(results, "repl.alias", async () => {
-    const { createReplSession } = await import("../src/repl/session.mjs");
-    const session = await createReplSession(skyWith(createMemoryBackend()));
-    const value = await session.eval('const mod = await import("@oai/sky"); nodeRepl.write(String(mod.sky.target))');
-    assert.equal(value.text, "linux");
-    session.close();
-  });
-
   await check(results, "repl.js_reset", async () => {
     const { createReplSession } = await import("../src/repl/session.mjs");
     const session = await createReplSession(skyWith(createMemoryBackend()));
@@ -1052,7 +1043,7 @@ export async function runContract() {
       launch: async (spec) => ({ browser: { on() {}, async close() {} }, context: {}, spec }),
     });
     const browser = await runtime.agent.browsers.getDefault();
-    assert.equal(browser.name, "iab");
+    assert.equal(browser.name, "chromium");
     const named = await runtime.agent.browsers.get("firefox");
     assert.equal(named.name, "firefox");
   });
@@ -1078,7 +1069,7 @@ export async function runContract() {
         },
       }),
     });
-    const browser = await runtime.agent.browsers.get("dot");
+    const browser = await runtime.agent.browsers.get("chromium");
     const first = await browser.tabs.new();
     const second = await browser.tabs.new();
     await first.close();

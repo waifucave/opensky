@@ -37,7 +37,7 @@ await writeFile(path.join(market, ".agents", "plugins", "marketplace.json"), `${
     {
       name: "opensky",
       source: { source: "local", path: "./opensky" },
-      description: "Computer use through the cua_repl JavaScript runtime.",
+      description: "Computer use through OpenSky's JavaScript runtime.",
     },
   ],
 }, null, 2)}\n`);

@@ -11,7 +11,7 @@ test("an app elicitation asks for OpenSky and carries the Codex approval fields"
     action: "click",
     appId: "com.apple.TextEdit",
     appName: "TextEdit",
-    meta: { callId: "call-1", progressToken: 4 },
+    meta: { callId: "call-1", progressToken: 4, "x-codex-turn-metadata": { turn_id: "t" } },
   });
   assert.equal(params.mode, "form");
   assert.equal(params.message, 'Allow OpenSky to use "TextEdit"?');
@@ -22,6 +22,8 @@ test("an app elicitation asks for OpenSky and carries the Codex approval fields"
   assert.equal(params._meta.connector_name, "OpenSky");
   assert.equal(params._meta.codex_approval_kind, "mcp_tool_call");
   assert.deepEqual(params._meta.persist, ["session", "always"]);
+  assert.equal(params._meta.riskLevel, "low");
+  assert.deepEqual(params._meta["x-codex-turn-metadata"], { turn_id: "t" });
   assert.equal(params._meta.tool_name, "click");
   assert.deepEqual(params._meta.tool_params, { app: "com.apple.TextEdit" });
   assert.deepEqual(params._meta.tool_params_display, [{ display_name: "App", name: "app", value: "TextEdit" }]);
@@ -30,6 +32,8 @@ test("an app elicitation asks for OpenSky and carries the Codex approval fields"
   assert.equal(js._meta.tool_params.timeout_ms, 30);
   assert.equal(js._meta.connector_id, "opensky");
   assert.equal(js._meta.codex_approval_kind, "mcp_tool_call");
+  assert.equal(js._meta.codex_request_type, "approval_request");
+  assert.equal(js._meta.codex_strict_auto_review, true);
   assert.equal(js._meta.tool_name, "js");
   const protocol = elicitationOutcome({ error: { message: "invalid elicitation" } }, "TextEdit");
   assert.equal(protocol.message, "invalid elicitation");

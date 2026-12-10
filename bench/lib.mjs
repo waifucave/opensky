@@ -1,6 +1,6 @@
 // Shared pieces of the benchmarks: timing, statistics, one table row per benchmark, and a
 // JSON result file under bench/results/ (gitignored). Runs under Node and Bun.
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -98,13 +98,18 @@ export function workDir() {
   return process.env.OPENSKY_BENCH_DIR || path.join(os.tmpdir(), "opensky-bench");
 }
 
-/** Refuse to run while the file named by OPENSKY_BENCH_BUSY_FILE exists (a machine's "busy" sign). */
+/**
+ * Refuse to run while the file named by OPENSKY_BENCH_BUSY_FILE exists (a machine's "busy" sign),
+ * unless it is this run's own hold: its content starts with OPENSKY_BENCH_HOLD.
+ */
 export function refuseIfBusy() {
   const busy = process.env.OPENSKY_BENCH_BUSY_FILE;
-  if (busy && existsSync(busy)) {
-    console.error(`${busy} exists: the machine is busy, nothing runs.`);
-    process.exit(3);
-  }
+  if (!busy || !existsSync(busy)) return;
+  const hold = process.env.OPENSKY_BENCH_HOLD;
+  const content = (() => { try { return readFileSync(busy, "utf8"); } catch { return ""; } })();
+  if (hold && content.startsWith(hold)) return;
+  console.error(`${busy} exists: the machine is busy, nothing runs.`);
+  process.exit(3);
 }
 
 export function flag(argv, name, fallback = null) {

@@ -240,7 +240,7 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     assert.match(intro.intro, /## OpenSky on this Mac/);
     assert.match(intro.intro, /### Finding apps/);
     assert.match(intro.intro, /### Acting/);
-    assert.match(intro.intro, /### Browsers/);
+    assert.match(intro.intro, /Browsers are not available in a js call yet/);
     assert.match(intro.intro, /### Steps that need the user/);
     assert.equal(intro.intro.includes("Example 1"), false);
     const printed = await session.eval("nodeRepl.write('a'); nodeRepl.write('b'); console.log('c')");

@@ -8,6 +8,7 @@ import { CONFIRMATION_CATEGORIES } from "../src/policy.mjs";
 import { MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, confirmationLabels, confirmationParagraph, guideFor, mossGuide, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
+import { BROWSER_SECTION } from "../src/repl/text.mjs";
 
 const CLI = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const FORBIDDEN = ["ChatGPT", "Codex", "codex", "rmcp", "iab", "mcpapps", "@Chrome", "OpenAI"];
@@ -270,11 +271,11 @@ test("no placeholder is left in the MOSS text", () => {
   assert.equal(everything.includes("OPENSKY_TEXT_TODO"), false);
 });
 
-test("Codex mode uses the same text module, with a Browsers section that MOSS mode leaves out", async () => {
+test("Codex mode uses the same text module, with a browser line that MOSS mode leaves out", async () => {
   const codex = guideFor("codex");
-  assert.equal(mossGuide().includes("### Browsers"), false);
-  assert.match(codex, /### Browsers/);
-  for (const name of ["chromium", "firefox", "webkit", "chrome", "edge", "extension"]) assert.match(codex, new RegExp(`\\b${name}\\b`), name);
+  assert.equal(mossGuide().includes(BROWSER_SECTION), false);
+  assert.equal(codex.includes(BROWSER_SECTION), true);
+  assert.equal(codex.includes("setupBrowserRuntime"), false);
   assert.equal(codex.includes(confirmationParagraph()), true);
   const mcp = await connect({ host: null, capabilities: {} });
   try {
@@ -282,7 +283,7 @@ test("Codex mode uses the same text module, with a Browsers section that MOSS mo
     assert.equal(list.result.tools.find((tool) => tool.name === "js").description, MOSS_JS_DESCRIPTION);
     assert.equal(mcp.init.result.instructions, MOSS_SERVER_INSTRUCTIONS);
     const first = await mcp.js("nodeRepl.write('x')");
-    assert.match(textOf(first), /### Browsers/);
+    assert.equal(textOf(first).includes(BROWSER_SECTION), true);
   } finally {
     mcp.close();
   }

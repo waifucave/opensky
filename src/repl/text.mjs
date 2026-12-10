@@ -1,6 +1,6 @@
 // OpenSky's model-facing text, for both hosts. Every string in this file is shown to a model and published.
 // moss.mjs owns the wiring; this file owns the words. MOSS mode uses the base text as it is; Codex mode
-// adds its own tool descriptions, its end-of-turn rules and the Browsers section.
+// adds its own tool descriptions, its end-of-turn rules and one line on browsers.
 
 /** The MCP server's `instructions` in the initialize result. */
 export const SERVER_INSTRUCTIONS = "OpenSky operates the native apps on this Mac through JavaScript you send to the js tool. Start with one js call that opens an app, and read the guide that comes back with it.";
@@ -124,7 +124,7 @@ const MOSS_LINES = {
 };
 
 const CODEX_LINES = {
-  state: "- `cua.getState()`: `{ apps, browsers }`; the Browsers section below says what a browser entry can do.",
+  state: "- `cua.getState()`: `{ apps, browsers }`; browsers cannot be used from a js call yet.",
   cleanup: "- When the turn ends, held keys are released and a clipboard left changed by a cut-off paste is restored.\n- The first action on an app asks the user through the host's approval prompt; if they decline, the call fails.",
 };
 
@@ -132,15 +132,8 @@ function guideBody(lines) {
   return GUIDE_TEMPLATE.replace("@@STATE@@", lines.state).replace("@@CLEANUP@@", lines.cleanup);
 }
 
-/** Codex mode only: what OpenSky's browser backend offers, and what a js call reaches of it today. */
-export const BROWSER_SECTION = `### Browsers
-OpenSky's browser backend is a Node library, \`setupBrowserRuntime()\` in the opensky package, separate from the \`cua\` calls here. Its \`browsers.get(name)\` opens one of:
-- \`chromium\`, \`firefox\` or \`webkit\`: Playwright's own engines, each in a fresh profile. \`chromium\` is the default.
-- \`chrome\` or \`edge\`: the installed Chrome or Edge through Playwright. If it is not installed the call fails; it never switches to another browser.
-- \`extension\`: the user's own Chromium browser, through the Winter for Chrome extension and the native host that \`opensky browser-host install\` sets up. It works only on tabs it opened itself.
-A tab there can go to a URL, click a selector or a point, type, press keys, scroll, take a screenshot and return a numbered snapshot of the page.
-
-Inside a js call none of this is wired up yet: \`cua.getState()\` lists a browser entry, but tabs made from it load nothing. Use another tool for web pages.`;
+/** Codex mode only: the one line on browsers. */
+export const BROWSER_SECTION = "Browsers are not available in a js call yet; use another tool for web pages.";
 
 /** Codex mode's own tool and field descriptions; the js tool and its fields share MOSS mode's text. */
 export const CODEX_JS_RESET_DESCRIPTION = "Start the JavaScript runtime over: every name kept from earlier js calls is dropped and the next js call returns the guide again. Apps stay open as they are.";

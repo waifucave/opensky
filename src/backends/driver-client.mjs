@@ -79,16 +79,21 @@ export class DriverClient {
 
 // Starts an app bundle through Launch Services. Resolves as soon as `open` is running, not
 // when it exits: `open` can take longer than the caller is willing to wait, and the caller
-// waits for the socket instead.
+// waits for the socket instead. The handle's `failure` is set if `open` exits non-zero, so
+// the wait can stop at once.
 export function launchHelperApp({ app, socketPath, dataDir, idleExit = 300 }) {
   const args = ["-g", "-j", "-n", "-a", app, "--args", "--socket", socketPath, "--idle-exit", String(idleExit)];
   if (dataDir) args.push("--data", dataDir);
   return new Promise((resolve, reject) => {
     const child = spawn("/usr/bin/open", args, { stdio: "ignore" });
+    const handle = { failure: null };
     child.once("error", reject);
+    child.once("exit", (code, signal) => {
+      if (code !== 0) handle.failure = `open exited with ${code ?? signal}`;
+    });
     child.once("spawn", () => {
       child.unref();
-      resolve();
+      resolve(handle);
     });
   });
 }
@@ -143,8 +148,9 @@ export class SocketClient {
         );
       }
     }
+    let launch;
     try {
-      await this.launcher({ app: this.appPath, socketPath: this.socketPath, dataDir: this.dataDir, idleExit: this.idleExit });
+      launch = await this.launcher({ app: this.appPath, socketPath: this.socketPath, dataDir: this.dataDir, idleExit: this.idleExit });
     } catch (error) {
       throw new SkyError("driver_unavailable", `The OpenSky helper did not start: could not launch ${this.appPath} (${error?.message ?? error}).`);
     }
@@ -154,6 +160,9 @@ export class SocketClient {
         return await this.connectOnce();
       } catch (error) {
         const missing = error?.code === "ENOENT" || error?.code === "ECONNREFUSED";
+        if (launch?.failure) {
+          throw new SkyError("driver_unavailable", `The OpenSky helper did not start: ${launch.failure} (launching ${this.appPath}).`);
+        }
         if (!missing || Date.now() >= deadline) {
           throw new SkyError("driver_unavailable", `The OpenSky helper did not start: nothing listened at ${this.socketPath} within ${Math.round(this.launchWaitMs / 1000)} s of launching ${this.appPath}.`);
         }

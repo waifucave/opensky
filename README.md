@@ -27,6 +27,8 @@ The bundle id is `com.waifucave.opensky.helper`; the code-signing identifier is 
 
 With nothing configured the Node backend starts the helper as a stdio child, preferring `build/OpenSky Helper.app/Contents/MacOS/opensky-helper` and falling back to the old bare binary. If neither exists it fails with `driver_missing` and names `npm run build:helper`.
 
+The Codex plugin no longer compiles anything at first launch. On a Mac it needs `OpenSky Helper.app` inside the bundle: `node scripts/bundle-codex-plugin.mjs` builds it there (so build the plugin on a Mac), and the launcher exits with a message if the app is missing.
+
 ### Socket mode
 
 An engine can run the helper as a separate app instead. Start it through Launch Services so macOS gives it its own identity:

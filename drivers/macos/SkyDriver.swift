@@ -5691,6 +5691,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
 // --data <dir>: screenshot files go here instead of the temp folder.
 var dataDirectory: String? = nil
 var idleTimer: DispatchSourceTimer? = nil
+var releaseTask: Task<Void, Never>? = nil
 var parentWatch: DispatchSourceProcess? = nil
 
 func defaultScreenshotPath() -> String {
@@ -5708,8 +5709,9 @@ func argumentValue(_ name: String) -> String? {
 }
 
 @MainActor
-func processCommandLine(_ line: String) async {
-    let generation = clientGeneration
+func processCommandLine(_ line: String, _ generation: Int) async {
+    // A client that just left has its held keys released first; this client's commands wait for it.
+    if let release = releaseTask { await release.value }
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return }
     guard let data = trimmed.data(using: .utf8),
@@ -5795,8 +5797,11 @@ let exitSignals = [armExitSignal(SIGTERM), armExitSignal(SIGINT), armExitSignal(
 
 func dispatchLine(_ line: String) {
     CFRunLoopPerformBlock(mainLoop, mainMode) {
+        // The generation is read here, on the main thread in arrival order, so a reply
+        // can only go to the client that sent the line.
+        let generation = clientGeneration
         Task { @MainActor in
-            await processCommandLine(line)
+            await processCommandLine(line, generation)
         }
     }
     CFRunLoopWakeUp(mainLoop)
@@ -5942,7 +5947,7 @@ if let path = socketPath {
                 clientGeneration += 1
                 outputFd = -1
                 close(client)
-                Task { @MainActor in
+                releaseTask = Task { @MainActor in
                     _ = try? await handle(["cmd": "release_keys"])
                 }
             }

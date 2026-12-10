@@ -1,0 +1,13 @@
+Window: "te.rtf", App: TextEdit.
+0 standard window te.rtf, Secondary Actions: Raise
+	1 scroll area Secondary Actions: Scroll Left, Scroll Right, Scroll Up, Scroll Down
+		2 text te.rtf
+		3 scroll bar
+		4 scroll bar
+	5 button font size
+	6 menu button (disabled) document actions
+	7 menu button Description: list style, Help: Choose a list style
+	8 full screen button
+	9 minimize button
+
+The focused UI element is 1 scroll area Secondary Actions: Scroll Left, Scroll Right, Scroll Up, Scroll Down

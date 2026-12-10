@@ -1,78 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
-import { collectBackendSteps, codexExecArgs, judgeReferenceCase, referenceEnv, resolveOutDir, scrollBarValue, scrollMoved, taskPrompt, valueTarget, DEFAULT_CODEX } from "../scripts/macos-parity.mjs";
+import { collectBackendSteps, resolveOutDir, scrollBarValue, scrollMoved, valueTarget } from "../scripts/macos-smoke.mjs";
 
-test("codex exec args stay on the public CLI", () => {
-  const args = codexExecArgs({
-    workdir: "/tmp/opensky-parity",
-    lastMessage: "/tmp/opensky-parity/last.txt",
-    prompt: taskPrompt("type_text", "Call sky.type_text.", "marker"),
-  });
-  assert.equal(args[0], "exec");
-  assert.ok(args.includes("--json"));
-  assert.ok(args.includes("--skip-git-repo-check"));
-  assert.ok(args.includes("--ephemeral"));
-  assert.ok(args.includes("--enable"));
-  assert.ok(args.includes("computer_use"));
-  assert.ok(args.includes("danger-full-access"));
-  assert.equal(args.includes("--remote"), false);
-  assert.equal(args.some((arg) => /api[_-]?key|authorization|bearer/i.test(arg)), false);
-  assert.match(args.at(-1), /sky\.type_text/);
-  assert.equal(DEFAULT_CODEX.includes("CodexCLI.app"), true);
-});
-
-test("reference env does not forward API keys", () => {
-  const env = referenceEnv({
-    PATH: "/usr/bin",
-    OPENAI_API_KEY: "secret",
-    CODEX_API_KEY: "secret",
-    OPENAI_API_TOKEN: "secret",
-    CODEX_HOME: "/Users/example/.codex",
-  });
-  assert.equal(env.OPENAI_API_KEY, undefined);
-  assert.equal(env.CODEX_API_KEY, undefined);
-  assert.equal(env.OPENAI_API_TOKEN, undefined);
-  assert.equal(env.CODEX_HOME, "/Users/example/.codex");
-  assert.equal(env.PATH, "/usr/bin");
-});
-
-test("reference output paths are absolute and non-marker tasks are judged from the reply", () => {
-  assert.equal(path.isAbsolute(resolveOutDir("rel", "/tmp/opensky-parity")), true);
-  assert.equal(resolveOutDir("rel", "/tmp/opensky-parity"), "/tmp/opensky-parity/rel");
+test("smoke output paths are absolute", () => {
+  assert.equal(path.isAbsolute(resolveOutDir("rel", "/tmp/opensky-smoke")), true);
+  assert.equal(resolveOutDir("rel", "/tmp/opensky-smoke"), "/tmp/opensky-smoke/rel");
   assert.equal(resolveOutDir("/tmp/out"), "/tmp/out");
-  assert.equal(judgeReferenceCase({
-    id: "list_apps",
-    exitCode: 0,
-    lastMessage: '{"id":"list_apps","ok":true}',
-    observed: false,
-  }).status, "pass");
-  assert.equal(judgeReferenceCase({
-    id: "click",
-    exitCode: 0,
-    stdout: '{"type":"function_call","name":"click"}\n{"ok":true}',
-    lastMessage: "",
-    observed: false,
-  }).status, "pass");
-  assert.equal(judgeReferenceCase({
-    id: "press_key",
-    exitCode: 0,
-    stdout: "",
-    lastMessage: "done",
-    observed: false,
-  }).status, "inconclusive");
-  assert.equal(judgeReferenceCase({
-    id: "type_text",
-    exitCode: 0,
-    lastMessage: '{"id":"type_text","ok":true}',
-    observed: false,
-  }).status, "inconclusive");
-  assert.equal(judgeReferenceCase({
-    id: "scroll",
-    exitCode: 1,
-    lastMessage: "",
-    observed: false,
-  }).status, "fail");
 });
 
 test("scroll and key checks require an accessibility change", () => {

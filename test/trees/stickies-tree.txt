@@ -1,0 +1,13 @@
+Window: "Stickies", App: Stickies.
+0 standard window Stickies, Secondary Actions: Raise, URL: file:///tmp/note.rtfd
+	1 button ID: close
+	2 button ID: zoom
+	3 button ID: collapse
+	4 scroll area
+		5 text entry area (settable) **Make a note of it!
+**
+Stickies lets you
+
+The focused UI element is 5 text entry area (settable) **Make a note of it!
+**
+Stickies lets you

@@ -1,0 +1,14 @@
+Window: "te.rtf", App: TextEdit.
+0 standard window te.rtf, URL: file:///tmp/te.rtf, Secondary Actions: Raise
+	1 scroll area
+		2 text entry area (settable) ID: First Text View, Value: hello
+there
+	3 menu button Description: list style, Help: Choose a list style
+	4 close button
+	5 full screen button
+	6 minimize button
+	7 menu button (disabled) document actions
+	8 image te.rtf
+
+The focused UI element is 2 text entry area (settable) ID: First Text View, Value: hello
+there

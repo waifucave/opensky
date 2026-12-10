@@ -3,9 +3,10 @@ uploads/
 .env
 .env.*
 *.png
-parity-report.json
-parity-report.md
-parity-work/
+contract-report.json
+contract-report.md
+macos-smoke-report.json
+macos-smoke-report.md
 drivers/macos/opensky-sky-driver
 build/
 .DS_Store

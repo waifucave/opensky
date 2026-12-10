@@ -1,0 +1,68 @@
+{
+  "id": "list-apps",
+  "note": "App rows as the macOS helper reads them (running state, Spotlight use count and last-used date). kept, omitted, runningBefore and finder are what OpenSky ordering and filtering (src/listed-apps.mjs) give for these rows.",
+  "apps": [
+    {
+      "displayName": "Finder",
+      "id": "com.apple.finder",
+      "path": "/System/Library/CoreServices/Finder.app",
+      "isRunning": true,
+      "useCount": 10,
+      "lastUsedDate": 814838400
+    },
+    {
+      "displayName": "Podcasts",
+      "id": "com.apple.podcasts",
+      "path": "/System/Applications/Podcasts.app",
+      "isRunning": false,
+      "useCount": 52,
+      "lastUsedDate": 815011200
+    },
+    {
+      "displayName": "System Settings",
+      "id": "com.apple.systempreferences",
+      "path": "/System/Applications/System Settings.app",
+      "isRunning": false,
+      "useCount": 28
+    },
+    {
+      "displayName": "Terminal",
+      "id": "com.apple.Terminal",
+      "path": "/System/Applications/Utilities/Terminal.app",
+      "isRunning": false,
+      "useCount": 25
+    },
+    {
+      "displayName": "Google Chrome for Testing",
+      "id": "com.google.chrome.for.testing",
+      "path": "/Users/me/src/Google Chrome for Testing.app",
+      "isRunning": false,
+      "useCount": 1
+    },
+    {
+      "displayName": "Safari",
+      "id": "com.apple.Safari",
+      "path": "/Applications/Safari.app",
+      "isRunning": false,
+      "useCount": 85
+    }
+  ],
+  "omitted": [
+    "Safari"
+  ],
+  "kept": [
+    "Finder",
+    "Podcasts",
+    "System Settings",
+    "Terminal",
+    "Google Chrome for Testing"
+  ],
+  "runningBefore": [
+    "Finder",
+    "Podcasts"
+  ],
+  "finder": {
+    "useCount": 10,
+    "lastUsedDate": 814838400
+  }
+}

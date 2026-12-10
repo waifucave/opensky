@@ -1,0 +1,9 @@
+Window: "teb.rtf", App: TextEdit.
+0 standard window teb.rtf, Secondary Actions: Raise
+	1 scroll area Secondary Actions: Scroll Left, Scroll Right, Scroll Up, Scroll Down
+		2 text entry area (settable) ID: First Text View, Value: **OPENSKY BOLD SCRATCH**
+		3 scroll bar
+		4 scroll bar
+	5 text scratch37c
+
+The focused UI element is 2 text entry area (settable) ID: First Text View, Value: **OPENSKY BOLD SCRATCH**

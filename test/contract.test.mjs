@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runContract, BEHAVIORS } from "../parity/contract.mjs";
+import { runContract, BEHAVIORS } from "../contract/contract.mjs";
 
 test("contract behaviors pass", async () => {
   const results = await runContract();

@@ -1137,7 +1137,7 @@ export async function runContract() {
       text: "There has been no change in the accessibility tree for Window: \"te.rtf\".",
     };
     const rendered = renderValue(sample);
-    const fixture = await readFile(new URL("../test/parity/app-state-inspect.txt", import.meta.url), "utf8");
+    const fixture = await readFile(new URL("../test/golden/app-state-inspect.txt", import.meta.url), "utf8");
     assert.equal(rendered, fixture);
     const blocks = rendered.match(/proto0: Object \{[^}]*\}\n/g);
     assert.equal(blocks?.length, 2);

@@ -1,0 +1,24 @@
+{
+  "id": "chess-menu",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "Chess",
+  "windowTitle": "Chess",
+  "focusedDriverIndex": 1,
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "Chess", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXGroup", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 14, "role": "AXStaticText", "name": "board", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 3, "role": "AXCloseButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 4, "role": "AXFullScreenButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 5, "role": "AXMinimizeButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 20, "role": "AXMenuButton", "name": "", "description": "document actions", "parentIndex": 0, "depth": 1, "actions": [], "states": ["disabled"]},
+    {"index": 6, "role": "AXMenuBar", "name": "", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 7, "role": "AXMenuBarItem", "name": "Chess", "parentIndex": 6, "depth": 1, "actions": [], "states": []},
+    {"index": 8, "role": "AXMenuBarItem", "name": "Game", "parentIndex": 6, "depth": 1, "actions": [], "states": []},
+    {"index": 9, "role": "AXMenuBarItem", "name": "Edit", "parentIndex": 6, "depth": 1, "actions": [], "states": []},
+    {"index": 10, "role": "AXMenuBarItem", "name": "View", "parentIndex": 6, "depth": 1, "actions": [], "states": []},
+    {"index": 11, "role": "AXMenuBarItem", "name": "Moves", "parentIndex": 6, "depth": 1, "actions": [], "states": []},
+    {"index": 12, "role": "AXMenuBarItem", "name": "Window", "parentIndex": 6, "depth": 1, "actions": [], "states": []},
+    {"index": 13, "role": "AXMenuBarItem", "name": "Help", "parentIndex": 6, "depth": 1, "actions": [], "states": []}
+  ]
+}

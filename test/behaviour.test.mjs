@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { PassThrough } from "node:stream";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { isOmittedNonRunning, orderListedApps } from "../src/listed-apps.mjs";
@@ -8,109 +8,16 @@ import { redactSource, createReplSession } from "../src/repl/session.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { createDispatch } from "../src/cua.mjs";
 import { Sky } from "../src/sky.mjs";
-import { assignStableIds, diffTrees, formatTree } from "../src/tree.mjs";
-
-const fixtureDir = new URL("./parity/", import.meta.url);
-
-async function fixtures() {
-  const names = (await readdir(fixtureDir)).filter((name) => name.endsWith(".json")).sort();
-  const loaded = [];
-  for (const name of names) {
-    loaded.push(JSON.parse(await readFile(new URL(name, fixtureDir), "utf8")));
-  }
-  return loaded;
-}
+import { assignStableIds, diffTrees } from "../src/tree.mjs";
 
 function driverSourceHasMenuCap(source) {
   return source.includes("menuCap") || source.includes("nodes.count < 64");
 }
 
-function renderFixture(fixture) {
-  const snapshot = assignStableIds({
-    appName: fixture.appName,
-    windowTitle: fixture.windowTitle,
-    window: fixture.window,
-    focusedIndex: fixture.focusedDriverIndex ?? fixture.focusedIndex,
-    nodes: fixture.nodes,
-  }, null);
-  return formatTree(snapshot, { omitFocus: fixture.omitFocus === true });
-}
-
-test("golden parity fixtures stay green", async () => {
-  const loaded = await fixtures();
-  assert.equal(loaded.length >= 5, true);
-
-  const textedit = loaded.find((item) => item.id === "textedit-tree");
-  const texteditText = renderFixture(textedit);
-  for (const snippet of textedit.contains) assert.match(texteditText, new RegExp(snippet.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-  for (const snippet of textedit.absent) assert.equal(texteditText.includes(snippet), false, snippet);
-  const indexes = [...texteditText.matchAll(/^\t*(\d+) /gm)].map((match) => Number(match[1]));
-  const unique = [...new Set(indexes)].sort((a, b) => a - b);
-  assert.deepEqual(unique, unique.map((_, index) => unique[0] + index));
-
-  const calculator = loaded.find((item) => item.id === "calculator-tree");
-  const calculatorText = renderFixture(calculator);
-  const reference = await readFile(new URL(calculator.referenceFile, fixtureDir));
-  assert.equal(Buffer.compare(Buffer.from(calculatorText), reference), 0);
-  assert.equal(calculatorText.includes("The focused UI element"), false);
-
-  const texteditOrder = loaded.find((item) => item.id === "textedit-order");
-  const orderedText = renderFixture(texteditOrder);
-  const beforeAt = texteditOrder.beforeChrome.map((label) => orderedText.indexOf(label));
-  const chromeAt = texteditOrder.chrome.map((label) => orderedText.indexOf(label));
-  const afterAt = texteditOrder.afterChrome.map((label) => orderedText.indexOf(label));
-  assert.equal(beforeAt.every((index) => index >= 0), true, orderedText);
-  assert.equal(chromeAt.every((index) => index >= 0), true, orderedText);
-  assert.equal(afterAt.every((index) => index >= 0), true, orderedText);
-  assert.deepEqual(chromeAt, [...chromeAt].sort((a, b) => a - b));
-  assert.ok(Math.max(...beforeAt) < Math.min(...chromeAt));
-  assert.ok(Math.max(...chromeAt) < Math.min(...afterAt));
-  assert.equal(orderedText.includes(texteditOrder.focus), true);
-  assert.equal(orderedText.includes(texteditOrder.window), true, orderedText);
-  assert.equal(orderedText.includes(texteditOrder.value), true, orderedText);
-  assert.equal(orderedText.includes("\\n"), false, orderedText);
-
-  const dirty = loaded.find((item) => item.id === "textedit-dirty");
-  const dirtyText = renderFixture(dirty);
-  for (const snippet of dirty.contains) assert.equal(dirtyText.includes(snippet), true, dirtyText);
-  for (const snippet of dirty.absent) assert.equal(dirtyText.includes(snippet), false, snippet);
-  const dirtyChild = dirtyText.split("\n").find((line) => line.startsWith("\t"));
-  assert.equal(dirtyChild.includes(dirty.firstChild), true, dirtyText);
-
-  const scrollbar = loaded.find((item) => item.id === "scrollbar-parts");
-  const scrollbarText = renderFixture(scrollbar);
-  for (const snippet of scrollbar.contains) assert.equal(scrollbarText.includes(snippet), true, scrollbarText);
-  for (const snippet of scrollbar.absent) assert.equal(scrollbarText.includes(snippet), false, scrollbarText);
-
-  const preview = loaded.find((item) => item.id === "preview-tree");
-  const previewText = renderFixture(preview);
-  const previewWindow = previewText.split("\n").find((line) => line.startsWith("0 "));
-  const previewAt = preview.windowOrder.map((label) => previewWindow.indexOf(label));
-  assert.equal(previewAt.every((index) => index >= 0), true, previewWindow);
-  assert.deepEqual(previewAt, [...previewAt].sort((a, b) => a - b));
-  for (const snippet of preview.absent) assert.equal(previewText.includes(snippet), false, previewText);
-  assert.equal((previewText.match(/scroll area/g) ?? []).length, 1, previewText);
-  for (const snippet of preview.contains) assert.equal(previewText.includes(snippet), true, previewText);
-  const highlightAt = previewText.split("\n").find((line) => line.includes("Highlight Selection"));
-  const radioAt = previewText.split("\n").find((line) => line.includes("radio button"));
-  assert.equal(highlightAt.startsWith("\t\t"), true, highlightAt);
-  assert.equal(highlightAt.startsWith("\t\t\t"), false, highlightAt);
-  assert.equal(radioAt.startsWith("\t\t\t"), true, radioAt);
-  assert.equal(radioAt.startsWith("\t\t\t\t"), false, radioAt);
-
-  const popups = loaded.find((item) => item.id === "popup-description");
-  const popupText = renderFixture(popups);
-  for (const snippet of popups.contains) assert.equal(popupText.includes(snippet), true, popupText);
-  for (const snippet of popups.absent) assert.equal(popupText.includes(snippet), false, popupText);
-
-  const bold = loaded.find((item) => item.id === "textedit-bold");
-  const boldText = renderFixture(bold);
-  for (const snippet of bold.contains) assert.equal(boldText.includes(snippet), true, boldText);
-  for (const snippet of bold.absent) assert.equal(boldText.includes(snippet), false, snippet);
-
+test("the renderer, the app list, the driver source and the REPL keep their behaviour", async () => {
   const hiddenNodes = [
     { index: 0, role: "AXWindow", name: "te.rtf", url: "file:///tmp/te.rtf", parentIndex: null, depth: 0, actions: [], states: [] },
-    { index: 1, role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", parentIndex: 0, depth: 1, actions: [], states: ["settable"] },
+    { index: 1, role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY SCRATCH\nline two", parentIndex: 0, depth: 1, actions: [], states: ["settable"] },
     { index: 2, role: "AXCloseButton", name: "", parentIndex: 0, depth: 1, actions: [], states: [] },
   ];
   const visibleTree = assignStableIds({
@@ -130,27 +37,14 @@ test("golden parity fixtures stay green", async () => {
   const hiddenDiff = diffTrees(visibleTree, hiddenTree);
   assert.match(hiddenDiff.text, /The following is a diff from the previous accessibility tree for Window: "te\.rtf"/);
   assert.match(hiddenDiff.text, /~0 dialog te\.rtf, URL: file:\/\/\/tmp\/te\.rtf, Secondary Actions: Raise/);
-  assert.match(hiddenDiff.text, /The focused UI element is \d+ text entry area \(settable\) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two/);
+  assert.match(hiddenDiff.text, /The focused UI element is \d+ text entry area \(settable\) ID: First Text View, Value: OPENSKY SCRATCH\nline two/);
 
-  const stickies = loaded.find((item) => item.id === "stickies-tree");
-  const stickiesText = renderFixture(stickies);
-  assert.equal(stickiesText.includes(stickies.window), true, stickiesText);
-  const scrollAt = stickiesText.indexOf("scroll area");
-  for (const label of stickies.beforeScroll) assert.ok(stickiesText.indexOf(label) < scrollAt, label);
-  assert.equal(stickiesText.includes(stickies.rich), true, stickiesText);
-  for (const snippet of stickies.absent) assert.equal(stickiesText.includes(snippet), false, snippet);
-  assert.match(stickiesText, /The focused UI element is \d+ text entry area/);
-
-  const chess = loaded.find((item) => item.id === "chess-menu");
-  const chessText = renderFixture(chess);
-  const menuAt = chess.menu.map((label) => chessText.search(new RegExp(`^\\t\\d+ ${label}$`, "m")));
-  assert.equal(menuAt.every((index) => index >= 0), true, chessText);
-  assert.deepEqual(menuAt, [...menuAt].sort((a, b) => a - b));
-  assert.ok(chessText.indexOf("minimize button") < chessText.indexOf("document actions"));
-  assert.equal(chessText.includes(chess.focus), true);
   assert.equal(driverSourceHasMenuCap(await readFile(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8")), false);
 
-  const noChange = loaded.find((item) => item.id === "no-change-focus");
+  const noChange = {
+    withFocus: "There has been no change in the accessibility tree for Window: \"te.rtf\".\nThe focused UI element is",
+    withoutFocus: "There has been no change in the accessibility tree for Window: \"te.rtf\".",
+  };
   const focused = {
     windowTitle: "te.rtf",
     appName: "TextEdit",
@@ -166,7 +60,7 @@ test("golden parity fixtures stay green", async () => {
   assert.equal(withoutFocus.text, noChange.withoutFocus);
   assert.equal(withoutFocus.text.includes("focused"), false);
 
-  const listed = loaded.find((item) => item.id === "list-apps");
+  const listed = JSON.parse(await readFile(new URL("./fixtures/list-apps.json", import.meta.url), "utf8"));
   const ordered = orderListedApps(listed.apps);
   assert.deepEqual(ordered.map((app) => app.displayName).sort(), listed.apps.map((app) => app.displayName).sort());
   const finder = ordered.find((app) => app.displayName === "Finder");
@@ -188,18 +82,15 @@ test("golden parity fixtures stay green", async () => {
   assert.match(driver, /fromMetadataQueryString/);
   assert.equal(driver.includes("applicationDirectories"), false);
   assert.match(driver, /for index in 0\.\.<query\.resultCount/);
-  const parked = loaded.find((item) => item.id === "parked-capture");
+  // A window parked in Stage Manager's strip is brought back with AXRaise and AXAddToStage, never AXPress.
+  const parked = {
+    required: ["stageParkedWindow", "stage parked window without activating", "AXMain", "AXMinimized=false", "CGSOrderWindow", "window on stage", "stage restore failed", "AXAddToStage", "AXWindowsIDs", "activateIgnoringOtherApps"],
+    absent: ["CGSHWCaptureWindowList", "captureResolution=best", "nominalResolution"],
+  };
   for (const snippet of parked.required) assert.equal(driver.includes(snippet), true, snippet);
   for (const snippet of parked.absent) assert.equal(driver.includes(snippet), false, snippet);
   const stageFn = driver.slice(driver.indexOf("func stageParkedWindow"), driver.indexOf("func stagePointSize"));
   assert.equal(stageFn.includes(".activate("), false);
-
-  const gap = loaded.find((item) => item.id === "index-gap");
-  const gapText = renderFixture(gap);
-  assert.equal(gapText, gap.output);
-  const gapNumbers = [...gapText.matchAll(/^\t*(\d+) /gm)].map((match) => Number(match[1]));
-  assert.deepEqual(gapNumbers, gapNumbers.map((_, index) => index));
-  assert.match(gapText, /minimize button/);
 
   const backend = createMemoryBackend();
   const clicked = new Sky(backend, { sleep: async () => {}, now: () => 0 });
@@ -218,7 +109,12 @@ test("golden parity fixtures stay green", async () => {
   assert.match(afterRestore.text, /The focused UI element is/);
 
 
-  const repl = loaded.find((item) => item.id === "repl");
+  const repl = {
+    redacted: 'nodeRepl.write(""); await new Promise((id0) => setTimeout(id0, 8000)); nodeRepl.write("");',
+    methodLengths: { getAXState: 1, click: 2, scroll: 3 },
+    consoleText: "abc",
+    timeoutText: "js execution timed out; kernel reset, rerun your request",
+  };
   assert.equal(
     redactSource('nodeRepl.write("hello"); await new Promise((resolve) => setTimeout(resolve, 8000)); nodeRepl.write("x");'),
     repl.redacted,

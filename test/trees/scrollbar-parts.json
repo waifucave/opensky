@@ -1,0 +1,16 @@
+{
+  "id": "scrollbar-parts",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "TextEdit",
+  "windowTitle": "te.rtf",
+  "omitFocus": true,
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "te.rtf", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXScrollBar", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 2, "role": "AXValueIndicator", "name": "", "value": "0", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 3, "role": "AXButton", "subrole": "AXDecrementArrow", "roleDescription": "decrement arrow button", "name": "", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 4, "role": "AXButton", "subrole": "AXIncrementArrow", "roleDescription": "increment arrow button", "name": "", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 5, "role": "AXButton", "subrole": "AXDecrementPage", "roleDescription": "decrement page button", "name": "", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 6, "role": "AXButton", "subrole": "AXIncrementPage", "roleDescription": "increment page button", "name": "", "parentIndex": 1, "depth": 2, "actions": [], "states": []}
+  ]
+}

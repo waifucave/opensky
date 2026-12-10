@@ -1,0 +1,20 @@
+{
+  "id": "textedit-tree",
+  "note": "An accessibility tree read from a macOS app, as the helper reports it. The .txt file next to it is OpenSky's rendering of it.",
+  "appName": "TextEdit",
+  "windowTitle": "te.rtf",
+  "focusedIndex": 1,
+  "nodes": [
+    {"index": 0, "role": "AXWindow", "name": "te.rtf", "parentIndex": null, "depth": 0, "actions": [], "states": []},
+    {"index": 1, "role": "AXScrollArea", "name": "", "parentIndex": 0, "depth": 1, "actions": ["AXScrollLeftByPage", "AXScrollRightByPage", "AXScrollUpByPage", "AXScrollDownByPage"], "states": []},
+    {"index": 20, "role": "AXScrollBar", "name": "", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 21, "role": "AXScrollBar", "name": "", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 2, "role": "AXStaticText", "name": "", "value": "te.rtf", "parentIndex": 1, "depth": 2, "actions": [], "states": []},
+    {"index": 3, "role": "AXButton", "name": "", "description": "font size", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 4, "role": "AXMenuButton", "name": "", "description": "document actions", "parentIndex": 0, "depth": 1, "actions": [], "states": ["disabled"]},
+    {"index": 5, "role": "AXMenuButton", "name": "", "description": "list style", "help": "Choose a list style", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 6, "role": "AXFullScreenButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []},
+    {"index": 7, "role": "AXGroup", "name": "", "parentIndex": 6, "depth": 2, "actions": [], "states": []},
+    {"index": 8, "role": "AXMinimizeButton", "name": "", "parentIndex": 0, "depth": 1, "actions": [], "states": []}
+  ]
+}

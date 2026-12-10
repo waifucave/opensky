@@ -1,0 +1,11 @@
+Window: "te.rtf", App: TextEdit.
+0 standard window te.rtf, URL: file:///tmp/te.rtf, Secondary Actions: Raise
+	1 scroll area
+		2 text entry area (settable) Value: OPENSKY SCRATCH edited, ID: First Text View
+	3 close button
+	4 full screen button
+	5 minimize button
+	6 menu button (disabled) Edited, Description: document actions
+	7 text — te.rtf
+
+The focused UI element is 2 text entry area (settable) Value: OPENSKY SCRATCH edited, ID: First Text View

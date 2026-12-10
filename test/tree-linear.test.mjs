@@ -8,8 +8,8 @@ import test from "node:test";
 import { assertSame } from "./fixtures/tree-compare.mjs";
 import { syntheticSnapshot } from "../bench/synthetic.mjs";
 
-test("parity fixtures render byte for byte as before", () => {
-  const dir = new URL("./parity/", import.meta.url);
+test("the trees in test/trees render byte for byte as before", () => {
+  const dir = new URL("./trees/", import.meta.url);
   let count = 0;
   for (const name of readdirSync(dir).filter((file) => file.endsWith(".json")).sort()) {
     const fixture = JSON.parse(readFileSync(new URL(name, dir), "utf8"));

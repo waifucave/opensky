@@ -1,0 +1,32 @@
+name: Bun
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  bun:
+    name: suite under Bun 1.4.4
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Bun version
+        run: bun --version
+      # No install step: the suite needs no package, and Playwright is only loaded
+      # when a browser surface is asked for. A row that skips prints a line starting
+      # with SKIPPED that says why.
+      - name: Suite
+        run: bun test test/ 2>&1 | tee bun-test.log
+        shell: bash
+      - name: Skipped rows and why
+        if: always()
+        run: grep -E "SKIPPED|^\(skip\)" bun-test.log || echo "no row skipped"
+      - name: MOSS mode server starts under Bun
+        run: |
+          set -o pipefail
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | OPENSKY_HOST=moss bun src/cli.mjs repl --backend memory | tee moss-lines.log
+          grep -q '"name":"opensky"' moss-lines.log

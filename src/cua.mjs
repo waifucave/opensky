@@ -5,6 +5,7 @@ import { readChromeProfileName } from "./browser/chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
+import { HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
 
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
@@ -30,10 +31,13 @@ export function createDispatch(sky, hooks = {}) {
   const tabs = new Map();
   let tabSeq = 0;
   const browsers = new Map();
+  const moss = hooks.host === HOST_MOSS;
 
   async function approve(query, action, options = {}) {
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
     if (!found) throw new Error(`Invalid app: ${query}`);
+    // The host app decides before the call arrives; this runtime asks nothing itself.
+    if (moss) return found;
     const params = appElicitation({
       action,
       appId: found.id,
@@ -70,6 +74,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function listBrowsers() {
+    if (moss) return [];
     return [...browsers.values()].map(publicBrowser);
   }
 
@@ -91,7 +96,12 @@ export function createDispatch(sky, hooks = {}) {
     return { id: tab.id, url: tab.url, title: tab.title };
   }
 
+  function refuseBrowser() {
+    if (moss) throw new Error(MOSS_BROWSER_MESSAGE);
+  }
+
   async function ensureBrowser(id) {
+    refuseBrowser();
     const browser = browsers.get(String(id));
     if (!browser) throw new Error(`Browser is not available: ${id}`);
     noteBrowser(browser.id);
@@ -114,7 +124,7 @@ export function createDispatch(sky, hooks = {}) {
     return browser;
   }
 
-  if (!browsers.has("1")) {
+  if (!moss && !browsers.has("1")) {
     browsers.set("1", {
       id: "1",
       family: "chrome",
@@ -197,12 +207,15 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   return {
-    attachExtensionBrowser,
+    attachExtensionBrowser(...rest) {
+      refuseBrowser();
+      return attachExtensionBrowser(...rest);
+    },
     async dispatch(name, args = {}) {
       if (name === "listApps" || name === "list_apps") return { value: await listApps() };
       if (name === "getState") {
         const apps = await listApps();
-        const listed = [...browsers.values()].map((browser) => publicBrowser(browser, true));
+        const listed = moss ? [] : [...browsers.values()].map((browser) => publicBrowser(browser, true));
         for (const browser of listed) noteBrowser(browser.id);
         return { value: { apps, browsers: listed } };
       }
@@ -226,14 +239,20 @@ export function createDispatch(sky, hooks = {}) {
         return { value: { id: tab.id, browserId: tab.browserId, url: tab.url } };
       }
       if (name === "getTab") {
+        refuseBrowser();
         const tab = requireTab(args.ref);
         return { value: { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title } };
       }
       if (name === "listTabs") {
+        if (moss) return { value: [] };
         return { value: [...tabs.values()].map(publicTab) };
       }
-      if (name === "tab") return tabCall(args);
+      if (name === "tab") {
+        refuseBrowser();
+        return tabCall(args);
+      }
       if (name === "rpc") {
+        if (moss && args.service === "browser") throw new Error(MOSS_BROWSER_MESSAGE);
         try {
           const value = await handleTrustedRpc(sky, args.service, args.request);
           return { value: value ?? null };

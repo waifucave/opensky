@@ -8,8 +8,25 @@ const INSPECT = {
   showHidden: false,
 };
 
+// Engines list Object.prototype in different orders. This is the order the
+// reference output uses; names it does not know keep the engine's order after it.
+const OBJECT_PROTOTYPE_ORDER = [
+  "__defineGetter__", "__defineSetter__", "hasOwnProperty", "__lookupGetter__", "__lookupSetter__",
+  "isPrototypeOf", "propertyIsEnumerable", "toString", "valueOf", "toLocaleString",
+];
+
+function orderedNames(proto) {
+  const names = Object.getOwnPropertyNames(proto);
+  if (Object.getPrototypeOf(proto) !== null || proto.constructor?.name !== "Object") return names;
+  const rank = (name) => {
+    const at = OBJECT_PROTOTYPE_ORDER.indexOf(name);
+    return at < 0 ? OBJECT_PROTOTYPE_ORDER.length : at;
+  };
+  return names.map((name, at) => ({ name, at })).sort((a, b) => rank(a.name) - rank(b.name) || a.at - b.at).map((item) => item.name);
+}
+
 function prototypeFunctions(proto) {
-  return Object.getOwnPropertyNames(proto).filter((name) => {
+  return orderedNames(proto).filter((name) => {
     if (name === "constructor") return false;
     try {
       return typeof proto[name] === "function";

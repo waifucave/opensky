@@ -12,6 +12,7 @@ const fixture = path.join(path.dirname(fileURLToPath(import.meta.url)), "../driv
 
 test("linux driver drives the GTK fixture", { timeout: 60000 }, async (t) => {
   if (!process.env.DISPLAY) {
+    console.log("SKIPPED: linux driver test, DISPLAY is not set");
     t.skip("DISPLAY is not set");
     return;
   }
@@ -21,6 +22,7 @@ test("linux driver drives the GTK fixture", { timeout: 60000 }, async (t) => {
     const doctor = await backend.doctor();
     assert.equal(doctor.platform, "linux");
     if (!doctor.atspi) {
+      console.log("SKIPPED: linux driver test, AT-SPI is not available");
       t.skip("AT-SPI is not available");
       return;
     }

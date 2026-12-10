@@ -7,6 +7,7 @@ import { renderValue } from "./render-value.mjs";
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
 import { apiText, confirmationPolicy } from "./docs.mjs";
+import { HOST_MOSS, confirmationParagraph, mossGuide } from "./moss.mjs";
 
 const BUILTINS = new Set(builtinModules);
 const EARLY_GLOBALS = ["DisposableStack", "AsyncDisposableStack", "SharedArrayBuffer", "WebAssembly"];
@@ -26,6 +27,7 @@ const state = {
   emits: [],
   output: [],
   rewrite: false,
+  host: null,
 };
 const modules = new Map();
 let known = new Set();
@@ -187,14 +189,15 @@ function freezeValue(value) {
   return value;
 }
 
-const env = Object.freeze({ CUA_REPL_ENABLED_SURFACES: "browser,computer" });
+const codexEnv = Object.freeze({ CUA_REPL_ENABLED_SURFACES: "browser,computer" });
+const mossEnv = Object.freeze({ CUA_REPL_ENABLED_SURFACES: "computer" });
 
 function installNodeRepl() {
   context.nodeRepl = Object.freeze({
     cwd: process.cwd(),
     homeDir: homedir(),
     tmpDir: tmpdir(),
-    env,
+    env: state.host === HOST_MOSS ? mossEnv : codexEnv,
     requestMeta: freezeMeta(state.meta),
     write(value, _itemId) { writeValue(value); },
     emitImage(image) {
@@ -356,6 +359,11 @@ function makeBrowsers() {
 function makeDocumentation() {
   return publish({
     get(name) {
+      if (state.host === HOST_MOSS) {
+        if (name == null || name === "api") return mossGuide();
+        if (name === "confirmation" || name === "confirmation-policy") return confirmationParagraph();
+        throw new Error(`No document named ${name}`);
+      }
       if (name == null || name === "api") return apiText();
       if (name === "confirmation" || name === "confirmation-policy") return confirmationPolicy();
       throw new Error(`No document named ${name}`);
@@ -385,7 +393,7 @@ function makeCua() {
       return makeTab(info);
     },
     async getTab(ref, _opts) {
-      checks.getTab(ref);
+      if (state.host !== HOST_MOSS) checks.getTab(ref);
       const info = await callHost("getTab", { ref });
       return makeTab(info);
     },
@@ -502,10 +510,43 @@ async function nativeModule(specifier) {
   return mod;
 }
 
+// Node refuses a subpath the package's "exports" does not list. Bun resolves it
+// anyway, so under Bun the same rule is applied here and the message is Node's.
+function exportsNotExported(specifier, dir) {
+  const parts = specifier.split("/");
+  const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  const subpath = `.${specifier.slice(name.length)}`;
+  const manifest = path.join(dir, name, "package.json");
+  let exported;
+  try {
+    exported = JSON.parse(readFileSync(manifest, "utf8")).exports;
+  } catch {
+    return null;
+  }
+  if (exported == null) return null;
+  const table = typeof exported === "object" && !Array.isArray(exported) && Object.keys(exported).some((key) => key.startsWith("."))
+    ? exported
+    : { ".": exported };
+  const listed = Object.keys(table).some((key) => {
+    if (key === subpath) return true;
+    const star = key.indexOf("*");
+    return star >= 0 && subpath.startsWith(key.slice(0, star)) && subpath.endsWith(key.slice(star + 1)) && subpath.length >= key.length - 1;
+  });
+  if (listed) return null;
+  return `Package subpath '${subpath}' is not defined by "exports" in ${manifest}`;
+}
+
 function resolvePackage(specifier) {
   if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.includes(":")) return null;
   let exportError = null;
   for (const dir of state.dirs) {
+    if (process.versions.bun) {
+      const refusal = exportsNotExported(specifier, dir);
+      if (refusal) {
+        exportError = new Error(refusal);
+        continue;
+      }
+    }
     try {
       const resolved = createRequire(path.join(path.dirname(dir), "package.json")).resolve(specifier);
       if (existsSync(resolved)) return pathToFileURL(resolved).href;
@@ -778,6 +819,7 @@ parentPort.on("message", async (msg) => {
   if (msg.op === "init") {
     state.target = msg.target ?? state.target;
     state.dirs = msg.dirs ?? [];
+    state.host = msg.host ?? null;
     cua.computer.target = state.target;
     importedCua.computer.target = state.target;
     parentPort.postMessage({ op: "ready" });

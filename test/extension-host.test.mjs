@@ -363,7 +363,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       assert.equal(params.contextId, 3);
       const expression = params.expression;
       let value = null;
-      if (expression.includes("outerHTML")) value = "<html><body>ok</body></html>";
+      if (expression.includes("outerHTML") || expression.includes("serialize")) value = "<html><body>ok</body></html>";
       else if (expression.includes("document.readyState")) value = "complete";
       else if (expression.includes("document.title")) value = "Example";
       else if (expression.includes("location.href")) value = "https://example.com/";

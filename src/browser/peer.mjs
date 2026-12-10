@@ -59,13 +59,19 @@ export function readPeer(socket) {
   }
 }
 
-export async function processLooksLikeNode(pid) {
+/** A /proc cmdline (NUL separated) that belongs to Node, or to Bun when the runtime was started with bun. */
+export function cmdlineLooksLikeNode(text) {
+  if (!text) return true;
+  if (text.includes("node")) return true;
+  const first = text.split("\0")[0] ?? "";
+  return first.split("/").pop() === "bun";
+}
+
+/** A command line that cannot be read (no /proc, as on macOS, or any other read error) passes. */
+export async function processLooksLikeNode(pid, read = readFile) {
   try {
-    const text = (await readFile(`/proc/${pid}/cmdline`)).toString("utf8");
-    if (!text) return true;
-    return text.includes("node");
-  } catch (error) {
-    if (error && error.code === "ENOENT") return true;
+    return cmdlineLooksLikeNode((await read(`/proc/${pid}/cmdline`)).toString("utf8"));
+  } catch {
     return true;
   }
 }

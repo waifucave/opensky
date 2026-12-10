@@ -3,6 +3,7 @@ import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { createDispatch } from "../cua.mjs";
 import { kernelIntro } from "./docs.mjs";
+import { HOST_MOSS, mossGuide } from "./moss.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TOKEN_LIMIT = 25_000;
@@ -94,6 +95,7 @@ function withPolicies(intro, meta) {
 
 export async function createReplSession(sky, options = {}) {
   const moduleDirs = [];
+  const moss = options.host === HOST_MOSS;
   let needsDocs = true;
   let worker = null;
   let seq = 0;
@@ -101,6 +103,7 @@ export async function createReplSession(sky, options = {}) {
   const pending = new Map();
   const touched = { sequence: [] };
   const dispatch = createDispatch(sky, {
+    host: options.host,
     async elicit(query) {
       if (typeof options.elicit === "function") return options.elicit(query);
       throw new Error(ELICIT_UNAVAILABLE);
@@ -163,14 +166,27 @@ export async function createReplSession(sky, options = {}) {
     const ready = new Promise((resolve) => {
       readyResolve = resolve;
     });
-    worker.postMessage({ op: "init", target: sky.target, dirs: [...moduleDirs] });
+    worker.postMessage({ op: "init", target: sky.target, dirs: [...moduleDirs], host: options.host ?? null });
     return ready;
   }
 
   let ready = spawn();
   await ready;
 
+  // Work the host would otherwise do when a turn ends: let go of held keys and put back
+  // a clipboard an interrupted paste left changed. It must run before sky.resetSession(),
+  // which forgets the dirty clipboard.
+  async function afterCell() {
+    if (typeof options.afterCell !== "function") return;
+    try {
+      await options.afterCell();
+    } catch (error) {
+      console.error(`opensky: end-of-call cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   async function resetKernel() {
+    await afterCell();
     const id = ++seq;
     const done = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
     worker.postMessage({ op: "reset", id });
@@ -180,6 +196,20 @@ export async function createReplSession(sky, options = {}) {
   }
 
   async function evaluate(code, evalOptions = {}) {
+    let cleaned = false;
+    const cleanup = async () => {
+      if (cleaned) return;
+      cleaned = true;
+      await afterCell();
+    };
+    try {
+      return await evaluateCell(code, evalOptions, cleanup);
+    } finally {
+      await cleanup();
+    }
+  }
+
+  async function evaluateCell(code, evalOptions, cleanup) {
     sky.resetCaptureOrdinal?.();
     const id = ++seq;
     const timeoutMs = evalOptions.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -193,6 +223,7 @@ export async function createReplSession(sky, options = {}) {
         await dead?.terminate();
         ready = spawn();
         await ready;
+        await cleanup();
         sky.resetSession();
         needsDocs = true;
         const osName = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
@@ -227,7 +258,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? withPolicies(kernelIntro(), evalOptions.meta) : null;
+    const intro = needsDocs ? (moss ? mossGuide() : withPolicies(kernelIntro(), evalOptions.meta)) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

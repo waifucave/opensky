@@ -7,6 +7,7 @@ import { anthropicTools, computerTool, jsTool } from "./openai/schema.mjs";
 import { resolveModel, runLoop } from "./loop.mjs";
 import { createReplSession } from "./repl/session.mjs";
 import { serveStdio } from "./repl/server.mjs";
+import { HOST_MOSS, resolveHost } from "./repl/moss.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0] && !args[0].startsWith("--") ? args[0] : "help";
@@ -15,6 +16,7 @@ const flags = parseFlags(args[0] && !args[0].startsWith("--") ? args.slice(1) : 
 if (command === "help" || flags.help) {
   console.log(`opensky commands
   repl              cua_repl MCP server on stdio (js, js_reset; turn_ended is a hook)
+                    --host moss (or OPENSKY_HOST=moss): js and js_reset only, no prompts of its own, native apps only
   doctor            Check the desktop backend
   js --code CODE    Evaluate one script against sky
   loop              OpenRouter tool loop. --model sonnet|deepseek. --mock when you have no key
@@ -32,8 +34,21 @@ if (command === "help" || flags.help) {
 const backendName = flags.backend ?? (command === "loop" || command === "js" ? "memory" : undefined);
 
 if (command === "repl") {
-  const sky = await createSky({ backendName: backendName ?? defaultBackendName() });
-  await serveStdio(sky);
+  let host;
+  try {
+    host = resolveHost(flags.host);
+  } catch (error) {
+    console.error(error.message);
+    process.exit(2);
+  }
+  const chosen = backendName ?? defaultBackendName();
+  if (host === HOST_MOSS && (chosen === "macos" || chosen === "mac") && !process.env.OPENSKY_HELPER_SOCKET) {
+    // MOSS starts the helper and passes its socket. Nothing here starts, builds or installs one.
+    console.error("OPENSKY_HELPER_SOCKET is not set. In MOSS mode the app helper is reached over that socket.");
+    process.exit(2);
+  }
+  const sky = await createSky({ backendName: chosen });
+  await serveStdio(sky, { host });
 } else if (command === "doctor") {
   const sky = await createSky({ backendName });
   const report = await sky.backend.doctor?.() ?? { platform: sky.target };

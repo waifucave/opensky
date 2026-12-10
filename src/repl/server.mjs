@@ -3,6 +3,7 @@ import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { JS_TOOL_DESCRIPTION } from "./js-description.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
+import { HOST_MOSS, MOSS_SERVER_INSTRUCTIONS, mossTools, packageVersion } from "./moss.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
@@ -131,11 +132,12 @@ const TOOLS = [
   },
 ];
 
-export function listedTools() {
-  return TOOLS;
+export function listedTools(host) {
+  return host === HOST_MOSS ? mossTools() : TOOLS;
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host } = {}) {
+  const moss = host === HOST_MOSS;
   let elicitSupported = false;
   let elicitSeq = 0;
   const elicitWaiters = new Map();
@@ -143,6 +145,13 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
     throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
   };
   const session = await createReplSession(sky, {
+    host,
+    // MOSS mode does the end-of-turn work after every call: held keys go up and a
+    // clipboard an interrupted paste changed is put back.
+    afterCell: moss ? async () => {
+      await sky.turnEnded({ hook_event_name: "js_call_end" });
+      sky.turnEvents.length = 0;
+    } : undefined,
     outputCharLimit,
     tokenLimit: OUTPUT_TOKEN_LIMIT,
     elicit: elicit ?? ((params) => ask(params)),
@@ -190,7 +199,20 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
     }
     if (message.method === "notifications/initialized" || message.method === "notifications/cancelled") return;
     if (message.method === "initialize") {
-      elicitSupported = Boolean(message.params?.capabilities?.elicitation);
+      elicitSupported = !moss && Boolean(message.params?.capabilities?.elicitation);
+      if (moss) {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: { tools: { listChanged: true } },
+            serverInfo: { name: "opensky", version: packageVersion() },
+            instructions: MOSS_SERVER_INSTRUCTIONS,
+          },
+        });
+        return;
+      }
       send({
         jsonrpc: "2.0",
         id: message.id,
@@ -204,7 +226,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools() } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host) } });
       return;
     }
     if (message.method === "ping") {
@@ -223,7 +245,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
       const name = message.params?.name;
       const args = message.params?.arguments ?? {};
       try {
-        if (name === "js" || name === "js_reset" || name === "turn_ended" || name === "js_add_node_module_dir") {
+        if (name === "js" || name === "js_reset" || (!moss && (name === "turn_ended" || name === "js_add_node_module_dir"))) {
           validateToolArgs(name, args);
         }
         const result = await callTool(name, args, message);
@@ -247,12 +269,15 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
   }
 
   async function callTool(name, args, message) {
+    if (moss && name !== "js" && name !== "js_reset") {
+      return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
+    }
     if (name === "js") {
       if (args.code === "") {
         return {
           content: [{ type: "text", text: "js expects non-empty JavaScript source" }],
           isError: true,
-          _meta: { "codex/telemetry": { error_code: "execution_rejected" } },
+          ...(moss ? {} : { _meta: { "codex/telemetry": { error_code: "execution_rejected" } } }),
         };
       }
       const callMeta = message.params?._meta ?? {};
@@ -271,7 +296,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
         meta: callMeta,
       });
       sky.currentCallMeta = null;
-      if (evaluated.touched.apps.length || evaluated.touched.browsers.length) {
+      if (!moss && (evaluated.touched.apps.length || evaluated.touched.browsers.length)) {
         await sky.setOverlay?.(true);
         const meta = message.params?._meta ?? {};
         const sessionId = meta.sessionId ?? meta["x-codex-turn-metadata"]?.session_id ?? null;
@@ -308,6 +333,10 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
         });
       }
       if (writeText.length) content.push({ type: "text", text: writeText.join("") });
+      if (moss) {
+        if (!content.length) content.push({ type: "text", text: "" });
+        return { content, isError: evaluated.isError };
+      }
       const meta = {};
       const skipDuration = evaluated.errorCode === "execution_timeout" || evaluated.errorKind === "syntax_error";
       if (!skipDuration) meta["codex/nodeReplExecutionDurationMs"] = evaluated.durationMs;
@@ -359,16 +388,49 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit } 
     return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
   }
 
+  let closing = null;
+  async function shutdown() {
+    // Let go of held keys and restore the clipboard, then stop the runtime.
+    closing ??= (async () => {
+      try {
+        await sky.turnEnded({ hook_event_name: "server_shutdown" });
+      } catch {
+        // The helper may already be gone.
+      }
+      await session.close();
+    })();
+    return closing;
+  }
+
   return {
     session,
+    shutdown,
     close() {
       session.close();
     },
   };
 }
 
-export async function serveStdio(sky) {
-  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky });
+export async function serveStdio(sky, { host } = {}) {
+  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host });
+  if (host === HOST_MOSS) {
+    let stopping = false;
+    const stop = async () => {
+      if (stopping) return;
+      stopping = true;
+      await attached.shutdown();
+      try {
+        await sky.backend?.close?.();
+      } catch {
+        // Nothing left to tell.
+      }
+      process.exit(0);
+    };
+    process.stdin.on("end", stop);
+    process.stdin.on("close", stop);
+    process.on("SIGTERM", stop);
+    process.on("SIGINT", stop);
+  }
   process.stdin.resume();
   return attached;
 }

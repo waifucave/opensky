@@ -12,6 +12,7 @@ test("browser engines keep screenshots at the viewport size", { timeout: 120000 
   try {
     browser = await runtime.agent.browsers.get("chromium");
   } catch (error) {
+    console.log(`SKIPPED: browser engines test, Chromium did not launch: ${error.message}`);
     t.skip(`Chromium did not launch: ${error.message}`);
     return;
   }

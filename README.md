@@ -15,27 +15,44 @@ Playwright's headless Chromium is a separate download from the `chromium` browse
 
 Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `xdotool`, `xclip`, and `ffmpeg` on X11. A Wayland-only session returns `wayland_input_unavailable` unless `ydotool` is installed, and pointer routing through ydotool is not implemented.
 
-macOS builds the helper with:
+macOS builds the helper as its own app, **OpenSky Helper.app**:
 
 ```bash
-swiftc -O -o drivers/macos/opensky-sky-driver drivers/macos/SkyDriver.swift -framework Cocoa -framework ApplicationServices -framework Carbon -framework CoreVideo -framework ScreenCaptureKit
+npm run build:helper                 # build/OpenSky Helper.app, ad-hoc signed, hardened runtime
+npm run build:helper -- --dev        # com.waifucave.opensky.helper.dev, "OpenSky Helper Dev"
+npm run build:helper -- --out <dir> --sign "<identity>" --keychain <file>
 ```
 
-`node scripts/macos-parity.mjs` compiles that helper for you.
+The bundle id is `com.waifucave.opensky.helper`; the code-signing identifier is the same, and the build prints the designated requirement at the end. `--no-hardened` drops the hardened runtime. `node scripts/macos-parity.mjs` still compiles the old bare binary for its comparison run.
+
+With nothing configured the Node backend starts the helper as a stdio child, preferring `build/OpenSky Helper.app/Contents/MacOS/opensky-helper` and falling back to the old bare binary. If neither exists it fails with `driver_missing` and names `npm run build:helper`.
+
+### Socket mode
+
+An engine can run the helper as a separate app instead. Start it through Launch Services so macOS gives it its own identity:
+
+```bash
+open -g -j -n -a "build/OpenSky Helper.app" --args --socket "$HOME/run/h.sock" --data "$HOME/data" --idle-exit 300
+```
+
+- `--socket <path>` listens on a Unix socket (mode 0600; the folder must exist). It serves one client at a time with the same one-JSON-line-per-request protocol as stdio. When a client disconnects the helper releases held keys and waits for the next one. SIGTERM exits and removes the socket file. A stale socket file is replaced; a live helper's is not.
+- `--idle-exit <seconds>` exits when no client has been connected for that long. 0, the default, never exits.
+- `--data <dir>` puts screenshot files there instead of the temp folder.
+- Node side: set `OPENSKY_HELPER_SOCKET` to the path (or pass `socket` to `createMacosBackend`). If nothing listens and `OPENSKY_HELPER_APP` names the app bundle, the client starts it with `open` and waits up to 10 s. A dropped connection is retried once per request.
 
 Windows runs `drivers/windows/driver.ps1` with PowerShell. That driver is unverified here.
 
 ## Permissions on a Mac
 
-1. Open System Settings, then Privacy & Security, then Accessibility.
-2. Enable your terminal.
-3. Enable `drivers/macos/opensky-sky-driver` after the first run creates it.
-4. Open System Settings, then Privacy & Security, then Screen Recording.
-5. Enable the same terminal and the same helper.
-6. Quit the terminal and open it again.
-7. Run the command again.
+The permissions belong to **OpenSky Helper**, not to your terminal.
 
-The first run asks macOS for those permissions. Until both are granted, screenshots and clicks fail with a driver error.
+1. Open System Settings, then Privacy & Security, then Accessibility, and enable OpenSky Helper (add it with + if it is not listed).
+2. Open Screen & System Audio Recording and enable OpenSky Helper.
+3. Quit and start the helper again, then run the command again.
+
+The first request that asks for permissions (`ping` with `prompt: true`) makes macOS show the prompts. Until both are granted, screenshots and clicks fail with a driver error.
+
+An ad-hoc or development-signed helper loses its grants whenever its signature changes, which is every rebuild. Sign with a stable identity (`--sign`) so the designated requirement stays the same and the grants stay. When you started the helper from a terminal instead of Launch Services, macOS may attribute the permission to that terminal.
 
 ## Commands
 

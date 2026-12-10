@@ -39,18 +39,43 @@ private enum AX {
     static let parent = "AXParent"
 }
 
-func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = nil) {
+// Socket mode: replies go to the connected client. The generation changes on every
+// connect and disconnect, so a reply that finishes after its client left is dropped.
+var outputFd: Int32 = 1
+var socketMode = false
+var clientGeneration = 0
+
+func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+    var offset = 0
+    let total = data.count
+    return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+        guard let base = raw.baseAddress else { return true }
+        while offset < total {
+            let n = write(fd, base + offset, total - offset)
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN { usleep(1000); continue }
+                return false
+            }
+            offset += n
+        }
+        return true
+    }
+}
+
+func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = nil, generation: Int? = nil) {
     var payload: [String: Any] = ["ok": ok]
     if let id { payload["id"] = id }
     if ok { payload["result"] = result ?? [:] }
     if let error { payload["error"] = error }
-    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-    do {
-        try FileHandle.standardOutput.write(contentsOf: data)
-        try FileHandle.standardOutput.write(contentsOf: Data([0x0A]))
-    } catch {
-        exit(0)
+    guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    data.append(0x0A)
+    if socketMode {
+        if let generation, generation != clientGeneration { return }
+        _ = writeAll(outputFd, data)
+        return
     }
+    if !writeAll(1, data) { exit(0) }
     fflush(stdout)
 }
 
@@ -4823,7 +4848,7 @@ func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWind
 @MainActor
 func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
     connectWindowServer()
-    let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
+    let requested = text(message["path"]) ?? defaultScreenshotPath()
     let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
     let width = max(Int(tree.window.width), 1)
     let height = max(Int(tree.window.height), 1)
@@ -5531,7 +5556,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             trace("handoff", "stale=1" + msSinceAddToStage())
         }
         let restoreShot = message["restore"] as? Bool != false
-        let requested = text(message["path"]) ?? NSTemporaryDirectory() + "opensky.jpeg"
+        let requested = text(message["path"]) ?? defaultScreenshotPath()
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
         if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
             let stagedWindow = staged.window
@@ -5663,21 +5688,41 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     }
 }
 
+// --data <dir>: screenshot files go here instead of the temp folder.
+var dataDirectory: String? = nil
+var idleTimer: DispatchSourceTimer? = nil
+var parentWatch: DispatchSourceProcess? = nil
+
+func defaultScreenshotPath() -> String {
+    if let dir = dataDirectory {
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return (dir as NSString).appendingPathComponent("opensky.jpeg")
+    }
+    return NSTemporaryDirectory() + "opensky.jpeg"
+}
+
+func argumentValue(_ name: String) -> String? {
+    let args = CommandLine.arguments
+    guard let index = args.firstIndex(of: name), index + 1 < args.count else { return nil }
+    return args[index + 1]
+}
+
 @MainActor
 func processCommandLine(_ line: String) async {
+    let generation = clientGeneration
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return }
     guard let data = trimmed.data(using: .utf8),
           let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-        emit(nil, false, error: ["code": "bad_json", "message": "Invalid JSON"])
+        emit(nil, false, error: ["code": "bad_json", "message": "Invalid JSON"], generation: generation)
         return
     }
     do {
-        emit(message["id"], true, result: try await handle(message))
+        emit(message["id"], true, result: try await handle(message), generation: generation)
     } catch let error as DriverError {
-        emit(message["id"], false, error: ["code": error.code, "message": error.message])
+        emit(message["id"], false, error: ["code": error.code, "message": error.message], generation: generation)
     } catch {
-        emit(message["id"], false, error: ["code": "driver_error", "message": error.localizedDescription])
+        emit(message["id"], false, error: ["code": "driver_error", "message": error.localizedDescription], generation: generation)
     }
 }
 
@@ -5726,31 +5771,201 @@ if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
 
 let mainLoop = CFRunLoopGetMain()
 let mainMode = CFRunLoopMode.commonModes.rawValue
-// The node client is our parent. A crash closes its end of the pipe and reparents us;
-// either one has to take the driver down, or the helpers pile up.
+dataDirectory = argumentValue("--data")
+let socketPath = argumentValue("--socket")
+var socketToRemove: String? = nil
+
+func removeOwnSocket() {
+    if let path = socketToRemove { unlink(path) }
+}
+
+// TERM/INT/HUP exit immediately (and remove the socket file in socket mode).
 func armExitSignal(_ sig: Int32) -> DispatchSourceSignal {
     signal(sig, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInteractive))
-    source.setEventHandler { exit(0) }
+    source.setEventHandler {
+        removeOwnSocket()
+        exit(0)
+    }
     source.resume()
     return source
 }
-// Retained for the process lifetime. TERM/INT/HUP exit immediately; parent death does too.
+// Retained for the process lifetime.
 let exitSignals = [armExitSignal(SIGTERM), armExitSignal(SIGINT), armExitSignal(SIGHUP)]
-let driverParent = getppid()
-let parentExit = DispatchSource.makeProcessSource(identifier: driverParent, eventMask: .exit, queue: .global(qos: .userInteractive))
-parentExit.setEventHandler { exit(0) }
-parentExit.resume()
-DispatchQueue.global(qos: .userInitiated).async {
-    while let line = readLine() {
-        let copy = line
-        CFRunLoopPerformBlock(mainLoop, mainMode) {
-            Task { @MainActor in
-                await processCommandLine(copy)
+
+func dispatchLine(_ line: String) {
+    CFRunLoopPerformBlock(mainLoop, mainMode) {
+        Task { @MainActor in
+            await processCommandLine(line)
+        }
+    }
+    CFRunLoopWakeUp(mainLoop)
+}
+
+func stderrLine(_ text: String) {
+    fputs("opensky helper: \(text)\n", stderr)
+}
+
+func socketAddress(_ path: String) -> sockaddr_un? {
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+    if bytes.count >= capacity { return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        for (i, b) in bytes.enumerated() { raw[i] = b }
+        raw[bytes.count] = 0
+    }
+    return addr
+}
+
+func listenOnSocket(_ path: String) -> Int32 {
+    let parent = (path as NSString).deletingLastPathComponent
+    var isDirectory: ObjCBool = false
+    if parent.isEmpty || !FileManager.default.fileExists(atPath: parent, isDirectory: &isDirectory) || !isDirectory.boolValue {
+        stderrLine("the folder for the socket does not exist: \(parent.isEmpty ? "." : parent)")
+        exit(2)
+    }
+    guard var addr = socketAddress(path) else {
+        stderrLine("the socket path is too long: \(path)")
+        exit(2)
+    }
+    var info = stat()
+    if lstat(path, &info) == 0 {
+        if (info.st_mode & S_IFMT) != S_IFSOCK {
+            stderrLine("\(path) exists and is not a socket")
+            exit(2)
+        }
+        // A live helper already answers there: leave it alone.
+        let probe = socket(AF_UNIX, SOCK_STREAM, 0)
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        CFRunLoopWakeUp(mainLoop)
+        close(probe)
+        if connected == 0 {
+            stderrLine("another helper is already listening on \(path)")
+            exit(3)
+        }
+        unlink(path)
     }
-    exit(0)
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    if fd < 0 {
+        stderrLine("socket() failed: \(String(cString: strerror(errno)))")
+        exit(2)
+    }
+    let previous = umask(0o177)
+    let bound = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    umask(previous)
+    if bound != 0 {
+        stderrLine("cannot bind \(path): \(String(cString: strerror(errno)))")
+        exit(2)
+    }
+    chmod(path, 0o600)
+    if listen(fd, 4) != 0 {
+        stderrLine("listen failed: \(String(cString: strerror(errno)))")
+        unlink(path)
+        exit(2)
+    }
+    socketToRemove = path
+    return fd
+}
+
+func serveClient(_ client: Int32) {
+    var buffer = Data()
+    var chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let n = read(client, &chunk, chunk.count)
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { break }
+        buffer.append(contentsOf: chunk[0..<n])
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer[buffer.startIndex..<newline]
+            buffer.removeSubrange(buffer.startIndex...newline)
+            if let line = String(data: lineData, encoding: .utf8) { dispatchLine(line) }
+        }
+    }
+}
+
+if let path = socketPath {
+    socketMode = true
+    signal(SIGPIPE, SIG_IGN)
+    let idleExit = Double(argumentValue("--idle-exit") ?? "0") ?? 0
+    let listener = listenOnSocket(path)
+    let stateLock = NSLock()
+    var connectedClients = 0
+    var lastActive = Date()
+    stderrLine("listening on \(path)")
+    if idleExit > 0 {
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler {
+            stateLock.lock()
+            let idle = connectedClients == 0 && Date().timeIntervalSince(lastActive) >= idleExit
+            stateLock.unlock()
+            if idle {
+                removeOwnSocket()
+                exit(0)
+            }
+        }
+        timer.resume()
+        idleTimer = timer
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+        while true {
+            let client = accept(listener, nil, nil)
+            if client < 0 {
+                if errno == EINTR || errno == ECONNABORTED { continue }
+                stderrLine("accept failed: \(String(cString: strerror(errno)))")
+                removeOwnSocket()
+                exit(1)
+            }
+            var one: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            stateLock.lock()
+            connectedClients += 1
+            stateLock.unlock()
+            CFRunLoopPerformBlock(mainLoop, mainMode) {
+                // Main thread, queued ahead of this client's first line.
+                clientGeneration += 1
+                outputFd = client
+            }
+            CFRunLoopWakeUp(mainLoop)
+            serveClient(client)
+            // The client left: let go of held keys, drop replies still in flight, wait for the next.
+            CFRunLoopPerformBlock(mainLoop, mainMode) {
+                clientGeneration += 1
+                outputFd = -1
+                close(client)
+                Task { @MainActor in
+                    _ = try? await handle(["cmd": "release_keys"])
+                }
+            }
+            CFRunLoopWakeUp(mainLoop)
+            stateLock.lock()
+            connectedClients -= 1
+            lastActive = Date()
+            stateLock.unlock()
+        }
+    }
+} else {
+    // Stdio mode. The node client is our parent. A crash closes its end of the pipe and
+    // reparents us; either one has to take the helper down, or the helpers pile up.
+    let driverParent = getppid()
+    let parentExit = DispatchSource.makeProcessSource(identifier: driverParent, eventMask: .exit, queue: .global(qos: .userInteractive))
+    parentExit.setEventHandler { exit(0) }
+    parentExit.resume()
+    parentWatch = parentExit
+    DispatchQueue.global(qos: .userInitiated).async {
+        while let line = readLine() {
+            dispatchLine(line)
+        }
+        exit(0)
+    }
 }
 CFRunLoopRun()

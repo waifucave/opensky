@@ -18,11 +18,13 @@ await cp(path.join(root, "plugins", "codex", ".mcp.json"), path.join(plugin, ".m
 await cp(path.join(root, "plugins", "codex", ".codex-plugin"), path.join(plugin, ".codex-plugin"), { recursive: true });
 await cp(path.join(root, "plugins", "codex", "INSTALL.md"), path.join(plugin, "INSTALL.md"));
 await cp(path.join(root, "src"), path.join(runtime, "src"), { recursive: true });
-await mkdir(path.join(runtime, "drivers", "macos"), { recursive: true });
-await cp(
-  path.join(root, "drivers", "macos", "SkyDriver.swift"),
-  path.join(runtime, "drivers", "macos", "SkyDriver.swift"),
-);
+if (process.platform === "darwin") {
+  // The helper is its own app; src/backends/macos.mjs finds it at runtime/build/.
+  const { buildHelper } = await import("./build-helper.mjs");
+  buildHelper({ dev: false, out: path.join(runtime, "build"), sign: "-", keychain: null, hardened: true });
+} else {
+  console.log("OpenSky Helper.app is built into the plugin only on macOS; this bundle has no helper.");
+}
 await writeFile(path.join(runtime, "package.json"), `${JSON.stringify({
   name: "opensky-runtime",
   private: true,

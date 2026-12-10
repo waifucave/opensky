@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { SocketClient } from "../src/backends/driver-client.mjs";
+import { createMacosClient } from "../src/backends/macos.mjs";
+
+const fake = fileURLToPath(new URL("./fixtures/fake-helper.mjs", import.meta.url));
+
+function scratch() {
+  // Unix socket paths are short; stay under the system temp folder.
+  const dir = mkdtempSync(path.join(tmpdir(), "osk-"));
+  return { dir, sock: path.join(dir, "h.sock"), done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+function startFake(sock, children) {
+  const child = spawn(process.execPath, [fake, "--socket", sock], { stdio: "ignore" });
+  children.push(child);
+  return child;
+}
+
+test("a request gets its reply over the socket", async () => {
+  const { sock, done } = scratch();
+  const children = [];
+  const client = new SocketClient({ socketPath: sock, retryMs: 20, appPath: "/unused", launcher: async () => {} });
+  try {
+    startFake(sock, children);
+    // Not listening yet on the first try: the launcher is a no-op, the wait loop finds the socket.
+    const reply = await client.request("ping", { prompt: false });
+    assert.equal(reply.cmd, "ping");
+  } finally {
+    await client.close();
+    for (const child of children) child.kill("SIGTERM");
+    done();
+  }
+});
+
+test("a dropped connection is retried once and the next request reconnects", async () => {
+  const { sock, done } = scratch();
+  const children = [];
+  const client = new SocketClient({ socketPath: sock });
+  try {
+    startFake(sock, children);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal((await client.request("one")).cmd, "one");
+    // The fake closes the connection on "drop"; the retry reconnects and is dropped again.
+    await assert.rejects(client.request("drop"), (error) => error.code === "driver_dropped");
+    assert.equal((await client.request("two")).cmd, "two");
+  } finally {
+    await client.close();
+    for (const child of children) child.kill("SIGTERM");
+    done();
+  }
+});
+
+test("launch-if-missing calls the launcher, then connects", async () => {
+  const { sock, done } = scratch();
+  const children = [];
+  const launches = [];
+  const client = new SocketClient({
+    socketPath: sock,
+    appPath: "/Apps/OpenSky Helper.app",
+    retryMs: 20,
+    launcher: async (info) => {
+      launches.push(info);
+      startFake(info.socketPath, children);
+    },
+  });
+  try {
+    const reply = await client.request("list_apps");
+    assert.equal(reply.cmd, "list_apps");
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].app, "/Apps/OpenSky Helper.app");
+    assert.equal(launches[0].socketPath, sock);
+    await client.request("list_apps");
+    assert.equal(launches.length, 1, "a live connection is not launched again");
+  } finally {
+    await client.close();
+    for (const child of children) child.kill("SIGTERM");
+    done();
+  }
+});
+
+test("a helper that never listens gives a clear error after the wait", async () => {
+  const { sock, done } = scratch();
+  const client = new SocketClient({ socketPath: sock, appPath: "/Apps/X.app", launcher: async () => {}, launchWaitMs: 150, retryMs: 20 });
+  try {
+    await assert.rejects(client.request("ping"), (error) => error.code === "driver_unavailable" && /did not start/.test(error.message));
+  } finally {
+    done();
+  }
+});
+
+test("with no app configured nothing is launched and the error says so", async () => {
+  const { sock, done } = scratch();
+  let launched = 0;
+  const client = new SocketClient({ socketPath: sock, launcher: async () => { launched += 1; } });
+  try {
+    await assert.rejects(client.request("ping"), (error) => error.code === "driver_unavailable" && /OPENSKY_HELPER_APP/.test(error.message));
+    assert.equal(launched, 0);
+  } finally {
+    done();
+  }
+});
+
+test("stdio is chosen when no socket is configured", () => {
+  const client = createMacosClient({ env: {}, exists: (file) => file.endsWith("opensky-helper") });
+  assert.equal(client.constructor.name, "DriverClient");
+  assert.match(client.command, /OpenSky Helper\.app\/Contents\/MacOS\/opensky-helper$/);
+  const old = createMacosClient({ env: {}, exists: (file) => file.endsWith("opensky-sky-driver") });
+  assert.match(old.command, /opensky-sky-driver$/);
+  assert.throws(
+    () => createMacosClient({ env: {}, exists: () => false }),
+    (error) => error.code === "driver_missing" && /npm run build:helper/.test(error.message),
+  );
+});
+
+test("a socket in the environment selects the socket client", () => {
+  const client = createMacosClient({ env: { OPENSKY_HELPER_SOCKET: "/tmp/x.sock", OPENSKY_HELPER_APP: "/Apps/H.app" } });
+  assert.equal(client.constructor.name, "SocketClient");
+  assert.equal(client.socketPath, "/tmp/x.sock");
+  assert.equal(client.appPath, "/Apps/H.app");
+});

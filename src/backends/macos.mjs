@@ -3,26 +3,49 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SkyError } from "../errors.mjs";
 import { toMacCombo } from "../keys.mjs";
-import { DriverClient } from "./driver-client.mjs";
+import { DriverClient, SocketClient } from "./driver-client.mjs";
 
-const binaryPath = path.join(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../drivers/macos/opensky-sky-driver",
-);
+const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const binaryPath = path.join(repoRoot, "drivers/macos/opensky-sky-driver");
+const bundleBinaryPath = path.join(repoRoot, "build/OpenSky Helper.app/Contents/MacOS/opensky-helper");
 
 export function macosDriverPath() {
   return binaryPath;
 }
 
-export function createMacosBackend(options = {}) {
-  const binary = options.binary ?? binaryPath;
-  if (!existsSync(binary)) {
+export function macosHelperAppPath() {
+  return path.join(repoRoot, "build/OpenSky Helper.app");
+}
+
+// Socket when OPENSKY_HELPER_SOCKET (or options.socket) is set; otherwise a stdio child,
+// preferring the helper app's binary over the old bare binary.
+export function createMacosClient(options = {}) {
+  const env = options.env ?? process.env;
+  const socketPath = options.socket ?? env.OPENSKY_HELPER_SOCKET;
+  if (socketPath) {
+    return new SocketClient({
+      socketPath,
+      appPath: options.app ?? env.OPENSKY_HELPER_APP ?? null,
+      dataDir: options.dataDir ?? env.OPENSKY_HELPER_DATA ?? null,
+      launcher: options.launcher,
+      connect: options.connect,
+      launchWaitMs: options.launchWaitMs,
+      retryMs: options.retryMs,
+    });
+  }
+  const exists = options.exists ?? existsSync;
+  const binary = options.binary ?? [bundleBinaryPath, binaryPath].find((candidate) => exists(candidate));
+  if (!binary || (options.binary && !exists(binary))) {
     throw new SkyError(
       "driver_missing",
-      `macOS helper is not built at ${binary}. On a Mac, run node scripts/macos-parity.mjs or swiftc the helper in drivers/macos.`,
+      `The macOS helper is not built (looked for ${bundleBinaryPath}). Run npm run build:helper on a Mac.`,
     );
   }
-  const client = new DriverClient(binary, []);
+  return new DriverClient(binary, []);
+}
+
+export function createMacosBackend(options = {}) {
+  const client = createMacosClient(options);
   return {
     platform: "macos",
     async close() {

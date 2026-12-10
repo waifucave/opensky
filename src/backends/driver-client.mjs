@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import net from "node:net";
 import readline from "node:readline";
 import { SkyError } from "../errors.mjs";
 
@@ -73,5 +74,182 @@ export class DriverClient {
     this.child.stdin.end();
     this.child.kill();
     this.child = null;
+  }
+}
+
+// Starts an app bundle through Launch Services. Resolves as soon as `open` is running, not
+// when it exits: `open` can take longer than the caller is willing to wait, and the caller
+// waits for the socket instead.
+export function launchHelperApp({ app, socketPath, dataDir, idleExit = 300 }) {
+  const args = ["-g", "-j", "-n", "-a", app, "--args", "--socket", socketPath, "--idle-exit", String(idleExit)];
+  if (dataDir) args.push("--data", dataDir);
+  return new Promise((resolve, reject) => {
+    const child = spawn("/usr/bin/open", args, { stdio: "ignore" });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The same request/close surface as DriverClient, over a Unix socket to a helper app that
+// something else (or this client, through Launch Services) started.
+export class SocketClient {
+  constructor(options) {
+    this.socketPath = options.socketPath;
+    this.appPath = options.appPath ?? null;
+    this.dataDir = options.dataDir ?? null;
+    this.idleExit = options.idleExit ?? 300;
+    this.launcher = options.launcher ?? launchHelperApp;
+    this.connectFn = options.connect ?? ((socketPath) => net.createConnection(socketPath));
+    this.launchWaitMs = options.launchWaitMs ?? 10000;
+    this.retryMs = options.retryMs ?? 100;
+    this.socket = null;
+    this.connecting = null;
+    this.pending = new Map();
+    this.nextId = 1;
+  }
+
+  connectOnce() {
+    return new Promise((resolve, reject) => {
+      const socket = this.connectFn(this.socketPath);
+      const onError = (error) => {
+        socket.destroy();
+        reject(error);
+      };
+      socket.once("error", onError);
+      socket.once("connect", () => {
+        socket.removeListener("error", onError);
+        resolve(socket);
+      });
+    });
+  }
+
+  async connectOrLaunch() {
+    try {
+      return await this.connectOnce();
+    } catch (error) {
+      const missing = error?.code === "ENOENT" || error?.code === "ECONNREFUSED";
+      if (!missing) {
+        throw new SkyError("driver_unavailable", `Cannot connect to the OpenSky helper at ${this.socketPath}: ${error?.message ?? error}`);
+      }
+      if (!this.appPath) {
+        throw new SkyError(
+          "driver_unavailable",
+          `No OpenSky helper is listening at ${this.socketPath} and no helper app is configured to start. Set OPENSKY_HELPER_APP to the OpenSky Helper.app bundle (npm run build:helper), or start the helper yourself.`,
+        );
+      }
+    }
+    try {
+      await this.launcher({ app: this.appPath, socketPath: this.socketPath, dataDir: this.dataDir, idleExit: this.idleExit });
+    } catch (error) {
+      throw new SkyError("driver_unavailable", `The OpenSky helper did not start: could not launch ${this.appPath} (${error?.message ?? error}).`);
+    }
+    const deadline = Date.now() + this.launchWaitMs;
+    for (;;) {
+      try {
+        return await this.connectOnce();
+      } catch (error) {
+        const missing = error?.code === "ENOENT" || error?.code === "ECONNREFUSED";
+        if (!missing || Date.now() >= deadline) {
+          throw new SkyError("driver_unavailable", `The OpenSky helper did not start: nothing listened at ${this.socketPath} within ${Math.round(this.launchWaitMs / 1000)} s of launching ${this.appPath}.`);
+        }
+      }
+      await sleep(this.retryMs);
+    }
+  }
+
+  ensure() {
+    if (this.socket) return Promise.resolve(this.socket);
+    if (!this.connecting) {
+      this.connecting = this.connectOrLaunch().then(
+        (socket) => {
+          this.connecting = null;
+          this.attach(socket);
+          return socket;
+        },
+        (error) => {
+          this.connecting = null;
+          throw error;
+        },
+      );
+    }
+    return this.connecting;
+  }
+
+  attach(socket) {
+    this.socket = socket;
+    const mine = new Map();
+    socket.pendingOwn = mine;
+    const lines = readline.createInterface({ input: socket });
+    lines.on("line", (line) => {
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        return;
+      }
+      const pending = mine.get(message.id);
+      if (!pending) return;
+      mine.delete(message.id);
+      if (message.ok) pending.resolve(message.result);
+      else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
+    });
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      if (this.socket === socket) this.socket = null;
+      for (const pending of mine.values()) {
+        pending.reject(new SkyError("driver_dropped", "The OpenSky helper connection dropped"));
+      }
+      mine.clear();
+    });
+  }
+
+  attempt(cmd, params, timeoutMs) {
+    return this.ensure().then((socket) => {
+      const id = this.nextId;
+      this.nextId += 1;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          socket.pendingOwn.delete(id);
+          reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
+        }, timeoutMs);
+        socket.pendingOwn.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        if (socket.destroyed) {
+          socket.pendingOwn.delete(id);
+          clearTimeout(timer);
+          reject(new SkyError("driver_dropped", "The OpenSky helper connection dropped"));
+          return;
+        }
+        socket.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
+      });
+    });
+  }
+
+  async request(cmd, params = {}, timeoutMs = 20000) {
+    try {
+      return await this.attempt(cmd, params, timeoutMs);
+    } catch (error) {
+      if (error?.code !== "driver_dropped") throw error;
+      return this.attempt(cmd, params, timeoutMs);
+    }
+  }
+
+  async close() {
+    const socket = this.socket;
+    this.socket = null;
+    if (socket) socket.destroy();
   }
 }

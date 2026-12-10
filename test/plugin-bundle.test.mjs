@@ -14,7 +14,7 @@ function insideMarketplace(root, sourcePath) {
   return Boolean(relative) && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
-test("the marketplace manifest is local and the server starts from another cwd", { timeout: 180_000 }, async () => {
+test("the marketplace manifest is local and the server starts from another cwd", { timeout: 400_000 }, async () => {
   const built = spawnSync(process.execPath, ["scripts/bundle-codex-plugin.mjs"], {
     encoding: "utf8",
     env: { ...process.env, OPENSKY_SKIP_PLAYWRIGHT_BUNDLE: "1" },
@@ -50,19 +50,8 @@ test("the marketplace manifest is local and the server starts from another cwd",
     assert.equal(pluginManifest.mcpServers, "./.mcp.json");
     assert.notEqual(path.resolve(plugin), path.resolve(process.cwd()));
     if (process.platform === "darwin") {
-      const source = path.join(plugin, "runtime", "drivers", "macos", "SkyDriver.swift");
-      const binary = path.join(plugin, "runtime", "drivers", "macos", "opensky-sky-driver");
-      const compiled = spawnSync("swiftc", [
-        "-o", binary,
-        source,
-        "-framework", "Cocoa",
-        "-framework", "ApplicationServices",
-        "-framework", "Carbon",
-        "-framework", "CoreVideo",
-        "-framework", "ScreenCaptureKit",
-      ], { timeout: 150_000 });
-      assert.equal(compiled.status, 0, compiled.stderr?.toString() || "swiftc failed");
-      assert.equal(existsSync(binary), true);
+      const binary = path.join(plugin, "runtime", "build", "OpenSky Helper.app", "Contents", "MacOS", "opensky-helper");
+      assert.equal(existsSync(binary), true, "the bundle carries the helper app");
     }
     child = spawn(process.execPath, server.args, {
       cwd: plugin,

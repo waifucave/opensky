@@ -6,8 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.join(root, "runtime", "src", "cli.mjs");
-const driverSource = path.join(root, "runtime", "drivers", "macos", "SkyDriver.swift");
-const driverBinary = path.join(root, "runtime", "drivers", "macos", "opensky-sky-driver");
+const helperBinary = path.join(root, "runtime", "build", "OpenSky Helper.app", "Contents", "MacOS", "opensky-helper");
 
 if (!existsSync(cli)) {
   console.error(`opensky plugin is missing its runtime at ${cli}. Run node scripts/bundle-codex-plugin.mjs from the repo.`);
@@ -42,17 +41,17 @@ if (browserBackendEnabled() && existsSync(path.join(runtime, "package.json")) &&
   }
 }
 
-if (process.platform === "darwin" && existsSync(driverSource) && !existsSync(driverBinary)) {
-  const compiled = spawnSync("swiftc", [
-    "-o", driverBinary,
-    driverSource,
-    "-framework", "Cocoa",
-    "-framework", "ApplicationServices",
-    "-framework", "Carbon",
-    "-framework", "CoreVideo",
-    "-framework", "ScreenCaptureKit",
-  ], { stdio: ["ignore", 2, 2] });
-  if (compiled.status !== 0) process.exit(compiled.status ?? 1);
+// The helper is its own app, built into the plugin by scripts/bundle-codex-plugin.mjs on macOS.
+// Nothing is compiled here. A socket the engine already serves needs no bundled app.
+const backend = process.env.OPENSKY_BACKEND;
+if (
+  process.platform === "darwin"
+  && !process.env.OPENSKY_HELPER_SOCKET
+  && (!backend || backend === "macos" || backend === "mac")
+  && !existsSync(helperBinary)
+) {
+  console.error(`opensky plugin: OpenSky Helper.app is missing (expected ${helperBinary}). Rebuild the plugin on a Mac with node scripts/bundle-codex-plugin.mjs, which builds the helper app into it.`);
+  process.exit(1);
 }
 
 const child = spawn(process.execPath, [cli, "repl"], { stdio: "inherit" });

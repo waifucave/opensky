@@ -46,6 +46,8 @@ export function createMacosClient(options = {}) {
 
 export function createMacosBackend(options = {}) {
   const client = createMacosClient(options);
+  // Measurement only: see onReply in driver-client.mjs.
+  if (typeof options.onReply === "function") client.onReply = options.onReply;
   return {
     platform: "macos",
     async close() {

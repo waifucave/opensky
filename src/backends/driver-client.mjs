@@ -1,7 +1,30 @@
 import { spawn } from "node:child_process";
 import net from "node:net";
 import readline from "node:readline";
+import { performance } from "node:perf_hooks";
 import { SkyError } from "../errors.mjs";
+
+// Measurement hook. A client whose `onReply` is a function calls it once per reply with
+// { cmd, ms, parseMs, bytes, timing }: the round trip seen here, the JSON.parse time of the
+// reply line, its length, and the helper's own split (present when the helper runs with
+// OPENSKY_TIMING=1). Nothing is measured while `onReply` is unset.
+function parseReply(client, line) {
+  if (typeof client.onReply !== "function") return { message: JSON.parse(line), parseMs: 0 };
+  const started = performance.now();
+  const message = JSON.parse(line);
+  return { message, parseMs: performance.now() - started };
+}
+
+function reportReply(client, pending, message, parseMs, bytes) {
+  if (typeof client.onReply !== "function" || pending.sentAt == null) return;
+  client.onReply({
+    cmd: pending.cmd,
+    ms: performance.now() - pending.sentAt,
+    parseMs,
+    bytes,
+    timing: message.timing ?? null,
+  });
+}
 
 export class DriverClient {
   constructor(command, args, options = {}) {
@@ -26,14 +49,16 @@ export class DriverClient {
     const lines = readline.createInterface({ input: this.child.stdout });
     lines.on("line", (line) => {
       let message;
+      let parseMs;
       try {
-        message = JSON.parse(line);
+        ({ message, parseMs } = parseReply(this, line));
       } catch {
         return;
       }
       const pending = this.pending.get(message.id);
       if (!pending) return;
       this.pending.delete(message.id);
+      reportReply(this, pending, message, parseMs, line.length);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
     });
@@ -56,6 +81,8 @@ export class DriverClient {
         reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
       }, timeoutMs);
       this.pending.set(id, {
+        cmd,
+        sentAt: typeof this.onReply === "function" ? performance.now() : null,
         resolve: (value) => {
           clearTimeout(timer);
           resolve(value);
@@ -196,14 +223,16 @@ export class SocketClient {
     const lines = readline.createInterface({ input: socket });
     lines.on("line", (line) => {
       let message;
+      let parseMs;
       try {
-        message = JSON.parse(line);
+        ({ message, parseMs } = parseReply(this, line));
       } catch {
         return;
       }
       const pending = mine.get(message.id);
       if (!pending) return;
       mine.delete(message.id);
+      reportReply(this, pending, message, parseMs, line.length);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
     });
@@ -227,6 +256,8 @@ export class SocketClient {
           reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
         }, timeoutMs);
         socket.pendingOwn.set(id, {
+          cmd,
+          sentAt: typeof this.onReply === "function" ? performance.now() : null,
           resolve: (value) => {
             clearTimeout(timer);
             resolve(value);

@@ -6,6 +6,8 @@ import CoreGraphics
 import CoreVideo
 import ScreenCaptureKit
 
+// Start-up timing for the `boot` trace line: wall time at the first top-level statement.
+let bootFirstWall = Date().timeIntervalSince1970
 let maxNodes = 1600
 let treeBudgetSeconds = 3.5
 let rowCap = 40
@@ -63,11 +65,21 @@ func writeAll(_ fd: Int32, _ data: Data) -> Bool {
     }
 }
 
-func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = nil, generation: Int? = nil) {
+func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = nil, generation: Int? = nil, timing: [String: Any]? = nil) {
     var payload: [String: Any] = ["ok": ok]
     if let id { payload["id"] = id }
     if ok { payload["result"] = result ?? [:] }
     if let error { payload["error"] = error }
+    if var timing {
+        // Measurement only (OPENSKY_TIMING=1): the reply is serialized once to time it,
+        // then again with that time attached. Without the flag this branch never runs.
+        let started = spanNowNs()
+        let first = try? JSONSerialization.data(withJSONObject: payload)
+        timing["serMs"] = spanMs(spanNowNs() - started)
+        timing["bytes"] = first?.count ?? 0
+        timing["sentUptime"] = ProcessInfo.processInfo.systemUptime
+        payload["timing"] = timing
+    }
     guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
     data.append(0x0A)
     if socketMode {
@@ -86,6 +98,190 @@ func fail(_ code: String, _ message: String) throws -> Never {
 struct DriverError: Error {
     let code: String
     let message: String
+}
+
+// MARK: - Request timing (measurement only)
+//
+// Each request's time on the main thread is split into exclusive spans that add up to the
+// whole handle time: `self` (the helper's own Swift work), `ax` (accessibility calls, each a
+// round trip into the target app), `wait` (pump and fixed sleeps), `capture` (ScreenCaptureKit
+// and window-list waits) and `encode` (JPEG). A span opened inside another pauses the outer
+// one. Only main-thread calls are counted; work on other threads is not attributed.
+// OPENSKY_TIMING=1 (read once at start) attaches the split to every reply as `timing`.
+// The counters run either way; they cost a clock read per accessibility call.
+
+let timingReplies = ProcessInfo.processInfo.environment["OPENSKY_TIMING"] == "1"
+let traceCachedOn = ProcessInfo.processInfo.environment["OPENSKY_TRACE"] == "1"
+    || !(ProcessInfo.processInfo.environment["OPENSKY_TRACE_FILE"] ?? "").isEmpty
+
+enum SpanKind: Int, CaseIterable {
+    case selfWork = 0, ax, wait, capture, encode
+    var label: String {
+        switch self {
+        case .selfWork: return "self"
+        case .ax: return "ax"
+        case .wait: return "wait"
+        case .capture: return "capture"
+        case .encode: return "encode"
+        }
+    }
+}
+
+var spanTotals = [UInt64](repeating: 0, count: SpanKind.allCases.count)
+var spanCounts = [Int](repeating: 0, count: SpanKind.allCases.count)
+var spanStack: [(kind: SpanKind, since: UInt64)] = []
+// The split is exact only while one request is in flight (sky sends one at a time).
+// A request that overlapped another is marked `overlapped` and its split is not usable.
+var requestsInFlight = 0
+var requestsStarted = 0
+var walkNs: UInt64 = 0
+var walkNodes = 0
+var walkCount = 0
+
+@inline(__always) func spanNowNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+func spanMs(_ ns: UInt64) -> Double { (Double(ns) / 1_000_000 * 1000).rounded() / 1000 }
+
+func spanReset() {
+    for index in spanTotals.indices { spanTotals[index] = 0; spanCounts[index] = 0 }
+    asyncSpanLock.lock()
+    for index in asyncSpanTotals.indices { asyncSpanTotals[index] = 0; asyncSpanCounts[index] = 0 }
+    asyncSpanLock.unlock()
+    spanStack = [(.selfWork, spanNowNs())]
+    walkNs = 0
+    walkNodes = 0
+    walkCount = 0
+}
+
+@inline(__always) func spanBegin(_ kind: SpanKind) {
+    guard Thread.isMainThread, !spanStack.isEmpty else { return }
+    let now = spanNowNs()
+    let top = spanStack[spanStack.count - 1]
+    spanTotals[top.kind.rawValue] &+= now &- top.since
+    spanStack.append((kind, now))
+    spanCounts[kind.rawValue] += 1
+}
+
+@inline(__always) func spanEnd() {
+    guard Thread.isMainThread, spanStack.count > 1 else { return }
+    let now = spanNowNs()
+    let top = spanStack.removeLast()
+    spanTotals[top.kind.rawValue] &+= now &- top.since
+    spanStack[spanStack.count - 1].since = now
+}
+
+@inline(__always) func spanned<T>(_ kind: SpanKind, _ body: () throws -> T) rethrows -> T {
+    spanBegin(kind)
+    defer { spanEnd() }
+    return try body()
+}
+
+// A nonisolated async function runs off the main thread, so the stack above cannot see it.
+// Its wall time is added here and, when the request finishes, moved out of `self`.
+let asyncSpanLock = NSLock()
+var asyncSpanTotals = [UInt64](repeating: 0, count: SpanKind.allCases.count)
+var asyncSpanCounts = [Int](repeating: 0, count: SpanKind.allCases.count)
+var asyncSpanDepth = 0
+
+func withAsyncSpanLock<T>(_ body: () -> T) -> T {
+    asyncSpanLock.lock()
+    defer { asyncSpanLock.unlock() }
+    return body()
+}
+
+// Open main-actor spans (guarded by asyncSpanLock). While one is open, an off-main span
+// inside it is already counted by the stack and is not added again.
+var mainSpanDepth = 0
+
+/// For a main-actor function: it stays on the main thread across the await, so the
+/// exclusive stack counts it, and accessibility calls or an encode inside it stay their own.
+@MainActor
+func spannedMain<T>(_ kind: SpanKind, _ body: () async -> T) async -> T {
+    spanBegin(kind)
+    withAsyncSpanLock { mainSpanDepth += 1 }
+    let value = await body()
+    withAsyncSpanLock { mainSpanDepth -= 1 }
+    spanEnd()
+    return value
+}
+
+/// For a nonisolated function, which runs off the main thread: wall time, moved out of
+/// `self` when the request finishes.
+func spannedAsync<T>(_ kind: SpanKind, _ body: () async -> T) async -> T {
+    let started = spanNowNs()
+    let outer = withAsyncSpanLock { () -> Bool in
+        asyncSpanDepth += 1
+        return asyncSpanDepth == 1 && mainSpanDepth == 0
+    }
+    let value = await body()
+    let spent = spanNowNs() - started
+    withAsyncSpanLock {
+        asyncSpanDepth -= 1
+        // Only the outermost async span counts, so a capture inside a capture is not added twice.
+        if outer {
+            asyncSpanTotals[kind.rawValue] &+= spent
+            asyncSpanCounts[kind.rawValue] += 1
+        }
+    }
+    return value
+}
+
+/// Closes the request's spans and returns its split. Call once, after `handle` returns.
+func spanFinish(receivedUptime: Double, startedUptime: Double, parseNs: UInt64, handleNs: UInt64) -> [String: Any] {
+    let now = spanNowNs()
+    while spanStack.count > 1 { spanEnd() }
+    if let base = spanStack.first { spanTotals[base.kind.rawValue] &+= now &- base.since }
+    spanStack = []
+    // Time spent awaiting an off-main span ran on the `self` clock; move it to its kind.
+    asyncSpanLock.lock()
+    let moved = asyncSpanTotals
+    let movedCounts = asyncSpanCounts
+    asyncSpanLock.unlock()
+    for kind in SpanKind.allCases where kind != .selfWork {
+        let take = min(moved[kind.rawValue], spanTotals[SpanKind.selfWork.rawValue])
+        spanTotals[SpanKind.selfWork.rawValue] -= take
+        spanTotals[kind.rawValue] &+= take
+        spanCounts[kind.rawValue] += movedCounts[kind.rawValue]
+    }
+    var split: [String: Any] = [:]
+    for kind in SpanKind.allCases {
+        split[kind.label + "Ms"] = spanMs(spanTotals[kind.rawValue])
+        if kind != .selfWork { split[kind.label + "Calls"] = spanCounts[kind.rawValue] }
+    }
+    split["queueMs"] = ((startedUptime - receivedUptime) * 1_000_000).rounded() / 1000
+    split["parseMs"] = spanMs(parseNs)
+    split["handleMs"] = spanMs(handleNs)
+    split["walkMs"] = spanMs(walkNs)
+    split["walkNodes"] = walkNodes
+    split["walks"] = walkCount
+    split["receivedUptime"] = receivedUptime
+    return split
+}
+
+// These shadow the ApplicationServices functions of the same name for this file, so every
+// accessibility call is counted as an `ax` span without touching its call site.
+func AXUIElementCopyAttributeValue(_ element: AXUIElement, _ attribute: CFString, _ value: UnsafeMutablePointer<CFTypeRef?>) -> AXError {
+    spanned(.ax) { ApplicationServices.AXUIElementCopyAttributeValue(element, attribute, value) }
+}
+func AXUIElementCopyMultipleAttributeValues(_ element: AXUIElement, _ attributes: CFArray, _ options: AXCopyMultipleAttributeOptions, _ values: UnsafeMutablePointer<CFArray?>) -> AXError {
+    spanned(.ax) { ApplicationServices.AXUIElementCopyMultipleAttributeValues(element, attributes, options, values) }
+}
+func AXUIElementCopyActionNames(_ element: AXUIElement, _ names: UnsafeMutablePointer<CFArray?>) -> AXError {
+    spanned(.ax) { ApplicationServices.AXUIElementCopyActionNames(element, names) }
+}
+func AXUIElementCopyAttributeNames(_ element: AXUIElement, _ names: UnsafeMutablePointer<CFArray?>) -> AXError {
+    spanned(.ax) { ApplicationServices.AXUIElementCopyAttributeNames(element, names) }
+}
+func AXUIElementCopyParameterizedAttributeValue(_ element: AXUIElement, _ attribute: CFString, _ parameter: CFTypeRef, _ result: UnsafeMutablePointer<CFTypeRef?>) -> AXError {
+    spanned(.ax) { ApplicationServices.AXUIElementCopyParameterizedAttributeValue(element, attribute, parameter, result) }
+}
+func AXUIElementIsAttributeSettable(_ element: AXUIElement, _ attribute: CFString, _ settable: UnsafeMutablePointer<DarwinBoolean>) -> AXError {
+    spanned(.ax) { ApplicationServices.AXUIElementIsAttributeSettable(element, attribute, settable) }
+}
+func AXUIElementSetAttributeValue(_ element: AXUIElement, _ attribute: CFString, _ value: CFTypeRef) -> AXError {
+    spanned(.ax) { ApplicationServices.AXUIElementSetAttributeValue(element, attribute, value) }
+}
+func AXUIElementPerformAction(_ element: AXUIElement, _ action: CFString) -> AXError {
+    spanned(.ax) { ApplicationServices.AXUIElementPerformAction(element, action) }
 }
 
 func number(_ value: Any?) -> Double? {
@@ -262,7 +458,7 @@ func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
 private func waitForCallback(_ box: LaunchBox, _ deadline: Date) {
     if Thread.isMainThread {
         while !box.done && Date() < deadline {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            spanned(.wait) { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
         }
         return
     }
@@ -278,7 +474,7 @@ func waitUntilReady(_ app: NSRunningApplication, _ query: String, _ deadline: Da
         }
         if let built = try? buildTree(current), !isLoading(built) { return current }
         if Thread.isMainThread {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
+            spanned(.wait) { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2)) }
         } else {
             usleep(200_000)
         }
@@ -933,7 +1129,30 @@ func shouldRetryWeb(_ nodes: [[String: Any]], _ app: NSRunningApplication) -> Bo
     return looksLikeBrowser(app) && !sawWeb
 }
 
+var buildTreeDepth = 0
+
+/// Times the outermost walk (inclusive of its accessibility calls and any web retry) for the
+/// request timing and the `treeWalk` trace line.
 func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws -> BuiltTree {
+    buildTreeDepth += 1
+    let started = spanNowNs()
+    var nodeCount = -1
+    defer {
+        buildTreeDepth -= 1
+        if buildTreeDepth == 0 {
+            let spent = spanNowNs() - started
+            walkNs &+= spent
+            walkCount += 1
+            if nodeCount >= 0 { walkNodes += nodeCount }
+            if traceCachedOn { trace("treeWalk", "ms=\(spanMs(spent)) nodes=\(nodeCount) pid=\(app.processIdentifier)") }
+        }
+    }
+    let built = try buildTreeBody(app, allowRetry)
+    nodeCount = built.elements.count
+    return built
+}
+
+func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws -> BuiltTree {
     let root = elementApp(app)
     enableWebAccessibility(root)
     guard let window = focusedWindow(root), let frame = axFrame(window) else {
@@ -1279,7 +1498,7 @@ func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ pid
 func pump(_ seconds: Double) {
     if seconds <= 0 { return }
     if Thread.isMainThread {
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(seconds))
+        spanned(.wait) { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(seconds)) }
     } else {
         usleep(useconds_t(min(seconds, 2) * 1_000_000))
     }
@@ -2017,6 +2236,24 @@ func trace(_ event: String, _ detail: String = "") {
     } catch {
         try? handle.close()
     }
+}
+
+/// `boot stage=<name> sinceExecMs=<ms> sinceMainMs=<ms>`: time from the kernel's process
+/// start, and from the first top-level statement, to each start-up stage. Trace only.
+func processStartWall() -> Double? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return nil }
+    let started = info.kp_proc.p_un.__p_starttime
+    return Double(started.tv_sec) + Double(started.tv_usec) / 1_000_000
+}
+
+func traceBoot(_ stage: String) {
+    guard traceCachedOn else { return }
+    let now = Date().timeIntervalSince1970
+    let exec = processStartWall().map { String(format: "%.1f", (now - $0) * 1000) } ?? "unknown"
+    trace("boot", "stage=\(stage) sinceExecMs=\(exec) sinceMainMs=" + String(format: "%.1f", (now - bootFirstWall) * 1000))
 }
 
 func traceCG(_ event: String, _ wid: CGWindowID) {
@@ -3355,6 +3592,10 @@ func imageTaggedWithDisplayProfile(_ image: CGImage) -> CGImage {
 }
 
 func jpegEncoded(_ image: CGImage) -> Data? {
+    spanned(.encode) { jpegEncodedTimed(image) }
+}
+
+func jpegEncodedTimed(_ image: CGImage) -> Data? {
     let tagged = imageTaggedWithDisplayProfile(image)
     let data = NSBitmapImageRep(cgImage: tagged).representation(using: .jpeg, properties: [.compressionFactor: 0.80])
     if let data {
@@ -4000,6 +4241,10 @@ func kickCaptureWarmup(_ window: SCWindow) {
 }
 
 func awaitShareBox(_ box: ShareBox) async {
+    await spannedAsync(.capture) { await awaitShareBoxBody(box) }
+}
+
+func awaitShareBoxBody(_ box: ShareBox) async {
     let deadline = Date().addingTimeInterval(3)
     while !box.done && Date() < deadline {
         await Task.yield()
@@ -4741,6 +4986,10 @@ func warmAfterUnpark(_ window: AXUIElement) async {
 }
 
 func waitForStageContent() async {
+    await spannedAsync(.capture) { await waitForStageContentBody() }
+}
+
+func waitForStageContentBody() async {
     let deadline = Date().addingTimeInterval(0.5)
     while stageFetch != nil && stageFetch?.content == nil && stageFetch?.done != true && Date() < deadline {
         await Task.yield()
@@ -4751,6 +5000,11 @@ func waitForStageContent() async {
 
 @MainActor
 func takeStageWindows() async -> SCShareableContent? {
+    await spannedMain(.capture) { await takeStageWindowsBody() }
+}
+
+@MainActor
+func takeStageWindowsBody() async -> SCShareableContent? {
     if let box = stageFetch {
         let deadline = Date().addingTimeInterval(1.5)
         while !box.done && Date() < deadline {
@@ -4812,6 +5066,11 @@ func lockShotSize(_ wid: CGWindowID, _ fallbackW: Int, _ fallbackH: Int) -> (Int
 
 @MainActor
 func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async -> (Data, Int, Int)? {
+    await spannedMain(.capture) { await captureLiveWindowBody(window, element, wid, fixed) }
+}
+
+@MainActor
+func captureLiveWindowBody(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async -> (Data, Int, Int)? {
     func store(_ frame: LiveFrame) -> (Data, Int, Int)? {
         guard let encoded = jpegData(frame.image, frame.pointW, frame.pointH) else {
             trace("captureEnd", "encodeFailed image=\(frame.image.width)x\(frame.image.height)")
@@ -4846,7 +5105,12 @@ func captureLiveWindow(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWind
 }
 
 @MainActor
-func screenshot(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
+func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
+    await spannedMain(.capture) { await screenshotBody(message, app, tree) }
+}
+
+@MainActor
+func screenshotBody(_ message: [String: Any], _: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
     connectWindowServer()
     let requested = text(message["path"]) ?? defaultScreenshotPath()
     let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
@@ -5171,6 +5435,11 @@ func isoDate(_ date: Date) -> String {
 
 @MainActor
 func spotlightApps() async -> [[String: Any]] {
+    await spannedMain(.wait) { await spotlightAppsBody() }
+}
+
+@MainActor
+func spotlightAppsBody() async -> [[String: Any]] {
     let gather = SpotlightGather()
     let query = gather.query
     query.searchScopes = [NSMetadataQueryLocalComputerScope]
@@ -5709,9 +5978,17 @@ func argumentValue(_ name: String) -> String? {
 }
 
 @MainActor
-func processCommandLine(_ line: String, _ generation: Int) async {
+func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Double = 0) async {
     // A client that just left has its held keys released first; this client's commands wait for it.
     if let release = releaseTask { await release.value }
+    let startedUptime = ProcessInfo.processInfo.systemUptime
+    let overlappedAtStart = requestsInFlight > 0
+    requestsInFlight += 1
+    requestsStarted += 1
+    let startedSeq = requestsStarted
+    defer { requestsInFlight -= 1 }
+    if !overlappedAtStart { spanReset() }
+    let parseStarted = spanNowNs()
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return }
     guard let data = trimmed.data(using: .utf8),
@@ -5719,12 +5996,37 @@ func processCommandLine(_ line: String, _ generation: Int) async {
         emit(nil, false, error: ["code": "bad_json", "message": "Invalid JSON"], generation: generation)
         return
     }
+    let parseNs = spanNowNs() - parseStarted
+    let cmd = text(message["cmd"]) ?? ""
+    let handleStarted = spanNowNs()
+    var result: [String: Any]? = nil
+    var failure: [String: Any]? = nil
     do {
-        emit(message["id"], true, result: try await handle(message), generation: generation)
+        result = try await handle(message)
     } catch let error as DriverError {
-        emit(message["id"], false, error: ["code": error.code, "message": error.message], generation: generation)
+        failure = ["code": error.code, "message": error.message]
     } catch {
-        emit(message["id"], false, error: ["code": "driver_error", "message": error.localizedDescription], generation: generation)
+        failure = ["code": "driver_error", "message": error.localizedDescription]
+    }
+    var timing: [String: Any]? = nil
+    if timingReplies || traceCachedOn {
+        let handleNs = spanNowNs() - handleStarted
+        var split = spanFinish(receivedUptime: receivedUptime > 0 ? receivedUptime : startedUptime, startedUptime: startedUptime, parseNs: parseNs, handleNs: handleNs)
+        split["cmd"] = cmd
+        split["overlapped"] = overlappedAtStart || requestsStarted != startedSeq
+        if traceCachedOn {
+            let parts = ["handleMs", "selfMs", "axMs", "axCalls", "waitMs", "captureMs", "encodeMs", "walkMs", "walkNodes", "queueMs", "parseMs"]
+                .map { "\($0)=\(split[$0] ?? 0)" }.joined(separator: " ")
+            trace("req", "cmd=\(cmd) " + parts)
+        }
+        if timingReplies { timing = split }
+    } else {
+        spanStack = []
+    }
+    if let failure {
+        emit(message["id"], false, error: failure, generation: generation, timing: timing)
+    } else {
+        emit(message["id"], true, result: result, generation: generation, timing: timing)
     }
 }
 
@@ -5765,6 +6067,7 @@ func gitHead() -> String {
 
 // Baked into this binary. git= is the checkout HEAD when the process starts.
 let driverBuild = "motion-clock-7"
+traceBoot("windowServer")
 fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
@@ -5796,12 +6099,13 @@ func armExitSignal(_ sig: Int32) -> DispatchSourceSignal {
 let exitSignals = [armExitSignal(SIGTERM), armExitSignal(SIGINT), armExitSignal(SIGHUP)]
 
 func dispatchLine(_ line: String) {
+    let receivedUptime = ProcessInfo.processInfo.systemUptime
     CFRunLoopPerformBlock(mainLoop, mainMode) {
         // The generation is read here, on the main thread in arrival order, so a reply
         // can only go to the client that sent the line.
         let generation = clientGeneration
         Task { @MainActor in
-            await processCommandLine(line, generation)
+            await processCommandLine(line, generation, receivedUptime)
         }
     }
     CFRunLoopWakeUp(mainLoop)
@@ -5973,4 +6277,5 @@ if let path = socketPath {
         exit(0)
     }
 }
+traceBoot("ready")
 CFRunLoopRun()

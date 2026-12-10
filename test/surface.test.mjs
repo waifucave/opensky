@@ -79,7 +79,7 @@ test("tools/list hides turn_ended and js_add_node_module_dir", async () => {
   attached.close();
 });
 
-test("js_reset and turn_ended use the cua_repl replies", async () => {
+test("js_reset and turn_ended give their short replies", async () => {
   const local = sky();
   local.overlay = { active: true, pill: true };
   local.clipboardDirty = { text: "dirty" };
@@ -202,7 +202,6 @@ test("a timeout resets the kernel and the next cell shows the docs again", async
   const next = await session.eval("nodeRepl.write(String(typeof marker))");
   assert.equal(next.text, "undefined");
   assert.match(next.intro, /## OpenSky on this Mac/);
-  assert.equal(next.intro.includes("opensky cua_repl"), false);
   } finally {
     await session.close();
   }

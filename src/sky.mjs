@@ -68,10 +68,9 @@ export class Sky {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.policyHook = options.policyHook ?? null;
     this.preapproved = options.preapproved ?? [];
-    // Tests pin a directory. The default follows the reference layout: the first
-    // screenshot of a cell sits directly in the service directory (15-returns has
-    // no `<n>/`), and a later screenshot in that same cell uses `/2/`, `/3/`, …
-    // (12-notvisible's second capture). The counter resets at each cell.
+    // Tests pin a directory. By default the first screenshot of a cell sits directly
+    // in the service directory, with no `<n>/`, and later screenshots in that same cell
+    // use `/2/`, `/3/`, … The counter resets at each cell.
     this.fixedShotDir = options.shotDir ?? null;
     this.captureRoot = options.captureRoot ?? path.join(tmpdir(), "com.opensky.cua");
     this.captureOrdinal = 0;
@@ -98,8 +97,8 @@ export class Sky {
 
   #captureDir(options = {}) {
     if (this.fixedShotDir) return this.fixedShotDir;
-    // getScreenshot does not consume the ordinal. 12-notvisible's get_app_state
-    // is /2/ because only the later captures are counted; 15-returns is the first.
+    // getScreenshot does not consume the ordinal: a get_app_state after it in the
+    // same cell is still /2/, because only the counted captures move the ordinal.
     if (options.count === false) {
       const next = this.captureOrdinal + 1;
       if (next <= 1) return this.captureRoot;

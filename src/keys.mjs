@@ -235,7 +235,7 @@ export function toXdotoolCombo(spec) {
   return splitCombo(spec).join("+");
 }
 
-/** A lone uppercase letter is shift+letter. OpenAI key names such as "C" stay lowercase until this step. */
+/** A lone uppercase letter is shift+letter. Computer-tool key names such as "C" stay lowercase until this step. */
 export function normalizeKeySpec(spec) {
   const text = String(spec ?? "").trim();
   if (/^[A-Z]$/.test(text)) return `shift+${text.toLowerCase()}`;

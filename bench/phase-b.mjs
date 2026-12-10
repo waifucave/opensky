@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createHarness } from "./harness.mjs";
-import { createRun, flag, helperSplit, refuseIfBusy } from "./lib.mjs";
+import { createRun, flag, helperSplit, refuseIfBusy, workDir } from "./lib.mjs";
 import { TASK_APPS, tenStepCells } from "./tasks.mjs";
 
 const argv = process.argv.slice(2);
@@ -32,7 +32,7 @@ if (!dryRun && !armed) {
 refuseIfBusy();
 const N = Number(flag(argv, "n", dryRun ? 3 : 10));
 const wanted = String(flag(argv, "apps", "calculator,textedit,finder,safari")).split(",").filter(Boolean);
-const fixtures = path.resolve(String(flag(argv, "fixtures", path.join(process.env.HOME ?? ".", "moss-dev/lanes/spd"))));
+const fixtures = path.resolve(String(flag(argv, "fixtures", workDir())));
 const run = createRun(dryRun ? "phase-b-dry" : "phase-b", { N, apps: wanted, dryRun });
 
 /** 3,000 empty files for Finder, and a ~10,000-element local HTML page for Safari. */

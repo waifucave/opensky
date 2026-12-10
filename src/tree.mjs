@@ -285,8 +285,8 @@ function simplifyNodes(nodes) {
       }
     }
   }
-  // The reference never prints a container around the split group, and it keeps
-  // only one unlabeled container between that split group and the keypad.
+  // No container is printed around the split group, and only
+  // one unlabeled container is kept between that split group and the keypad.
   changed = true;
   while (changed) {
     changed = false;
@@ -347,7 +347,7 @@ function isDashLabel(value) {
   return /^[\u2010-\u2015\u2212\-–—]$/.test(String(value ?? "").trim());
 }
 
-/** The edited-document marker is its own disabled text node. The reference prints it on the title. */
+/** The edited-document marker is its own disabled text node; it is printed on the title. */
 function mergeEditedTitles(nodes, dropped) {
   for (const node of nodes) {
     if (dropped.has(node) || humanRole(node.role) !== "standard window") continue;

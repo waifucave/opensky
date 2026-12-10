@@ -261,7 +261,7 @@ export async function runContract() {
       nodes: [
         { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
         { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
-        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
       ],
     });
     const first = await local.get_app_state({ app: "Notes" });
@@ -274,7 +274,7 @@ export async function runContract() {
     const followed = await local.get_app_state({ app: "Notes" });
     assert.equal(
       followed.text,
-      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY SCRATCH\nline two',
     );
     assert.equal(backend.events.some((event) => event.type === "restore_minimized"), true);
   });
@@ -287,7 +287,7 @@ export async function runContract() {
       nodes: [
         { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
         { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
-        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
       ],
     });
     const first = await local.get_app_state({ app: "Notes" });
@@ -299,7 +299,7 @@ export async function runContract() {
     const after = await local.get_app_state({ app: "Notes" });
     assert.equal(
       after.text,
-      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY SCRATCH\nline two',
     );
   });
 
@@ -418,7 +418,7 @@ export async function runContract() {
       nodes: [
         { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
         { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
-        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
       ],
     });
     const first = await local.get_app_state({ app: "Notes" });
@@ -427,12 +427,12 @@ export async function runContract() {
     const during = await local.get_app_state({ app: "Notes" });
     assert.equal(
       during.text,
-      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY SCRATCH\nline two',
     );
     assert.equal(during.screenshot.width, 610);
     assert.equal(during.screenshot.height, 860);
     const next = await local.get_app_state({ app: "Notes" });
-    assert.match(next.text, /The focused UI element is 2 text entry area \(settable\) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two/);
+    assert.match(next.text, /The focused UI element is 2 text entry area \(settable\) ID: First Text View, Value: OPENSKY SCRATCH\nline two/);
   });
 
   await check(results, "sky.get_app_state.fresh_strip_shot", async () => {
@@ -486,7 +486,7 @@ export async function runContract() {
       nodes: [
         { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
         { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
-        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
       ],
     });
     const first = await local.get_app_state({ app: "Notes" });
@@ -498,7 +498,7 @@ export async function runContract() {
     const after = await local.get_app_state({ app: "Notes" });
     assert.equal(
       after.text,
-      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY SCRATCH\nline two',
     );
     const firstBackend = createMemoryBackend();
     const firstRead = skyWith(firstBackend, { shotDir });
@@ -510,7 +510,7 @@ export async function runContract() {
       nodes: [
         { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
         { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
-        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
       ],
     });
     const opening = await firstRead.get_app_state({ app: "Notes" });
@@ -524,7 +524,7 @@ export async function runContract() {
       nodes: [
         { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
         { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
-        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
       ],
     });
     void (await other.get_app_state({ app: "Notes" })).text;
@@ -542,7 +542,7 @@ export async function runContract() {
       nodes: [
         { role: "AXWindow", name: "te.rtf", value: null, bounds: { x: 0, y: 0, width: 610, height: 860 }, actions: [], states: [], depth: 0, parentIndex: null },
         { role: "AXScrollArea", name: "", value: null, bounds: { x: 0, y: 0, width: 610, height: 800 }, actions: ["AXScrollUpByPage"], states: [], depth: 1, parentIndex: 0 },
-        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY PARITY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
+        { role: "AXTextArea", name: "", identifier: "First Text View", value: "OPENSKY SCRATCH\nline two", bounds: { x: 0, y: 0, width: 600, height: 700 }, actions: [], states: ["settable"], depth: 2, parentIndex: 1 },
       ],
     });
     const first = await local.get_app_state({ app: "Notes" });
@@ -551,12 +551,12 @@ export async function runContract() {
     const restored = await local.get_app_state({ app: "Notes" });
     assert.equal(
       restored.text,
-      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY SCRATCH\nline two',
     );
     const followed = await local.get_app_state({ app: "Notes" });
     assert.equal(
       followed.text,
-      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY PARITY SCRATCH\nline two',
+      'There has been no change in the accessibility tree for Window: "te.rtf".\nThe focused UI element is 2 text entry area (settable) ID: First Text View, Value: OPENSKY SCRATCH\nline two',
     );
     assert.equal(backend.snapshot("Notes").parked, false);
     assert.equal(backend.snapshot("Notes").minimized, false);

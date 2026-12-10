@@ -1,10 +1,10 @@
-# Phase A results (Beta, 2026-12-10, no screen)
+# Phase A results (a test Mac, 2026-12-10, no screen)
 
 **Not measured yet:** real apps (tree walks, accessibility round trips, capture, encode, the
 per-action tree walk), the 10-step task on real apps, and the browser. Those are phase B
 (`PLAN-B.md`) and the browser plan (`BROWSER.md`).
 
-**Setup:** Beta is an Apple M1 (8 cores, 8 GB) on macOS 26.5.1 with a 1920×1080 display. Node 25.4.0 and Bun 1.4.4. Helpers are ad-hoc signed `--dev` builds in `~/moss-dev/lanes/spd/build/`: `base` is 95618b3 unchanged, `inst` carries the timing instrumentation. Beta's load average was 7–17 throughout (other lanes), so the medians carry that noise. Times are medians in ms, with p90 in brackets where it matters. The raw samples are in `bench/results/` on Beta.
+**Setup:** the test Mac is an Apple M1 (8 cores, 8 GB) on macOS 26.5.1 with a 1920×1080 display. Node 25.4.0 and Bun 1.4.4. Helpers are ad-hoc signed `--dev` builds in `$OPENSKY_BENCH_DIR/build/`: `base` is 95618b3 unchanged, `inst` carries the timing instrumentation. The load average was 7–17 throughout (other work on the machine), so the medians carry that noise. Times are medians in ms, with p90 in brackets where it matters. The raw samples were kept in `bench/results/` on that machine.
 
 ## Helper start
 

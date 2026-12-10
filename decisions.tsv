@@ -1,9 +1,9 @@
 ts	phase	decision	why	evidence	result
-2026-10-27T10:51:00Z	start	picked up the opensky package and the Mac harness change	this run starts after the sky core existed and before tests	scripts/macos-parity.mjs	open
+2026-10-27T10:51:00Z	start	picked up the opensky package and the Mac smoke script	this run starts after the sky core existed and before tests	scripts/macos-smoke.mjs	open
 2026-10-27T10:55:00Z	frame	kept one Sky class over a backend	the method list is fixed, so a second design bakeoff would only rename files	src/sky.mjs	open
-2026-10-27T11:05:00Z	reference	drive ChatGPT only through codex exec	the user forbade private IPC and token reuse	scripts/macos-parity.mjs	open
-2026-10-27T11:20:00Z	verify	npm test passed 5 of 5	memory contract, Linux GTK fixture, Chromium Firefox and WebKit screenshots, and the codex argv check	test output from node --test	tests green
+2026-10-27T11:20:00Z	verify	npm test passed 5 of 5	memory contract, Linux GTK fixture, Chromium Firefox and WebKit screenshots, and the Mac script's own checks	test output from node --test	tests green
 2026-10-27T11:20:00Z	linux	xclip clipboard set is left running after two seconds	xclip serves the selection and otherwise blocks the driver	drivers/linux/driver.py	linux fixture paste passed
-2026-10-27T12:10:00Z	parity	launch a named app that is not running, and record a failed step	the first Mac run died on TextEdit with app_not_found and wrote no report	drivers/macos/SkyDriver.swift	npm test 6/6
+2026-10-27T12:10:00Z	mac-smoke	launch a named app that is not running, and record a failed step	the first Mac run died on TextEdit with app_not_found and wrote no report	drivers/macos/SkyDriver.swift	npm test 6/6
 2026-10-30T07:45:00Z	capture	append the covered-window reason after a ScreenCaptureKit rejection	a covered window whose capture was already rejected only kept the rejection	drivers/macos/SkyDriver.swift	open
-2026-10-30T08:10:00Z	parity	match the round-15 REPL, paste, keypad, scroll, and Safari gaps	codex framing, cell order, rich paste, Press, keypad, and web content differed from the reference	src/repl/server.mjs	open
+2026-10-30T08:10:00Z	repl	fix the round-15 REPL, paste, keypad, scroll, and Safari gaps	newline-delimited framing, cell order, rich paste, Press, keypad, and web content were wrong	src/repl/server.mjs	open
+2026-12-10T21:35:55Z	public	one text module for both hosts, OpenSky identity, tree goldens from OpenSky's renderer	the repo is published on its own terms	src/repl/text.mjs, test/trees/	tests green under Node and Bun

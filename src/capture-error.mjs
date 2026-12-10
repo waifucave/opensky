@@ -53,6 +53,7 @@ export function isIgnoredCover(window, targetFrame) {
   if (owner === "systemuiserver") return true;
   if (owner === "window server" && (name.includes("menu") || name === "cursor" || name === "menubar")) return true;
   if (owner === "windowmanager" || owner === "window manager") return true;
+  // Another computer-use app's on-screen cursor overlay, matched by its owner name: it is not content.
   if (owner === "chatgpt computer use" && name === "software cursor") return true;
   const layer = Number(window?.layer ?? 0);
   const bounds = window?.frame;

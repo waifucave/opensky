@@ -71,7 +71,7 @@ async function renderRows(label, raw, rawChanged, count) {
   }
 }
 
-// Parity fixtures.
+// The trees in test/trees.
 for (const { id, snapshot } of fixtureSnapshots()) {
   await renderRows(`fixture ${id}`, snapshot, null, snapshot.nodes.length);
 }

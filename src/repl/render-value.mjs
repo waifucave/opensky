@@ -70,7 +70,7 @@ function renderPlain(value, depth, seen, indent) {
 }
 
 /**
- * Prints plain objects the way the reference inspector does: own fields, then one
+ * Prints plain objects as own fields, then one
  * `proto0: Object { … }` line of the object's own Object.prototype functions.
  * Nothing is attached to the value.
  */

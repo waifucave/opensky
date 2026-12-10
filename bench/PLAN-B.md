@@ -1,16 +1,16 @@
-# Phase B plan: real apps on Beta's screen (written, dry-run only)
+# Phase B plan: real apps on a test Mac's screen (written, dry-run only)
 
 `bench/phase-b.mjs` is written and has been dry-run on the memory double (`--dry-run`). It has
 not run against a real app. It launches apps in the background, reads them, takes window
 screenshots, clicks, types and scrolls, so it waits for:
 
-1. **The lead's word** that Beta's screen is ours for the run, with `~/moss-dev/BUSY` absent. The script refuses while BUSY exists.
-2. **The owner's macOS grants** for the helper build that runs, Accessibility and Screen Recording. The instrumented helper (`OPENSKY_TIMING`) is a different binary from the lead's granted build, and an ad-hoc signature changes on every rebuild, which drops the grants. Either:
-   - the lead signs the instrumented build with the identity in `~/moss-dev/keys` (this lane never touches it), so the designated requirement matches the granted one; or
-   - the owner grants `~/moss-dev/lanes/spd/build/inst/OpenSky Helper.app` once, and it is not rebuilt during phase B.
+1. **A screen nobody else is using** for the run. If `OPENSKY_BENCH_BUSY_FILE` names a file and it exists, the script refuses.
+2. **The Mac user's macOS grants** for the helper build that runs, Accessibility and Screen Recording. The instrumented helper (`OPENSKY_TIMING`) is a different binary from an already granted build, and an ad-hoc signature changes on every rebuild, which drops the grants. Either:
+   - sign the instrumented build with the same identity as the granted build, so the designated requirement matches; or
+   - grant `$OPENSKY_BENCH_DIR/build/inst/OpenSky Helper.app` once, and do not rebuild it during phase B.
 3. **No downloads.** Calculator, TextEdit, Finder and Safari ship with macOS. Xcode's window is optional and only if Xcode is already installed.
 
-## Fixtures (created by the script under `~/moss-dev/lanes/spd/`)
+## Fixtures (created by the script under `OPENSKY_BENCH_DIR`, or `--fixtures <dir>`)
 
 - `many/`: 3,000 empty files, opened in Finder with `open -g`.
 - `big.html`: about 10,000 elements (2,000 rows × link, button, input), opened in Safari with `open -g -a Safari file://…`. No network.
@@ -18,13 +18,12 @@ screenshots, clicks, types and scrolls, so it waits for:
 ## Run
 
 ```bash
-L=~/moss-dev/lanes/spd
+L=${OPENSKY_BENCH_DIR:-${TMPDIR:-/tmp}/opensky-bench}
 export TMPDIR=$L/tmp
 open -g -j -n -a "$L/build/inst/OpenSky Helper.app" --env OPENSKY_TIMING=1 \
      --args --socket $L/run/h.sock --idle-exit 600 --data $L/tmp
-cd $L/src
 node bench/phase-b.mjs --phase-b --socket $L/run/h.sock --apps calculator,textedit,finder,safari --n 10
-~/moss-dev/tools/bun/1.4.4/bun bench/phase-b.mjs --phase-b --socket $L/run/h.sock --apps textedit --n 10
+bun bench/phase-b.mjs --phase-b --socket $L/run/h.sock --apps textedit --n 10
 ```
 
 The helper exits by itself 600 s after the last client leaves.

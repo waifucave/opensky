@@ -7,7 +7,7 @@ export function compareListedApps(a, b) {
     || String(a.displayName ?? "").localeCompare(String(b.displayName ?? ""));
 }
 
-/** Browsers the reference leaves out of the non-running list. Google Chrome is not in this set. */
+/** Browsers left out of the non-running list. Google Chrome is not in this set. */
 export const BROWSER_BUNDLE_IDS = new Set([
   "com.apple.safari",
   "org.mozilla.firefox",

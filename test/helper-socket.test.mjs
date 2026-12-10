@@ -146,3 +146,28 @@ test("a launcher whose open failed stops the wait at once", async () => {
     done();
   }
 });
+
+test("a reply hook that throws does not hold up the request, and bytes counts UTF-8 bytes", async () => {
+  const { sock, done } = scratch();
+  const children = [];
+  const client = new SocketClient({ socketPath: sock, retryMs: 20, appPath: "/unused", launcher: async () => {} });
+  const seen = [];
+  client.onReply = (record) => {
+    seen.push(record);
+    throw new Error("hook failure");
+  };
+  try {
+    startFake(sock, children);
+    const reply = await client.request("é", {});
+    assert.equal(reply.cmd, "é");
+    assert.equal((await client.request("two")).cmd, "two");
+    assert.equal(seen.length, 2);
+    const line = JSON.stringify({ id: 1, ok: true, result: { cmd: "é", pid: children[0].pid } });
+    assert.equal(seen[0].bytes, Buffer.byteLength(line));
+    assert.ok(seen[0].bytes > line.length);
+  } finally {
+    await client.close();
+    for (const child of children) child.kill("SIGTERM");
+    done();
+  }
+});

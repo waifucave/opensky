@@ -6,7 +6,7 @@ import { SkyError } from "../errors.mjs";
 
 // Measurement hook. A client whose `onReply` is a function calls it once per reply with
 // { cmd, ms, parseMs, bytes, timing }: the round trip seen here, the JSON.parse time of the
-// reply line, its length, and the helper's own split (present when the helper runs with
+// reply line, its length in bytes, and the helper's own split (present when the helper runs with
 // OPENSKY_TIMING=1). Nothing is measured while `onReply` is unset.
 function parseReply(client, line) {
   if (typeof client.onReply !== "function") return { message: JSON.parse(line), parseMs: 0 };
@@ -15,15 +15,22 @@ function parseReply(client, line) {
   return { message, parseMs: performance.now() - started };
 }
 
-function reportReply(client, pending, message, parseMs, bytes) {
+// Runs after the request is settled; a hook that throws is the measurement's problem, not the
+// request's, so it is caught here.
+function reportReply(client, pending, message, parseMs, line) {
   if (typeof client.onReply !== "function" || pending.sentAt == null) return;
-  client.onReply({
-    cmd: pending.cmd,
-    ms: performance.now() - pending.sentAt,
-    parseMs,
-    bytes,
-    timing: message.timing ?? null,
-  });
+  const ms = performance.now() - pending.sentAt;
+  try {
+    client.onReply({
+      cmd: pending.cmd,
+      ms,
+      parseMs,
+      bytes: Buffer.byteLength(line),
+      timing: message.timing ?? null,
+    });
+  } catch {
+    // Ignored on purpose.
+  }
 }
 
 export class DriverClient {
@@ -58,9 +65,9 @@ export class DriverClient {
       const pending = this.pending.get(message.id);
       if (!pending) return;
       this.pending.delete(message.id);
-      reportReply(this, pending, message, parseMs, line.length);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
+      reportReply(this, pending, message, parseMs, line);
     });
     this.child.on("exit", (code) => {
       for (const pending of this.pending.values()) {
@@ -232,9 +239,9 @@ export class SocketClient {
       const pending = mine.get(message.id);
       if (!pending) return;
       mine.delete(message.id);
-      reportReply(this, pending, message, parseMs, line.length);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
+      reportReply(this, pending, message, parseMs, line);
     });
     socket.on("error", () => {});
     socket.on("close", () => {

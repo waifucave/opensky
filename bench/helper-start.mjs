@@ -119,7 +119,9 @@ if (coldLabel) {
   run.note("ls cold boot trace", cold.boot);
 }
 
-for (const retryMs of [2, 100]) {
+// null: the product's own poll (no retryMs given).
+for (const retryMs of [null, 2, 100]) {
+  const pollLabel = retryMs == null ? "product default" : `${retryMs}ms`;
   const first = [];
   const pings = [];
   const exec = [];
@@ -133,11 +135,11 @@ for (const retryMs of [2, 100]) {
       main.push(result.boot.ready.sinceMainMs);
     }
   }
-  run.row(`ls warm start→first ping reply, poll ${retryMs}ms`, first);
-  run.row(`ls warm second ping, poll ${retryMs}ms`, pings);
+  run.row(`ls warm start→first ping reply, poll ${pollLabel}`, first);
+  run.row(`ls warm second ping, poll ${pollLabel}`, pings);
   if (exec.length) {
-    run.row(`ls warm helper exec→ready (boot trace), poll ${retryMs}ms`, exec);
-    run.row(`ls warm helper main→ready (boot trace), poll ${retryMs}ms`, main);
+    run.row(`ls warm helper exec→ready (boot trace), poll ${pollLabel}`, exec);
+    run.row(`ls warm helper main→ready (boot trace), poll ${pollLabel}`, main);
   }
 }
 

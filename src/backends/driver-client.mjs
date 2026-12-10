@@ -133,6 +133,9 @@ export function launchHelperApp({ app, socketPath, dataDir, idleExit = 300 }) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const RETRY_FIRST_MS = 5;
+const RETRY_MAX_MS = 50;
+const RETRY_FAST_MS = 500;
 
 // The same request/close surface as DriverClient, over a Unix socket to a helper app that
 // something else (or this client, through Launch Services) started.
@@ -145,7 +148,10 @@ export class SocketClient {
     this.launcher = options.launcher ?? launchHelperApp;
     this.connectFn = options.connect ?? ((socketPath) => net.createConnection(socketPath));
     this.launchWaitMs = options.launchWaitMs ?? 10000;
-    this.retryMs = options.retryMs ?? 100;
+    // Null: poll the socket every 5 ms for the first 500 ms after a launch (a warm helper
+    // listens ~150 ms after `open` starts; a failed connect costs well under a millisecond),
+    // then back off by half each try to 50 ms. A fixed 100 ms poll added up to 100 ms.
+    this.retryMs = options.retryMs ?? null;
     this.socket = null;
     this.connecting = null;
     this.pending = new Map();
@@ -189,6 +195,8 @@ export class SocketClient {
       throw new SkyError("driver_unavailable", `The OpenSky helper did not start: could not launch ${this.appPath} (${error?.message ?? error}).`);
     }
     const deadline = Date.now() + this.launchWaitMs;
+    let delay = this.retryMs ?? RETRY_FIRST_MS;
+    const launchedAt = Date.now();
     for (;;) {
       try {
         return await this.connectOnce();
@@ -201,7 +209,8 @@ export class SocketClient {
           throw new SkyError("driver_unavailable", `The OpenSky helper did not start: nothing listened at ${this.socketPath} within ${Math.round(this.launchWaitMs / 1000)} s of launching ${this.appPath}.`);
         }
       }
-      await sleep(this.retryMs);
+      await sleep(delay);
+      if (this.retryMs == null && Date.now() - launchedAt >= RETRY_FAST_MS) delay = Math.min(RETRY_MAX_MS, Math.ceil(delay * 1.5));
     }
   }
 

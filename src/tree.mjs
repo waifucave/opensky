@@ -108,11 +108,13 @@ function identityOf(node) {
 function annotate(nodes) {
   const annotated = [];
   const counts = new Map();
+  // The first annotated node with each id, as `annotated.find` would return it.
+  const firstById = new Map();
   let windowOrdinal = 0;
   for (const node of nodes) {
     const parent = node.parentIndex == null
       ? null
-      : annotated.find((item) => (item.driverIndex ?? item.index) === node.parentIndex) ?? annotated[node.parentIndex];
+      : (sameValue(node.parentIndex) ? firstById.get(node.parentIndex) : undefined) ?? annotated[node.parentIndex];
     const parentKey = parent?.key ?? "";
     const windowRoot = parent == null && humanRole(node.role) === "standard window";
     const identity = identityOf(node);
@@ -128,12 +130,15 @@ function annotate(nodes) {
       counts.set(bucket, siblingOrdinal + 1);
       key = `${bucket}#${siblingOrdinal}`;
     }
-    annotated.push({
+    const entry = {
       ...node,
       parentKey,
       siblingOrdinal,
       key,
-    });
+    };
+    annotated.push(entry);
+    const id = entry.driverIndex ?? entry.index;
+    if (sameValue(id) && !firstById.has(id)) firstById.set(id, entry);
   }
   return annotated;
 }
@@ -171,8 +176,72 @@ function nodeId(node) {
   return node.driverIndex ?? node.index;
 }
 
+// Lookups by parent id and by id, built once per node array, so finding a node's children
+// or parent is not a scan of every node. They answer exactly as the scans did: children in
+// array order, the first node with an id, `===` matching (NaN, which a Map would match,
+// never matches). They live only inside one exported call (`withLookups`), and a function
+// that rewrites a parentIndex drops them (`forgetLookups`), so they are never stale.
+let lookups = null;
+let lookupDepth = 0;
+
+function sameValue(value) {
+  return value === value;
+}
+
+function withLookups(body) {
+  if (lookupDepth === 0) lookups = new WeakMap();
+  lookupDepth += 1;
+  try {
+    return body();
+  } finally {
+    lookupDepth -= 1;
+    if (lookupDepth === 0) lookups = null;
+  }
+}
+
+function lookupFor(nodes) {
+  let found = lookups?.get(nodes);
+  if (found) return found;
+  const children = new Map();
+  const byId = new Map();
+  for (const node of nodes) {
+    if (sameValue(node.parentIndex)) {
+      const list = children.get(node.parentIndex);
+      if (list) list.push(node);
+      else children.set(node.parentIndex, [node]);
+    }
+    const id = nodeId(node);
+    if (sameValue(id)) {
+      const same = byId.get(id);
+      if (same) same.push(node);
+      else byId.set(id, [node]);
+    }
+  }
+  found = { children, byId };
+  lookups?.set(nodes, found);
+  return found;
+}
+
+function forgetLookups(nodes) {
+  lookups?.delete(nodes);
+}
+
+/** `nodes.filter((child) => !dropped?.has(child) && child.parentIndex === id)`, as a new array. */
+function kidsWithParent(nodes, id, dropped = null) {
+  const list = sameValue(id) ? lookupFor(nodes).children.get(id) : undefined;
+  if (!list) return [];
+  return dropped ? list.filter((child) => !dropped.has(child)) : list.slice();
+}
+
+/** `nodes.find((item) => !dropped?.has(item) && nodeId(item) === id)`. */
+function firstWithId(nodes, id, dropped = null) {
+  const same = sameValue(id) ? lookupFor(nodes).byId.get(id) : undefined;
+  if (!same) return undefined;
+  return dropped ? same.find((item) => !dropped.has(item)) : same[0];
+}
+
 function parentOf(nodes, node, dropped) {
-  return nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
+  return firstWithId(nodes, node.parentIndex, dropped);
 }
 
 function isHosting(node) {
@@ -193,9 +262,8 @@ function simplifyNodes(nodes) {
     const parent = parentOf(nodes, node, dropped);
     if (parent && isHosting(parent)) {
       const id = nodeId(node);
-      for (const child of nodes) {
-        if (child.parentIndex === id) child.parentIndex = node.parentIndex;
-      }
+      for (const child of kidsWithParent(nodes, id)) child.parentIndex = node.parentIndex;
+      forgetLookups(nodes);
       dropped.add(node);
       continue;
     }
@@ -210,7 +278,7 @@ function simplifyNodes(nodes) {
     changed = false;
     for (const node of nodes) {
       if (dropped.has(node)) continue;
-      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+      const kids = kidsWithParent(nodes, nodeId(node), dropped);
       if (isEmptyGroup(node) && kids.length === 0) {
         dropped.add(node);
         changed = true;
@@ -224,7 +292,7 @@ function simplifyNodes(nodes) {
     changed = false;
     for (const node of nodes) {
       if (dropped.has(node) || !isUnlabeledStructural(node)) continue;
-      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+      const kids = kidsWithParent(nodes, nodeId(node), dropped);
       if (kids.length !== 1) continue;
       const child = kids[0];
       const childRole = humanRole(child.role);
@@ -259,9 +327,10 @@ function liftToolbarWrappers(nodes, dropped) {
       if (role !== "container" && role !== "group") continue;
       if (!blank(node.name) || !blank(node.description)) continue;
       const id = nodeId(node);
-      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === id);
+      const kids = kidsWithParent(nodes, id, dropped);
       if (!kids.length) continue;
       for (const child of kids) child.parentIndex = node.parentIndex;
+      forgetLookups(nodes);
       dropped.add(node);
       changed = true;
       break;
@@ -284,7 +353,7 @@ function mergeEditedTitles(nodes, dropped) {
     if (dropped.has(node) || humanRole(node.role) !== "standard window") continue;
     const title = String(node.name ?? "");
     if (!title) continue;
-    const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+    const kids = kidsWithParent(nodes, nodeId(node), dropped);
     const dash = kids.find((child) => humanRole(child.role) === "text" && (child.states ?? []).includes("disabled") && (isDashLabel(child.name) || isDashLabel(child.value)));
     const titled = kids.find((child) => child !== dash && humanRole(child.role) === "text" && (String(child.name ?? "") === title || String(child.value ?? "") === title));
     if (!dash || !titled) continue;
@@ -308,9 +377,9 @@ function collapseScrollAreas(nodes, dropped) {
     changed = false;
     for (const node of nodes) {
       if (dropped.has(node) || humanRole(node.role) !== "scroll area") continue;
-      const kids = nodes.filter((child) => !dropped.has(child) && child.parentIndex === nodeId(node));
+      const kids = kidsWithParent(nodes, nodeId(node), dropped);
       const content = kids.filter((child) => !isScrollChrome(child));
-      const parent = nodes.find((item) => !dropped.has(item) && nodeId(item) === node.parentIndex);
+      const parent = firstWithId(nodes, node.parentIndex, dropped);
       if (parent && humanRole(parent.role) === "image") {
         for (const kid of kids) dropped.add(kid);
         dropped.add(node);
@@ -325,6 +394,7 @@ function collapseScrollAreas(nodes, dropped) {
       }
       if (content.length === 1 && humanRole(content[0].role) === "scroll area") {
         content[0].parentIndex = node.parentIndex;
+        forgetLookups(nodes);
         for (const kid of kids) if (kid !== content[0]) dropped.add(kid);
         dropped.add(node);
         changed = true;
@@ -342,9 +412,8 @@ function isUnlabeledStructural(node) {
 
 function liftChildren(nodes, node) {
   const id = nodeId(node);
-  for (const child of nodes) {
-    if (child.parentIndex === id) child.parentIndex = node.parentIndex;
-  }
+  for (const child of kidsWithParent(nodes, id)) child.parentIndex = node.parentIndex;
+  forgetLookups(nodes);
 }
 
 function wouldPrint(node, parent) {
@@ -367,7 +436,7 @@ function nodesInPrintOrder(nodes, snapshot) {
     const web = inWeb || inWebContent(node);
     const kids = orderedChildren(nodes, node, frame, web, title);
     if (isEmptyGroup(node) && kids.length === 0) return;
-    const parent = nodes.find((item) => nodeId(item) === node.parentIndex);
+    const parent = firstWithId(nodes, node.parentIndex);
     if (wouldPrint(node, parent) && !omittedFromTree(node, nodes)) printed.push(node);
     for (const child of kids) visit(child, web);
   };
@@ -383,6 +452,10 @@ function nodesInPrintOrder(nodes, snapshot) {
 }
 
 export function assignStableIds(snapshot, previous) {
+  return withLookups(() => assignStableIdsAt(snapshot, previous));
+}
+
+function assignStableIdsAt(snapshot, previous) {
   const table = idTable(previous);
   const simplified = annotate(simplifyNodes(withoutApple(snapshot.nodes ?? []).map((node) => ({
     ...node,
@@ -424,8 +497,7 @@ function appLabel(snapshot) {
 }
 
 function childrenOf(nodes, parent) {
-  const id = parent.driverIndex ?? parent.index;
-  return nodes.filter((node) => node.parentIndex === id);
+  return kidsWithParent(nodes, parent.driverIndex ?? parent.index);
 }
 
 function onScreenNode(node, frame) {
@@ -566,7 +638,7 @@ function hasChromeChild(nodes, node) {
 }
 
 function ancestorOf(nodes, node) {
-  return nodes.find((item) => nodeId(item) === node.parentIndex) ?? null;
+  return firstWithId(nodes, node.parentIndex) ?? null;
 }
 
 function insideToolbar(nodes, node) {
@@ -721,17 +793,22 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
 const TREE_CHAR_BUDGET = 15000;
 
 export function formatTree(snapshot, options = {}) {
+  return withLookups(() => formatTreeAt(snapshot, options));
+}
+
+function formatTreeAt(snapshot, options = {}) {
   const showBounds = options.showBounds === true;
   const nodes = snapshot.nodes ?? [];
   const header = `Window: ${JSON.stringify(windowTitle(snapshot))}, App: ${appLabel(snapshot)}.`;
   const frame = snapshot.window;
+  const title = windowTitle(snapshot);
   const collect = (node, depth, into, inWeb = false) => {
     const web = inWeb || inWebContent(node);
-    if (isEmptyGroup(node) && orderedChildren(nodes, node, frame, web, windowTitle(snapshot)).length === 0) {
-      for (const child of orderedChildren(nodes, node, frame, web, windowTitle(snapshot))) collect(child, depth, into, web);
+    if (isEmptyGroup(node) && orderedChildren(nodes, node, frame, web, title).length === 0) {
+      for (const child of orderedChildren(nodes, node, frame, web, title)) collect(child, depth, into, web);
       return;
     }
-    const parent = nodes.find((item) => (item.driverIndex ?? item.index) === node.parentIndex);
+    const parent = firstWithId(nodes, node.parentIndex);
     const duplicateText = parent
       && humanRole(parent.role) !== "standard window"
       && node.name
@@ -740,7 +817,7 @@ export function formatTree(snapshot, options = {}) {
     const line = formatLine(node, depth, showBounds, parent, nodes);
     if (!duplicateText && line) into.push(line);
     const childDepth = line ? depth + 1 : depth;
-    for (const child of orderedChildren(nodes, node, frame, web, windowTitle(snapshot))) collect(child, childDepth, into, web);
+    for (const child of orderedChildren(nodes, node, frame, web, title)) collect(child, childDepth, into, web);
   };
   const windowLines = [];
   const menuLines = [];
@@ -799,7 +876,7 @@ function focusLine(snapshot) {
   if (!Number.isInteger(snapshot?.focusedIndex)) return "The focused UI element is none";
   const node = (snapshot.nodes ?? []).find((item) => item.index === snapshot.focusedIndex);
   if (!node) return `The focused UI element is ${snapshot.focusedIndex}`;
-  const parent = (snapshot.nodes ?? []).find((item) => nodeId(item) === node.parentIndex);
+  const parent = firstWithId(snapshot.nodes ?? [], node.parentIndex);
   const body = formatLine(node, 0, false, parent, snapshot.nodes ?? []).replace(/^\d+\s/, "");
   return `The focused UI element is ${snapshot.focusedIndex} ${body}`;
 }
@@ -842,6 +919,10 @@ function idRanges(ids) {
 }
 
 export function diffTrees(previous, next, options = {}) {
+  return withLookups(() => diffTreesAt(previous, next, options));
+}
+
+function diffTreesAt(previous, next, options = {}) {
   if (!previous) return { kind: "full", text: formatTree(next, options) };
   const oldNodes = annotate(previous.nodes ?? []);
   const newNodes = annotate(next.nodes ?? []);
@@ -879,7 +960,7 @@ export function diffTrees(previous, next, options = {}) {
       `The following is a diff from the previous accessibility tree for Window: ${JSON.stringify(title)} with ~ and + representing changed and added elements, respectively. Removed elements are summarized by ID range.`,
     ];
     for (const item of changedVisible) {
-      const parent = (next.nodes ?? []).find((node) => nodeId(node) === item.node.parentIndex);
+      const parent = firstWithId(next.nodes ?? [], item.node.parentIndex);
       const line = formatLine(item.node, item.node.depth ?? 0, false, parent, next.nodes ?? []);
       if (line) lines.push(`~${line}`);
     }

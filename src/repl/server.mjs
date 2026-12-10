@@ -1,9 +1,8 @@
 import { register } from "node:module";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
-import { JS_TOOL_DESCRIPTION } from "./js-description.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
-import { HOST_MOSS, MOSS_SERVER_INSTRUCTIONS, mossTools, packageVersion } from "./moss.mjs";
+import { HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
@@ -71,69 +70,8 @@ export function createFrameParser(onMessage) {
   };
 }
 
-const TOOLS = [
-  {
-    name: "js",
-    description: JS_TOOL_DESCRIPTION,
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["code"],
-      properties: {
-        code: { type: "string", description: "Source for one cell in the persistent cua_repl kernel." },
-        timeout_ms: {
-          type: "integer",
-          minimum: 1,
-          description: "How many milliseconds the cell may run. Omitted calls stop at 30000.",
-        },
-        title: { type: "string", minLength: 1, maxLength: 80, description: "A short label, for the user, of what this cell does." },
-      },
-    },
-  },
-  {
-    name: "js_add_node_module_dir",
-    description: "Register a node_modules directory so later cells can import its packages. The registration survives js_reset.",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["path"],
-      properties: {
-        path: {
-          type: "string",
-          minLength: 1,
-          description: "Absolute filesystem path of the node_modules directory to register.",
-        },
-      },
-    },
-  },
-  {
-    name: "js_reset",
-    description: "Drop every binding in the persistent JavaScript session. The next js call starts a fresh runtime for the enabled surfaces. Open browser tabs and native apps stay open, and their contents stay as they are.",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  },
-  {
-    name: "turn_ended",
-    description: "Tell trusted libraries that this Codex turn is over. A second notice for the same session and turn is ignored.",
-    annotations: { idempotentHint: true },
-    _meta: { ui: { visibility: [] } },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["hook_event_name", "session_id", "turn_id"],
-      properties: {
-        hook_event_name: { type: "string", minLength: 1 },
-        session_id: { type: "string", minLength: 1 },
-        turn_id: { type: "string", minLength: 1 },
-      },
-    },
-  },
-];
-
 export function listedTools(host) {
-  return host === HOST_MOSS ? mossTools() : TOOLS;
+  return host === HOST_MOSS ? mossTools() : codexTools();
 }
 
 export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host } = {}) {
@@ -220,7 +158,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           protocolVersion: "2025-06-18",
           capabilities: { experimental: { "codex/sandbox-state-meta": {} }, tools: { listChanged: true } },
           serverInfo: { name: "rmcp", version: "1.5.0" },
-          instructions: "UI automation through cua_repl using the initialized cua API.",
+          instructions: SERVER_INSTRUCTIONS,
         },
       });
       return;
@@ -286,7 +224,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           code: args.code,
           title: args.title,
           timeout_ms: args.timeout_ms,
-          description: JS_TOOL_DESCRIPTION,
+          description: MOSS_JS_DESCRIPTION,
           meta: callMeta,
         }));
       }

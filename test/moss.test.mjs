@@ -5,8 +5,8 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { CONFIRMATION_CATEGORIES } from "../src/policy.mjs";
-import { MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, confirmationLabels, confirmationParagraph, mossGuide, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
-import { attachMcp, createFrameParser, encodeMessage, listedTools } from "../src/repl/server.mjs";
+import { MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, confirmationLabels, confirmationParagraph, guideFor, mossGuide, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
+import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
 
 const CLI = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
@@ -270,57 +270,20 @@ test("no placeholder is left in the MOSS text", () => {
   assert.equal(everything.includes("OPENSKY_TEXT_TODO"), false);
 });
 
-function words(text) {
-  return String(text).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-}
-
-function sharedRuns(text, reference, size = 6) {
-  const seen = new Set();
-  const ref = words(reference);
-  for (let i = 0; i + size <= ref.length; i += 1) seen.add(ref.slice(i, i + size).join(" "));
-  const mine = words(text);
-  const shared = new Set();
-  for (let i = 0; i + size <= mine.length; i += 1) {
-    const run = mine.slice(i, i + size).join(" ");
-    if (seen.has(run)) shared.add(run);
+test("Codex mode uses the same text module, with a Browsers section that MOSS mode leaves out", async () => {
+  const codex = guideFor("codex");
+  assert.equal(mossGuide().includes("### Browsers"), false);
+  assert.match(codex, /### Browsers/);
+  for (const name of ["chromium", "firefox", "webkit", "chrome", "edge", "extension"]) assert.match(codex, new RegExp(`\\b${name}\\b`), name);
+  assert.equal(codex.includes(confirmationParagraph()), true);
+  const mcp = await connect({ host: null, capabilities: {} });
+  try {
+    const list = await mcp.request("tools/list");
+    assert.equal(list.result.tools.find((tool) => tool.name === "js").description, MOSS_JS_DESCRIPTION);
+    assert.equal(mcp.init.result.instructions, MOSS_SERVER_INSTRUCTIONS);
+    const first = await mcp.js("nodeRepl.write('x')");
+    assert.match(textOf(first), /### Browsers/);
+  } finally {
+    mcp.close();
   }
-  return [...shared];
-}
-
-test("the six-word check finds a run planted in both texts", () => {
-  assert.deepEqual(sharedRuns("x one two three four five six y", "a b One, two three four five six. z"), ["one two three four five six"]);
-  assert.deepEqual(sharedRuns("one two three four five", "one two three four five"), []);
-});
-
-function descriptions(value, out = []) {
-  if (Array.isArray(value)) for (const item of value) descriptions(item, out);
-  else if (value && typeof value === "object") {
-    for (const [key, item] of Object.entries(value)) {
-      if (key === "description" && typeof item === "string") out.push(item);
-      else descriptions(item, out);
-    }
-  }
-  return out;
-}
-
-test("MOSS text shares no six-word run with the Codex-mode text", async () => {
-  // The Codex-mode strings are loaded here at run time and never printed; only shared runs are.
-  const { JS_TOOL_DESCRIPTION } = await import("../src/repl/js-description.mjs");
-  const { apiText, confirmationPolicy, kernelIntro } = await import("../src/repl/docs.mjs");
-  const reference = [JS_TOOL_DESCRIPTION, apiText(), confirmationPolicy(), kernelIntro()];
-  for (const item of reference) assert.ok(typeof item === "string" && item.length > 200, "a Codex-mode text did not load");
-  const codexTools = descriptions(listedTools(undefined));
-  assert.ok(codexTools.length >= 6, "the Codex-mode tool descriptions did not load");
-  reference.push(...codexTools);
-  const tools = mossTools();
-  const mine = [
-    MOSS_SERVER_INSTRUCTIONS,
-    MOSS_JS_DESCRIPTION,
-    mossGuide(),
-    confirmationParagraph(),
-    ...tools.map((tool) => tool.description),
-    ...Object.values(tools[0].inputSchema.properties).map((field) => field.description),
-  ].join("\n");
-  const shared = sharedRuns(mine, reference.join("\n"));
-  assert.deepEqual(shared, [], `shared six-word runs:\n${shared.join("\n")}`);
 });

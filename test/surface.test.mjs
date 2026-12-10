@@ -67,7 +67,7 @@ test("tools/list hides turn_ended and js_add_node_module_dir", async () => {
   assert.deepEqual(tools.map((tool) => tool.name), ["js", "js_add_node_module_dir", "js_reset", "turn_ended"]);
   assert.deepEqual(tools.find((tool) => tool.name === "turn_ended")._meta.ui.visibility, []);
   assert.equal(tools.find((tool) => tool.name === "js_add_node_module_dir")._meta, undefined);
-  assert.equal(tools.find((tool) => tool.name === "js_add_node_module_dir").inputSchema.properties.path.description, "Absolute filesystem path of the node_modules directory to register.");
+  assert.equal(tools.find((tool) => tool.name === "js_add_node_module_dir").inputSchema.properties.path.description, "Absolute path of a folder named node_modules.");
   assert.deepEqual(tools.find((tool) => tool.name === "js_reset").annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
   assert.deepEqual(tools[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
   const init = await call(sky(), "nope_tool", {});
@@ -105,7 +105,7 @@ test("the kernel sandbox drops sky and process and blocks code generation", asyn
   try {
   const names = await session.eval("nodeRepl.write([typeof cua, typeof agent, typeof sky, typeof process, typeof require, typeof module, typeof exports, typeof __filename, typeof __dirname, typeof tmpDir].join(','))");
   assert.equal(names.text, "object,object,undefined,undefined,undefined,undefined,undefined,undefined,undefined,string");
-  assert.match(names.intro, /Confirmation policy/);
+  assert.match(names.intro, /### Steps that need the user/);
   const frozen = await session.eval("nodeRepl.write(String(Object.isFrozen(nodeRepl)) + ' ' + nodeRepl.env.CUA_REPL_ENABLED_SURFACES + ' ' + Object.keys(nodeRepl.env).join(','))");
   assert.equal(frozen.text, "true browser,computer CUA_REPL_ENABLED_SURFACES");
   assert.equal(frozen.intro, null);
@@ -201,7 +201,7 @@ test("a timeout resets the kernel and the next cell shows the docs again", async
   assert.equal(timed.errorCode, "execution_timeout");
   const next = await session.eval("nodeRepl.write(String(typeof marker))");
   assert.equal(next.text, "undefined");
-  assert.match(next.intro, /## API/);
+  assert.match(next.intro, /## OpenSky on this Mac/);
   assert.equal(next.intro.includes("opensky cua_repl"), false);
   } finally {
     await session.close();
@@ -242,22 +242,11 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
     const intro = await session.eval("nodeRepl.write('ready')", {
       meta: { "openai/confirmation_policies": { computer_use: "POLICY-FROM-CLIENT" } },
     });
-    assert.match(intro.intro, /## Computer Use/);
-    assert.match(intro.intro, /## Scope/);
-    assert.match(intro.intro, /AppInfo/);
-    assert.match(intro.intro, /BrowserInfo/);
-    assert.match(intro.intro, /TabInfo/);
-    assert.match(intro.intro, /WindowInfo/);
-    assert.match(intro.intro, /BrowserState/);
-    assert.match(intro.intro, /Direction/);
-    assert.match(intro.intro, /MouseButton/);
-    assert.match(intro.intro, /## API/);
-    assert.match(intro.intro, /## Native apps/);
-    assert.match(intro.intro, /### Windows screenshot regions/);
-    assert.match(intro.intro, /## Workflow/);
-    assert.match(intro.intro, /## Output/);
-    assert.match(intro.intro, /## Notes/);
-    assert.match(intro.intro, /## Confirmation policy/);
+    assert.match(intro.intro, /## OpenSky on this Mac/);
+    assert.match(intro.intro, /### Finding apps/);
+    assert.match(intro.intro, /### Acting/);
+    assert.match(intro.intro, /### Browsers/);
+    assert.match(intro.intro, /### Steps that need the user/);
     assert.match(intro.intro, /POLICY-FROM-CLIENT/);
     assert.equal(intro.intro.includes("Example 1"), false);
     const printed = await session.eval("nodeRepl.write('a'); nodeRepl.write('b'); console.log('c')");

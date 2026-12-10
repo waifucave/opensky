@@ -34,7 +34,7 @@ test("newline-delimited JSON is accepted and answered in the same framing", asyn
   assert.equal(messages[0].result.serverInfo.name, "rmcp");
   assert.equal(messages[0].result.protocolVersion, "2025-06-18");
   const js = messages.find((message) => message.id === 2).result.tools.find((tool) => tool.name === "js");
-  assert.match(js.description, /Read or drive native applications/);
+  assert.match(js.description, /operates native Mac apps/);
   assert.equal(js.inputSchema.properties.timeout_ms.type, "integer");
   assert.equal(js.inputSchema.additionalProperties, false);
   assert.equal(raw.includes("Content-Length"), false);
@@ -194,7 +194,7 @@ test("js timeout_ms overrides the 30s default", async () => {
   assert.equal(timed.errorCode, "execution_timeout");
   const next = await session.eval("nodeRepl.write(String(typeof marker))");
   assert.equal(next.text, "undefined");
-  assert.match(next.intro, /Confirmation policy/);
+  assert.match(next.intro, /### Steps that need the user/);
   session.close();
 });
 

@@ -2,8 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { createDispatch } from "../cua.mjs";
-import { kernelIntro } from "./docs.mjs";
-import { HOST_MOSS, mossGuide } from "./moss.mjs";
+import { HOST_MOSS, guideFor } from "./moss.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TOKEN_LIMIT = 25_000;
@@ -258,7 +257,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? (moss ? mossGuide() : withPolicies(kernelIntro(), evalOptions.meta)) : null;
+    const intro = needsDocs ? (moss ? guideFor(options.host) : withPolicies(guideFor(options.host), evalOptions.meta)) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

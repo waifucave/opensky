@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { profileNameFromLocalState } from "../src/browser/chrome-profile.mjs";
+import { profileNameFromLocalState } from "../src/chrome-profile.mjs";
 
 test("the Chrome profile name is the last-used Local State entry", () => {
   assert.equal(profileNameFromLocalState({

@@ -468,6 +468,8 @@ private func waitForCallback(_ box: LaunchBox, _ deadline: Date) {
 
 func waitUntilReady(_ app: NSRunningApplication, _ query: String, _ deadline: Date) -> NSRunningApplication {
     var current = app
+    // The first window by notification, rather than a full walk every 200 ms until it exists.
+    waitForKeyWindow(current, max(0, deadline.timeIntervalSinceNow))
     while Date() < deadline {
         if let refreshed = running().first(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
             current = refreshed
@@ -1502,6 +1504,111 @@ func pump(_ seconds: Double) {
     } else {
         usleep(useconds_t(min(seconds, 2) * 1_000_000))
     }
+}
+
+// MARK: - Waiting on a condition, woken by accessibility notifications
+
+/// Checks `done` until it holds or `bound` seconds pass. Between checks it calls `idle` with
+/// at most `poll` seconds; the real `idle` is `pump`, which returns early when a notification
+/// arrives, so the usual wait ends at the event and `poll` is only the fallback.
+/// Returns whether `done` held. The clock is a parameter so the self-test can drive it.
+func waitUntil(bound: Double, poll: Double, now: () -> Double, done: () -> Bool, idle: (Double) -> Void) -> Bool {
+    let deadline = now() + bound
+    while true {
+        if done() { return true }
+        let left = deadline - now()
+        if left <= 0 { return false }
+        idle(min(poll, left))
+    }
+}
+
+final class AxSignal {
+    var fired = 0
+}
+
+/// One AXObserver on one app. Its source is on the main run loop in the default mode, the
+/// mode `pump` runs, so a notification wakes a pump early. `stop()` removes everything.
+final class AxWatch {
+    let pid: pid_t
+    let signal = AxSignal()
+    private var observer: AXObserver?
+    private var registered: [(AXUIElement, String)] = []
+
+    init(_ pid: pid_t) { self.pid = pid }
+
+    /// True when every notification is registered. An app that is still launching can refuse
+    /// a registration; the caller tries again on its next check.
+    @discardableResult
+    func watch(_ element: AXUIElement, _ notifications: [String]) -> Bool {
+        if observer == nil {
+            var created: AXObserver?
+            let callback: AXObserverCallback = { _, _, _, refcon in
+                guard let refcon else { return }
+                Unmanaged<AxSignal>.fromOpaque(refcon).takeUnretainedValue().fired += 1
+            }
+            let error = spanned(.ax) { AXObserverCreate(pid, callback, &created) }
+            guard error == .success, let created else { return false }
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+            observer = created
+        }
+        guard let observer else { return false }
+        var all = true
+        for name in notifications where !registered.contains(where: { $0.1 == name && CFEqual($0.0, element) }) {
+            let refcon = Unmanaged.passUnretained(signal).toOpaque()
+            let error = spanned(.ax) { AXObserverAddNotification(observer, element, name as CFString, refcon) }
+            if error == .success || error == .notificationAlreadyRegistered {
+                registered.append((element, name))
+            } else {
+                all = false
+            }
+        }
+        return all
+    }
+
+    func stop() {
+        guard let observer else { return }
+        for (element, name) in registered {
+            _ = spanned(.ax) { AXObserverRemoveNotification(observer, element, name as CFString) }
+        }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        registered = []
+        self.observer = nil
+    }
+}
+
+// MARK: - A key window after an outside launch
+
+/// How long a read waits for the first key window of a running app before `no_window`.
+/// An app opened by `open -g` (or by the person) is running before its window exists. A cold
+/// start of a document app shows its window in well under a second on an idle Apple M1; 3 s
+/// covers that several times over on a loaded machine, and is below the 5 s OpenSky gives
+/// its own launches. A running app with no window at all pays the full bound before the error.
+let keyWindowWaitBound = 3.0
+
+func keyWindowReady(_ root: AXUIElement) -> Bool {
+    guard let window = focusedWindow(root) else { return false }
+    return axFrame(window) != nil
+}
+
+/// Returns at once when the app has a key window. Otherwise waits for one, woken by the
+/// window-created and focused/main-window-changed notifications, with a 100 ms re-check in
+/// case the app refused the observer while launching. True when a window came in time.
+@discardableResult
+func waitForKeyWindow(_ app: NSRunningApplication, _ bound: Double = keyWindowWaitBound) -> Bool {
+    let root = elementApp(app)
+    if keyWindowReady(root) { return true }
+    let watch = AxWatch(app.processIdentifier)
+    defer { watch.stop() }
+    var armed = false
+    let names = ["AXWindowCreated", "AXFocusedWindowChanged", "AXMainWindowChanged"]
+    let ready = waitUntil(bound: bound, poll: 0.1, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        // Register before checking, so a window made between the two is still seen.
+        if !armed { armed = watch.watch(root, names) }
+        if app.isTerminated { return true }
+        return keyWindowReady(root)
+    }, idle: { pump($0) })
+    if traceCachedOn { trace("keyWindowWait", "ready=\(ready && !app.isTerminated) armed=\(armed) notes=\(watch.signal.fired)") }
+    return ready && !app.isTerminated
 }
 
 func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
@@ -4466,6 +4573,38 @@ func runFrameFilterSelfTest() -> Bool {
     return ok
 }
 
+/// OPENSKY_SELF_TEST=1: the helper's decision logic, run with fake clocks and fake elements.
+/// Needs no grant and touches no app.
+func runSelfTest() -> Bool {
+    var ok = true
+    func check(_ name: String, _ condition: Bool) {
+        print("self-test \(condition ? "pass" : "FAIL") \(name)")
+        if !condition { ok = false }
+    }
+    // A fake clock. `idle` sleeps its full slice unless an event (the window) comes first,
+    // the way pump returns early on a notification.
+    func windowWait(appearsAt: Double?) -> (ready: Bool, at: Double, checks: Int) {
+        var clock = 0.0
+        var checks = 0
+        let ready = waitUntil(bound: keyWindowWaitBound, poll: 0.1, now: { clock }, done: {
+            checks += 1
+            return appearsAt.map { clock >= $0 } ?? false
+        }, idle: { slice in
+            if let at = appearsAt, at > clock, at < clock + slice { clock = at } else { clock += slice }
+        })
+        return (ready, clock, checks)
+    }
+    let late = windowWait(appearsAt: 1.0)
+    check("a window that appears after 1 s is waited for and read at 1 s", late.ready && abs(late.at - 1.0) < 0.000_001)
+    let never = windowWait(appearsAt: nil)
+    check("no window within the bound gives up at the bound (no_window follows)", !never.ready && abs(never.at - keyWindowWaitBound) < 0.000_001)
+    let already = windowWait(appearsAt: 0)
+    check("a window that is already there costs one check and no wait", already.ready && already.at == 0 && already.checks == 1)
+    let beyond = windowWait(appearsAt: keyWindowWaitBound + 0.5)
+    check("a window after the bound is not waited for", !beyond.ready && abs(beyond.at - keyWindowWaitBound) < 0.000_001)
+    return ok
+}
+
 struct MinimizedRead {
     var minimized: Bool
     var reason: String
@@ -5702,6 +5841,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "tree":
         finishPendingUndo()
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        // An app opened from outside (open -g, the person) can be running before its window.
+        waitForKeyWindow(app)
         // The parked walk runs before AXAddToStage. Start the capture stream here so the
         // unpark does not pay stream startup. Front-app and list-only reads do not.
         let tail = text(message["tail"]) ?? ""
@@ -6105,6 +6246,10 @@ func gitHead() -> String {
 let driverBuild = "motion-clock-7"
 traceBoot("windowServer")
 fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
+
+if ProcessInfo.processInfo.environment["OPENSKY_SELF_TEST"] == "1" {
+    exit(runSelfTest() ? 0 : 1)
+}
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
     exit(runFrameFilterSelfTest() ? 0 : 1)

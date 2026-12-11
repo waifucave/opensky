@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { renderValue } from "./render-value.mjs";
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
-import { HOST_MOSS, confirmationParagraph, guideFor } from "./moss.mjs";
+import { HOST_MOSS, confirmationParagraph, guideFor, levelOfMeta, mossConfirmationFor } from "./moss.mjs";
 
 const BUILTINS = new Set(builtinModules);
 const EARLY_GLOBALS = ["DisposableStack", "AsyncDisposableStack", "SharedArrayBuffer", "WebAssembly"];
@@ -354,8 +354,9 @@ function makeBrowsers() {
 function makeDocumentation() {
   return publish({
     get(name) {
-      if (name == null || name === "api") return guideFor(state.host);
-      if (name === "confirmation" || name === "confirmation-policy") return confirmationParagraph();
+      const level = levelOfMeta(state.meta);
+      if (name == null || name === "api") return guideFor(state.host, { level });
+      if (name === "confirmation" || name === "confirmation-policy") return state.host === HOST_MOSS ? mossConfirmationFor(level) : confirmationParagraph();
       throw new Error(`No document named ${name}`);
     },
   });

@@ -349,6 +349,17 @@ let backgroundBundles: Set<String> = [
     "com.apple.SystemUIServer",
 ]
 
+/// The first app `running()` would list that matches, with `isTerminated` asked last: `isTerminated` is a synchronous round trip to Launch Services for each
+/// app, and asking it of every running app on every request was about a fifth of a read.
+func firstRunning(where matches: (NSRunningApplication) -> Bool) -> NSRunningApplication? {
+    NSWorkspace.shared.runningApplications.first { app in
+        // The policy first: it is cheap, and it leaves only regular apps for the name match,
+        // whose names and paths cost a Launch Services fetch the first time per app.
+        app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
+            && matches(app) && !app.isTerminated
+    }
+}
+
 func running() -> [NSRunningApplication] {
     NSWorkspace.shared.runningApplications.filter { app in
         !app.isTerminated && app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
@@ -438,7 +449,7 @@ func applicationURL(_ query: String) -> URL? {
 
 func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
     let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-    if let app = running().first(where: { match($0, query, folded) }) { return app }
+    if let app = firstRunning(where: { match($0, query, folded) }) { return app }
     guard launch else { try fail("app_not_found", "No running app matches \(query)") }
     guard let url = applicationURL(query) else { try fail("app_not_found", "No app matches \(query)") }
     let config = NSWorkspace.OpenConfiguration()
@@ -476,7 +487,7 @@ func waitUntilReady(_ app: NSRunningApplication, _ query: String, _ deadline: Da
     // The first window by notification, rather than a full walk every 200 ms until it exists.
     waitForKeyWindow(current, max(0, deadline.timeIntervalSinceNow))
     while Date() < deadline {
-        if let refreshed = running().first(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
+        if let refreshed = firstRunning(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
             current = refreshed
         }
         if let built = try? buildTree(current), !isLoading(built) { return current }
@@ -852,6 +863,15 @@ func dumpAccessibility(_ element: AXUIElement, _ info: AxSnapshot, _ toolbar: Bo
     }
 }
 
+/// `urlString(_:)` on values the batched read already has: no more round trips per node.
+func urlString(urlRaw: CFTypeRef?, documentRaw: CFTypeRef?) -> String {
+    if let value = urlRaw as? String { return value }
+    if let value = urlRaw as? URL { return value.absoluteString }
+    if let document = documentRaw as? String, !document.isEmpty { return document }
+    if let document = documentRaw as? URL { return document.absoluteString }
+    return ""
+}
+
 func urlString(_ element: AXUIElement) -> String {
     if let value = axCopy(element, AX.url) as? String { return value }
     if let value = axCopy(element, AX.url) as? URL { return value.absoluteString }
@@ -952,7 +972,7 @@ let batchedAttributes = [
     AX.position, AX.size, AX.enabled, AX.expanded, AX.selected, "AXDisclosed", AX.children,
     "AXSubrole", AX.orientation,
     // Read in the same call rather than as two more round trips per node.
-    "AXRoleDescription", "AXUserInputLabels",
+    "AXRoleDescription", "AXUserInputLabels", "AXDocument",
 ]
 
 func cfBool(_ raw: CFTypeRef?) -> Bool? {
@@ -1033,7 +1053,7 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
     let url: String
     if let text = urlRaw as? String, !text.isEmpty { url = text }
     else if let link = urlRaw as? URL { url = link.absoluteString }
-    else { url = urlString(element) }
+    else { url = urlString(urlRaw: urlRaw, documentRaw: item(18)) }
     return AxSnapshot(
         role: item(0) as? String ?? "",
         title: item(1) as? String ?? "",
@@ -6103,7 +6123,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["app": publicApp(app)]
     case "lookup_running":
         let query = text(message["query"]) ?? ""
-        if let app = running().first(where: { match($0, query) }) {
+        if let app = firstRunning(where: { match($0, query) }) {
             return ["app": publicApp(app)]
         }
         return ["app": NSNull()]

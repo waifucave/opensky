@@ -55,7 +55,7 @@ Run 2 agrees within 1–8 ms on every TextEdit and Safari row. For example, Safa
 ## Correctness
 
 - **Replies equal the base helper's.** A read of a TextEdit document and of a freshly launched Calculator was compared with sorted keys and timing dropped. Only `pid` differed, because each side launched its own app. A third comparison in run 2 differed in Calculator's node count, 40 against 43. There, the head side read a Calculator instance that still showed an earlier calculation. That is a state difference, not a reply difference.
-- **Live rows (`l6-live-rows.mjs`):**
+- **Live rows (a live-row script run on that test Mac):**
   - Base: 5 of 12 passed. Seven TextEdit rows failed after `open -g`. The first failed with `no_window: No key window for TextEdit`, and the rest followed from it.
   - Head: 12 of 12 passed in each of the three runs. These include "TextEdit: the state read has the document's text and a window picture", "Calculator: 7+2= by type_text shows 9" and "the front app is the same as at the start".
 - **Self-test:** `OPENSKY_SELF_TEST=1` passed 12 of 12. `npm test` passed 139 with 2 skipped; `bun test test/` had 0 failures.
@@ -66,3 +66,12 @@ Run 2 agrees within 1–8 ms on every TextEdit and Safari row. For example, Safa
 - **Calculator in run 2:** phase B skipped Calculator because an instance started during the run's comparison step was still open. Its numbers here are from run 1 only.
 - **The window wait:** its time on the live row was not separated out. The row only shows that the read now succeeds.
 - **Finder:** not run.
+
+## After review fixes (same test Mac, 16:04Z)
+
+- **A scroll ends when the position holds still, not at its first change.** It ends once the value has moved and then stayed unchanged for 34 ms, which is two frames at 60 Hz, or at the old cap. Rows on Safari's big page: after six scrolls, the scroll bar read at once equaled the one read 500 ms later, 6 of 6.
+  - The cost is the quiet period. Safari scroll is now 29 → 64 ms total (waits 6 → 40); base was 204.
+  - Other rows are unchanged within noise. Calculator click is 52, type 98, scroll 99. TextEdit click is 15. Safari click is 9.
+  - 10-step task: Calculator 872, TextEdit 615, Safari 1,097.
+- **A parked TextEdit window** (minimized into the Stage Manager strip) was read with its text and a picture. The window's own record was found every time: the whole-list fallback was not needed.
+- The live-row script passed 12 of 12 again.

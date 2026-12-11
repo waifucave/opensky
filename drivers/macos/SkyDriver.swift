@@ -1781,6 +1781,39 @@ func settle(_ watch: AxWatch?, since: Int, cap: Double, poll: Double, changed: (
     }, idle: { pump($0) })
 }
 
+/// Handles the run loop's pending sources (notifications already delivered) without waiting.
+func drainRunLoop() {
+    guard Thread.isMainThread else { return }
+    while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
+}
+
+/// How long a moving value must hold still before a scroll counts as finished. A smooth
+/// scroll changes its position every display frame (16.7 ms at 60 Hz, 8.3 ms at 120 Hz);
+/// 34 ms is two frames at 60 Hz with no change, so an animation still running is not taken
+/// for its end, and a scroll that jumps in one step pays only this much after it.
+let scrollQuietSeconds = 0.034
+
+/// Settles a value that may keep moving (a scroll position): done once it has moved from
+/// `before` and then held still for `quiet`, or at `cap`. Woken early by the watch's
+/// notifications; `poll` is the re-read interval. Returns whether it moved at all.
+@discardableResult
+func settleWhenStill(_ watch: AxWatch?, before: Double, cap: Double, quiet: Double, poll: Double, now: () -> Double = { ProcessInfo.processInfo.systemUptime }, read: () -> Double?, idle: (Double) -> Void = { pump($0) }) -> Bool {
+    var last = before
+    var moved = false
+    var stillSince = now()
+    _ = waitUntil(bound: cap, poll: poll, now: now, done: {
+        let value = read() ?? last
+        if abs(value - last) >= 0.0001 {
+            last = value
+            moved = true
+            stillSince = now()
+            return false
+        }
+        return moved && now() - stillSince >= quiet
+    }, idle: idle)
+    return moved
+}
+
 func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
     guard let raw = axCopy(element, attribute) else { return nil }
     return axElementValue(raw)
@@ -2845,6 +2878,9 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
     let watch = pressWatch(tree.pid)
     defer { watch?.stop() }
     for element in presses {
+        // A notification from the previous press that arrived after its settle ended is
+        // handled here, before the count is taken, so it cannot end this press's wait.
+        if watch != nil { drainRunLoop() }
         let since = watch?.signal.fired ?? 0
         if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
             try fail("action_failed", "Button press failed")
@@ -3857,10 +3893,17 @@ func axWindowID(_ element: AXUIElement) -> CGWindowID? {
 /// One window's record. Asking for that window alone returns the same record as finding it
 /// in the whole list ([.optionAll]), without copying and bridging every window on the system.
 func cgWindowRecord(_ wid: CGWindowID) -> [String: Any]? {
-    guard wid != 0, let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]] else {
-        return nil
+    let matches: ([String: Any]) -> Bool = { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == wid }
+    if wid != 0, let one = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]],
+       let record = one.first(where: matches) {
+        return record
     }
-    return info.first { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == wid }
+    // Nothing for that window alone (a parked or minimized window can answer so): the whole
+    // list, as before, so a window that is there is never missed.
+    guard let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return nil }
+    let record = all.first(where: matches)
+    if traceCachedOn { trace("cgRecordFallback", "wid=\(wid) found=\(record != nil)") }
+    return record
 }
 
 func imageIsBlank(_ image: CGImage) -> Bool {
@@ -4833,6 +4876,20 @@ func runSelfTest() -> Bool {
     check("a press whose change shows at 4 ms waits 4 ms, not 20", abs(pressSettle(changeAt: 0.004) - 0.004) < 0.000_001)
     check("a press with no change to see waits the old 20 ms", abs(pressSettle(changeAt: nil) - 0.02) < 0.000_001)
 
+    // A scroll that keeps moving: positions over time; the settle must end at the final one.
+    func stillSettle(_ path: [(Double, Double)], cap: Double) -> (at: Double, value: Double) {
+        var clock = 0.0
+        let valueAt: (Double) -> Double = { t in path.last(where: { $0.0 <= t + 0.000_000_1 })?.1 ?? 0 }
+        settleWhenStill(nil, before: 0, cap: cap, quiet: scrollQuietSeconds, poll: 0.005, now: { clock }, read: { valueAt(clock) }, idle: { clock += $0 })
+        return (clock, valueAt(clock))
+    }
+    let smooth = stillSettle([(0, 0), (0.010, 0.1), (0.027, 0.2), (0.044, 0.3), (0.060, 0.35)], cap: 0.5)
+    check("a smooth scroll is read at its end (0.35), not at its first step", abs(smooth.value - 0.35) < 0.000_001 && smooth.at >= 0.060 + scrollQuietSeconds - 0.000_001)
+    let jump = stillSettle([(0, 0), (0.005, 0.4)], cap: 0.5)
+    check("a scroll that lands in one step ends one quiet period after it", abs(jump.value - 0.4) < 0.000_001 && jump.at < 0.005 + scrollQuietSeconds + 0.006)
+    let stuck = stillSettle([(0, 0)], cap: 0.08)
+    check("a scroll that never moves waits the cap", abs(stuck.at - 0.08) < 0.000_001)
+
     // Index resolution on fake elements: an Int id, a role per id (nil = gone), a name per id.
     struct Ref { var id: Int; var role: String; var name: String }
     func resolve(_ index: Int, published: [Ref]?, live: [Int: String], fresh: [Int], names: [Int: String]) -> (found: Int?, walks: Int, changed: Bool) {
@@ -5728,13 +5785,11 @@ func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: St
             try fail("scroll_failed", "The scroll bar did not move")
         }
     }
-    // Same 0.5 s cap; the value is re-read every 5 ms (was 30 ms) or on the notification.
-    var after = scrollValue(bar) ?? current
-    _ = waitUntil(bound: 0.5, poll: 0.005, now: { ProcessInfo.processInfo.systemUptime }, done: {
-        if abs(after - current) >= 0.0001 { return true }
-        after = scrollValue(bar) ?? after
-        return abs(after - current) >= 0.0001
-    }, idle: { pump($0) })
+    // Same 0.5 s cap; the value is re-read every 5 ms (was 30 ms) or on the notification, and
+    // the wait ends once it has moved and held still for scrollQuietSeconds (an animated
+    // scroll keeps moving after its first change).
+    settleWhenStill(watch, before: current, cap: 0.5, quiet: scrollQuietSeconds, poll: 0.005, read: { scrollValue(bar) })
+    let after = scrollValue(bar) ?? current
     if abs(after - current) < 0.0001 {
         let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
         if atEnd { return true }
@@ -5822,12 +5877,10 @@ func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: 
     watch.watch(bar, ["AXValueChanged"])
     defer { watch.stop() }
     post(event, app.processIdentifier)
-    // At most the old 80 ms; ends when the bar's value moves. At the end of the content it
-    // never moves, and the wait is the 80 ms as before.
-    settle(watch, since: 0, cap: 0.08, poll: 0.005) {
-        guard let now = scrollValue(bar) else { return false }
-        return abs(now - before) >= 0.0001
-    }
+    // At most the old 80 ms; ends once the bar's value has moved and then held still for
+    // scrollQuietSeconds, so a smooth scroll is not read half-way. At the end of the content
+    // it never moves, and the wait is the 80 ms as before.
+    settleWhenStill(watch, before: before, cap: 0.08, quiet: scrollQuietSeconds, poll: 0.005, read: { scrollValue(bar) })
 }
 
 func looksLoading(_ element: AXUIElement) -> Bool {
@@ -6353,8 +6406,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let pages = number(message["pages"]) ?? 1
         if let rawIndex = number(message["elementIndex"]) {
             let index = Int(rawIndex)
-            // The index names the last read's element, resolved like every other action's index.
-            if index >= 0, let element = try? elementAt(tree, index) {
+            // The index names the last read's element, resolved (and refused) like every
+            // other action's index.
+            do {
+                let element = try elementAt(tree, index)
                 point = visiblePoint(element, window, point)
                 if let area = enclosingScrollArea(element) ?? (roleName(element) == "AXScrollArea" ? element : nil) {
                     if try scrollByAccessibility(tree, CGPoint(x: point.x, y: point.y), direction, pages) {

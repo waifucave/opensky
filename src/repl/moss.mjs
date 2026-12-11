@@ -170,14 +170,24 @@ export function codexTools() {
 }
 
 /**
+ * MOSS mode's `js` description: the shared description followed by the whole guide, so every session that is given the tool
+ * list has what it needs to use `js` well (one server process serves all of them, and only the first call of the day gets the
+ * guide in its reply). `level` picks the short ask-first section ("automatic") or the full one.
+ */
+export function mossJsDescription(level) {
+  return `${MOSS_JS_DESCRIPTION}\n\n${mossGuide(level)}`;
+}
+
+/**
  * What a MOSS host that reads `_meta` is told of the js tool at each approval level: the description with the short
- * confirmation section at "automatic", and with the full one for every other level ("*"). The plain `description` stays
- * as it is, for hosts that don't read `_meta`; they get the same section in the guide of the first call.
+ * ask-first section at "automatic", and with the full one for every other level ("*"). The plain `description` is the
+ * full text too, for a reader that ignores `_meta`. Each text is held under 8192 characters. Codex mode keeps the shared
+ * description alone.
  */
 export function mossDescriptionByLevel() {
   return {
-    [LEVEL_AUTOMATIC]: `${MOSS_JS_DESCRIPTION}\n\n${automaticConfirmationParagraph()}`,
-    "*": `${MOSS_JS_DESCRIPTION}\n\n${confirmationParagraph()}`,
+    [LEVEL_AUTOMATIC]: mossJsDescription(LEVEL_AUTOMATIC),
+    "*": mossJsDescription(),
   };
 }
 
@@ -185,7 +195,7 @@ export function mossTools() {
   return [
     {
       name: "js",
-      description: MOSS_JS_DESCRIPTION,
+      description: mossJsDescription(),
       _meta: { [DESCRIPTION_BY_LEVEL_META]: mossDescriptionByLevel() },
       inputSchema: {
         type: "object",

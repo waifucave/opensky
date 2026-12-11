@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { CONFIRMATION_CATEGORIES } from "../src/policy.mjs";
-import { AUTOMATIC_ASK_FIRST, AUTOMATIC_HAND_OFF, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, automaticConfirmationParagraph, confirmationLabels, confirmationParagraph, guideFor, mossDescriptionByLevel, mossGuide, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
+import { AUTOMATIC_ASK_FIRST, AUTOMATIC_HAND_OFF, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, automaticConfirmationParagraph, confirmationLabels, confirmationParagraph, guideFor, mossDescriptionByLevel, mossGuide, mossJsDescription, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
 import { BROWSER_SECTION } from "../src/repl/text.mjs";
@@ -314,10 +314,14 @@ test("tools/list gives js a short text for automatic and the full one for every 
     const js = list.result.tools.find((tool) => tool.name === "js");
     const byLevel = js._meta[LEVEL_KEY];
     assert.deepEqual(Object.keys(byLevel).sort(), ["*", "automatic"]);
-    assert.equal(js.description, MOSS_JS_DESCRIPTION);
+    assert.equal(js.description, mossJsDescription());
+    assert.equal(js.description, byLevel["*"]);
     assert.equal(list.result.tools.find((tool) => tool.name === "js_reset")._meta, undefined);
-    assert.equal(byLevel["*"], `${MOSS_JS_DESCRIPTION}\n\n${confirmationParagraph()}`);
-    assert.equal(byLevel.automatic, `${MOSS_JS_DESCRIPTION}\n\n${automaticConfirmationParagraph()}`);
+    assert.equal(byLevel["*"], `${MOSS_JS_DESCRIPTION}\n\n${mossGuide()}`);
+    assert.equal(byLevel.automatic, `${MOSS_JS_DESCRIPTION}\n\n${mossGuide("automatic")}`);
+    assert.ok(byLevel["*"].includes(confirmationParagraph()));
+    assert.ok(byLevel.automatic.includes(automaticConfirmationParagraph()));
+    assert.equal(js.description.includes(automaticConfirmationParagraph()), false);
     assert.deepEqual(byLevel, mossDescriptionByLevel());
     for (const text of Object.values(byLevel)) assert.ok(text.length <= 8192, "within a description's size");
   } finally {
@@ -426,6 +430,42 @@ test("Codex mode is unchanged: no level texts, and the guide ignores moss/level"
     assert.equal(list.result.tools.find((tool) => tool.name === "js").description, MOSS_JS_DESCRIPTION);
     const first = await mcp.request("tools/call", { name: "js", arguments: { code: "nodeRepl.write('x')" }, _meta: { "moss/level": "automatic" } });
     assert.equal(firstReply(first), guideFor("codex"));
+  } finally {
+    mcp.close();
+  }
+});
+
+test("every session's tool list carries the whole guide, not only the first reply", async () => {
+  // One server process serves every session and only its first call gets the guide in the reply; the description is
+  // what a later session reads.
+  const mcp = await connect();
+  try {
+    await mcp.js("nodeRepl.write('first')");
+    const second = await mcp.js("nodeRepl.write('second')");
+    assert.equal(textOf(second), "second");
+    const list = await mcp.request("tools/list");
+    const js = list.result.tools.find((tool) => tool.name === "js");
+    const guide = mossGuide();
+    for (const text of [js.description, js._meta[LEVEL_KEY]["*"]]) {
+      assert.equal(text.includes(guide), true);
+      assert.match(text, /app\.click\(target\)/);
+      assert.match(text, /### Steps that need the user/);
+    }
+    assert.equal(js._meta[LEVEL_KEY].automatic.includes(mossGuide("automatic")), true);
+    assert.match(js._meta[LEVEL_KEY].automatic, /app\.click\(target\)/);
+    assert.ok(js.description.length <= 8192 && js._meta[LEVEL_KEY].automatic.length <= 8192);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("Codex mode's js description is still the shared description alone", async () => {
+  const mcp = await connect({ host: null });
+  try {
+    const list = await mcp.request("tools/list");
+    const description = list.result.tools.find((tool) => tool.name === "js").description;
+    assert.equal(description, MOSS_JS_DESCRIPTION);
+    assert.equal(description.includes("### Steps that need the user"), false);
   } finally {
     mcp.close();
   }

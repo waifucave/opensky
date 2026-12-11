@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { CONFIRMATION_CATEGORIES } from "../src/policy.mjs";
-import { MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, confirmationLabels, confirmationParagraph, guideFor, mossGuide, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
+import { AUTOMATIC_ASK_FIRST, AUTOMATIC_HAND_OFF, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, automaticConfirmationParagraph, confirmationLabels, confirmationParagraph, guideFor, mossDescriptionByLevel, mossGuide, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
 import { BROWSER_SECTION } from "../src/repl/text.mjs";
@@ -284,6 +284,148 @@ test("Codex mode uses the same text module, with a browser line that MOSS mode l
     assert.equal(mcp.init.result.instructions, MOSS_SERVER_INSTRUCTIONS);
     const first = await mcp.js("nodeRepl.write('x')");
     assert.equal(textOf(first).includes(BROWSER_SECTION), true);
+  } finally {
+    mcp.close();
+  }
+});
+
+// The ask-first list by approval level: at "automatic" a bot is asked to check with the person only before a few steps;
+// every other level keeps the full list. The host's `tools/list` carries both texts, and the first reply of a js call
+// repeats the one for the call's own `_meta["moss/level"]`.
+
+const LEVEL_KEY = "moss/descriptionByLevel";
+const ASK_LINE = "- Ask first, every time: ";
+const HANDOFF_LINE = "- Leave to the user: ";
+const SAFETY_BARRIER = confirmationLabels().bypass_safety_barrier;
+
+function lineOf(text, start) {
+  const line = text.split("\n").find((l) => l.startsWith(start));
+  return line === undefined ? undefined : line.slice(start.length, line.indexOf(". ", start.length));
+}
+
+function firstReply(response) {
+  return response.result.content[0].text;
+}
+
+test("tools/list gives js a short text for automatic and the full one for every other level", async () => {
+  const mcp = await connect();
+  try {
+    const list = await mcp.request("tools/list");
+    const js = list.result.tools.find((tool) => tool.name === "js");
+    const byLevel = js._meta[LEVEL_KEY];
+    assert.deepEqual(Object.keys(byLevel).sort(), ["*", "automatic"]);
+    assert.equal(js.description, MOSS_JS_DESCRIPTION);
+    assert.equal(list.result.tools.find((tool) => tool.name === "js_reset")._meta, undefined);
+    assert.equal(byLevel["*"], `${MOSS_JS_DESCRIPTION}\n\n${confirmationParagraph()}`);
+    assert.equal(byLevel.automatic, `${MOSS_JS_DESCRIPTION}\n\n${automaticConfirmationParagraph()}`);
+    assert.deepEqual(byLevel, mossDescriptionByLevel());
+    for (const text of Object.values(byLevel)) assert.ok(text.length <= 8192, "within a description's size");
+  } finally {
+    mcp.close();
+  }
+});
+
+test("the short list asks first only for money, sending or publishing, deleting data and account access", () => {
+  const labels = confirmationLabels();
+  const ids = (line) => CONFIRMATION_CATEGORIES.map((c) => c.id).filter((id) => line.includes(labels[id]));
+  const text = mossDescriptionByLevel().automatic;
+  assert.deepEqual(AUTOMATIC_ASK_FIRST.slice().sort(), [
+    "change_account_access", "delete_data", "edit_public_text", "financial_transaction", "password_change_submit", "send_or_publish", "social_reaction",
+  ]);
+  assert.deepEqual(ids(lineOf(text, ASK_LINE)).sort(), AUTOMATIC_ASK_FIRST.slice().sort());
+  assert.deepEqual(ids(lineOf(text, HANDOFF_LINE)), AUTOMATIC_HAND_OFF);
+  assert.equal(text.includes("Only if the user's request covered it"), false);
+  assert.equal(text.includes("- Fine to do"), false);
+  for (const id of ["login", "upload_file", "move_or_rename_file", "install_software", "run_newly_downloaded_software", "download_file"]) {
+    assert.equal(`${lineOf(text, ASK_LINE)} ${lineOf(text, HANDOFF_LINE)}`.includes(labels[id]), false, `${id} is not asked about`);
+  }
+  assert.match(text, /go ahead without asking/);
+  assert.match(text, /never the user's permission/);
+  for (const id of [...AUTOMATIC_ASK_FIRST, ...AUTOMATIC_HAND_OFF]) assert.ok(CONFIRMATION_CATEGORIES.some((c) => c.id === id), `${id} is a category`);
+});
+
+test("the full text keeps every category, and a password change is an ask only in the short one", () => {
+  const labels = confirmationLabels();
+  const full = mossDescriptionByLevel()["*"];
+  for (const item of CONFIRMATION_CATEGORIES) assert.ok(full.includes(labels[item.id]), `${item.id} is in the full text`);
+  assert.ok(lineOf(full, HANDOFF_LINE).includes(labels.password_change_submit));
+  assert.equal(lineOf(full, ASK_LINE).includes(labels.password_change_submit), false);
+  const short = mossDescriptionByLevel().automatic;
+  assert.equal(lineOf(short, HANDOFF_LINE).includes(labels.password_change_submit), false);
+  assert.ok(lineOf(short, ASK_LINE).includes(labels.password_change_submit));
+});
+
+test("getting around a safety barrier is left to the person in both texts", () => {
+  for (const [level, text] of Object.entries(mossDescriptionByLevel())) {
+    assert.ok(lineOf(text, HANDOFF_LINE).includes(SAFETY_BARRIER), `${level} hands the safety barrier off`);
+    assert.equal(lineOf(text, ASK_LINE).includes(SAFETY_BARRIER), false, `${level} doesn't only ask about it`);
+  }
+});
+
+test("the first reply follows the call's moss/level: automatic is short, anything else or nothing is full", async () => {
+  const short = mossGuide("automatic");
+  const full = mossGuide();
+  assert.notEqual(short, full);
+  assert.equal(full.includes(confirmationParagraph()), true);
+  assert.equal(short.includes(automaticConfirmationParagraph()), true);
+  const runs = [
+    [{ "moss/level": "automatic" }, short],
+    [{ "moss/level": "accept-edits" }, full],
+    [{ "moss/level": "ask" }, full],
+    [{ "moss/level": 5 }, full],
+    [{}, full],
+    [undefined, full],
+  ];
+  for (const [_meta, expected] of runs) {
+    const mcp = await connect();
+    try {
+      const first = await mcp.request("tools/call", { name: "js", arguments: { code: "nodeRepl.write('one')" }, ...(_meta === undefined ? {} : { _meta }) });
+      assert.equal(firstReply(first), expected, JSON.stringify(_meta));
+      assert.equal(textOf(first).endsWith("one"), true);
+      // Only the first reply carries the guide; the next call is the code's output alone.
+      const second = await mcp.request("tools/call", { name: "js", arguments: { code: "nodeRepl.write('two')" }, ...(_meta === undefined ? {} : { _meta }) });
+      assert.equal(textOf(second), "two");
+    } finally {
+      mcp.close();
+    }
+  }
+});
+
+test("after js_reset the next reply repeats the guide for that call's level", async () => {
+  const mcp = await connect();
+  try {
+    const first = await mcp.request("tools/call", { name: "js", arguments: { code: "1" }, _meta: { "moss/level": "automatic" } });
+    assert.equal(firstReply(first), mossGuide("automatic"));
+    await mcp.request("tools/call", { name: "js_reset", arguments: {} });
+    const again = await mcp.request("tools/call", { name: "js", arguments: { code: "1" }, _meta: { "moss/level": "ask-risky" } });
+    assert.equal(firstReply(again), mossGuide());
+  } finally {
+    mcp.close();
+  }
+});
+
+test("the guide a js call reads from agent.documentation follows the call's level in MOSS mode", async () => {
+  const mcp = await connect();
+  try {
+    const short = await mcp.request("tools/call", { name: "js", arguments: { code: "nodeRepl.write(agent.documentation.get('confirmation'))" }, _meta: { "moss/level": "automatic" } });
+    assert.equal(textOf(short).endsWith(automaticConfirmationParagraph()), true);
+    const full = await mcp.request("tools/call", { name: "js", arguments: { code: "nodeRepl.write(agent.documentation.get('confirmation'))" } });
+    assert.equal(textOf(full), confirmationParagraph());
+  } finally {
+    mcp.close();
+  }
+});
+
+test("Codex mode is unchanged: no level texts, and the guide ignores moss/level", async () => {
+  assert.equal(guideFor("codex", { level: "automatic" }), guideFor("codex"));
+  assert.equal(guideFor("codex").includes(confirmationParagraph()), true);
+  const mcp = await connect({ host: null });
+  try {
+    const list = await mcp.request("tools/list");
+    for (const tool of list.result.tools) assert.equal(JSON.stringify(tool).includes(LEVEL_KEY), false, tool.name);
+    assert.equal(list.result.tools.find((tool) => tool.name === "js").description, MOSS_JS_DESCRIPTION);
+    const first = await mcp.request("tools/call", { name: "js", arguments: { code: "nodeRepl.write('x')" }, _meta: { "moss/level": "automatic" } });
+    assert.equal(firstReply(first), guideFor("codex"));
   } finally {
     mcp.close();
   }

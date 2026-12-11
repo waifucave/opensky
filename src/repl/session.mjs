@@ -2,7 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { createDispatch } from "../cua.mjs";
-import { HOST_MOSS, guideFor } from "./moss.mjs";
+import { HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TOKEN_LIMIT = 25_000;
@@ -241,7 +241,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? guideFor(options.host) : null;
+    const intro = needsDocs ? guideFor(options.host, { level: levelOfMeta(evalOptions.meta) }) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

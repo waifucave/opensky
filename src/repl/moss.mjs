@@ -41,6 +41,40 @@ function labelsFor(mode) {
   return CONFIRMATION_CATEGORIES.filter((item) => item.mode === mode).map((item) => TEXT.CATEGORY_LABELS[item.id] ?? item.id);
 }
 
+/** The level at which MOSS's bots run fully automatic, as `_meta["moss/level"]` of a call and a key of the description. */
+export const LEVEL_AUTOMATIC = "automatic";
+export const LEVEL_META = "moss/level";
+export const DESCRIPTION_BY_LEVEL_META = "moss/descriptionByLevel";
+
+/**
+ * At the automatic level the bot asks first only about these categories of policy.mjs; the rest go ahead. A password
+ * change is an ask here, not a hand-off; getting around a safety barrier stays with the person.
+ */
+export const AUTOMATIC_ASK_FIRST = [
+  "financial_transaction",
+  "send_or_publish",
+  "social_reaction",
+  "edit_public_text",
+  "delete_data",
+  "change_account_access",
+  "password_change_submit",
+];
+export const AUTOMATIC_HAND_OFF = ["bypass_safety_barrier"];
+
+/** The level a call names in its `_meta`: "automatic" selects the short list; anything else or nothing is the full one. */
+export function levelOfMeta(meta) {
+  return meta && typeof meta === "object" && meta[LEVEL_META] === LEVEL_AUTOMATIC ? LEVEL_AUTOMATIC : undefined;
+}
+
+function automaticLabels(ids) {
+  return ids.map((id) => TEXT.CATEGORY_LABELS[id] ?? id);
+}
+
+/** The short confirmation section, for a bot at the automatic level. */
+export function automaticConfirmationParagraph() {
+  return TEXT.automaticConfirmationText({ handoff: automaticLabels(AUTOMATIC_HAND_OFF), confirm: automaticLabels(AUTOMATIC_ASK_FIRST) });
+}
+
 export function confirmationParagraph() {
   return TEXT.confirmationText({
     handoff: labelsFor("handoff"),
@@ -50,13 +84,21 @@ export function confirmationParagraph() {
   });
 }
 
-export function mossGuide() {
-  return TEXT.guideText({ confirmation: confirmationParagraph() });
+/** MOSS mode's confirmation section for a level: the short one at "automatic", the full one for any other value or none. */
+export function mossConfirmationFor(level) {
+  return level === LEVEL_AUTOMATIC ? automaticConfirmationParagraph() : confirmationParagraph();
 }
 
-/** The guide for a host: MOSS mode's, or Codex mode's with its own rules and the Browsers section. */
-export function guideFor(host) {
-  if (host === HOST_MOSS) return mossGuide();
+export function mossGuide(level) {
+  return TEXT.guideText({ confirmation: mossConfirmationFor(level) });
+}
+
+/**
+ * The guide for a host: MOSS mode's, or Codex mode's with its own rules and the Browsers section. In MOSS mode `level` picks
+ * the short confirmation section ("automatic") or the full one; Codex mode never reads it.
+ */
+export function guideFor(host, { level } = {}) {
+  if (host === HOST_MOSS) return mossGuide(level);
   return TEXT.guideText({ confirmation: confirmationParagraph(), host: HOST_CODEX });
 }
 
@@ -127,11 +169,24 @@ export function codexTools() {
   ];
 }
 
+/**
+ * What a MOSS host that reads `_meta` is told of the js tool at each approval level: the description with the short
+ * confirmation section at "automatic", and with the full one for every other level ("*"). The plain `description` stays
+ * as it is, for hosts that don't read `_meta`; they get the same section in the guide of the first call.
+ */
+export function mossDescriptionByLevel() {
+  return {
+    [LEVEL_AUTOMATIC]: `${MOSS_JS_DESCRIPTION}\n\n${automaticConfirmationParagraph()}`,
+    "*": `${MOSS_JS_DESCRIPTION}\n\n${confirmationParagraph()}`,
+  };
+}
+
 export function mossTools() {
   return [
     {
       name: "js",
       description: MOSS_JS_DESCRIPTION,
+      _meta: { [DESCRIPTION_BY_LEVEL_META]: mossDescriptionByLevel() },
       inputSchema: {
         type: "object",
         additionalProperties: false,

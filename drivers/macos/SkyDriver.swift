@@ -6606,8 +6606,45 @@ dataDirectory = argumentValue("--data")
 let socketPath = argumentValue("--socket")
 var socketToRemove: String? = nil
 
+var pidFileToRemove: String? = nil
+
+// Removes helper.pid only while it still holds this process's pid.
+func removeOwnPidFile() {
+    guard let path = pidFileToRemove else { return }
+    var buffer = [UInt8](repeating: 0, count: 32)
+    let fd = open(path, O_RDONLY)
+    if fd < 0 { return }
+    let n = read(fd, &buffer, buffer.count)
+    close(fd)
+    if n > 0, String(decoding: buffer[0..<n], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == String(getpid()) {
+        unlink(path)
+    }
+}
+
+// Socket mode: publish this process's pid as <socket folder>/helper.pid (temp file, then rename).
+func writeOwnPidFile(socketPath: String) {
+    let dir = (socketPath as NSString).deletingLastPathComponent
+    let path = (dir.isEmpty ? "." : dir) + "/helper.pid"
+    let temp = path + ".\(getpid()).tmp"
+    let fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    if fd < 0 {
+        stderrLine("cannot write \(path): \(String(cString: strerror(errno)))")
+        return
+    }
+    let text = Array("\(getpid())\n".utf8)
+    let ok = write(fd, text, text.count) == text.count
+    close(fd)
+    if !ok || rename(temp, path) != 0 {
+        stderrLine("cannot write \(path): \(String(cString: strerror(errno)))")
+        unlink(temp)
+        return
+    }
+    pidFileToRemove = path
+}
+
 func removeOwnSocket() {
     if let path = socketToRemove { unlink(path) }
+    removeOwnPidFile()
 }
 
 // TERM/INT/HUP exit immediately (and remove the socket file in socket mode).
@@ -6708,6 +6745,7 @@ func listenOnSocket(_ path: String) -> Int32 {
         exit(2)
     }
     socketToRemove = path
+    writeOwnPidFile(socketPath: path)
     return fd
 }
 

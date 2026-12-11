@@ -39,7 +39,7 @@ An engine can run the helper as a separate app instead. Start it through Launch 
 open -g -j -n -a "build/OpenSky Helper.app" --args --socket "$HOME/run/h.sock" --data "$HOME/data" --idle-exit 300
 ```
 
-- `--socket <path>` listens on a Unix socket (mode 0600; the folder must exist). It serves one client at a time with the same one-JSON-line-per-request protocol as stdio. When a client disconnects the helper releases held keys and waits for the next one. SIGTERM exits and removes the socket file. A stale socket file is replaced; a live helper's is not.
+- `--socket <path>` listens on a Unix socket (mode 0600; the folder must exist). It serves one client at a time with the same one-JSON-line-per-request protocol as stdio. When a client disconnects the helper releases held keys and waits for the next one. SIGTERM exits and removes the socket file. A stale socket file is replaced; a live helper's is not. Once listening, the helper writes its pid to `helper.pid` in the socket's folder and removes it on exit.
 - `--idle-exit <seconds>` exits when no client has been connected for that long. 0, the default, never exits.
 - `--data <dir>` puts screenshot files there instead of the temp folder.
 - Node side: set `OPENSKY_HELPER_SOCKET` to the path (or pass `socket` to `createMacosBackend`). If nothing listens and `OPENSKY_HELPER_APP` names the app bundle, the client starts it with `open` and waits up to 10 s. A dropped connection is retried once per request.

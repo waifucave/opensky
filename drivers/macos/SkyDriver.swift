@@ -1723,6 +1723,29 @@ func waitForKeyWindow(_ app: NSRunningApplication, _ bound: Double = keyWindowWa
     return ready && !app.isTerminated
 }
 
+// MARK: - Settling after a press or a scroll
+
+let pressChangeNotifications = ["AXValueChanged", "AXTitleChanged"]
+
+/// A watch on the whole app for the change a keypad press makes (its display's value).
+/// Nil when the app refuses the observer; then each settle is its full cap, as before.
+func pressWatch(_ pid: pid_t) -> AxWatch? {
+    let watch = AxWatch(pid)
+    if watch.watch(AXUIElementCreateApplication(pid), pressChangeNotifications) { return watch }
+    watch.stop()
+    return nil
+}
+
+/// Waits after an action until it shows, at most `cap`: the fixed wait this replaces, so
+/// the worst case is unchanged. It shows when the watch saw a notification after `since`
+/// (the count before the action) or `changed` holds. With neither signal it waits the cap.
+func settle(_ watch: AxWatch?, since: Int, cap: Double, poll: Double, changed: () -> Bool = { false }) {
+    _ = waitUntil(bound: cap, poll: poll, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        if let watch, watch.signal.fired > since { return true }
+        return changed()
+    }, idle: { pump($0) })
+}
+
 func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
     guard let raw = axCopy(element, attribute) else { return nil }
     return axElementValue(raw)
@@ -2782,11 +2805,16 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
         }
         presses.append(element)
     }
+    // Each press used to be followed by a fixed 20 ms. Now the wait ends when the app reports
+    // the press's change (Calculator's display value), and is 20 ms only without one.
+    let watch = pressWatch(tree.pid)
+    defer { watch?.stop() }
     for element in presses {
+        let since = watch?.signal.fired ?? 0
         if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
             try fail("action_failed", "Button press failed")
         }
-        pump(0.02)
+        settle(watch, since: since, cap: 0.02, poll: 0.02)
     }
     return true
 }
@@ -3265,11 +3293,15 @@ func clearButton(_ buttons: [AXUIElement], _ allClear: Bool) -> AXUIElement? {
     }
 }
 
+/// A keypad press (Clear, All Clear, a key from press_key). The 50 ms that followed it ends
+/// early when the app reports the change.
 func pressOne(_ element: AXUIElement) throws {
+    let watch = pressWatch(elementPid(element))
+    defer { watch?.stop() }
     if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
         try fail("action_failed", "Button press failed")
     }
-    pump(0.05)
+    settle(watch, since: 0, cap: 0.05, poll: 0.05)
 }
 
 func pressAllClear(_ app: NSRunningApplication) throws -> Bool {
@@ -3354,10 +3386,12 @@ func pressKeypadKey(_ app: NSRunningApplication, _ name: String) throws -> Bool 
     guard let element = buttons.first(where: { rawActions($0).contains("AXPress") && labelMatches(buttonLabels($0), tokens) }) else {
         return false
     }
+    let watch = pressWatch(app.processIdentifier)
+    defer { watch?.stop() }
     if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
         try fail("action_failed", "Button press failed")
     }
-    pump(0.02)
+    settle(watch, since: 0, cap: 0.02, poll: 0.02)
     return true
 }
 
@@ -4753,6 +4787,17 @@ func runSelfTest() -> Bool {
     let beyond = windowWait(appearsAt: keyWindowWaitBound + 0.5)
     check("a window after the bound is not waited for", !beyond.ready && abs(beyond.at - keyWindowWaitBound) < 0.000_001)
 
+    // A press's settle: the change at 4 ms ends a 20 ms cap there; no change waits the cap.
+    func pressSettle(changeAt: Double?) -> Double {
+        var clock = 0.0
+        _ = waitUntil(bound: 0.02, poll: 0.02, now: { clock }, done: { changeAt.map { clock >= $0 } ?? false }, idle: { slice in
+            if let at = changeAt, at > clock, at < clock + slice { clock = at } else { clock += slice }
+        })
+        return clock
+    }
+    check("a press whose change shows at 4 ms waits 4 ms, not 20", abs(pressSettle(changeAt: 0.004) - 0.004) < 0.000_001)
+    check("a press with no change to see waits the old 20 ms", abs(pressSettle(changeAt: nil) - 0.02) < 0.000_001)
+
     // Index resolution on fake elements: an Int id, a role per id (nil = gone), a name per id.
     struct Ref { var id: Int; var role: String; var name: String }
     func resolve(_ index: Int, published: [Ref]?, live: [Int: String], fresh: [Int], names: [Int: String]) -> (found: Int?, walks: Int) {
@@ -5631,18 +5676,23 @@ func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: St
     }
     var target = current + (forward ? pages * page : -pages * page)
     if fractional { target = min(1, max(0, target)) }
+    // The bar's value-changed notification wakes the wait; the value is still what decides.
+    let watch = AxWatch(elementPid(bar))
+    watch.watch(bar, ["AXValueChanged"])
+    defer { watch.stop() }
     if abs(target - current) >= 0.0001 {
         let boxed = NSNumber(value: target)
         if AXUIElementSetAttributeValue(bar, AX.value as CFString, boxed) != .success {
             try fail("scroll_failed", "The scroll bar did not move")
         }
     }
-    let deadline = Date().addingTimeInterval(0.5)
+    // Same 0.5 s cap; the value is re-read every 5 ms (was 30 ms) or on the notification.
     var after = scrollValue(bar) ?? current
-    while abs(after - current) < 0.0001 && Date() < deadline {
-        pump(0.03)
+    _ = waitUntil(bound: 0.5, poll: 0.005, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        if abs(after - current) >= 0.0001 { return true }
         after = scrollValue(bar) ?? after
-    }
+        return abs(after - current) >= 0.0001
+    }, idle: { pump($0) })
     if abs(after - current) < 0.0001 {
         let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
         if atEnd { return true }
@@ -5675,28 +5725,36 @@ func visiblePoint(_ element: AXUIElement, _ window: CGRect, _ fallback: CGPoint)
     return CGPoint(x: visible.midX, y: visible.midY)
 }
 
-func scrollViewport(_ tree: ActionTree, _ message: [String: Any], _ vertical: Bool) throws -> CGFloat {
+/// The smallest scroll area under the point and its span along the scroll; the window's
+/// span and no area when none is there.
+func scrollTarget(_ tree: ActionTree, _ message: [String: Any], _ vertical: Bool) throws -> (span: CGFloat, area: AXUIElement?) {
     let window = try tree.window
     let point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
     var best = CGFloat.greatestFiniteMagnitude
     var span = vertical ? window.height : window.width
+    var area: AXUIElement?
     for element in try tree.elements(role: "AXScrollArea") {
         guard let frame = axFrame(element), frame.contains(point) else { continue }
         let size = max(frame.width, 1) * max(frame.height, 1)
         if size < best {
             best = size
             span = vertical ? frame.height : frame.width
+            area = element
         }
     }
-    return max(span, 1)
+    return (max(span, 1), area)
 }
 
 func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
     let direction = text(message["direction"]) ?? "down"
     let pages = number(message["pages"]) ?? 1
     let vertical = direction == "up" || direction == "down"
-    let viewport = try scrollViewport(tree, message, vertical)
+    let target = try scrollTarget(tree, message, vertical)
+    let viewport = target.span
     let window = try tree.window
+    // The scroll bar of the area under the point, when there is one, shows the scroll landed.
+    let bar = target.area.flatMap { scrollBar($0, vertical) }
+    let before = bar.flatMap(scrollValue)
     let pixels = Int32(max(1, Int((pages * Double(max(viewport, 1))).rounded())))
     var wheel1: Int32 = 0
     var wheel2: Int32 = 0
@@ -5711,8 +5769,23 @@ func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: 
     let x = number(message["x"]) ?? Double(window.midX)
     let y = number(message["y"]) ?? Double(window.midY)
     event?.location = CGPoint(x: x, y: y)
+    guard let bar, let before else {
+        // Nothing accessible shows a wheel scroll here (no scroll area under the point, as
+        // over Calculator's keypad, or a bar without a value), so the fixed 80 ms stays.
+        post(event, app.processIdentifier)
+        pump(0.08)
+        return
+    }
+    let watch = AxWatch(app.processIdentifier)
+    watch.watch(bar, ["AXValueChanged"])
+    defer { watch.stop() }
     post(event, app.processIdentifier)
-    pump(0.08)
+    // At most the old 80 ms; ends when the bar's value moves. At the end of the content it
+    // never moves, and the wait is the 80 ms as before.
+    settle(watch, since: 0, cap: 0.08, poll: 0.005) {
+        guard let now = scrollValue(bar) else { return false }
+        return abs(now - before) >= 0.0001
+    }
 }
 
 func looksLoading(_ element: AXUIElement) -> Bool {

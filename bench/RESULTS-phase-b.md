@@ -1,8 +1,8 @@
-# Phase B results (Beta, 2026-12-11 15:09–15:12Z, real apps)
+# Phase B results (a test Mac, Apple M1, 2026-12-11, real apps)
 
 **Not measured:** Finder with 3,000 files. The guard skipped it because Finder's key window was an existing window, not the run's `many` folder window, so nothing was clicked there. The Playwright side of the browser comparison was also not run (the package is not installed).
 
-**Setup:** the granted helper (`com.waifucave.opensky.helper.dev`, built from the pre-rewrite main 021f17b with the timing instrumentation; its Swift differs from today's only in comments). Node 25.4.0 under Node, and Bun 1.4.4 for TextEdit and Calculator. Beta's load average was 20 at the start. Medians in ms; N=10 for calls and N=5 for the task. The layers:
+**Setup:** the granted helper (`com.waifucave.opensky.helper.dev`, built from an earlier commit with the timing instrumentation; its Swift differs from today's only in comments). Node 25.4.0 under Node, and Bun 1.4.4 for TextEdit and Calculator. The machine's load average was 20 at the start. Medians in ms; N=10 for calls and N=5 for the task. The layers:
 - (a) the JS side;
 - transport;
 - (b) the helper's own work (Swift, the reply's JSON, the JPEG encode);
@@ -27,7 +27,7 @@
 | Safari · click a link | 163 | 1.5 | 1.0 | 34 | 127 | 0 | 0 |
 | Safari · scroll | 211 | 1.4 | 0.9 | 35 | 142 | 31 | 0 |
 
-Under Bun (TextEdit and Calculator), every row is within noise of Node: the JS layer is 1.4–5 ms either way.
+Under Bun (TextEdit and Calculator) the JS layer is within noise of Node, 1.4–5 ms either way. The helper and accessibility times moved with the machine's load, so whole calls and tasks differ between the two runs more than the JS layer does.
 
 ## The 10-step task (10 cells)
 

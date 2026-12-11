@@ -349,6 +349,17 @@ let backgroundBundles: Set<String> = [
     "com.apple.SystemUIServer",
 ]
 
+/// The first app `running()` would list that matches, with `isTerminated` asked last: `isTerminated` is a synchronous round trip to Launch Services for each
+/// app, and asking it of every running app on every request was about a fifth of a read.
+func firstRunning(where matches: (NSRunningApplication) -> Bool) -> NSRunningApplication? {
+    NSWorkspace.shared.runningApplications.first { app in
+        // The policy first: it is cheap, and it leaves only regular apps for the name match,
+        // whose names and paths cost a Launch Services fetch the first time per app.
+        app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
+            && matches(app) && !app.isTerminated
+    }
+}
+
 func running() -> [NSRunningApplication] {
     NSWorkspace.shared.runningApplications.filter { app in
         !app.isTerminated && app.activationPolicy == .regular && !backgroundBundles.contains(app.bundleIdentifier ?? "")
@@ -394,7 +405,11 @@ func publicApp(_ app: NSRunningApplication) -> [String: Any] {
 }
 
 func match(_ app: NSRunningApplication, _ query: String) -> Bool {
-    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    match(app, query, query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current))
+}
+
+/// `folded` is the query folded once by the caller, not once per running app.
+func match(_ app: NSRunningApplication, _ query: String, _ folded: String) -> Bool {
     let values = [app.bundleIdentifier ?? "", app.localizedName ?? "", app.bundleURL?.path ?? ""]
     return values.contains { value in
         value == query || value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) == folded
@@ -433,7 +448,8 @@ func applicationURL(_ query: String) -> URL? {
 }
 
 func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
-    if let app = running().first(where: { match($0, query) }) { return app }
+    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    if let app = firstRunning(where: { match($0, query, folded) }) { return app }
     guard launch else { try fail("app_not_found", "No running app matches \(query)") }
     guard let url = applicationURL(query) else { try fail("app_not_found", "No app matches \(query)") }
     let config = NSWorkspace.OpenConfiguration()
@@ -468,8 +484,10 @@ private func waitForCallback(_ box: LaunchBox, _ deadline: Date) {
 
 func waitUntilReady(_ app: NSRunningApplication, _ query: String, _ deadline: Date) -> NSRunningApplication {
     var current = app
+    // The first window by notification, rather than a full walk every 200 ms until it exists.
+    waitForKeyWindow(current, max(0, deadline.timeIntervalSinceNow))
     while Date() < deadline {
-        if let refreshed = running().first(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
+        if let refreshed = firstRunning(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
             current = refreshed
         }
         if let built = try? buildTree(current), !isLoading(built) { return current }
@@ -796,23 +814,29 @@ func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
 }
 
 func userInputLabel(_ element: AXUIElement) -> String {
-    guard let raw = axCopy(element, "AXUserInputLabels") else { return "" }
+    userInputLabel(raw: axCopy(element, "AXUserInputLabels"))
+}
+
+func userInputLabel(raw: CFTypeRef?) -> String {
+    guard let raw else { return "" }
     if let list = raw as? [String] { return list.first ?? "" }
     if let list = raw as? NSArray, let first = list.firstObject as? String { return first }
     return ""
 }
 
 /// Preview's zoom segments answer AXValueDescription when asked directly. The name is absent from AXAttributeNames.
-func detailLabel(_ element: AXUIElement, _ inToolbar: Bool) -> String {
-    let labels = userInputLabel(element)
+/// `labels` is AXUserInputLabels as the walk's batched read already returned it.
+func detailLabel(_ element: AXUIElement, _ inToolbar: Bool, _ labels: String) -> String {
     if !labels.isEmpty || !inToolbar { return labels }
     return axString(element, "AXValueDescription")
 }
 
-func axDumpEnabled() -> Bool {
-    if ProcessInfo.processInfo.environment["OPENSKY_DUMP_AX"] == "1" { return true }
-    return CommandLine.arguments.contains("--dump-ax")
-}
+// Read once: `ProcessInfo.environment` builds a new dictionary on every call, and this was
+// asked once per node of every walk.
+let axDumpCached = ProcessInfo.processInfo.environment["OPENSKY_DUMP_AX"] == "1"
+    || CommandLine.arguments.contains("--dump-ax")
+
+@inline(__always) func axDumpEnabled() -> Bool { axDumpCached }
 
 func dumpAccessibility(_ element: AXUIElement, _ info: AxSnapshot, _ toolbar: Bool) {
     let role = info.role
@@ -837,6 +861,15 @@ func dumpAccessibility(_ element: AXUIElement, _ info: AxSnapshot, _ toolbar: Bo
             fputs("opensky ax run \(range.location)+\(range.length) font=\(fontName.isEmpty ? "-" : fontName) \(piece.prefix(80))\n", stderr)
         }
     }
+}
+
+/// `urlString(_:)` on values the batched read already has: no more round trips per node.
+func urlString(urlRaw: CFTypeRef?, documentRaw: CFTypeRef?) -> String {
+    if let value = urlRaw as? String { return value }
+    if let value = urlRaw as? URL { return value.absoluteString }
+    if let document = documentRaw as? String, !document.isEmpty { return document }
+    if let document = documentRaw as? URL { return document.absoluteString }
+    return ""
 }
 
 func urlString(_ element: AXUIElement) -> String {
@@ -930,12 +963,16 @@ struct AxSnapshot {
     var subrole = ""
     var orientation = ""
     var children: [AXUIElement] = []
+    var roleDescription = ""
+    var inputLabels = ""
 }
 
 let batchedAttributes = [
     AX.role, AX.title, AX.description, AX.value, AX.help, AX.identifier, AX.url,
     AX.position, AX.size, AX.enabled, AX.expanded, AX.selected, "AXDisclosed", AX.children,
     "AXSubrole", AX.orientation,
+    // Read in the same call rather than as two more round trips per node.
+    "AXRoleDescription", "AXUserInputLabels", "AXDocument",
 ]
 
 func cfBool(_ raw: CFTypeRef?) -> Bool? {
@@ -1001,7 +1038,9 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
             disclosed: boolAttr(element, "AXDisclosed"),
             subrole: axString(element, "AXSubrole"),
             orientation: axString(element, AX.orientation),
-            children: children(element)
+            children: children(element),
+            roleDescription: axString(element, "AXRoleDescription"),
+            inputLabels: userInputLabel(element)
         )
     }
     let valueRaw = item(3)
@@ -1014,7 +1053,7 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
     let url: String
     if let text = urlRaw as? String, !text.isEmpty { url = text }
     else if let link = urlRaw as? URL { url = link.absoluteString }
-    else { url = urlString(element) }
+    else { url = urlString(urlRaw: urlRaw, documentRaw: item(18)) }
     return AxSnapshot(
         role: item(0) as? String ?? "",
         title: item(1) as? String ?? "",
@@ -1030,7 +1069,9 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
         disclosed: cfBool(item(12)),
         subrole: item(14) as? String ?? "",
         orientation: item(15) as? String ?? "",
-        children: cfChildren(item(13))
+        children: cfChildren(item(13)),
+        roleDescription: item(16) as? String ?? "",
+        inputLabels: userInputLabel(raw: item(17))
     )
 }
 
@@ -1195,12 +1236,12 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
             "help": info.help,
             "identifier": info.identifier,
             "subrole": info.subrole,
-            "roleDescription": axString(element, "AXRoleDescription"),
+            "roleDescription": info.roleDescription,
             "orientation": info.orientation,
             "url": info.url,
             "value": storedValue,
             "rich": rich,
-            "details": detailLabel(element, inToolbar),
+            "details": detailLabel(element, inToolbar, info.inputLabels),
             "bounds": [
                 "x": Int(rect.minX - frame.minX),
                 "y": Int(rect.minY - frame.minY),
@@ -1352,6 +1393,8 @@ struct PublishedElement {
 }
 
 var publishedByPid: [pid_t: [PublishedElement]] = [:]
+/// The window each published read walked, to tell whether that read still describes the key window.
+var publishedWindowByPid: [pid_t: AXUIElement] = [:]
 
 func publishTree(_ tree: BuiltTree) {
     let nodes = tree.snapshot["nodes"] as? [[String: Any]] ?? []
@@ -1367,11 +1410,18 @@ func publishTree(_ tree: BuiltTree) {
         ))
     }
     publishedByPid[tree.pid] = items
+    publishedWindowByPid[tree.pid] = tree.windowElement
 }
 
 func elementAlive(_ element: AXUIElement) -> Bool {
+    liveRole(element) != nil
+}
+
+/// The element's role in one accessibility call, or nil when the element is gone.
+func liveRole(_ element: AXUIElement) -> String? {
     var value: CFTypeRef?
-    return AXUIElementCopyAttributeValue(element, AX.role as CFString, &value) == .success && value != nil
+    guard AXUIElementCopyAttributeValue(element, AX.role as CFString, &value) == .success, let value else { return nil }
+    return value as? String ?? ""
 }
 
 func sameIdentity(_ element: AXUIElement, _ item: PublishedElement) -> Bool {
@@ -1385,25 +1435,124 @@ func sameIdentity(_ element: AXUIElement, _ item: PublishedElement) -> Bool {
     return item.subrole.isEmpty || axString(element, "AXSubrole") == item.subrole
 }
 
-func elementAt(_ tree: BuiltTree, _ index: Int) throws -> AXUIElement {
-    if let published = publishedByPid[tree.pid], index >= 0, index < published.count {
+enum IndexResolution<E> {
+    case found(E)
+    /// The read's element is gone and nothing with its identity is in the window now.
+    case changed
+    /// The index is in neither the read nor a fresh walk.
+    case missing
+}
+
+/// The element an action's index names. The index comes from the last read, so that read's own
+/// reference is used while it is alive with the same role: then no walk is needed. Otherwise the
+/// window is walked again and searched for the same identity nearest the index. When nothing
+/// with that identity is there, the window changed: whatever now sits at the index may be a
+/// different control, so nothing is acted on. Without a read for the index, the fresh walk's
+/// own index is used. Generic over the element so the self-test can run it on fakes.
+func resolveIndexed<E, P>(
+    _ index: Int,
+    published: [P]?,
+    reference: (P) -> E,
+    role: (P) -> String,
+    liveRole: (E) -> String?,
+    walk: () throws -> [E],
+    sameIdentity: (E, P) -> Bool
+) rethrows -> IndexResolution<E> {
+    if let published, index >= 0, index < published.count {
         let item = published[index]
-        if elementAlive(item.element), roleName(item.element) == item.role {
-            return item.element
+        if let live = liveRole(reference(item)), live == role(item) {
+            return .found(reference(item))
         }
-        var best: (AXUIElement, Int)?
-        for (offset, candidate) in tree.elements.enumerated() where sameIdentity(candidate, item) {
+        let fresh = try walk()
+        var best: (E, Int)?
+        for (offset, candidate) in fresh.enumerated() where sameIdentity(candidate, item) {
             let distance = abs(offset - index)
-            if best == nil || distance < best!.1 {
-                best = (candidate, distance)
-            }
+            if best == nil || distance < best!.1 { best = (candidate, distance) }
         }
-        if let best { return best.0 }
+        if let best { return .found(best.0) }
+        return .changed
     }
-    if index >= 0 && index < tree.elements.count {
-        return tree.elements[index]
+    let fresh = try walk()
+    return index >= 0 && index < fresh.count ? .found(fresh[index]) : .missing
+}
+
+/// What an action needs from the target app: its key window, and the full walk only when
+/// something has to search the window (a stale index, a point click, a different window).
+final class ActionTree {
+    let app: NSRunningApplication
+    var pid: pid_t { app.processIdentifier }
+    private var built: BuiltTree?
+    private var key: (element: AXUIElement, frame: CGRect)?
+
+    init(_ app: NSRunningApplication) { self.app = app }
+
+    /// The key window is read first, so an app without one fails with no_window before
+    /// anything is done, as it did when every action began with a walk.
+    static func forAction(_ app: NSRunningApplication) throws -> ActionTree {
+        let tree = ActionTree(app)
+        _ = try tree.keyWindow()
+        return tree
     }
-    try fail("element_not_found", "No element_index \(index)")
+
+    /// The full walk, done at most once per action.
+    func full() throws -> BuiltTree {
+        if let built { return built }
+        let tree = try buildTree(app)
+        built = tree
+        key = (tree.windowElement, tree.window)
+        return tree
+    }
+
+    /// The key window and its frame. no_window as the walk gives it, so an action on an app
+    /// without a window still fails the same way.
+    func keyWindow() throws -> (element: AXUIElement, frame: CGRect) {
+        if let key { return key }
+        guard let window = focusedWindow(elementApp(app)), let frame = axFrame(window) else {
+            try fail("no_window", "No key window for \(app.localizedName ?? queryName(app))")
+        }
+        key = (window, frame)
+        return (window, frame)
+    }
+
+    var window: CGRect { get throws { try keyWindow().frame } }
+
+    /// The last read's elements, only when that read walked the window that is key now.
+    /// A search over the whole window (a keypad, the scroll area under a point) may use them
+    /// instead of a walk; per-element liveness alone could not see an element added since.
+    func publishedForKeyWindow() throws -> [PublishedElement]? {
+        guard let published = publishedByPid[pid], let readWindow = publishedWindowByPid[pid] else { return nil }
+        if built != nil { return nil }
+        let window = try keyWindow().element
+        return CFEqual(window, readWindow) ? published : nil
+    }
+
+    /// The window's elements of one role: the last read's when it is of this window, else a walk.
+    func elements(role wanted: String) throws -> [AXUIElement] {
+        if let published = try publishedForKeyWindow() {
+            return published.filter { $0.role == wanted }.map(\.element)
+        }
+        return try full().elements.filter { roleName($0) == wanted }
+    }
+}
+
+func elementAt(_ tree: ActionTree, _ index: Int) throws -> AXUIElement {
+    let found = try resolveIndexed(
+        index,
+        published: publishedByPid[tree.pid],
+        reference: { $0.element },
+        role: { $0.role },
+        liveRole: liveRole,
+        walk: { try tree.full().elements },
+        sameIdentity: sameIdentity
+    )
+    switch found {
+    case .found(let element):
+        return element
+    case .changed:
+        try fail("element_not_found", "Element \(index) is no longer in the window: it changed since the last read. Read the app's state again.")
+    case .missing:
+        try fail("element_not_found", "No element_index \(index)")
+    }
 }
 
 func source() -> CGEventSource? {
@@ -1504,6 +1653,167 @@ func pump(_ seconds: Double) {
     }
 }
 
+// MARK: - Waiting on a condition, woken by accessibility notifications
+
+/// Checks `done` until it holds or `bound` seconds pass. Between checks it calls `idle` with
+/// at most `poll` seconds; the real `idle` is `pump`, which returns early when a notification
+/// arrives, so the usual wait ends at the event and `poll` is only the fallback.
+/// Returns whether `done` held. The clock is a parameter so the self-test can drive it.
+func waitUntil(bound: Double, poll: Double, now: () -> Double, done: () -> Bool, idle: (Double) -> Void) -> Bool {
+    let deadline = now() + bound
+    while true {
+        if done() { return true }
+        let left = deadline - now()
+        if left <= 0 { return false }
+        idle(min(poll, left))
+    }
+}
+
+final class AxSignal {
+    var fired = 0
+}
+
+/// One AXObserver on one app. Its source is on the main run loop in the default mode, the
+/// mode `pump` runs, so a notification wakes a pump early. `stop()` removes everything.
+final class AxWatch {
+    let pid: pid_t
+    let signal = AxSignal()
+    private var observer: AXObserver?
+    private var registered: [(AXUIElement, String)] = []
+
+    init(_ pid: pid_t) { self.pid = pid }
+
+    /// True when every notification is registered. An app that is still launching can refuse
+    /// a registration; the caller tries again on its next check.
+    @discardableResult
+    func watch(_ element: AXUIElement, _ notifications: [String]) -> Bool {
+        if observer == nil {
+            var created: AXObserver?
+            let callback: AXObserverCallback = { _, _, _, refcon in
+                guard let refcon else { return }
+                Unmanaged<AxSignal>.fromOpaque(refcon).takeUnretainedValue().fired += 1
+            }
+            let error = spanned(.ax) { AXObserverCreate(pid, callback, &created) }
+            guard error == .success, let created else { return false }
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+            observer = created
+        }
+        guard let observer else { return false }
+        var all = true
+        for name in notifications where !registered.contains(where: { $0.1 == name && CFEqual($0.0, element) }) {
+            let refcon = Unmanaged.passUnretained(signal).toOpaque()
+            let error = spanned(.ax) { AXObserverAddNotification(observer, element, name as CFString, refcon) }
+            if error == .success || error == .notificationAlreadyRegistered {
+                registered.append((element, name))
+            } else {
+                all = false
+            }
+        }
+        return all
+    }
+
+    func stop() {
+        guard let observer else { return }
+        for (element, name) in registered {
+            _ = spanned(.ax) { AXObserverRemoveNotification(observer, element, name as CFString) }
+        }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        registered = []
+        self.observer = nil
+    }
+}
+
+// MARK: - A key window after an outside launch
+
+/// How long a read waits for the first key window of a running app before `no_window`.
+/// An app opened by `open -g` (or by the person) is running before its window exists. A cold
+/// start of a document app shows its window in well under a second on an idle Apple M1; 3 s
+/// covers that several times over on a loaded machine, and is below the 5 s OpenSky gives
+/// its own launches. A running app with no window at all pays the full bound before the error.
+let keyWindowWaitBound = 3.0
+
+func keyWindowReady(_ root: AXUIElement) -> Bool {
+    guard let window = focusedWindow(root) else { return false }
+    return axFrame(window) != nil
+}
+
+/// Returns at once when the app has a key window. Otherwise waits for one, woken by the
+/// window-created and focused/main-window-changed notifications, with a 100 ms re-check in
+/// case the app refused the observer while launching. True when a window came in time.
+@discardableResult
+func waitForKeyWindow(_ app: NSRunningApplication, _ bound: Double = keyWindowWaitBound) -> Bool {
+    let root = elementApp(app)
+    if keyWindowReady(root) { return true }
+    let watch = AxWatch(app.processIdentifier)
+    defer { watch.stop() }
+    var armed = false
+    let names = ["AXWindowCreated", "AXFocusedWindowChanged", "AXMainWindowChanged"]
+    let ready = waitUntil(bound: bound, poll: 0.1, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        // Register before checking, so a window made between the two is still seen.
+        if !armed { armed = watch.watch(root, names) }
+        if app.isTerminated { return true }
+        return keyWindowReady(root)
+    }, idle: { pump($0) })
+    if traceCachedOn { trace("keyWindowWait", "ready=\(ready && !app.isTerminated) armed=\(armed) notes=\(watch.signal.fired)") }
+    return ready && !app.isTerminated
+}
+
+// MARK: - Settling after a press or a scroll
+
+let pressChangeNotifications = ["AXValueChanged", "AXTitleChanged"]
+
+/// A watch on the whole app for the change a keypad press makes (its display's value).
+/// Nil when the app refuses the observer; then each settle is its full cap, as before.
+func pressWatch(_ pid: pid_t) -> AxWatch? {
+    let watch = AxWatch(pid)
+    if watch.watch(AXUIElementCreateApplication(pid), pressChangeNotifications) { return watch }
+    watch.stop()
+    return nil
+}
+
+/// Waits after an action until it shows, at most `cap`: the fixed wait this replaces, so
+/// the worst case is unchanged. It shows when the watch saw a notification after `since`
+/// (the count before the action) or `changed` holds. With neither signal it waits the cap.
+func settle(_ watch: AxWatch?, since: Int, cap: Double, poll: Double, changed: () -> Bool = { false }) {
+    _ = waitUntil(bound: cap, poll: poll, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        if let watch, watch.signal.fired > since { return true }
+        return changed()
+    }, idle: { pump($0) })
+}
+
+/// Handles the run loop's pending sources (notifications already delivered) without waiting.
+func drainRunLoop() {
+    guard Thread.isMainThread else { return }
+    while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
+}
+
+/// How long a moving value must hold still before a scroll counts as finished. A smooth
+/// scroll changes its position every display frame (16.7 ms at 60 Hz, 8.3 ms at 120 Hz);
+/// 34 ms is two frames at 60 Hz with no change, so an animation still running is not taken
+/// for its end, and a scroll that jumps in one step pays only this much after it.
+let scrollQuietSeconds = 0.034
+
+/// Settles a value that may keep moving (a scroll position): done once it has moved from
+/// `before` and then held still for `quiet`, or at `cap`. Woken early by the watch's
+/// notifications; `poll` is the re-read interval. Returns whether it moved at all.
+@discardableResult
+func settleWhenStill(_ watch: AxWatch?, before: Double, cap: Double, quiet: Double, poll: Double, now: () -> Double = { ProcessInfo.processInfo.systemUptime }, read: () -> Double?, idle: (Double) -> Void = { pump($0) }) -> Bool {
+    var last = before
+    var moved = false
+    var stillSince = now()
+    _ = waitUntil(bound: cap, poll: poll, now: now, done: {
+        let value = read() ?? last
+        if abs(value - last) >= 0.0001 {
+            last = value
+            moved = true
+            stillSince = now()
+            return false
+        }
+        return moved && now() - stillSince >= quiet
+    }, idle: idle)
+    return moved
+}
+
 func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
     guard let raw = axCopy(element, attribute) else { return nil }
     return axElementValue(raw)
@@ -1526,7 +1836,7 @@ func buttonKind(_ name: String) -> (CGMouseButton, CGEventType, CGEventType) {
     }
 }
 
-func performedAccessibilityClick(_ message: [String: Any], _ tree: BuiltTree) throws -> Bool {
+func performedAccessibilityClick(_ message: [String: Any], _ tree: ActionTree) throws -> Bool {
     guard let rawIndex = number(message["elementIndex"]) else { return false }
     let (eventFlags, keys) = combo(from: message)
     if !eventFlags.isEmpty || !keys.isEmpty { return false }
@@ -2214,16 +2524,24 @@ func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ 
 /// - `undoTimeout pid=<pid>`
 /// - `captureEnd cg=<w>x<h> image=<w>x<h> reported=<w>x<h> dt=<ms>`
 /// - `captureMiss wid=<id>`
+// The helper never changes its own environment, so both are read once at start.
+let traceStderrOn = ProcessInfo.processInfo.environment["OPENSKY_TRACE"] == "1"
+let traceFilePath = ProcessInfo.processInfo.environment["OPENSKY_TRACE_FILE"] ?? ""
+
 func traceOn() -> Bool {
-    ProcessInfo.processInfo.environment["OPENSKY_TRACE"] == "1"
+    traceStderrOn
 }
 
-func trace(_ event: String, _ detail: String = "") {
-    let line = String(format: "opensky trace t=%.3f wall=%.3f ", ProcessInfo.processInfo.systemUptime, Date().timeIntervalSince1970) + event + " " + detail + "\n"
+/// With tracing off this returns before building the line. Callers still build `detail`;
+/// the hot ones are guarded by `traceCachedOn`.
+func trace(_ event: String, _ detail: @autoclosure () -> String = "") {
+    guard traceCachedOn else { return }
+    let line = String(format: "opensky trace t=%.3f wall=%.3f ", ProcessInfo.processInfo.systemUptime, Date().timeIntervalSince1970) + event + " " + detail() + "\n"
     if traceOn() {
         fputs(line, stderr)
     }
-    guard let path = ProcessInfo.processInfo.environment["OPENSKY_TRACE_FILE"], !path.isEmpty else { return }
+    let path = traceFilePath
+    guard !path.isEmpty else { return }
     guard let data = line.data(using: .utf8) else { return }
     if !FileManager.default.fileExists(atPath: path) {
         FileManager.default.createFile(atPath: path, contents: nil)
@@ -2257,6 +2575,7 @@ func traceBoot(_ stage: String) {
 }
 
 func traceCG(_ event: String, _ wid: CGWindowID) {
+    guard traceCachedOn else { return }
     if let size = stagePointSize(wid) {
         trace(event, "cg=\(size.0)x\(size.1)")
     } else {
@@ -2294,8 +2613,8 @@ func raiseMinimized(_ window: AXUIElement) {
     }
 }
 
-func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
-    raiseMinimized(tree.windowElement)
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
+    raiseMinimized(try tree.keyWindow().element)
     clearRecentCaret()
     if try performedAccessibilityClick(message, tree) { return }
     if message["accessibilityOnly"] as? Bool == true {
@@ -2310,7 +2629,8 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltT
     let (eventFlags, codes) = try resolvedKeys(message)
     let pid = app.processIdentifier
     if eventFlags.isEmpty && codes.isEmpty {
-        if let (element, action) = elementAtPoint(tree, point, name) {
+        // A point names no element, so the window is walked to find what is under it.
+        if let (element, action) = elementAtPoint(try tree.full(), point, name) {
             for _ in 0..<count {
                 let error = AXUIElementPerformAction(element, action as CFString)
                 if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
@@ -2520,21 +2840,52 @@ func looksLikeKeypad(_ elements: [AXUIElement]) -> Bool {
     return digit && op
 }
 
-func pressButtons(_ tree: BuiltTree, _ value: String) throws -> Bool {
-    if value.isEmpty || !looksLikeKeypad(tree.elements) { return false }
+/// The keypad's buttons come from the last read when it walked the key window (no walk), and
+/// from a fresh walk when it did not, when its buttons are gone, or when one key is missing.
+func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
+    if value.isEmpty { return false }
+    var fromRead = false
+    var buttons: [AXUIElement]
+    if let published = try tree.publishedForKeyWindow() {
+        let read = published.filter { $0.role == "AXButton" }.map(\.element)
+        // A keypad that was replaced since the read (a mode switch) leaves dead references.
+        if read.prefix(3).contains(where: { !elementAlive($0) }) {
+            buttons = try tree.full().elements
+        } else {
+            buttons = read
+            fromRead = true
+        }
+    } else {
+        buttons = try tree.full().elements
+    }
+    if !looksLikeKeypad(buttons) { return false }
     var presses: [AXUIElement] = []
     for character in value {
         let key: Character = character == "\n" || character == "\r" ? "=" : character
-        guard let element = matchingButton(tree.elements, key) else {
+        var found = matchingButton(buttons, key)
+        if found == nil && fromRead {
+            buttons = try tree.full().elements
+            fromRead = false
+            found = matchingButton(buttons, key)
+        }
+        guard let element = found else {
             try fail("type_failed", "No button for \(character)")
         }
         presses.append(element)
     }
+    // Each press used to be followed by a fixed 20 ms. Now the wait ends when the app reports
+    // the press's change (Calculator's display value), and is 20 ms only without one.
+    let watch = pressWatch(tree.pid)
+    defer { watch?.stop() }
     for element in presses {
+        // A notification from the previous press that arrived after its settle ended is
+        // handled here, before the count is taken, so it cannot end this press's wait.
+        if watch != nil { drainRunLoop() }
+        let since = watch?.signal.fired ?? 0
         if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
             try fail("action_failed", "Button press failed")
         }
-        pump(0.02)
+        settle(watch, since: since, cap: 0.02, poll: 0.02)
     }
     return true
 }
@@ -2751,7 +3102,7 @@ func looksLikeUrl(_ value: String) -> Bool {
     return true
 }
 
-func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
+func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
     let value = text(message["text"]) ?? ""
     if value.isEmpty { return }
     if try pressButtons(tree, value) { return }
@@ -3013,11 +3364,15 @@ func clearButton(_ buttons: [AXUIElement], _ allClear: Bool) -> AXUIElement? {
     }
 }
 
+/// A keypad press (Clear, All Clear, a key from press_key). The 50 ms that followed it ends
+/// early when the app reports the change.
 func pressOne(_ element: AXUIElement) throws {
+    let watch = pressWatch(elementPid(element))
+    defer { watch?.stop() }
     if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
         try fail("action_failed", "Button press failed")
     }
-    pump(0.05)
+    settle(watch, since: 0, cap: 0.05, poll: 0.05)
 }
 
 func pressAllClear(_ app: NSRunningApplication) throws -> Bool {
@@ -3102,10 +3457,12 @@ func pressKeypadKey(_ app: NSRunningApplication, _ name: String) throws -> Bool 
     guard let element = buttons.first(where: { rawActions($0).contains("AXPress") && labelMatches(buttonLabels($0), tokens) }) else {
         return false
     }
+    let watch = pressWatch(app.processIdentifier)
+    defer { watch?.stop() }
     if AXUIElementPerformAction(element, "AXPress" as CFString) != .success {
         try fail("action_failed", "Button press failed")
     }
-    pump(0.02)
+    settle(watch, since: 0, cap: 0.02, poll: 0.02)
     return true
 }
 
@@ -3351,7 +3708,7 @@ func attributeText(_ raw: CFTypeRef?) -> String? {
     return nil
 }
 
-func setValue(_ message: [String: Any], _ tree: BuiltTree) throws {
+func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
@@ -3385,7 +3742,7 @@ func setValue(_ message: [String: Any], _ tree: BuiltTree) throws {
     try fail("not_editable", "Element value did not change")
 }
 
-func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: Any] {
+func selectText(_ message: [String: Any], _ tree: ActionTree) throws -> [String: Any] {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let needle = text(message["text"]) ?? ""
@@ -3432,7 +3789,7 @@ func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: 
     return ["start": start, "end": end, "caret": caret]
 }
 
-func secondary(_ message: [String: Any], _ tree: BuiltTree) throws {
+func secondary(_ message: [String: Any], _ tree: ActionTree) throws {
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let action = text(message["action"]) ?? ""
     let wanted = friendlyAction(action)
@@ -3521,20 +3878,32 @@ func clipboardSet(_ message: [String: Any]) {
     board.setString(value, forType: .string)
 }
 
+typealias AXWindowGetter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+/// Looked up once, not on every call.
+let axWindowGetter: AXWindowGetter? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
+    .map { unsafeBitCast($0, to: AXWindowGetter.self) }
+
 func axWindowID(_ element: AXUIElement) -> CGWindowID? {
-    typealias Getter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
-    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
-    let getter = unsafeBitCast(symbol, to: Getter.self)
+    guard let getter = axWindowGetter else { return nil }
     var wid: CGWindowID = 0
     if getter(element, &wid) != .success || wid == 0 { return nil }
     return wid
 }
 
+/// One window's record. Asking for that window alone returns the same record as finding it
+/// in the whole list ([.optionAll]), without copying and bridging every window on the system.
 func cgWindowRecord(_ wid: CGWindowID) -> [String: Any]? {
-    guard let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
-        return nil
+    let matches: ([String: Any]) -> Bool = { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == wid }
+    if wid != 0, let one = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]],
+       let record = one.first(where: matches) {
+        return record
     }
-    return info.first { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == wid }
+    // Nothing for that window alone (a parked or minimized window can answer so): the whole
+    // list, as before, so a window that is there is never missed.
+    guard let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return nil }
+    let record = all.first(where: matches)
+    if traceCachedOn { trace("cgRecordFallback", "wid=\(wid) found=\(record != nil)") }
+    return record
 }
 
 func imageIsBlank(_ image: CGImage) -> Bool {
@@ -4466,6 +4835,92 @@ func runFrameFilterSelfTest() -> Bool {
     return ok
 }
 
+/// OPENSKY_SELF_TEST=1: the helper's decision logic, run with fake clocks and fake elements.
+/// Needs no grant and touches no app.
+func runSelfTest() -> Bool {
+    var ok = true
+    func check(_ name: String, _ condition: Bool) {
+        print("self-test \(condition ? "pass" : "FAIL") \(name)")
+        if !condition { ok = false }
+    }
+    // A fake clock. `idle` sleeps its full slice unless an event (the window) comes first,
+    // the way pump returns early on a notification.
+    func windowWait(appearsAt: Double?) -> (ready: Bool, at: Double, checks: Int) {
+        var clock = 0.0
+        var checks = 0
+        let ready = waitUntil(bound: keyWindowWaitBound, poll: 0.1, now: { clock }, done: {
+            checks += 1
+            return appearsAt.map { clock >= $0 } ?? false
+        }, idle: { slice in
+            if let at = appearsAt, at > clock, at < clock + slice { clock = at } else { clock += slice }
+        })
+        return (ready, clock, checks)
+    }
+    let late = windowWait(appearsAt: 1.0)
+    check("a window that appears after 1 s is waited for and read at 1 s", late.ready && abs(late.at - 1.0) < 0.000_001)
+    let never = windowWait(appearsAt: nil)
+    check("no window within the bound gives up at the bound (no_window follows)", !never.ready && abs(never.at - keyWindowWaitBound) < 0.000_001)
+    let already = windowWait(appearsAt: 0)
+    check("a window that is already there costs one check and no wait", already.ready && already.at == 0 && already.checks == 1)
+    let beyond = windowWait(appearsAt: keyWindowWaitBound + 0.5)
+    check("a window after the bound is not waited for", !beyond.ready && abs(beyond.at - keyWindowWaitBound) < 0.000_001)
+
+    // A press's settle: the change at 4 ms ends a 20 ms cap there; no change waits the cap.
+    func pressSettle(changeAt: Double?) -> Double {
+        var clock = 0.0
+        _ = waitUntil(bound: 0.02, poll: 0.02, now: { clock }, done: { changeAt.map { clock >= $0 } ?? false }, idle: { slice in
+            if let at = changeAt, at > clock, at < clock + slice { clock = at } else { clock += slice }
+        })
+        return clock
+    }
+    check("a press whose change shows at 4 ms waits 4 ms, not 20", abs(pressSettle(changeAt: 0.004) - 0.004) < 0.000_001)
+    check("a press with no change to see waits the old 20 ms", abs(pressSettle(changeAt: nil) - 0.02) < 0.000_001)
+
+    // A scroll that keeps moving: positions over time; the settle must end at the final one.
+    func stillSettle(_ path: [(Double, Double)], cap: Double) -> (at: Double, value: Double) {
+        var clock = 0.0
+        let valueAt: (Double) -> Double = { t in path.last(where: { $0.0 <= t + 0.000_000_1 })?.1 ?? 0 }
+        settleWhenStill(nil, before: 0, cap: cap, quiet: scrollQuietSeconds, poll: 0.005, now: { clock }, read: { valueAt(clock) }, idle: { clock += $0 })
+        return (clock, valueAt(clock))
+    }
+    let smooth = stillSettle([(0, 0), (0.010, 0.1), (0.027, 0.2), (0.044, 0.3), (0.060, 0.35)], cap: 0.5)
+    check("a smooth scroll is read at its end (0.35), not at its first step", abs(smooth.value - 0.35) < 0.000_001 && smooth.at >= 0.060 + scrollQuietSeconds - 0.000_001)
+    let jump = stillSettle([(0, 0), (0.005, 0.4)], cap: 0.5)
+    check("a scroll that lands in one step ends one quiet period after it", abs(jump.value - 0.4) < 0.000_001 && jump.at < 0.005 + scrollQuietSeconds + 0.006)
+    let stuck = stillSettle([(0, 0)], cap: 0.08)
+    check("a scroll that never moves waits the cap", abs(stuck.at - 0.08) < 0.000_001)
+
+    // Index resolution on fake elements: an Int id, a role per id (nil = gone), a name per id.
+    struct Ref { var id: Int; var role: String; var name: String }
+    func resolve(_ index: Int, published: [Ref]?, live: [Int: String], fresh: [Int], names: [Int: String]) -> (found: Int?, walks: Int, changed: Bool) {
+        var walks = 0
+        let outcome = resolveIndexed(index, published: published, reference: { $0.id }, role: { $0.role },
+                                   liveRole: { live[$0] }, walk: { walks += 1; return fresh },
+                                   sameIdentity: { live[$0] == $1.role && names[$0] == $1.name })
+        switch outcome {
+        case .found(let id): return (id, walks, false)
+        case .changed: return (nil, walks, true)
+        case .missing: return (nil, walks, false)
+        }
+    }
+    let read = [Ref(id: 10, role: "AXButton", name: "Seven"), Ref(id: 11, role: "AXButton", name: "Eight"), Ref(id: 12, role: "AXTextArea", name: "")]
+    let alive = resolve(1, published: read, live: [10: "AXButton", 11: "AXButton", 12: "AXTextArea"], fresh: [10, 11, 12], names: [10: "Seven", 11: "Eight"])
+    check("a live reference with its role is used without a walk", alive.found == 11 && alive.walks == 0)
+    // Element 11 is gone; the walk now has a title row first, so Eight is at index 2 as element 21.
+    let stale = resolve(1, published: read, live: [10: "AXButton", 20: "AXStaticText", 21: "AXButton", 12: "AXTextArea"], fresh: [20, 10, 21, 12], names: [10: "Seven", 21: "Eight"])
+    check("a stale reference falls back to one walk and finds the same element", stale.found == 21 && stale.walks == 1)
+    let swapped = resolve(1, published: read, live: [10: "AXButton", 11: "AXGroup", 31: "AXButton", 12: "AXTextArea"], fresh: [10, 31, 12], names: [10: "Seven", 31: "Eight"])
+    check("a live reference whose role changed is not used; the walk finds the same identity", swapped.found == 31 && swapped.walks == 1)
+    // Eight is gone and a different button now sits at index 1: it must not be pressed.
+    let gone = resolve(1, published: read, live: [10: "AXButton", 30: "AXButton", 12: "AXTextArea"], fresh: [10, 30, 12], names: [10: "Seven", 30: "Clear"])
+    check("a stale reference with no same element in the window acts on nothing (window changed)", gone.found == nil && gone.changed && gone.walks == 1)
+    let none = resolve(5, published: read, live: [:], fresh: [40, 41], names: [:])
+    check("an index past the read is looked up in one walk, and past both resolves to nothing (element_not_found)", none.found == nil && none.walks == 1)
+    let unpublished = resolve(1, published: nil, live: [50: "AXButton", 51: "AXButton"], fresh: [50, 51], names: [:])
+    check("with no published read the walk's own index is used", unpublished.found == 51 && unpublished.walks == 1)
+    return ok
+}
+
 struct MinimizedRead {
     var minimized: Bool
     var reason: String
@@ -5287,10 +5742,10 @@ func pageFraction(_ area: AXUIElement, _ bar: AXUIElement, _ vertical: Bool, _ v
     return knobFraction(bar)
 }
 
-func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
     var area: AXUIElement?
     var best = CGFloat.greatestFiniteMagnitude
-    for element in tree.elements where roleName(element) == "AXScrollArea" {
+    for element in try tree.elements(role: "AXScrollArea") {
         guard let frame = axFrame(element), frame.contains(point) else { continue }
         let size = max(frame.width, 1) * max(frame.height, 1)
         if size < best {
@@ -5320,18 +5775,21 @@ func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: Str
     }
     var target = current + (forward ? pages * page : -pages * page)
     if fractional { target = min(1, max(0, target)) }
+    // The bar's value-changed notification wakes the wait; the value is still what decides.
+    let watch = AxWatch(elementPid(bar))
+    watch.watch(bar, ["AXValueChanged"])
+    defer { watch.stop() }
     if abs(target - current) >= 0.0001 {
         let boxed = NSNumber(value: target)
         if AXUIElementSetAttributeValue(bar, AX.value as CFString, boxed) != .success {
             try fail("scroll_failed", "The scroll bar did not move")
         }
     }
-    let deadline = Date().addingTimeInterval(0.5)
-    var after = scrollValue(bar) ?? current
-    while abs(after - current) < 0.0001 && Date() < deadline {
-        pump(0.03)
-        after = scrollValue(bar) ?? after
-    }
+    // Same 0.5 s cap; the value is re-read every 5 ms (was 30 ms) or on the notification, and
+    // the wait ends once it has moved and held still for scrollQuietSeconds (an animated
+    // scroll keeps moving after its first change).
+    settleWhenStill(watch, before: current, cap: 0.5, quiet: scrollQuietSeconds, poll: 0.005, read: { scrollValue(bar) })
+    let after = scrollValue(bar) ?? current
     if abs(after - current) < 0.0001 {
         let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
         if atEnd { return true }
@@ -5364,26 +5822,36 @@ func visiblePoint(_ element: AXUIElement, _ window: CGRect, _ fallback: CGPoint)
     return CGPoint(x: visible.midX, y: visible.midY)
 }
 
-func scrollViewport(_ tree: BuiltTree, _ message: [String: Any], _ vertical: Bool) -> CGFloat {
-    let point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
+/// The smallest scroll area under the point and its span along the scroll; the window's
+/// span and no area when none is there.
+func scrollTarget(_ tree: ActionTree, _ message: [String: Any], _ vertical: Bool) throws -> (span: CGFloat, area: AXUIElement?) {
+    let window = try tree.window
+    let point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
     var best = CGFloat.greatestFiniteMagnitude
-    var span = vertical ? tree.window.height : tree.window.width
-    for element in tree.elements where roleName(element) == "AXScrollArea" {
+    var span = vertical ? window.height : window.width
+    var area: AXUIElement?
+    for element in try tree.elements(role: "AXScrollArea") {
         guard let frame = axFrame(element), frame.contains(point) else { continue }
         let size = max(frame.width, 1) * max(frame.height, 1)
         if size < best {
             best = size
             span = vertical ? frame.height : frame.width
+            area = element
         }
     }
-    return max(span, 1)
+    return (max(span, 1), area)
 }
 
-func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) {
+func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
     let direction = text(message["direction"]) ?? "down"
     let pages = number(message["pages"]) ?? 1
     let vertical = direction == "up" || direction == "down"
-    let viewport = scrollViewport(tree, message, vertical)
+    let target = try scrollTarget(tree, message, vertical)
+    let viewport = target.span
+    let window = try tree.window
+    // The scroll bar of the area under the point, when there is one, shows the scroll landed.
+    let bar = target.area.flatMap { scrollBar($0, vertical) }
+    let before = bar.flatMap(scrollValue)
     let pixels = Int32(max(1, Int((pages * Double(max(viewport, 1))).rounded())))
     var wheel1: Int32 = 0
     var wheel2: Int32 = 0
@@ -5395,11 +5863,24 @@ func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: 
     default: wheel1 = -pixels
     }
     let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0)
-    let x = number(message["x"]) ?? Double(tree.window.midX)
-    let y = number(message["y"]) ?? Double(tree.window.midY)
+    let x = number(message["x"]) ?? Double(window.midX)
+    let y = number(message["y"]) ?? Double(window.midY)
     event?.location = CGPoint(x: x, y: y)
+    guard let bar, let before else {
+        // Nothing accessible shows a wheel scroll here (no scroll area under the point, as
+        // over Calculator's keypad, or a bar without a value), so the fixed 80 ms stays.
+        post(event, app.processIdentifier)
+        pump(0.08)
+        return
+    }
+    let watch = AxWatch(app.processIdentifier)
+    watch.watch(bar, ["AXValueChanged"])
+    defer { watch.stop() }
     post(event, app.processIdentifier)
-    pump(0.08)
+    // At most the old 80 ms; ends once the bar's value has moved and then held still for
+    // scrollQuietSeconds, so a smooth scroll is not read half-way. At the end of the content
+    // it never moves, and the wait is the 80 ms as before.
+    settleWhenStill(watch, before: before, cap: 0.08, quiet: scrollQuietSeconds, poll: 0.005, read: { scrollValue(bar) })
 }
 
 func looksLoading(_ element: AXUIElement) -> Bool {
@@ -5695,13 +6176,15 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["app": publicApp(app)]
     case "lookup_running":
         let query = text(message["query"]) ?? ""
-        if let app = running().first(where: { match($0, query) }) {
+        if let app = firstRunning(where: { match($0, query) }) {
             return ["app": publicApp(app)]
         }
         return ["app": NSNull()]
     case "tree":
         finishPendingUndo()
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        // An app opened from outside (open -g, the person) can be running before its window.
+        waitForKeyWindow(app)
         // The parked walk runs before AXAddToStage. Start the capture stream here so the
         // unpark does not pay stream startup. Front-app and list-only reads do not.
         let tail = text(message["tail"]) ?? ""
@@ -5903,7 +6386,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try click(message, app, try buildTree(app))
+        try click(message, app, try ActionTree.forAction(app))
         return ["ok": true]
     case "drag":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
@@ -5916,15 +6399,18 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        let tree = try buildTree(app)
-        var point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
+        let tree = try ActionTree.forAction(app)
+        let window = try tree.window
+        var point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
         let direction = text(message["direction"]) ?? "down"
         let pages = number(message["pages"]) ?? 1
         if let rawIndex = number(message["elementIndex"]) {
             let index = Int(rawIndex)
-            if index >= 0 && index < tree.elements.count {
-                let element = tree.elements[index]
-                point = visiblePoint(element, tree.window, point)
+            // The index names the last read's element, resolved (and refused) like every
+            // other action's index.
+            do {
+                let element = try elementAt(tree, index)
+                point = visiblePoint(element, window, point)
                 if let area = enclosingScrollArea(element) ?? (roleName(element) == "AXScrollArea" ? element : nil) {
                     if try scrollByAccessibility(tree, CGPoint(x: point.x, y: point.y), direction, pages) {
                         return ["ok": true]
@@ -5933,18 +6419,18 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                         var aimed = message
                         aimed["x"] = point.x
                         aimed["y"] = point.y
-                        scrollWheel(aimed, app, tree)
+                        try scrollWheel(aimed, app, tree)
                         return ["ok": true]
                     }
                 }
             }
         }
         if try scrollByAccessibility(tree, point, direction, pages) { return ["ok": true] }
-        scrollWheel(message, app, tree)
+        try scrollWheel(message, app, tree)
         return ["ok": true]
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try typeText(message, app, try buildTree(app))
+        try typeText(message, app, try ActionTree.forAction(app))
         return ["ok": true]
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
@@ -5952,14 +6438,14 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true, "targeted": true]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try setValue(message, try buildTree(app))
+        try setValue(message, try ActionTree.forAction(app))
         return ["ok": true]
     case "select_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        return try selectText(message, try buildTree(app))
+        return try selectText(message, try ActionTree.forAction(app))
     case "secondary":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try secondary(message, try buildTree(app))
+        try secondary(message, try ActionTree.forAction(app))
         return ["ok": true]
     case "clipboard_get":
         return clipboardGet()
@@ -6105,6 +6591,10 @@ func gitHead() -> String {
 let driverBuild = "motion-clock-7"
 traceBoot("windowServer")
 fputs("opensky driver build=\(driverBuild) git=\(gitHead())\n", stderr)
+
+if ProcessInfo.processInfo.environment["OPENSKY_SELF_TEST"] == "1" {
+    exit(runSelfTest() ? 0 : 1)
+}
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
     exit(runFrameFilterSelfTest() ? 0 : 1)

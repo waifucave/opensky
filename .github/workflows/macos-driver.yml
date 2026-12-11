@@ -34,6 +34,8 @@ jobs:
           test "$ID" = "com.waifucave.opensky.helper"
       - name: Frame filter
         run: OPENSKY_FRAME_FILTER_TEST=1 "$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper"
+      - name: Helper self-test (window wait, element resolution, change waits)
+        run: OPENSKY_SELF_TEST=1 "$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper"
       - name: Driver run loop stays on the main thread
         run: OPENSKY_DRIVER="$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" node scripts/driver-runloop.mjs
       - name: Helper answers over its socket (list_apps must return apps)

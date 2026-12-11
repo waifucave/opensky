@@ -173,6 +173,18 @@ test("an edited title does not move the cached text element", () => {
   assert.equal(resolveCachedElement(published, fresh, 1).name, "Body");
 });
 
+test("a gone element with nothing of its identity left resolves to nothing, not to what sits at its index", () => {
+  const published = [
+    { role: "AXWindow", name: "Doc", alive: true },
+    { role: "AXButton", name: "Delete", alive: false },
+  ];
+  const fresh = [
+    { index: 0, role: "AXWindow", name: "Doc" },
+    { index: 1, role: "AXButton", name: "Send" },
+  ];
+  assert.equal(resolveCachedElement(published, fresh, 1), null);
+});
+
 test("KP_5 then Return in TextEdit is 5 followed by a newline", () => {
   let field = { value: "", caret: 0 };
   field = applyFieldKey(field, "KP_5");

@@ -52,6 +52,17 @@ export function infoPlist({ bundleId, name, version }) {
 `;
 }
 
+// A real identity gets a secure timestamp, which notarization requires. An ad hoc
+// signature ("-") carries no timestamp: codesign accepts the flag there and records none.
+export function signArgs({ sign, bundleId, hardened, keychain, app }) {
+  const args = ["--force", "--sign", sign, "--identifier", bundleId];
+  if (hardened) args.push("--options", "runtime");
+  if (sign !== "-") args.push("--timestamp");
+  if (keychain) args.push("--keychain", keychain);
+  args.push(app);
+  return args;
+}
+
 function run(command, args, { capture = false } = {}) {
   const result = spawnSync(command, args, { stdio: capture ? ["ignore", "pipe", "pipe"] : ["ignore", 2, 2], encoding: "utf8" });
   if (result.error) throw result.error;
@@ -80,11 +91,7 @@ export function buildHelper(options) {
     "-framework", "ScreenCaptureKit",
   ]);
   writeFileSync(path.join(app, "Contents", "Info.plist"), infoPlist({ bundleId, name, version }));
-  const sign = ["--force", "--sign", options.sign, "--identifier", bundleId];
-  if (options.hardened) sign.push("--options", "runtime");
-  if (options.keychain) sign.push("--keychain", options.keychain);
-  sign.push(app);
-  run("codesign", sign);
+  run("codesign", signArgs({ sign: options.sign, bundleId, hardened: options.hardened, keychain: options.keychain, app }));
   const requirement = run("codesign", ["-d", "-r-", app], { capture: true });
   console.log(`built ${app}`);
   console.log(`bundle id ${bundleId}`);

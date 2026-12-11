@@ -1373,6 +1373,8 @@ struct PublishedElement {
 }
 
 var publishedByPid: [pid_t: [PublishedElement]] = [:]
+/// The window each published read walked, to tell whether that read still describes the key window.
+var publishedWindowByPid: [pid_t: AXUIElement] = [:]
 
 func publishTree(_ tree: BuiltTree) {
     let nodes = tree.snapshot["nodes"] as? [[String: Any]] ?? []
@@ -1388,11 +1390,18 @@ func publishTree(_ tree: BuiltTree) {
         ))
     }
     publishedByPid[tree.pid] = items
+    publishedWindowByPid[tree.pid] = tree.windowElement
 }
 
 func elementAlive(_ element: AXUIElement) -> Bool {
+    liveRole(element) != nil
+}
+
+/// The element's role in one accessibility call, or nil when the element is gone.
+func liveRole(_ element: AXUIElement) -> String? {
     var value: CFTypeRef?
-    return AXUIElementCopyAttributeValue(element, AX.role as CFString, &value) == .success && value != nil
+    guard AXUIElementCopyAttributeValue(element, AX.role as CFString, &value) == .success, let value else { return nil }
+    return value as? String ?? ""
 }
 
 func sameIdentity(_ element: AXUIElement, _ item: PublishedElement) -> Bool {
@@ -1406,25 +1415,109 @@ func sameIdentity(_ element: AXUIElement, _ item: PublishedElement) -> Bool {
     return item.subrole.isEmpty || axString(element, "AXSubrole") == item.subrole
 }
 
-func elementAt(_ tree: BuiltTree, _ index: Int) throws -> AXUIElement {
-    if let published = publishedByPid[tree.pid], index >= 0, index < published.count {
+/// The element an action's index names. The index comes from the last read, so that read's own
+/// reference is used while it is alive with the same role: then no walk is needed. Otherwise the
+/// window is walked again and searched for the same identity nearest the index, and last the
+/// fresh walk's own index, as before. Nil when the index is in neither. Generic over the
+/// element so the self-test can run it on fakes.
+func resolveIndexed<E, P>(
+    _ index: Int,
+    published: [P]?,
+    reference: (P) -> E,
+    role: (P) -> String,
+    liveRole: (E) -> String?,
+    walk: () throws -> [E],
+    sameIdentity: (E, P) -> Bool
+) rethrows -> E? {
+    if let published, index >= 0, index < published.count {
         let item = published[index]
-        if elementAlive(item.element), roleName(item.element) == item.role {
-            return item.element
+        if let live = liveRole(reference(item)), live == role(item) {
+            return reference(item)
         }
-        var best: (AXUIElement, Int)?
-        for (offset, candidate) in tree.elements.enumerated() where sameIdentity(candidate, item) {
+        let fresh = try walk()
+        var best: (E, Int)?
+        for (offset, candidate) in fresh.enumerated() where sameIdentity(candidate, item) {
             let distance = abs(offset - index)
-            if best == nil || distance < best!.1 {
-                best = (candidate, distance)
-            }
+            if best == nil || distance < best!.1 { best = (candidate, distance) }
         }
         if let best { return best.0 }
+        return index < fresh.count ? fresh[index] : nil
     }
-    if index >= 0 && index < tree.elements.count {
-        return tree.elements[index]
+    let fresh = try walk()
+    return index >= 0 && index < fresh.count ? fresh[index] : nil
+}
+
+/// What an action needs from the target app: its key window, and the full walk only when
+/// something has to search the window (a stale index, a point click, a different window).
+final class ActionTree {
+    let app: NSRunningApplication
+    var pid: pid_t { app.processIdentifier }
+    private var built: BuiltTree?
+    private var key: (element: AXUIElement, frame: CGRect)?
+
+    init(_ app: NSRunningApplication) { self.app = app }
+
+    /// The key window is read first, so an app without one fails with no_window before
+    /// anything is done, as it did when every action began with a walk.
+    static func forAction(_ app: NSRunningApplication) throws -> ActionTree {
+        let tree = ActionTree(app)
+        _ = try tree.keyWindow()
+        return tree
     }
-    try fail("element_not_found", "No element_index \(index)")
+
+    /// The full walk, done at most once per action.
+    func full() throws -> BuiltTree {
+        if let built { return built }
+        let tree = try buildTree(app)
+        built = tree
+        key = (tree.windowElement, tree.window)
+        return tree
+    }
+
+    /// The key window and its frame. no_window as the walk gives it, so an action on an app
+    /// without a window still fails the same way.
+    func keyWindow() throws -> (element: AXUIElement, frame: CGRect) {
+        if let key { return key }
+        guard let window = focusedWindow(elementApp(app)), let frame = axFrame(window) else {
+            try fail("no_window", "No key window for \(app.localizedName ?? queryName(app))")
+        }
+        key = (window, frame)
+        return (window, frame)
+    }
+
+    var window: CGRect { get throws { try keyWindow().frame } }
+
+    /// The last read's elements, only when that read walked the window that is key now.
+    /// A search over the whole window (a keypad, the scroll area under a point) may use them
+    /// instead of a walk; per-element liveness alone could not see an element added since.
+    func publishedForKeyWindow() throws -> [PublishedElement]? {
+        guard let published = publishedByPid[pid], let readWindow = publishedWindowByPid[pid] else { return nil }
+        if built != nil { return nil }
+        let window = try keyWindow().element
+        return CFEqual(window, readWindow) ? published : nil
+    }
+
+    /// The window's elements of one role: the last read's when it is of this window, else a walk.
+    func elements(role wanted: String) throws -> [AXUIElement] {
+        if let published = try publishedForKeyWindow() {
+            return published.filter { $0.role == wanted }.map(\.element)
+        }
+        return try full().elements.filter { roleName($0) == wanted }
+    }
+}
+
+func elementAt(_ tree: ActionTree, _ index: Int) throws -> AXUIElement {
+    let found = try resolveIndexed(
+        index,
+        published: publishedByPid[tree.pid],
+        reference: { $0.element },
+        role: { $0.role },
+        liveRole: liveRole,
+        walk: { try tree.full().elements },
+        sameIdentity: sameIdentity
+    )
+    guard let found else { try fail("element_not_found", "No element_index \(index)") }
+    return found
 }
 
 func source() -> CGEventSource? {
@@ -1652,7 +1745,7 @@ func buttonKind(_ name: String) -> (CGMouseButton, CGEventType, CGEventType) {
     }
 }
 
-func performedAccessibilityClick(_ message: [String: Any], _ tree: BuiltTree) throws -> Bool {
+func performedAccessibilityClick(_ message: [String: Any], _ tree: ActionTree) throws -> Bool {
     guard let rawIndex = number(message["elementIndex"]) else { return false }
     let (eventFlags, keys) = combo(from: message)
     if !eventFlags.isEmpty || !keys.isEmpty { return false }
@@ -2429,8 +2522,8 @@ func raiseMinimized(_ window: AXUIElement) {
     }
 }
 
-func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
-    raiseMinimized(tree.windowElement)
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
+    raiseMinimized(try tree.keyWindow().element)
     clearRecentCaret()
     if try performedAccessibilityClick(message, tree) { return }
     if message["accessibilityOnly"] as? Bool == true {
@@ -2445,7 +2538,8 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltT
     let (eventFlags, codes) = try resolvedKeys(message)
     let pid = app.processIdentifier
     if eventFlags.isEmpty && codes.isEmpty {
-        if let (element, action) = elementAtPoint(tree, point, name) {
+        // A point names no element, so the window is walked to find what is under it.
+        if let (element, action) = elementAtPoint(try tree.full(), point, name) {
             for _ in 0..<count {
                 let error = AXUIElementPerformAction(element, action as CFString)
                 if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
@@ -2655,12 +2749,35 @@ func looksLikeKeypad(_ elements: [AXUIElement]) -> Bool {
     return digit && op
 }
 
-func pressButtons(_ tree: BuiltTree, _ value: String) throws -> Bool {
-    if value.isEmpty || !looksLikeKeypad(tree.elements) { return false }
+/// The keypad's buttons come from the last read when it walked the key window (no walk), and
+/// from a fresh walk when it did not, when its buttons are gone, or when one key is missing.
+func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
+    if value.isEmpty { return false }
+    var fromRead = false
+    var buttons: [AXUIElement]
+    if let published = try tree.publishedForKeyWindow() {
+        let read = published.filter { $0.role == "AXButton" }.map(\.element)
+        // A keypad that was replaced since the read (a mode switch) leaves dead references.
+        if read.prefix(3).contains(where: { !elementAlive($0) }) {
+            buttons = try tree.full().elements
+        } else {
+            buttons = read
+            fromRead = true
+        }
+    } else {
+        buttons = try tree.full().elements
+    }
+    if !looksLikeKeypad(buttons) { return false }
     var presses: [AXUIElement] = []
     for character in value {
         let key: Character = character == "\n" || character == "\r" ? "=" : character
-        guard let element = matchingButton(tree.elements, key) else {
+        var found = matchingButton(buttons, key)
+        if found == nil && fromRead {
+            buttons = try tree.full().elements
+            fromRead = false
+            found = matchingButton(buttons, key)
+        }
+        guard let element = found else {
             try fail("type_failed", "No button for \(character)")
         }
         presses.append(element)
@@ -2886,7 +3003,7 @@ func looksLikeUrl(_ value: String) -> Bool {
     return true
 }
 
-func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) throws {
+func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
     let value = text(message["text"]) ?? ""
     if value.isEmpty { return }
     if try pressButtons(tree, value) { return }
@@ -3486,7 +3603,7 @@ func attributeText(_ raw: CFTypeRef?) -> String? {
     return nil
 }
 
-func setValue(_ message: [String: Any], _ tree: BuiltTree) throws {
+func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
@@ -3520,7 +3637,7 @@ func setValue(_ message: [String: Any], _ tree: BuiltTree) throws {
     try fail("not_editable", "Element value did not change")
 }
 
-func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: Any] {
+func selectText(_ message: [String: Any], _ tree: ActionTree) throws -> [String: Any] {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let needle = text(message["text"]) ?? ""
@@ -3567,7 +3684,7 @@ func selectText(_ message: [String: Any], _ tree: BuiltTree) throws -> [String: 
     return ["start": start, "end": end, "caret": caret]
 }
 
-func secondary(_ message: [String: Any], _ tree: BuiltTree) throws {
+func secondary(_ message: [String: Any], _ tree: ActionTree) throws {
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let action = text(message["action"]) ?? ""
     let wanted = friendlyAction(action)
@@ -4635,6 +4752,28 @@ func runSelfTest() -> Bool {
     check("a window that is already there costs one check and no wait", already.ready && already.at == 0 && already.checks == 1)
     let beyond = windowWait(appearsAt: keyWindowWaitBound + 0.5)
     check("a window after the bound is not waited for", !beyond.ready && abs(beyond.at - keyWindowWaitBound) < 0.000_001)
+
+    // Index resolution on fake elements: an Int id, a role per id (nil = gone), a name per id.
+    struct Ref { var id: Int; var role: String; var name: String }
+    func resolve(_ index: Int, published: [Ref]?, live: [Int: String], fresh: [Int], names: [Int: String]) -> (found: Int?, walks: Int) {
+        var walks = 0
+        let found = resolveIndexed(index, published: published, reference: { $0.id }, role: { $0.role },
+                                   liveRole: { live[$0] }, walk: { walks += 1; return fresh },
+                                   sameIdentity: { live[$0] == $1.role && names[$0] == $1.name })
+        return (found, walks)
+    }
+    let read = [Ref(id: 10, role: "AXButton", name: "Seven"), Ref(id: 11, role: "AXButton", name: "Eight"), Ref(id: 12, role: "AXTextArea", name: "")]
+    let alive = resolve(1, published: read, live: [10: "AXButton", 11: "AXButton", 12: "AXTextArea"], fresh: [10, 11, 12], names: [10: "Seven", 11: "Eight"])
+    check("a live reference with its role is used without a walk", alive.found == 11 && alive.walks == 0)
+    // Element 11 is gone; the walk now has a title row first, so Eight is at index 2 as element 21.
+    let stale = resolve(1, published: read, live: [10: "AXButton", 20: "AXStaticText", 21: "AXButton", 12: "AXTextArea"], fresh: [20, 10, 21, 12], names: [10: "Seven", 21: "Eight"])
+    check("a stale reference falls back to one walk and finds the same element", stale.found == 21 && stale.walks == 1)
+    let swapped = resolve(1, published: read, live: [10: "AXButton", 11: "AXGroup", 12: "AXTextArea"], fresh: [10, 31, 12], names: [10: "Seven", 31: "Eight"])
+    check("a live reference whose role changed is not used; the walk finds the same identity", swapped.found == 31 && swapped.walks == 1)
+    let none = resolve(5, published: read, live: [:], fresh: [40, 41], names: [:])
+    check("an index past the read is looked up in one walk, and past both resolves to nothing (element_not_found)", none.found == nil && none.walks == 1)
+    let unpublished = resolve(1, published: nil, live: [50: "AXButton", 51: "AXButton"], fresh: [50, 51], names: [:])
+    check("with no published read the walk's own index is used", unpublished.found == 51 && unpublished.walks == 1)
     return ok
 }
 
@@ -5459,10 +5598,10 @@ func pageFraction(_ area: AXUIElement, _ bar: AXUIElement, _ vertical: Bool, _ v
     return knobFraction(bar)
 }
 
-func scrollByAccessibility(_ tree: BuiltTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
     var area: AXUIElement?
     var best = CGFloat.greatestFiniteMagnitude
-    for element in tree.elements where roleName(element) == "AXScrollArea" {
+    for element in try tree.elements(role: "AXScrollArea") {
         guard let frame = axFrame(element), frame.contains(point) else { continue }
         let size = max(frame.width, 1) * max(frame.height, 1)
         if size < best {
@@ -5536,11 +5675,12 @@ func visiblePoint(_ element: AXUIElement, _ window: CGRect, _ fallback: CGPoint)
     return CGPoint(x: visible.midX, y: visible.midY)
 }
 
-func scrollViewport(_ tree: BuiltTree, _ message: [String: Any], _ vertical: Bool) -> CGFloat {
-    let point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
+func scrollViewport(_ tree: ActionTree, _ message: [String: Any], _ vertical: Bool) throws -> CGFloat {
+    let window = try tree.window
+    let point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
     var best = CGFloat.greatestFiniteMagnitude
-    var span = vertical ? tree.window.height : tree.window.width
-    for element in tree.elements where roleName(element) == "AXScrollArea" {
+    var span = vertical ? window.height : window.width
+    for element in try tree.elements(role: "AXScrollArea") {
         guard let frame = axFrame(element), frame.contains(point) else { continue }
         let size = max(frame.width, 1) * max(frame.height, 1)
         if size < best {
@@ -5551,11 +5691,12 @@ func scrollViewport(_ tree: BuiltTree, _ message: [String: Any], _ vertical: Boo
     return max(span, 1)
 }
 
-func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) {
+func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
     let direction = text(message["direction"]) ?? "down"
     let pages = number(message["pages"]) ?? 1
     let vertical = direction == "up" || direction == "down"
-    let viewport = scrollViewport(tree, message, vertical)
+    let viewport = try scrollViewport(tree, message, vertical)
+    let window = try tree.window
     let pixels = Int32(max(1, Int((pages * Double(max(viewport, 1))).rounded())))
     var wheel1: Int32 = 0
     var wheel2: Int32 = 0
@@ -5567,8 +5708,8 @@ func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: 
     default: wheel1 = -pixels
     }
     let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0)
-    let x = number(message["x"]) ?? Double(tree.window.midX)
-    let y = number(message["y"]) ?? Double(tree.window.midY)
+    let x = number(message["x"]) ?? Double(window.midX)
+    let y = number(message["y"]) ?? Double(window.midY)
     event?.location = CGPoint(x: x, y: y)
     post(event, app.processIdentifier)
     pump(0.08)
@@ -6077,7 +6218,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try click(message, app, try buildTree(app))
+        try click(message, app, try ActionTree.forAction(app))
         return ["ok": true]
     case "drag":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
@@ -6090,15 +6231,16 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        let tree = try buildTree(app)
-        var point = CGPoint(x: number(message["x"]) ?? Double(tree.window.midX), y: number(message["y"]) ?? Double(tree.window.midY))
+        let tree = try ActionTree.forAction(app)
+        let window = try tree.window
+        var point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
         let direction = text(message["direction"]) ?? "down"
         let pages = number(message["pages"]) ?? 1
         if let rawIndex = number(message["elementIndex"]) {
             let index = Int(rawIndex)
-            if index >= 0 && index < tree.elements.count {
-                let element = tree.elements[index]
-                point = visiblePoint(element, tree.window, point)
+            // The index names the last read's element, resolved like every other action's index.
+            if index >= 0, let element = try? elementAt(tree, index) {
+                point = visiblePoint(element, window, point)
                 if let area = enclosingScrollArea(element) ?? (roleName(element) == "AXScrollArea" ? element : nil) {
                     if try scrollByAccessibility(tree, CGPoint(x: point.x, y: point.y), direction, pages) {
                         return ["ok": true]
@@ -6107,18 +6249,18 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                         var aimed = message
                         aimed["x"] = point.x
                         aimed["y"] = point.y
-                        scrollWheel(aimed, app, tree)
+                        try scrollWheel(aimed, app, tree)
                         return ["ok": true]
                     }
                 }
             }
         }
         if try scrollByAccessibility(tree, point, direction, pages) { return ["ok": true] }
-        scrollWheel(message, app, tree)
+        try scrollWheel(message, app, tree)
         return ["ok": true]
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try typeText(message, app, try buildTree(app))
+        try typeText(message, app, try ActionTree.forAction(app))
         return ["ok": true]
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
@@ -6126,14 +6268,14 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true, "targeted": true]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try setValue(message, try buildTree(app))
+        try setValue(message, try ActionTree.forAction(app))
         return ["ok": true]
     case "select_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        return try selectText(message, try buildTree(app))
+        return try selectText(message, try ActionTree.forAction(app))
     case "secondary":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try secondary(message, try buildTree(app))
+        try secondary(message, try ActionTree.forAction(app))
         return ["ok": true]
     case "clipboard_get":
         return clipboardGet()

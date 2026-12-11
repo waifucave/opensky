@@ -88,6 +88,10 @@ for (const [label, entry] of [["before (no cache)", old], ["after (cache)", neu]
 // the helper itself, so this needs a regular app: phase B only (`--launch-app Calculator`).
 const launchApp = flag(argv, "launch-app", null);
 if (launchApp) {
+  const runningNow = (await neu.c.request("list_apps", { runningOnly: true })).apps;
+  const wanted = String(launchApp).toLowerCase();
+  const isIt = (app) => String(app.displayName).toLowerCase() === wanted || String(app.id).toLowerCase() === wanted;
+  assert.ok(!runningNow.some(isIt), `${launchApp} is already running: the launch check needs it closed`);
   const hit = await timedList(neu, false);
   assert.ok((hit.timing?.waitMs ?? 99) < 20, `expected a hit, waitMs=${hit.timing?.waitMs}`);
   const opened = spawn("/usr/bin/open", ["-g", "-a", String(launchApp)], { stdio: "ignore" });
@@ -96,6 +100,12 @@ if (launchApp) {
   const afterLaunch = await timedList(neu, false);
   run.note(`after ${launchApp} launched: Spotlight queried again (waitMs)`, afterLaunch.timing?.waitMs);
   assert.ok((afterLaunch.timing?.waitMs ?? 0) >= 20, "an app launch did not drop the cache");
+  // Quit the app this check launched, by exact pid.
+  const pid = (await neu.c.request("list_apps", { runningOnly: true })).apps.find(isIt)?.pid;
+  if (pid) {
+    process.kill(pid, "SIGTERM");
+    run.note(`quit ${launchApp}`, pid);
+  }
 } else {
   run.note("invalidation by app launch", "not checked: needs a regular app launch (phase B, --launch-app)");
 }

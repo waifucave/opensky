@@ -49,7 +49,7 @@ The browser code (`src/browser/*`) is excluded: MOSS mode refuses browser surfac
 | 32 | `takeStageWindows` :4755 | poll 2 ms, cap 1.5 s for `SCShareableContent` | P | **every fresh screenshot** | cache the content between captures and refresh on window-list change |
 | 33 | `scrollByAccessibility` :5064 | poll 30 ms, cap 500 ms | P | every accessibility scroll | `kAXValueChanged` on the scroll bar |
 | 34 | `scrollWheel` :5137 | **80 ms after the wheel event** | U | every wheel scroll (no settable scroll bar, web areas) | the scrolled element's position/value change |
-| 35 | `spotlightApps` :5183 | poll 20 ms, cap 1.5 s | P | **every `list_apps`**, both `runningOnly` modes; also sky's app lookup when `lookup_running` misses | the query's finish is already the event; the cost is the query itself (measured ~120–145 ms on Beta): cache its result for a few seconds |
+| 35 | `spotlightApps` :5183 | poll 20 ms, cap 1.5 s | P | **every `list_apps`**, both `runningOnly` modes; also sky's app lookup when `lookup_running` misses | the query's finish is already the event; the cost is the query itself (measured ~120–145 ms on an M1 test Mac): cache its result for a few seconds |
 | 36 | `main_actor_ping` :5363 | poll 1 ms | — | diagnostic only | — |
 
 ### Not a wait, but per-request work worth naming

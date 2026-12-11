@@ -33,6 +33,7 @@ refuseIfBusy();
 const N = Number(flag(argv, "n", dryRun ? 3 : 10));
 const wanted = String(flag(argv, "apps", "calculator,textedit,finder,safari")).split(",").filter(Boolean);
 const fixtures = path.resolve(String(flag(argv, "fixtures", workDir())));
+const startedHere = new Map();
 const run = createRun(dryRun ? "phase-b-dry" : "phase-b", { N, apps: wanted, dryRun });
 
 /** 3,000 empty files for Finder, and a ~10,000-element local HTML page for Safari. */
@@ -47,9 +48,19 @@ export function makeFixtures(dir) {
   for (let i = 0; i < 2000; i += 1) {
     rows.push(`<tr><td>${i}</td><td><a href="#r${i}">row ${i}</a></td><td><button>go ${i}</button></td><td><input value="v${i}"></td></tr>`);
   }
+  writeFileSync(path.join(dir, "opensky-bench.txt"), "OPENSKY BENCH DOCUMENT\n" + "a line of text\n".repeat(80));
   const page = path.join(dir, "big.html");
   writeFileSync(page, `<!doctype html><html><head><meta charset="utf-8"><title>OpenSky big page</title></head><body><h1>OpenSky big page</h1><p>About 10,000 elements, local, no network.</p><table>${rows.join("")}</table></body></html>\n`);
-  return { many, page };
+  return { many, page, note: path.join(dir, "opensky-bench.txt") };
+}
+
+/** Running apps with pids, from the helper (list_apps runningOnly). */
+async function runningApps(backend) {
+  try {
+    return await backend.listApps({ all: false });
+  } catch {
+    return [];
+  }
 }
 
 function openInBackground(args) {
@@ -88,7 +99,7 @@ function report(prefix, acc) {
 }
 
 async function measureApp(h, key) {
-  const config = dryRun ? { ...TASK_APPS.memory } : TASK_APPS[key];
+  const config = dryRun ? { ...TASK_APPS.memory } : { ...TASK_APPS[key], window: key === "calculator" ? "Calculator" : TASK_APPS[key].window };
   const prefix = `[${key}${dryRun ? " dry" : ""}]`;
   const must = async (code) => {
     const result = await h.js(code);
@@ -97,6 +108,20 @@ async function measureApp(h, key) {
   };
   await h.reset();
   await must(`const app = await cua.getApp(${JSON.stringify(config.app)})\n${"function pick(text, source) { if (!source) return null; const re = new RegExp(source, \"m\"); const line = String(text).split(\"\\n\").find((row) => re.test(row)); return line ? Number(line.trim().split(\" \")[0]) : null; }"}`);
+  if (!dryRun) {
+    // Act only on the window opened for this run, and only in apps this run started (Finder
+    // excepted: it always runs; only its window for our folder is clicked and scrolled, never typed into).
+    const head = (await must("nodeRepl.write((await app.getAXState({ disableDiffing: true, emit: false })).split(\"\\n\")[0])")).text;
+    const ours = head.includes(`Window: ${JSON.stringify(config.window)}`);
+    // Finder and Safari may already run: our own window (a folder, a page) is acted on, never typed into.
+    const started = key === "finder" || key === "safari" || startedHere.has(key);
+    if (!ours || !started) {
+      run.note(`${prefix} skipped`, `window ours=${ours} (read: ${head.slice(0, 120)}), started by this run=${started}`);
+      return;
+    }
+    const win = [...h.sky.trees.values()].at(-1)?.window;
+    if (win?.width && win?.height) config.point = [Math.floor(win.width / 2), Math.floor(win.height / 2)];
+  }
   const tree = SAMPLES("tree walk (getAXState full, no picture)");
   const shot = SAMPLES("window screenshot (getScreenshot)");
   const click = SAMPLES("click");
@@ -105,9 +130,9 @@ async function measureApp(h, key) {
   for (let i = 0; i < N; i += 1) {
     add(tree, await must("const full = await app.getAXState({ disableDiffing: true, emit: false })\nnodeRepl.write(String(full.length))"));
     add(shot, await must("await app.getScreenshot({ emit: false })"));
-    add(click, await must(`await app.click(pick(full, ${JSON.stringify(config.text)}) ?? pick(full, ${JSON.stringify(config.button)}) ?? [10, 10])`));
+    add(click, await must(`await app.click(pick(full, ${JSON.stringify(config.text)}) ?? pick(full, ${JSON.stringify(config.button)}) ?? ${JSON.stringify(config.point ?? [10, 10])})`));
     if (config.line != null) add(type, await must(`await app.typeText(${JSON.stringify(config.line)})`));
-    add(scroll, await must(`await app.scroll(pick(full, ${JSON.stringify(config.scroll)}) ?? [40, 40], "down", 1)`));
+    add(scroll, await must(`await app.scroll(pick(full, ${JSON.stringify(config.scroll)}) ?? ${JSON.stringify(config.point ?? [40, 40])}, "down", 1)`));
   }
   for (const acc of [tree, shot, click, type, scroll]) if (acc.total.length) report(prefix, acc);
   const task = SAMPLES("10-step task (10 cells)");
@@ -139,15 +164,34 @@ if (dryRun) {
     console.error("--socket <path> is required for phase B");
     process.exit(2);
   }
-  const { many, page } = makeFixtures(fixtures);
-  if (wanted.includes("finder")) openInBackground([many]);
-  if (wanted.includes("safari")) openInBackground(["-a", "Safari", `file://${page}`]);
+  const { many, page, note } = makeFixtures(fixtures);
   h = await createHarness({ backend: "helper", socket, app: helperApp });
+  const before = await runningApps(h.backend);
+  const bundles = { calculator: "com.apple.calculator", textedit: "com.apple.TextEdit", safari: "com.apple.Safari" };
+  for (const [key, bundle] of Object.entries(bundles)) {
+    if (wanted.includes(key) && !before.some((app) => app.id === bundle)) startedHere.set(key, bundle);
+  }
+  run.note("apps started by this run", [...startedHere.values()]);
+  if (wanted.includes("finder")) openInBackground([many]);
+  if (wanted.includes("textedit") && startedHere.has("textedit")) openInBackground(["-b", "com.apple.TextEdit", note]);
+  if (wanted.includes("calculator") && startedHere.has("calculator")) openInBackground(["-b", "com.apple.calculator"]);
+  if (wanted.includes("safari")) openInBackground(["-b", "com.apple.Safari", page]);
+  await new Promise((resolve) => setTimeout(resolve, 3000));
 }
 for (const key of wanted) {
   if (!TASK_APPS[key]) throw new Error(`unknown app ${key}`);
   await measureApp(h, key);
   if (dryRun) break;
+}
+if (!dryRun) {
+  // Quit only the apps this run started, by exact pid.
+  const after = await runningApps(h.backend);
+  for (const [key, bundle] of startedHere) {
+    const pid = after.find((app) => app.id === bundle)?.pid;
+    if (pid) {
+      try { process.kill(pid, "SIGTERM"); run.note(`quit ${key}`, pid); } catch {}
+    }
+  }
 }
 await h.close();
 run.save();

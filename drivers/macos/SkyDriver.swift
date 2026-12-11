@@ -394,7 +394,11 @@ func publicApp(_ app: NSRunningApplication) -> [String: Any] {
 }
 
 func match(_ app: NSRunningApplication, _ query: String) -> Bool {
-    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    match(app, query, query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current))
+}
+
+/// `folded` is the query folded once by the caller, not once per running app.
+func match(_ app: NSRunningApplication, _ query: String, _ folded: String) -> Bool {
     let values = [app.bundleIdentifier ?? "", app.localizedName ?? "", app.bundleURL?.path ?? ""]
     return values.contains { value in
         value == query || value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) == folded
@@ -433,7 +437,8 @@ func applicationURL(_ query: String) -> URL? {
 }
 
 func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
-    if let app = running().first(where: { match($0, query) }) { return app }
+    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    if let app = running().first(where: { match($0, query, folded) }) { return app }
     guard launch else { try fail("app_not_found", "No running app matches \(query)") }
     guard let url = applicationURL(query) else { try fail("app_not_found", "No app matches \(query)") }
     let config = NSWorkspace.OpenConfiguration()
@@ -798,23 +803,29 @@ func attributedMarkdown(_ element: AXUIElement) -> (text: String, rich: Bool)? {
 }
 
 func userInputLabel(_ element: AXUIElement) -> String {
-    guard let raw = axCopy(element, "AXUserInputLabels") else { return "" }
+    userInputLabel(raw: axCopy(element, "AXUserInputLabels"))
+}
+
+func userInputLabel(raw: CFTypeRef?) -> String {
+    guard let raw else { return "" }
     if let list = raw as? [String] { return list.first ?? "" }
     if let list = raw as? NSArray, let first = list.firstObject as? String { return first }
     return ""
 }
 
 /// Preview's zoom segments answer AXValueDescription when asked directly. The name is absent from AXAttributeNames.
-func detailLabel(_ element: AXUIElement, _ inToolbar: Bool) -> String {
-    let labels = userInputLabel(element)
+/// `labels` is AXUserInputLabels as the walk's batched read already returned it.
+func detailLabel(_ element: AXUIElement, _ inToolbar: Bool, _ labels: String) -> String {
     if !labels.isEmpty || !inToolbar { return labels }
     return axString(element, "AXValueDescription")
 }
 
-func axDumpEnabled() -> Bool {
-    if ProcessInfo.processInfo.environment["OPENSKY_DUMP_AX"] == "1" { return true }
-    return CommandLine.arguments.contains("--dump-ax")
-}
+// Read once: `ProcessInfo.environment` builds a new dictionary on every call, and this was
+// asked once per node of every walk.
+let axDumpCached = ProcessInfo.processInfo.environment["OPENSKY_DUMP_AX"] == "1"
+    || CommandLine.arguments.contains("--dump-ax")
+
+@inline(__always) func axDumpEnabled() -> Bool { axDumpCached }
 
 func dumpAccessibility(_ element: AXUIElement, _ info: AxSnapshot, _ toolbar: Bool) {
     let role = info.role
@@ -932,12 +943,16 @@ struct AxSnapshot {
     var subrole = ""
     var orientation = ""
     var children: [AXUIElement] = []
+    var roleDescription = ""
+    var inputLabels = ""
 }
 
 let batchedAttributes = [
     AX.role, AX.title, AX.description, AX.value, AX.help, AX.identifier, AX.url,
     AX.position, AX.size, AX.enabled, AX.expanded, AX.selected, "AXDisclosed", AX.children,
     "AXSubrole", AX.orientation,
+    // Read in the same call rather than as two more round trips per node.
+    "AXRoleDescription", "AXUserInputLabels",
 ]
 
 func cfBool(_ raw: CFTypeRef?) -> Bool? {
@@ -1003,7 +1018,9 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
             disclosed: boolAttr(element, "AXDisclosed"),
             subrole: axString(element, "AXSubrole"),
             orientation: axString(element, AX.orientation),
-            children: children(element)
+            children: children(element),
+            roleDescription: axString(element, "AXRoleDescription"),
+            inputLabels: userInputLabel(element)
         )
     }
     let valueRaw = item(3)
@@ -1032,7 +1049,9 @@ func readSnapshot(_ element: AXUIElement) -> AxSnapshot {
         disclosed: cfBool(item(12)),
         subrole: item(14) as? String ?? "",
         orientation: item(15) as? String ?? "",
-        children: cfChildren(item(13))
+        children: cfChildren(item(13)),
+        roleDescription: item(16) as? String ?? "",
+        inputLabels: userInputLabel(raw: item(17))
     )
 }
 
@@ -1197,12 +1216,12 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
             "help": info.help,
             "identifier": info.identifier,
             "subrole": info.subrole,
-            "roleDescription": axString(element, "AXRoleDescription"),
+            "roleDescription": info.roleDescription,
             "orientation": info.orientation,
             "url": info.url,
             "value": storedValue,
             "rich": rich,
-            "details": detailLabel(element, inToolbar),
+            "details": detailLabel(element, inToolbar, info.inputLabels),
             "bounds": [
                 "x": Int(rect.minX - frame.minX),
                 "y": Int(rect.minY - frame.minY),
@@ -2321,16 +2340,24 @@ func undoStripFocusSteal(_ previous: NSRunningApplication, _ ownerPid: pid_t, _ 
 /// - `undoTimeout pid=<pid>`
 /// - `captureEnd cg=<w>x<h> image=<w>x<h> reported=<w>x<h> dt=<ms>`
 /// - `captureMiss wid=<id>`
+// The helper never changes its own environment, so both are read once at start.
+let traceStderrOn = ProcessInfo.processInfo.environment["OPENSKY_TRACE"] == "1"
+let traceFilePath = ProcessInfo.processInfo.environment["OPENSKY_TRACE_FILE"] ?? ""
+
 func traceOn() -> Bool {
-    ProcessInfo.processInfo.environment["OPENSKY_TRACE"] == "1"
+    traceStderrOn
 }
 
-func trace(_ event: String, _ detail: String = "") {
-    let line = String(format: "opensky trace t=%.3f wall=%.3f ", ProcessInfo.processInfo.systemUptime, Date().timeIntervalSince1970) + event + " " + detail + "\n"
+/// With tracing off this returns before building the line. Callers still build `detail`;
+/// the hot ones are guarded by `traceCachedOn`.
+func trace(_ event: String, _ detail: @autoclosure () -> String = "") {
+    guard traceCachedOn else { return }
+    let line = String(format: "opensky trace t=%.3f wall=%.3f ", ProcessInfo.processInfo.systemUptime, Date().timeIntervalSince1970) + event + " " + detail() + "\n"
     if traceOn() {
         fputs(line, stderr)
     }
-    guard let path = ProcessInfo.processInfo.environment["OPENSKY_TRACE_FILE"], !path.isEmpty else { return }
+    let path = traceFilePath
+    guard !path.isEmpty else { return }
     guard let data = line.data(using: .utf8) else { return }
     if !FileManager.default.fileExists(atPath: path) {
         FileManager.default.createFile(atPath: path, contents: nil)
@@ -2364,6 +2391,7 @@ func traceBoot(_ stage: String) {
 }
 
 func traceCG(_ event: String, _ wid: CGWindowID) {
+    guard traceCachedOn else { return }
     if let size = stagePointSize(wid) {
         trace(event, "cg=\(size.0)x\(size.1)")
     } else {
@@ -3628,17 +3656,22 @@ func clipboardSet(_ message: [String: Any]) {
     board.setString(value, forType: .string)
 }
 
+typealias AXWindowGetter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+/// Looked up once, not on every call.
+let axWindowGetter: AXWindowGetter? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
+    .map { unsafeBitCast($0, to: AXWindowGetter.self) }
+
 func axWindowID(_ element: AXUIElement) -> CGWindowID? {
-    typealias Getter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
-    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
-    let getter = unsafeBitCast(symbol, to: Getter.self)
+    guard let getter = axWindowGetter else { return nil }
     var wid: CGWindowID = 0
     if getter(element, &wid) != .success || wid == 0 { return nil }
     return wid
 }
 
+/// One window's record. Asking for that window alone returns the same record as finding it
+/// in the whole list ([.optionAll]), without copying and bridging every window on the system.
 func cgWindowRecord(_ wid: CGWindowID) -> [String: Any]? {
-    guard let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+    guard wid != 0, let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]] else {
         return nil
     }
     return info.first { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == wid }

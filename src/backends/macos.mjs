@@ -44,8 +44,67 @@ export function createMacosClient(options = {}) {
   return new DriverClient(binary, []);
 }
 
+const GRANT_PLACES = {
+  accessibility: ["Accessibility", "Accessibility"],
+  screenRecording: ["Screen Recording", "Screen & System Audio Recording"],
+};
+
+function missingGrants(state) {
+  return Object.keys(GRANT_PLACES).filter((name) => state?.[name] !== true);
+}
+
+function grantWords(missing, asked) {
+  const names = missing.map((name) => GRANT_PLACES[name][0]);
+  const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names[0];
+  const where = missing
+    .map((name) => `System Settings > Privacy & Security > ${GRANT_PLACES[name][1]}`)
+    .join(" and ");
+  const lead = asked
+    ? `macOS is asking for ${list} for OpenSky Helper.`
+    : `OpenSky Helper does not have ${list} yet.`;
+  return `${lead} Turn it on in ${where} (add OpenSky Helper with + if it is not listed), then run the code again. Nothing was done in the app.`;
+}
+
+// MOSS mode: the helper starts at the first call, so macOS's prompts for its permissions come then too. Until both
+// grants are there, a request is answered in words and not sent; the helper is asked to show macOS's prompts once for
+// this server, and later requests only look (a ping without a prompt) and say again what is missing. Once both are
+// there, requests go straight through.
+export function guardGrants(client, { dontLaunch = false } = {}) {
+  const request = client.request.bind(client);
+  let granted = false;
+  let asked = false;
+  client.request = async (cmd, params, timeoutMs) => {
+    if (granted || cmd === "ping") return request(cmd, params, timeoutMs);
+    let state;
+    try {
+      state = await request("ping", { prompt: false });
+    } catch (error) {
+      if (dontLaunch && error?.code === "driver_unavailable") {
+        throw new SkyError(
+          "driver_unavailable",
+          "OpenSky Helper is not running and MOSS could not start it (MOSS's log for this plugin says why). Try again, or turn OpenSky off and on in MOSS.",
+        );
+      }
+      throw error;
+    }
+    const missing = missingGrants(state);
+    if (!missing.length) {
+      granted = true;
+      return request(cmd, params, timeoutMs);
+    }
+    const first = !asked;
+    asked = true;
+    if (first) await request("ping", { prompt: true }).catch(() => {});
+    throw new SkyError("permission_missing", grantWords(missing, first), { missing });
+  };
+  return client;
+}
+
 export function createMacosBackend(options = {}) {
   const client = createMacosClient(options);
+  if (options.grants === true && client instanceof SocketClient) {
+    guardGrants(client, { dontLaunch: !client.appPath });
+  }
   // Measurement only: see onReply in driver-client.mjs.
   if (typeof options.onReply === "function") client.onReply = options.onReply;
   return {

@@ -47,7 +47,7 @@ if (command === "repl") {
     console.error("OPENSKY_HELPER_SOCKET is not set. In MOSS mode the app helper is reached over that socket.");
     process.exit(2);
   }
-  const sky = await createSky({ backendName: chosen });
+  const sky = await createSky({ backendName: chosen, grants: host === HOST_MOSS });
   await serveStdio(sky, { host });
 } else if (command === "doctor") {
   const sky = await createSky({ backendName });

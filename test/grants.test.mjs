@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { guardGrants } from "../src/backends/macos.mjs";
+import { SkyError } from "../src/errors.mjs";
+
+// A client stand-in: records each request and answers pings from `state`.
+function fakeClient(state) {
+  const calls = [];
+  return {
+    calls,
+    state,
+    async request(cmd, params = {}) {
+      calls.push({ cmd, ...params });
+      if (cmd === "ping") return { ...state, platform: "macos" };
+      return { ok: true, cmd };
+    },
+  };
+}
+
+const pings = (client) => client.calls.filter((c) => c.cmd === "ping");
+
+test("with both grants, the first request goes through after one look, and later ones go straight", async () => {
+  const client = guardGrants(fakeClient({ accessibility: true, screenRecording: true }));
+  assert.equal((await client.request("list_apps")).cmd, "list_apps");
+  assert.equal((await client.request("tree")).cmd, "tree");
+  assert.deepEqual(pings(client).map((c) => c.prompt), [false]);
+});
+
+test("a missing grant is answered in words naming it and where to give it, and the request is not sent", async () => {
+  const client = guardGrants(fakeClient({ accessibility: true, screenRecording: false }));
+  await assert.rejects(client.request("screenshot"), (error) => {
+    assert.ok(error instanceof SkyError);
+    assert.equal(error.code, "permission_missing");
+    assert.match(error.message, /Screen Recording/);
+    assert.match(error.message, /System Settings > Privacy & Security > Screen & System Audio Recording/);
+    assert.match(error.message, /offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own/);
+    assert.doesNotMatch(error.message, /Accessibility/);
+    return true;
+  });
+  assert.equal(client.calls.some((c) => c.cmd === "screenshot"), false);
+});
+
+test("Accessibility alone: where to turn it on, that it takes effect at once, and no quit-and-reopen step", async () => {
+  const client = guardGrants(fakeClient({ accessibility: false, screenRecording: true }));
+  await assert.rejects(client.request("click"), (error) => {
+    assert.match(error.message, /System Settings > Privacy & Security > Accessibility/);
+    assert.match(error.message, /takes effect at once/);
+    assert.doesNotMatch(error.message, /quit and reopen|Screen Recording/);
+    return true;
+  });
+});
+
+test("after Screen Recording is turned on and the helper came back, the next call looks without prompting and goes through", async () => {
+  const client = guardGrants(fakeClient({ accessibility: true, screenRecording: false }));
+  await assert.rejects(client.request("screenshot"), /Screen Recording/);
+  // macOS still says no until the helper is restarted: said again, no second prompt.
+  await assert.rejects(client.request("screenshot"), /Screen Recording/);
+  client.state.screenRecording = true;
+  assert.equal((await client.request("screenshot")).cmd, "screenshot");
+  assert.deepEqual(pings(client).map((c) => c.prompt), [false, true, false, false]);
+});
+
+test("macOS is asked to show its prompts once; later calls look without prompting and say it again", async () => {
+  const client = guardGrants(fakeClient({ accessibility: false, screenRecording: false }));
+  const messages = [];
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(client.request("click"), (error) => {
+      messages.push(error.message);
+      return true;
+    });
+  }
+  assert.deepEqual(pings(client).map((c) => c.prompt), [false, true, false, false]);
+  for (const m of messages) {
+    assert.match(m, /Accessibility and Screen Recording/);
+    assert.match(m, /Privacy & Security > Accessibility \(add it with \+ if it is not listed\)\. It takes effect at once\. Turn on OpenSky Helper in System Settings > Privacy & Security > Screen & System Audio Recording/);
+  }
+  assert.match(messages[0], /^macOS is asking for/);
+  assert.match(messages[1], /^OpenSky Helper does not have/);
+});
+
+test("once the person grants them, the next request goes through and nothing is asked again", async () => {
+  const client = guardGrants(fakeClient({ accessibility: false, screenRecording: false }));
+  await assert.rejects(client.request("click"), /Accessibility/);
+  client.state.accessibility = true;
+  client.state.screenRecording = true;
+  assert.equal((await client.request("click")).cmd, "click");
+  assert.deepEqual(pings(client).map((c) => c.prompt), [false, true, false]);
+  await client.request("click");
+  assert.equal(pings(client).length, 3);
+});
+
+test("a ping itself (doctor, permissions) is never held back", async () => {
+  const client = guardGrants(fakeClient({ accessibility: false, screenRecording: false }));
+  assert.equal((await client.request("ping", { prompt: false })).accessibility, false);
+});
+
+test("no helper listening, with none for the client to start: said in words that MOSS starts it again, before and after the grants", async () => {
+  let up = false;
+  const client = {
+    async request(cmd) {
+      if (!up) throw new SkyError("driver_unavailable", "No OpenSky helper is listening at /x and no helper app is configured to start. Set OPENSKY_HELPER_APP ...");
+      return cmd === "ping" ? { accessibility: true, screenRecording: true } : { ok: true };
+    },
+  };
+  guardGrants(client, { dontLaunch: true });
+  const words = [];
+  await assert.rejects(client.request("list_apps"), (error) => {
+    assert.equal(error.code, "driver_unavailable");
+    words.push(error.message);
+    return true;
+  });
+  assert.doesNotMatch(words[0], /OPENSKY_HELPER_APP/);
+  assert.match(words[0], /MOSS starts it again on its own within a few seconds/);
+  up = true;
+  assert.deepEqual(await client.request("list_apps"), { ok: true });
+  // The helper goes away later (its app quit and reopened): the same words, not the client's setting hint.
+  up = false;
+  await assert.rejects(client.request("list_apps"), (error) => error.message === words[0]);
+  up = true;
+  assert.deepEqual(await client.request("list_apps"), { ok: true });
+});
+
+test("the MOSS-mode server lists its tools with no helper there, and never connects or launches at startup", async () => {
+  const { spawn } = await import("node:child_process");
+  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = mkdtempSync(path.join(tmpdir(), "osg-"));
+  const sock = path.join(dir, "h.sock");
+  const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
+  const child = spawn(process.execPath, [cli, "repl", "--host", "moss", "--backend", "macos"], {
+    env: { PATH: process.env.PATH, OPENSKY_HELPER_SOCKET: sock },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  try {
+    const answers = new Map();
+    let buf = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (line.trim()) {
+          const m = JSON.parse(line);
+          answers.set(m.id, m);
+        }
+      }
+    });
+    const send = (m) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+    send({ id: 2, method: "tools/list", params: {} });
+    const end = Date.now() + 10_000;
+    while (!answers.has(2) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(answers.get(2).result.tools.map((t) => t.name), ["js", "js_reset"]);
+    assert.equal(existsSync(sock), false);
+  } finally {
+    child.kill("SIGTERM");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

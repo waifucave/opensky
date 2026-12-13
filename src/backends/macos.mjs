@@ -44,8 +44,74 @@ export function createMacosClient(options = {}) {
   return new DriverClient(binary, []);
 }
 
+const GRANT_PLACES = {
+  accessibility: {
+    name: "Accessibility",
+    steps: "Turn on OpenSky Helper in System Settings > Privacy & Security > Accessibility (add it with + if it is not listed). It takes effect at once.",
+  },
+  screenRecording: {
+    name: "Screen Recording",
+    steps:
+      "Turn on OpenSky Helper in System Settings > Privacy & Security > Screen & System Audio Recording (add it with + if it is not listed). " +
+      "If macOS then offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own within a few seconds.",
+  },
+};
+
+function missingGrants(state) {
+  return Object.keys(GRANT_PLACES).filter((name) => state?.[name] !== true);
+}
+
+function grantWords(missing, asked) {
+  const names = missing.map((name) => GRANT_PLACES[name].name);
+  const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names[0];
+  const lead = asked
+    ? `macOS is asking for ${list} for OpenSky Helper.`
+    : `OpenSky Helper does not have ${list} yet.`;
+  const steps = missing.map((name) => GRANT_PLACES[name].steps).join(" ");
+  return `${lead} ${steps} Then run the code again. Nothing was done in the app.`;
+}
+
+const HELPER_DOWN_WORDS =
+  "OpenSky Helper is not running right now. MOSS starts it again on its own within a few seconds; run the code again then. If this keeps happening, turn OpenSky off and on in MOSS.";
+
+// MOSS mode: the helper starts at the first call, so macOS's prompts for its permissions come then too. Until both
+// grants are there, a request is answered in words and not sent; the helper is asked to show macOS's prompts once for
+// this server, and later requests only look (a ping without a prompt) and say again what is missing. Once both are
+// there, requests go straight through. MOSS owns the helper in this mode (`dontLaunch`: this client starts none), so a
+// helper that is down is MOSS's to start again, and the words say so.
+export function guardGrants(client, { dontLaunch = false } = {}) {
+  const request = client.request.bind(client);
+  let granted = false;
+  let asked = false;
+  const send = async (cmd, params, timeoutMs) => {
+    try {
+      return await request(cmd, params, timeoutMs);
+    } catch (error) {
+      if (dontLaunch && error?.code === "driver_unavailable") throw new SkyError("driver_unavailable", HELPER_DOWN_WORDS);
+      throw error;
+    }
+  };
+  client.request = async (cmd, params, timeoutMs) => {
+    if (granted || cmd === "ping") return send(cmd, params, timeoutMs);
+    const state = await send("ping", { prompt: false });
+    const missing = missingGrants(state);
+    if (!missing.length) {
+      granted = true;
+      return send(cmd, params, timeoutMs);
+    }
+    const first = !asked;
+    asked = true;
+    if (first) await send("ping", { prompt: true }).catch(() => {});
+    throw new SkyError("permission_missing", grantWords(missing, first), { missing });
+  };
+  return client;
+}
+
 export function createMacosBackend(options = {}) {
   const client = createMacosClient(options);
+  if (options.grants === true && client instanceof SocketClient) {
+    guardGrants(client, { dontLaunch: !client.appPath });
+  }
   // Measurement only: see onReply in driver-client.mjs.
   if (typeof options.onReply === "function") client.onReply = options.onReply;
   return {

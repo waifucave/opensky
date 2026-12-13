@@ -45,8 +45,16 @@ export function createMacosClient(options = {}) {
 }
 
 const GRANT_PLACES = {
-  accessibility: ["Accessibility", "Accessibility"],
-  screenRecording: ["Screen Recording", "Screen & System Audio Recording"],
+  accessibility: {
+    name: "Accessibility",
+    steps: "Turn on OpenSky Helper in System Settings > Privacy & Security > Accessibility (add it with + if it is not listed). It takes effect at once.",
+  },
+  screenRecording: {
+    name: "Screen Recording",
+    steps:
+      "Turn on OpenSky Helper in System Settings > Privacy & Security > Screen & System Audio Recording (add it with + if it is not listed). " +
+      "If macOS then offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own within a few seconds.",
+  },
 };
 
 function missingGrants(state) {
@@ -54,47 +62,46 @@ function missingGrants(state) {
 }
 
 function grantWords(missing, asked) {
-  const names = missing.map((name) => GRANT_PLACES[name][0]);
+  const names = missing.map((name) => GRANT_PLACES[name].name);
   const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names[0];
-  const where = missing
-    .map((name) => `System Settings > Privacy & Security > ${GRANT_PLACES[name][1]}`)
-    .join(" and ");
   const lead = asked
     ? `macOS is asking for ${list} for OpenSky Helper.`
     : `OpenSky Helper does not have ${list} yet.`;
-  return `${lead} Turn it on in ${where} (add OpenSky Helper with + if it is not listed), then run the code again. Nothing was done in the app.`;
+  const steps = missing.map((name) => GRANT_PLACES[name].steps).join(" ");
+  return `${lead} ${steps} Then run the code again. Nothing was done in the app.`;
 }
+
+const HELPER_DOWN_WORDS =
+  "OpenSky Helper is not running right now. MOSS starts it again on its own within a few seconds; run the code again then. If this keeps happening, turn OpenSky off and on in MOSS.";
 
 // MOSS mode: the helper starts at the first call, so macOS's prompts for its permissions come then too. Until both
 // grants are there, a request is answered in words and not sent; the helper is asked to show macOS's prompts once for
 // this server, and later requests only look (a ping without a prompt) and say again what is missing. Once both are
-// there, requests go straight through.
+// there, requests go straight through. MOSS owns the helper in this mode (`dontLaunch`: this client starts none), so a
+// helper that is down is MOSS's to start again, and the words say so.
 export function guardGrants(client, { dontLaunch = false } = {}) {
   const request = client.request.bind(client);
   let granted = false;
   let asked = false;
-  client.request = async (cmd, params, timeoutMs) => {
-    if (granted || cmd === "ping") return request(cmd, params, timeoutMs);
-    let state;
+  const send = async (cmd, params, timeoutMs) => {
     try {
-      state = await request("ping", { prompt: false });
+      return await request(cmd, params, timeoutMs);
     } catch (error) {
-      if (dontLaunch && error?.code === "driver_unavailable") {
-        throw new SkyError(
-          "driver_unavailable",
-          "OpenSky Helper is not running and MOSS could not start it (MOSS's log for this plugin says why). Try again, or turn OpenSky off and on in MOSS.",
-        );
-      }
+      if (dontLaunch && error?.code === "driver_unavailable") throw new SkyError("driver_unavailable", HELPER_DOWN_WORDS);
       throw error;
     }
+  };
+  client.request = async (cmd, params, timeoutMs) => {
+    if (granted || cmd === "ping") return send(cmd, params, timeoutMs);
+    const state = await send("ping", { prompt: false });
     const missing = missingGrants(state);
     if (!missing.length) {
       granted = true;
-      return request(cmd, params, timeoutMs);
+      return send(cmd, params, timeoutMs);
     }
     const first = !asked;
     asked = true;
-    if (first) await request("ping", { prompt: true }).catch(() => {});
+    if (first) await send("ping", { prompt: true }).catch(() => {});
     throw new SkyError("permission_missing", grantWords(missing, first), { missing });
   };
   return client;

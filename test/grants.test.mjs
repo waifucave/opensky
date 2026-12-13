@@ -33,10 +33,31 @@ test("a missing grant is answered in words naming it and where to give it, and t
     assert.equal(error.code, "permission_missing");
     assert.match(error.message, /Screen Recording/);
     assert.match(error.message, /System Settings > Privacy & Security > Screen & System Audio Recording/);
+    assert.match(error.message, /offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own/);
     assert.doesNotMatch(error.message, /Accessibility/);
     return true;
   });
   assert.equal(client.calls.some((c) => c.cmd === "screenshot"), false);
+});
+
+test("Accessibility alone: where to turn it on, that it takes effect at once, and no quit-and-reopen step", async () => {
+  const client = guardGrants(fakeClient({ accessibility: false, screenRecording: true }));
+  await assert.rejects(client.request("click"), (error) => {
+    assert.match(error.message, /System Settings > Privacy & Security > Accessibility/);
+    assert.match(error.message, /takes effect at once/);
+    assert.doesNotMatch(error.message, /quit and reopen|Screen Recording/);
+    return true;
+  });
+});
+
+test("after Screen Recording is turned on and the helper came back, the next call looks without prompting and goes through", async () => {
+  const client = guardGrants(fakeClient({ accessibility: true, screenRecording: false }));
+  await assert.rejects(client.request("screenshot"), /Screen Recording/);
+  // macOS still says no until the helper is restarted: said again, no second prompt.
+  await assert.rejects(client.request("screenshot"), /Screen Recording/);
+  client.state.screenRecording = true;
+  assert.equal((await client.request("screenshot")).cmd, "screenshot");
+  assert.deepEqual(pings(client).map((c) => c.prompt), [false, true, false, false]);
 });
 
 test("macOS is asked to show its prompts once; later calls look without prompting and say it again", async () => {
@@ -51,7 +72,7 @@ test("macOS is asked to show its prompts once; later calls look without promptin
   assert.deepEqual(pings(client).map((c) => c.prompt), [false, true, false, false]);
   for (const m of messages) {
     assert.match(m, /Accessibility and Screen Recording/);
-    assert.match(m, /System Settings > Privacy & Security > Accessibility and System Settings > Privacy & Security > Screen & System Audio Recording/);
+    assert.match(m, /Privacy & Security > Accessibility \(add it with \+ if it is not listed\)\. It takes effect at once\. Turn on OpenSky Helper in System Settings > Privacy & Security > Screen & System Audio Recording/);
   }
   assert.match(messages[0], /^macOS is asking for/);
   assert.match(messages[1], /^OpenSky Helper does not have/);
@@ -73,19 +94,30 @@ test("a ping itself (doctor, permissions) is never held back", async () => {
   assert.equal((await client.request("ping", { prompt: false })).accessibility, false);
 });
 
-test("no helper listening, with none for the client to start: said in words, not as a setting to change", async () => {
+test("no helper listening, with none for the client to start: said in words that MOSS starts it again, before and after the grants", async () => {
+  let up = false;
   const client = {
-    async request() {
-      throw new SkyError("driver_unavailable", "No OpenSky helper is listening at /x and no helper app is configured to start. Set OPENSKY_HELPER_APP ...");
+    async request(cmd) {
+      if (!up) throw new SkyError("driver_unavailable", "No OpenSky helper is listening at /x and no helper app is configured to start. Set OPENSKY_HELPER_APP ...");
+      return cmd === "ping" ? { accessibility: true, screenRecording: true } : { ok: true };
     },
   };
   guardGrants(client, { dontLaunch: true });
+  const words = [];
   await assert.rejects(client.request("list_apps"), (error) => {
     assert.equal(error.code, "driver_unavailable");
-    assert.doesNotMatch(error.message, /OPENSKY_HELPER_APP/);
-    assert.match(error.message, /could not start it/);
+    words.push(error.message);
     return true;
   });
+  assert.doesNotMatch(words[0], /OPENSKY_HELPER_APP/);
+  assert.match(words[0], /MOSS starts it again on its own within a few seconds/);
+  up = true;
+  assert.deepEqual(await client.request("list_apps"), { ok: true });
+  // The helper goes away later (its app quit and reopened): the same words, not the client's setting hint.
+  up = false;
+  await assert.rejects(client.request("list_apps"), (error) => error.message === words[0]);
+  up = true;
+  assert.deepEqual(await client.request("list_apps"), { ok: true });
 });
 
 test("the MOSS-mode server lists its tools with no helper there, and never connects or launches at startup", async () => {

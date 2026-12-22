@@ -396,3 +396,24 @@ test("the guide tells of cards and the foreground only to a host that asks, and 
     });
   }
 });
+
+test("a host that asks may have an app's icon, also while its question is open; none for the mouse and keyboard or an app that isn't here", async () => {
+  let open;
+  let during;
+  await using({ reply: async () => { during = await open(NOTES); return { action: "accept" }; } }, async (mcp) => {
+    const png = async (id) => (await mcp.request("opensky/icon", { id })).result.png;
+    assert.equal(Buffer.from(await png(NOTES), "base64").subarray(1, 4).toString(), "PNG");
+    assert.equal(await png("foreground"), null);
+    assert.equal(await png("com.example.no-such-app"), null);
+    assert.equal(await png(""), null);
+    assert.equal(await png(7), null);
+    assert.equal(mcp.asked.length, 0);
+    open = png;
+    await mcp.js("await cua.getApp('Notes')");
+    assert.equal(mcp.asked.length, 1);
+    assert.equal(during, await png(NOTES));
+  });
+  await using({ capabilities: {} }, async (mcp) => {
+    assert.equal((await mcp.request("opensky/icon", { id: NOTES })).error.code, -32601);
+  });
+});

@@ -34,7 +34,7 @@ copyFileSync(path.join(here, "electron-main.cjs"), path.join(out, "main.cjs"));
 writeFileSync(path.join(out, "package.json"), JSON.stringify({ name: "opensky-page", version: "1.0.0", main: "main.cjs" }));
 const personFile = path.join(out, "person.txt");
 const children = [];
-const start = (program, args) => { const child = spawn(program, args, { stdio: "ignore", detached: !windows }); child.on("error", (error) => console.log(`did not start ${program}: ${error.message}`)); children.push(child); return child; };
+const start = (program, args, stdio = "ignore") => { const child = spawn(program, args, { stdio, detached: !windows }); child.on("error", (error) => console.log(`did not start ${program}: ${error.message}`)); children.push(child); return child; };
 
 // ---- the server, as a host uses it
 
@@ -86,6 +86,27 @@ function inFront() {
   if (!windows) return execFileSync("xdotool", ["getactivewindow", "getwindowname"], { encoding: "utf8" }).trim();
   return powershell("Add-Type -Name W -Namespace P -MemberDefinition '[DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int GetWindowText(System.IntPtr h, System.Text.StringBuilder t, int n);'; $t = New-Object Text.StringBuilder 256; [void][P.W]::GetWindowText([P.W]::GetForegroundWindow(), $t, 256); $t.ToString()");
 }
+// On Linux every change of the window in front is noted with its time, so a row that moved the person says what moved and when.
+const fronts = [];
+function watchFronts() {
+  if (windows || mac) return;
+  const spy = start("xprop", ["-spy", "-root", "_NET_ACTIVE_WINDOW"], ["ignore", "pipe", "ignore"]);
+  spy.stdout.setEncoding("utf8").on("data", (chunk) => {
+    for (const [, id] of chunk.matchAll(/# (0x[0-9a-f]+)/g)) {
+      let name = "no window";
+      try { if (id !== "0x0") name = execFileSync("xdotool", ["getwindowname", String(Number(id))], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { name = "a window that is gone"; }
+      fronts.push({ at: Date.now(), name });
+    }
+  });
+}
+function whatMoved(before, after, typed, since) {
+  const said = [];
+  if (before.front !== after.front) said.push(`in front: "${before.front}" -> "${after.front}"`);
+  if (before.pointer !== after.pointer) said.push(`pointer: ${before.pointer} -> ${after.pointer}`);
+  if (typed) said.push("the person's box got text");
+  for (const { at, name } of fronts) if (at >= since) said.push(`+${at - since} ms "${name}" came to the front`);
+  return said.join("; ");
+}
 async function personInFront() {
   if (mac) { writeFileSync(`${personFile}.front`, ""); await pause(700); }
   else if (!windows) execFileSync("xdotool", ["search", "--name", "^Person$", "windowactivate", "--sync"]);
@@ -107,6 +128,7 @@ async function row(app, what, expected, body) {
   stopForThePerson();
   const before = { front: inFront(), pointer: pointer() };
   sky.backend.lastHow = null;
+  const since = Date.now();
   let detail = "";
   let ok = false;
   try { detail = String(await body() ?? ""); ok = true; } catch (error) { detail = error instanceof Error ? error.message : String(error); }
@@ -118,6 +140,7 @@ async function row(app, what, expected, body) {
   const right = ok && (how === "foreground" || untouched) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
   rows.push({ app, what, how, worked: ok, untouched, right, detail: detail.replace(/\s+/g, " ").slice(0, 300), before, after });
   console.log(`${right ? "ok  " : "FAIL"} ${app} | ${what} | ${how} | person untouched: ${untouched} | ${detail.replace(/\s+/g, " ").slice(0, 240)}`);
+  if (how !== "foreground" && !untouched) console.log(`  moved: ${whatMoved(before, after, typed, since)}`);
   stopForThePerson();
   if (how === "foreground" || !untouched) await personInFront();
 }
@@ -126,7 +149,12 @@ const FIND = "const lineOf = (list, words) => { const line = list.split('\\n').f
 
 // ---- the apps
 
-async function app(label, query, { ready = 0, steps, shows }) {
+/** The windows a class has on the screen (Linux). */
+function windowsOf(name) {
+  try { return execFileSync("xdotool", ["search", "--onlyvisible", "--class", name], { encoding: "utf8" }).split("\n").filter(Boolean); } catch { return []; }
+}
+
+async function app(label, query, { ready = 0, steps, shows, alone }) {
   console.log(`== ${label}`);
   if (ready) await pause(ready);
   await personInFront();
@@ -148,6 +176,7 @@ async function app(label, query, { ready = 0, steps, shows }) {
     return `${text.split("\n").length} lines`;
   });
   if (!attached) return;
+  if (alone) await row(label, "an open app is not started again", "any", async () => { must(alone() === 1, `${alone()} copies are running`); return "one copy"; });
   await row(label, "picture while covered", "read", async () => {
     const { pictures } = await js("await app.getScreenshot();");
     must(pictures.length === 1, "no picture");
@@ -255,6 +284,7 @@ else if (mac) {
   start(path.join(out, "Person"), [personFile]);
 } else start("python3", [path.join(here, "person.py"), personFile]);
 await pause(5000);
+watchFronts();
 
 try {
   if (mac) {
@@ -275,7 +305,11 @@ try {
     start("thunar", [files]);
     await app("Thunar", "thunar", { ready: 4000, steps: folderByPicture });
     start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", "--force-renderer-accessibility", `file://${page}`]);
-    await app("Chrome", "google-chrome", { ready: 10000, steps: web });
+    // A browser is one process with the rest under it, which say their part in `--type=`.
+    const browsers = () => execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => /^\/opt\/google\/chrome\/chrome( |$)/.test(line) && !line.includes("--type=")).length;
+    // The first start on a fresh machine can take longer than any fixed wait.
+    for (const until = Date.now() + 60000; Date.now() < until && !windowsOf("google-chrome").length;) await pause(500);
+    await app("Chrome", "google-chrome", { ready: 3000, steps: web, alone: browsers });
   }
   const electron = flag("--electron");
   if (electron && !mac) {

@@ -57,7 +57,7 @@ export function createDispatch(sky, hooks = {}) {
       const known = await sky.identifyApp(query);
       if (!known) throw new Error(`Invalid app: ${query}`);
       refuseOffLimits(known);
-      await access.require({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known) });
+      await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known) });
       return known;
     }
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
@@ -90,7 +90,7 @@ export function createDispatch(sky, hooks = {}) {
   async function askBrowser(browserId, action) {
     const access = accessNow();
     if (!access || browserId !== "extension") return;
-    await access.require({ kind: KIND_APP, id: EXTENSION_BROWSER_ID, name: EXTENSION_BROWSER_NAME, system: sky.target, action, session: callerKey() });
+    await access.need({ kind: KIND_APP, id: EXTENSION_BROWSER_ID, name: EXTENSION_BROWSER_NAME, system: sky.target, action, session: callerKey() });
   }
 
   // The app the person answered about is the app the call goes to: a path keeps naming that copy, and any other
@@ -510,7 +510,7 @@ export function createDispatch(sky, hooks = {}) {
   async function askForeground(action, app) {
     const access = accessNow();
     if (access) {
-      await access.require({
+      await access.need({
         kind: KIND_FOREGROUND, id: FOREGROUND_ID, name: FOREGROUND_NAME, system: sky.target, action, session: callerKey(),
         app: app ? { id: app.id, name: app.displayName } : null, note: app ? noteFor(app) : null,
       });

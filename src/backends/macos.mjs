@@ -140,6 +140,9 @@ export function createMacosBackend(options = {}) {
     async identifyApp(query) {
       return (await client.request("identify_app", { query })).app || null;
     },
+    async appIcon(query) {
+      return (await client.request("app_icon", { query })).png || null;
+    },
     async screenInfo() {
       return client.request("screen_info");
     },

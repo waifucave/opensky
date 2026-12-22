@@ -1,6 +1,6 @@
 // Talks to a running helper over its socket and prints what it saw. Used by CI and by hand.
 //   node scripts/helper-socket-check.mjs <socket> [--probe]   (--probe also prints list_apps count; no app is touched)
-// Only ping with prompt:false, list_apps and main_actor_ping are sent: nothing launches, reads or draws.
+// Only ping with prompt:false, list_apps, app_icon and main_actor_ping are sent: nothing launches, reads or draws.
 import assert from "node:assert/strict";
 import { SocketClient } from "../src/backends/driver-client.mjs";
 
@@ -22,6 +22,10 @@ async function once(label) {
       console.log(`${label}: main_actor_ping ok=${main.ok === true} main=${main.main === true}`);
       const apps = await client.request("list_apps", { runningOnly: true }, 20000);
       console.log(`${label}: list_apps count>0=${Array.isArray(apps.apps) && apps.apps.length > 0}`);
+      const { png } = await client.request("app_icon", { query: "com.apple.finder" }, 20000);
+      const bytes = Buffer.from(png ?? "", "base64");
+      console.log(`${label}: app_icon png=${bytes.subarray(1, 4).toString() === "PNG"} side=${bytes.length > 24 ? bytes.readUInt32BE(16) : 0} small=${bytes.length > 0 && bytes.length < 48 * 1024}`);
+      console.log(`${label}: app_icon of no app=${(await client.request("app_icon", { query: "com.example.no-such-app" }, 20000)).png}`);
     }
   } finally {
     await client.close();

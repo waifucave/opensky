@@ -2,6 +2,9 @@ import { SkyError } from "../errors.mjs";
 import { solidPng } from "../png.mjs";
 import { canonicalAction } from "../tree.mjs";
 
+/** One pixel: what the in-memory apps have for an icon. */
+export const MEMORY_ICON = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -123,6 +126,9 @@ export function createMemoryBackend() {
     async identifyApp(query) {
       const app = resolve(query);
       return app ? publicApp(app) : null;
+    },
+    async appIcon(query) {
+      return resolve(query) ? MEMORY_ICON : null;
     },
     screen,
     async screenInfo() {

@@ -169,7 +169,8 @@ def identity(pid, name):
     script = next((part for part in command[1:] if os.path.isabs(part) and os.path.isfile(part)), "") if os.path.basename(program).startswith(INTERPRETERS) else ""
     folded = window_class(pid).casefold()
     base = os.path.basename(program).casefold()
-    entries = [] if script else desktop_entries()
+    # An app can install a hidden double of its entry (Chrome does): the one people see names it.
+    entries = [] if script else sorted(desktop_entries(), key=lambda e: e["hidden"])
     entry = next((e for e in entries if folded and folded in (e["id"].casefold(), e["wmClass"].casefold())), None)
     entry = entry or next((e for e in entries if e["exec"] and base and base == os.path.basename(e["exec"][0]).casefold() and base not in INTERPRETERS), None)
     found = entry["id"] if entry else script or program or name
@@ -249,7 +250,9 @@ def find_running(query):
 def find_installed(query):
     entries = [entry for entry in desktop_entries() if matches(entry, query)]
     if entries:
-        return next((entry for entry in entries if not entry["hidden"]), entries[0])
+        found = next((entry for entry in entries if not entry["hidden"]), entries[0])
+        # Asked for by its hidden double's name, it is still the same app.
+        return next((entry for entry in desktop_entries() if found["hidden"] and not entry["hidden"] and entry["exec"] == found["exec"]), found)
     path = os.path.realpath(query) if os.path.isabs(str(query)) else None
     if path and os.path.isfile(path) and (os.access(path, os.X_OK) or path.endswith(".py")):
         return {"id": path, "displayName": os.path.basename(path), "path": path, "exec": [path] if os.access(path, os.X_OK) else ["python3", path], "isRunning": False, "pid": None}
@@ -262,13 +265,42 @@ def resolve(query, launch=False):
         return app
     entry = find_installed(query)
     if entry:
-        app = next((item for item in running_apps() if item["id"] == entry["id"]), None)
+        app = next((item for item in running_apps() if item["id"] == entry["id"]), None) or awake(entry)
         if app:
             return app
         if launch:
             return launch_entry(entry)
         return entry
     fail("app_not_found", f"No app matches {query}")
+
+
+def awake(entry):
+    """An open app that has built no accessibility tree yet: browsers and others build theirs only once something looks. It is waited
+    for and never started again, because a second copy opens a window of its own in front of the person."""
+    if not has_window(entry["id"]):
+        return None
+    found = []
+
+    def built():
+        found[:] = [app for app in running_apps() if app["id"] == entry["id"]]
+        return bool(found)
+
+    if not until(built, 10):
+        fail("app_unreadable", f"{entry['displayName']} is open, but it was started before accessibility was on, so it can't be read. Once the person has closed and opened it again, it can.")
+    until(lambda: not is_loading(build_tree(found[0])), 2)
+    return found[0]
+
+
+def has_window(app_id):
+    """Whether a window in this session belongs to the app, whatever accessibility says of it."""
+    if not display() or not which("xprop") or not which("xdotool"):
+        return False
+    windows = run(["xprop", "-root", "_NET_CLIENT_LIST"], check=False).stdout.partition("#")[2]
+    for window in windows.replace(",", " ").split():
+        pid = run(["xdotool", "getwindowpid", window], check=False).stdout.strip()
+        if pid.isdigit() and identity(int(pid), "") == app_id:
+            return True
+    return False
 
 
 def launch_entry(entry):

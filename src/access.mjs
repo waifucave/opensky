@@ -15,6 +15,7 @@
 //     system   "mac", "windows" or "linux"
 //     action   what the call is about to do, such as "get_app_state" or "click"
 //     session  the calling session, as the host named it in the call's `_meta["moss/session"]`, or null
+//     note     only when there is one: a line to show with the question, such as "This app can run commands."
 //     app      foreground only: { id, name } of the app the act would land in, or null when it is unknown
 // - The host answers `accept`, `decline`, or `cancel` for "no answer yet" (its card stays open).
 //
@@ -53,7 +54,7 @@ export function hostAsksForAccess(capabilities) {
   return declared != null && typeof declared === "object" && declared.version === ACCESS_VERSION;
 }
 
-export function accessRequest({ kind, id, name, system, action, session, app }) {
+export function accessRequest({ kind, id, name, system, action, session, app, note }) {
   const request = {
     version: ACCESS_VERSION,
     kind,
@@ -63,6 +64,7 @@ export function accessRequest({ kind, id, name, system, action, session, app }) 
     action: short(action),
     session: typeof session === "string" && session ? session : null,
   };
+  if (note) request.note = short(note);
   if (kind === KIND_FOREGROUND) request.app = app?.id ? { id: short(app.id), name: short(app.name || app.id) } : null;
   return request;
 }

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { ACCESS_META, accessAnswer, accessRequest, createMemoryAccessHost } from "../src/access.mjs";
+import { isOffLimits, noteFor } from "../src/app-rules.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { startClock } from "../src/repl/session.mjs";
@@ -289,6 +290,43 @@ test("foreground mode: points need a picture or a read first, and stay on the di
   assert.match((await mcp.js("await cua.screen.click(4)")).text, /getState/);
   assert.equal(mcp.events("screen").length, 0);
 }));
+
+test("MOSS's own windows and the system's prompts are refused without a question, attached or in the foreground", async () => {
+  for (const id of ["com.waifucave.moss", "com.waifucave.moss.code", "com.waifucave.moss.code.dev", "com.waifucave.MOSS.host", "MOSS Code.exe", "/opt/moss/moss-app", "com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "consent.exe"]) {
+    await using({ person: () => "always" }, async (mcp) => {
+      mcp.backend.configure("Notes", { id, isRunning: true });
+      mcp.backend.screen.front = "Notes";
+      mcp.store.set("foreground", "always");
+      await mcp.js("await cua.screen.getScreenshot()");
+      for (const code of ["await cua.getApp('Notes')", "await cua.computer.click({ app: 'Notes', element_index: 2 })", "await cua.screen.getState()", "await cua.screen.click([150, 100])", "await cua.screen.typeText('yes')", "await cua.screen.pressKey('Return')", "await cua.screen.drag([700, 500], [150, 100])"]) {
+        assert.match((await mcp.js(code)).text, /off limits/, `${id}: ${code}`);
+      }
+      assert.equal(mcp.store.cards.length, 0, id);
+      assert.equal(mcp.events("screen").length + mcp.events("click").length, 0, id);
+      assert.equal((await mcp.js("await cua.screen.click([700, 500])")).error, false, "elsewhere on the screen goes on");
+    });
+  }
+  await using({ capabilities: {} }, async (mcp) => {
+    mcp.backend.configure("Notes", { id: "com.waifucave.moss" });
+    assert.match((await mcp.js("await cua.getApp('Notes')")).text, /off limits/, "also for a host that does not ask");
+  });
+});
+
+test("an app is not off limits because of the name it shows", async () => {
+  assert.equal(isOffLimits({ id: "com.example.notes", displayName: "MOSS" }), false);
+  assert.equal(isOffLimits({ id: "com.waifucave.mossy", displayName: "Mossy" }), false);
+});
+
+test("a terminal is asked for like any app, and the question says it can run commands", async () => {
+  for (const id of ["com.apple.Terminal", "WindowsTerminal.exe", "cmd.exe", "org.gnome.Terminal", "/usr/bin/xterm"]) {
+    await using({ person: () => "session" }, async (mcp) => {
+      mcp.backend.configure("Notes", { id });
+      assert.equal((await mcp.js("await cua.getApp('Notes')")).error, false);
+      assert.deepEqual(mcp.store.cards.map((card) => card.note), ["This app can run commands."], id);
+    });
+  }
+  assert.equal(noteFor({ id: "com.apple.TextEdit" }), null);
+});
 
 test("the person's own browser is asked for like an app; the built-in one is not", async () => {
   const fake = { tabs: { new: async () => ({ info() { return { url: "https://example.com/", title: "Example" }; }, async goto() {}, async snapshot() { return "[0] link"; }, async close() {} }), list: async () => [] } };

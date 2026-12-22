@@ -640,11 +640,16 @@ export class Sky {
     if (act.elementApp && act.app?.id !== act.elementApp) {
       throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.");
     }
+    // Every app the act touches, for the rules about particular apps.
+    const landsIn = [act.app];
     if (method === "drag") {
       const end = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
+      landsIn.push(end);
       // A drag into another app touches both, so neither app's own answer is enough.
       if (end?.id !== act.app?.id) act.app = null;
     }
+    // Kept off the act itself, which is what the driver is sent.
+    Object.defineProperty(act, "landsIn", { value: landsIn.filter(Boolean), enumerable: false });
     return act;
   }
 

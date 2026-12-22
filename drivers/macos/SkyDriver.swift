@@ -6402,12 +6402,25 @@ func writesText(_ flags: CGEventFlags, _ keys: [(String, Int?)]) -> Bool {
     return keys.contains { keyGlyph($0.0) != nil }
 }
 
+/// The programs that show macOS's own permission and password windows (src/app-rules.mjs holds the rule).
+let systemPromptBundles: Set<String> = ["com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "com.apple.LocalAuthentication.UIAgent", "com.apple.accessibility.universalAccessAuthWarn", "com.apple.coreservices.uiagent"]
+
+/// Whether such a window is on the screen. It can take the keys without its program being the one in front.
+func systemPromptShows() -> Bool {
+    cgWindowList().contains { record in
+        guard cgOnScreen(record), let pid = record[kCGWindowOwnerPID as String] as? pid_t,
+              let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.width > 60, bounds.height > 60 else { return false }
+        return systemPromptBundles.contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
+    }
+}
+
 func screenInput(_ message: [String: Any]) throws {
     guard AXIsProcessTrusted() else { try fail("permission_missing", "OpenSky Helper does not have Accessibility yet.") }
     let kind = text(message["kind"]) ?? ""
     let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
     let onKeys = kind == "typeText" || kind == "pressKey"
     if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    if onKeys && systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; nothing was typed.") }
     // The answer was given for the app that was there a moment ago.
     let there = onKeys ? NSWorkspace.shared.frontmostApplication : appAt(point)
     if let expected = text(message["expect"]), there.map(appIdentifier) != expected {

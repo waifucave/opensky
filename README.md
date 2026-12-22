@@ -67,6 +67,8 @@ OpenSky draws no window and keeps no answers. A host that wants to be asked decl
 - `accept`, `decline`, or `cancel` for "no answer yet". A call waits up to 45 seconds; that time does not count as the call's own. Then it ends in plain words, so that one open card does not hold up other sessions.
 - Always, this session, this turn, or never: the host keeps it, so a change in its settings counts from the next call.
 - The person's own browser, through the extension, is asked for like an app. MOSS's built-in browser is not.
+- A terminal is asked for like any app; the question carries the line "This app can run commands."
+- MOSS's own windows, and the system's own permission and password windows, are off limits: refused without a question, attached or in the foreground (`src/app-rules.mjs`).
 - A host that does not declare it is asked nothing and has no foreground mode. Codex mode keeps its own prompts.
 
 ## Foreground mode

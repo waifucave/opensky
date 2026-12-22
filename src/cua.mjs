@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_FOREGROUND } from "./access.mjs";
+import { noteFor, refuseOffLimits } from "./app-rules.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
@@ -55,11 +56,13 @@ export function createDispatch(sky, hooks = {}) {
       // One identifier per app, however the caller spelled it, and nothing is opened before the answer.
       const known = await sky.identifyApp(query);
       if (!known) throw new Error(`Invalid app: ${query}`);
-      await access.require({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey() });
+      refuseOffLimits(known);
+      await access.require({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known) });
       return known;
     }
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
     if (!found) throw new Error(`Invalid app: ${query}`);
+    refuseOffLimits(found);
     // A MOSS host that does not ask for access decides before the call arrives; nothing is asked here.
     if (moss) return found;
     const params = appElicitation({
@@ -509,7 +512,7 @@ export function createDispatch(sky, hooks = {}) {
     if (access) {
       await access.require({
         kind: KIND_FOREGROUND, id: FOREGROUND_ID, name: FOREGROUND_NAME, system: sky.target, action, session: callerKey(),
-        app: app ? { id: app.id, name: app.displayName } : null,
+        app: app ? { id: app.id, name: app.displayName } : null, note: app ? noteFor(app) : null,
       });
       return;
     }
@@ -525,6 +528,7 @@ export function createDispatch(sky, hooks = {}) {
     try {
       if (method === "getState") {
         const front = await sky.screenFront();
+        if (front) refuseOffLimits(front);
         await askForeground("get_screen_state", front);
         const state = await sky.screen_state(front);
         return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
@@ -537,6 +541,7 @@ export function createDispatch(sky, hooks = {}) {
       }
       if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown screen method ${method}`);
       const act = await sky.screenAct(method, payload);
+      for (const app of act.landsIn) refuseOffLimits(app);
       await askForeground(SCREEN_ACTS.get(method), act.app);
       await sky.screen_input(act);
       return { value: null };

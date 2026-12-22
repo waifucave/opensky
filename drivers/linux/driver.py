@@ -169,7 +169,8 @@ def identity(pid, name):
     script = next((part for part in command[1:] if os.path.isabs(part) and os.path.isfile(part)), "") if os.path.basename(program).startswith(INTERPRETERS) else ""
     folded = window_class(pid).casefold()
     base = os.path.basename(program).casefold()
-    entries = [] if script else desktop_entries()
+    # An app can install a hidden double of its entry (Chrome does): the one people see names it.
+    entries = [] if script else sorted(desktop_entries(), key=lambda e: e["hidden"])
     entry = next((e for e in entries if folded and folded in (e["id"].casefold(), e["wmClass"].casefold())), None)
     entry = entry or next((e for e in entries if e["exec"] and base and base == os.path.basename(e["exec"][0]).casefold() and base not in INTERPRETERS), None)
     found = entry["id"] if entry else script or program or name
@@ -249,7 +250,9 @@ def find_running(query):
 def find_installed(query):
     entries = [entry for entry in desktop_entries() if matches(entry, query)]
     if entries:
-        return next((entry for entry in entries if not entry["hidden"]), entries[0])
+        found = next((entry for entry in entries if not entry["hidden"]), entries[0])
+        # Asked for by its hidden double's name, it is still the same app.
+        return next((entry for entry in desktop_entries() if found["hidden"] and not entry["hidden"] and entry["exec"] == found["exec"]), found)
     path = os.path.realpath(query) if os.path.isabs(str(query)) else None
     if path and os.path.isfile(path) and (os.access(path, os.X_OK) or path.endswith(".py")):
         return {"id": path, "displayName": os.path.basename(path), "path": path, "exec": [path] if os.access(path, os.X_OK) else ["python3", path], "isRunning": False, "pid": None}

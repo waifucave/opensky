@@ -301,7 +301,7 @@ try {
     await app("Thunar", "thunar", { ready: 4000, steps: folderByPicture });
     start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", "--force-renderer-accessibility", `file://${page}`]);
     // A browser is one process with the rest under it, which say their part in `--type=`.
-    const browsers = () => execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => line.startsWith("/opt/google/chrome/chrome") && !line.includes("--type=")).length;
+    const browsers = () => execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => /^\/opt\/google\/chrome\/chrome( |$)/.test(line) && !line.includes("--type=")).length;
     await app("Chrome", "google-chrome", { ready: 10000, steps: web, alone: browsers });
   }
   const electron = flag("--electron");

@@ -4,8 +4,9 @@ import * as TEXT from "./text.mjs";
 
 /**
  * The two hosts share one kernel, one set of calls and one text module (text.mjs).
- * MOSS mode: two tools, no approval prompts of its own and no browser surfaces. The host
- * app decides who may call a tool; the confirmation categories in policy.mjs stay as they are.
+ * MOSS mode: two tools, no approval prompts of its own, and the browser attach (the user's browser
+ * through Winter for Chrome) wired by the session. The host app decides who may call a tool; the
+ * confirmation categories in policy.mjs stay as they are.
  * Codex mode: the plugin's four tools, an approval prompt per app, and a Browsers section.
  */
 
@@ -27,7 +28,7 @@ export function packageVersion() {
   return cachedVersion;
 }
 
-export const MOSS_BROWSER_MESSAGE = "Web pages are not available here yet. This runtime drives native apps on this Mac only.";
+export const MOSS_BROWSER_MESSAGE = "The browser service is not available here. For web pages use cua.browsers.get(\"extension\").";
 
 export const MOSS_SERVER_INSTRUCTIONS = TEXT.SERVER_INSTRUCTIONS;
 

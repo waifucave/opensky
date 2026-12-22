@@ -146,13 +146,15 @@ export function stableNodePath({
   return execPath;
 }
 
-export function launcherSource({ execPath, scriptPath, dev, platform }) {
+export function launcherSource({ execPath, scriptPath, dev, platform, socketPath }) {
   if (platform === "win32") {
     const devLine = dev ? "set OPENSKY_BROWSER_DEV=1\r\n" : "";
-    return `@echo off\r\n${devLine}${cmdQuote(execPath)} ${cmdQuote(scriptPath)} %*\r\n`;
+    const socketLine = socketPath ? `set OPENSKY_BROWSER_SOCKET=${cmdQuote(socketPath)}\r\n` : "";
+    return `@echo off\r\n${devLine}${socketLine}${cmdQuote(execPath)} ${cmdQuote(scriptPath)} %*\r\n`;
   }
   const devLine = dev ? "export OPENSKY_BROWSER_DEV=1\n" : "";
-  return `#!/bin/sh\n${devLine}exec ${shQuote(execPath)} ${shQuote(scriptPath)} "$@"\n`;
+  const socketLine = socketPath ? `export OPENSKY_BROWSER_SOCKET=${shQuote(socketPath)}\n` : "";
+  return `#!/bin/sh\n${devLine}${socketLine}exec ${shQuote(execPath)} ${shQuote(scriptPath)} "$@"\n`;
 }
 
 export function manifestDocument({ name, launcherPath, dev }) {
@@ -207,6 +209,9 @@ export async function installBrowserHost(options = {}) {
     pathNode: options.pathNode,
   });
   const scriptPath = options.scriptPath ?? defaultScriptPath();
+  // A host whose client listens somewhere other than the default socket (MOSS's plugin listens in its data
+  // folder, inside its fence) is told where at install time; Chrome starts the launcher with no env of its own.
+  const socketPath = options.socketPath ?? process.env.OPENSKY_BROWSER_SOCKET ?? null;
   const launcherPath = options.launcherPath ?? path.join(
     stateHome({ home, dev }),
     "host",
@@ -240,7 +245,7 @@ export async function installBrowserHost(options = {}) {
     return result;
   }
   await mkdir(path.dirname(launcherPath), { recursive: true });
-  const source = launcherSource({ execPath, scriptPath, dev, platform });
+  const source = launcherSource({ execPath, scriptPath, dev, platform, socketPath });
   if (source.includes("OPENSKY_BROWSER_HOST_TEST")) {
     throw new Error("refusing to install a host launcher that disables the peer check");
   }

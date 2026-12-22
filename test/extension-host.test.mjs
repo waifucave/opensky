@@ -94,6 +94,15 @@ test("manifest install writes only existing browsers and never deletes", async (
   assert.deepEqual(again.unchanged, installed.wrote);
   assert.deepEqual(again.wrote, []);
 
+  // A client listening away from the default socket (MOSS's plugin listens in its data folder) bakes that
+  // socket into the launcher, so the host Chrome starts finds the same one.
+  const socketHome = await mkdtemp(path.join(tmpdir(), "osky-socket-"));
+  await mkdir(path.join(socketHome, ".config", "google-chrome"), { recursive: true });
+  const socketPath = path.join(socketHome, "plugin-data", "browser.sock");
+  const withSocket = await installBrowserHost({ home: socketHome, platform: "linux", execPath, scriptPath, socketPath });
+  assert.match(await readFile(withSocket.launcherPath, "utf8"), new RegExp(`OPENSKY_BROWSER_SOCKET='${socketPath.replaceAll("/", "\\/")}'`));
+  assert.match(launcherSource({ execPath, scriptPath, dev: false, platform: "win32", socketPath: "C:\\data\\browser.sock" }), /set OPENSKY_BROWSER_SOCKET="C:\\data\\browser\.sock"/);
+
   const devHome = await mkdtemp(path.join(tmpdir(), "osky-dev-"));
   await mkdir(path.join(devHome, ".config", "chromium"), { recursive: true });
   const dev = await installBrowserHost({ home: devHome, platform: "linux", dev: true, execPath, scriptPath });

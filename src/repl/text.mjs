@@ -3,7 +3,7 @@
 // adds its own tool descriptions, its end-of-turn rules and one line on browsers.
 
 /** The MCP server's `instructions` in the initialize result. */
-export const SERVER_INSTRUCTIONS = "OpenSky operates the native apps on this Mac through JavaScript you send to the js tool. Start with one js call that opens an app, and read the guide that comes back with it.";
+export const SERVER_INSTRUCTIONS = "OpenSky operates this Mac through JavaScript you send to the js tool: native apps, and web pages where the guide's browser section applies. Start with one js call that opens an app or a browser tab, and read the guide that comes back with it.";
 
 /** The `js` tool's description. */
 export const JS_DESCRIPTION = `Run JavaScript that operates native Mac apps for the user through the \`cua\` object: open an app, read its window as a numbered list of elements, look at a picture of it, then click, type, scroll or fill in fields.
@@ -16,7 +16,7 @@ Your code runs as an async module, so \`await\` works at the top level. State re
 
 Names declared at the top level are kept for later calls; \`js_reset\` or a timeout clears them. A call stops after \`timeout_ms\`, 30 seconds unless you set it, and a timeout restarts the runtime.
 
-Only native apps work for now; web pages are not supported yet.`;
+For web pages, follow the guide's browser section where it has one.`;
 
 /** The `js_reset` tool's description. */
 export const JS_RESET_DESCRIPTION = "Start the JavaScript runtime over: every name kept from earlier js calls is dropped, held keys are released, and the next js call returns the guide again.";
@@ -131,24 +131,35 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 - Prefer element numbers; use a point, from a fresh picture, only for what the list lacks.
 - After an action, the next read waits briefly (under half a second) while the app reports loading; slow content may need another read.
 - Clicks, scrolls, drags and field edits reach the app without bringing it forward. Typing, keys and paste go to its focused element: a text field is edited in the background, other key presses arrive only when the app is in front. Otherwise the call fails and sends nothing.
+@@BROWSER@@
 @@CLEANUP@@
 - If an app refuses, a dialog blocks the way, or the result is unclear, stop and tell the user what you saw.
 - A \`const\`, \`let\`, \`function\` or \`class\` starting a line is kept for later calls, one name per line; destructured names are not. Kept names are read-only later; declare one again to change it.
 - \`nodeRepl.cwd\`, \`homeDir\` and \`tmpDir\` are path strings. There is no \`process\` or \`require\`; use \`await import("node:fs")\`. Building code from strings is blocked.
 - A result shows element lists first, then pictures, then your written text.`;
 
+const MOSS_BROWSER_SECTION = `### Web pages, in the user's browser
+- \`const browser = await cua.browsers.get("extension")\`: the user's own Chromium browser through Winter for Chrome. It opens background tabs of its own in a group named "opensky · …" and never touches the user's own tabs or brings a tab forward. \`cua.listBrowsers()\` lists it; a first failure saying Winter for Chrome is not connected means its host is not installed or its popup switch "Let opensky use this browser too" is off: tell the user, do not retry in a loop.
+- \`const tab = await browser.tabs.new(url)\`: opens a tab and prints its snapshot. \`tab.snapshot()\` returns the page's numbered elements; \`tab.screenshot()\` shows a picture and returns \`{ width, height, mimeType }\`; \`tab.content()\` returns the page's text.
+- Act, then snapshot again: \`tab.click({ selector })\`, \`tab.click({ x, y })\` or \`tab.click(elementIndex)\` from a snapshot; \`tab.type(text, { selector })\`; \`tab.press(key)\`; \`tab.scroll({ deltaY })\` or \`{ direction, pages }\`; \`tab.wait({ selector })\` or \`{ ms }\`; \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.close()\`.
+- Keep tab handles in top-level consts; they stay usable in later calls and after \`js_reset\`. \`cua.listTabs()\` and \`cua.createBrowserTab("extension", url)\` do the same job.
+- Sign-in and password steps follow the confirmation rules below; never type into a password field yourself.
+- This is this Mac's browser. For a page in MOSS's browser panel, on the person's phone, or on another environment, use the Browser tool instead.`;
+
 const MOSS_LINES = {
-  state: "- `cua.getState()`: `{ apps, browsers }`; browsers is empty here.",
+  state: "- `cua.getState()`: `{ apps, browsers }`; browsers lists this Mac's browser attach (`extension`).",
+  browser: MOSS_BROWSER_SECTION,
   cleanup: "- After every call, held keys are released and a clipboard left changed by a cut-off paste is restored.",
 };
 
 const CODEX_LINES = {
   state: "- `cua.getState()`: `{ apps, browsers }`; browsers cannot be used from a js call yet.",
+  browser: "",
   cleanup: "- When the turn ends, held keys are released and a clipboard left changed by a cut-off paste is restored.\n- The first action on an app asks the user through the host's approval prompt; if they decline, the call fails.",
 };
 
 function guideBody(lines) {
-  return GUIDE_TEMPLATE.replace("@@STATE@@", lines.state).replace("@@CLEANUP@@", lines.cleanup);
+  return GUIDE_TEMPLATE.replace("@@STATE@@", lines.state).replace("@@BROWSER@@", lines.browser).replace("@@CLEANUP@@", lines.cleanup);
 }
 
 /** Codex mode only: the one line on browsers. */

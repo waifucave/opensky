@@ -185,7 +185,7 @@ function freezeValue(value) {
 }
 
 const codexEnv = Object.freeze({ OPENSKY_SURFACES: "browser,computer" });
-const mossEnv = Object.freeze({ OPENSKY_SURFACES: "computer" });
+const mossEnv = Object.freeze({ OPENSKY_SURFACES: "browser,computer" });
 
 function installNodeRepl() {
   context.nodeRepl = Object.freeze({
@@ -342,12 +342,42 @@ function makeComputer() {
   return publish(computer);
 }
 
+function makeBrowser(row) {
+  const browserId = row?.id ?? "extension";
+  return publish({
+    id: browserId,
+    name: row?.name,
+    type: row?.type,
+    tabs: publish({
+      async new(url) {
+        const info = await callHost("createBrowserTab", { browserId, url });
+        return makeTab(info);
+      },
+      async list() {
+        const all = await callHost("listTabs", {});
+        return (all ?? []).filter((tab) => !tab.browserId || tab.browserId === browserId);
+      },
+    }),
+  });
+}
+
 function makeBrowsers() {
+  // The host arrives with the init message, after this object is made, so read it at call time.
+  const moss = () => state.host === HOST_MOSS;
   return publish({
     list() { return callHost("listBrowsers", {}); },
-    get(id) { return callHost("getBrowser", { id }); },
-    getDefault() { return callHost("getBrowser", { id: "1" }); },
-    getForUrl(url) { return callHost("getBrowser", { id: "1", url }); },
+    async get(id) {
+      const row = await callHost("getBrowser", { id: moss() && (id == null || id === "") ? "extension" : id });
+      return moss() ? makeBrowser(row) : row;
+    },
+    async getDefault() {
+      const row = await callHost("getBrowser", { id: moss() ? "extension" : "1" });
+      return moss() ? makeBrowser(row) : row;
+    },
+    async getForUrl(_url) {
+      const row = await callHost("getBrowser", { id: moss() ? "extension" : "1" });
+      return moss() ? makeBrowser(row) : row;
+    },
   });
 }
 
@@ -377,7 +407,8 @@ function makeCua() {
     async listApps(_opts) { return callHost("listApps", {}); },
     async getBrowser(opts) {
       const id = typeof opts === "string" ? opts : opts?.id;
-      return callHost("getBrowser", { id });
+      const row = await callHost("getBrowser", { id: state.host === HOST_MOSS && (id == null || id === "") ? "extension" : id });
+      return state.host === HOST_MOSS ? makeBrowser(row) : row;
     },
     async createBrowserTab(browserId, url, _opts) {
       const info = await callHost("createBrowserTab", { browserId, url });
@@ -396,6 +427,12 @@ function makeCua() {
   });
 }
 
+function tabClickTarget(target, opts) {
+  if (typeof target === "number") return { element_index: target, ...(opts ?? {}) };
+  if (Array.isArray(target)) return { x: target[0], y: target[1], ...(opts ?? {}) };
+  return { ...(target ?? {}), ...(opts ?? {}) };
+}
+
 function makeTab(info) {
   const tabId = info?.id;
   return publish({
@@ -410,11 +447,33 @@ function makeTab(info) {
     async typeText(elementIndex, text) {
       await callHost("tab", { tabId, method: "typeText", payload: { elementIndex, text } });
     },
-    async goto(url) { await callHost("tab", { tabId, method: "goto", payload: { url } }); },
+    async goto(url) { return callHost("tab", { tabId, method: "goto", payload: { url } }); },
     async back() { await callHost("tab", { tabId, method: "back", payload: {} }); },
     async forward() { await callHost("tab", { tabId, method: "forward", payload: {} }); },
     async reload() { await callHost("tab", { tabId, method: "reload", payload: {} }); },
     async close() { await callHost("tab", { tabId, method: "close", payload: {} }); },
+    async click(target, opts) {
+      await callHost("tab", { tabId, method: "click", payload: { target: tabClickTarget(target, opts) } });
+    },
+    async type(text, opts) {
+      await callHost("tab", { tabId, method: "type", payload: { text, selector: opts?.selector } });
+    },
+    async press(key) {
+      checks.pressKey(key);
+      await callHost("tab", { tabId, method: "press", payload: { key } });
+    },
+    async scroll(opts) {
+      await callHost("tab", { tabId, method: "scroll", payload: opts ?? {} });
+    },
+    async screenshot(opts) {
+      const value = await callHost("tab", { tabId, method: "screenshot", payload: { emit: opts?.emit !== false } });
+      return publish({ width: value?.width, height: value?.height, mimeType: value?.mimeType });
+    },
+    async snapshot() { return callHost("tab", { tabId, method: "snapshot", payload: {} }); },
+    async content() { return callHost("tab", { tabId, method: "content", payload: {} }); },
+    async wait(opts) { await callHost("tab", { tabId, method: "wait", payload: opts ?? {} }); },
+    async url() { return callHost("tab", { tabId, method: "url", payload: {} }); },
+    async title() { return callHost("tab", { tabId, method: "title", payload: {} }); },
     markDeliverable() { return callHost("tab", { tabId, method: "markDeliverable", payload: {} }); },
     markHandoff() { return callHost("tab", { tabId, method: "markHandoff", payload: {} }); },
   });

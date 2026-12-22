@@ -32,6 +32,15 @@ export function createDispatch(sky, hooks = {}) {
   let tabSeq = 0;
   const browsers = new Map();
   const moss = hooks.host === HOST_MOSS;
+  // MOSS mode reaches the browser only through the host's attach (session.mjs wires `openBrowser` to the
+  // browser runtime's extension attach). Without a provider the old refusal stands, unchanged.
+  const mossBrowser = moss && typeof hooks.openBrowser === "function";
+  let browserSession = null;
+
+  async function openBrowserSession() {
+    browserSession ??= await hooks.openBrowser("extension");
+    return browserSession;
+  }
 
   async function approve(query, action, options = {}) {
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
@@ -74,7 +83,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function listBrowsers() {
-    if (moss) return [];
+    if (moss && !mossBrowser) return [];
     return [...browsers.values()].map(publicBrowser);
   }
 
@@ -87,25 +96,46 @@ export function createDispatch(sky, hooks = {}) {
       profileName: browser.profileName || discoveredProfile,
       type: browser.type,
     };
-    if (withTabs) row.tabs = [];
+    if (withTabs) row.tabs = mossBrowser && browser.id === "extension"
+      ? [...tabs.values()].filter((tab) => tab.browserId === browser.id).map(publicTab)
+      : [];
     return row;
   }
 
   function publicTab(tab) {
     if (!tab) return null;
-    return { id: tab.id, url: tab.url, title: tab.title };
+    return { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title };
   }
 
   function refuseBrowser() {
-    if (moss) throw new Error(MOSS_BROWSER_MESSAGE);
+    if (moss && !mossBrowser) throw new Error(MOSS_BROWSER_MESSAGE);
   }
 
   async function ensureBrowser(id) {
+    if (mossBrowser) {
+      const wanted = id == null || id === "" ? "extension" : String(id);
+      // "1" was the stub browser's id; in MOSS mode it names the one attach there is.
+      if (wanted !== "extension" && wanted !== "1") {
+        throw new Error(`Browser is not available: ${id}. Here the browser is "extension": the user's own browser through Winter for Chrome.`);
+      }
+      const browser = browsers.get("extension");
+      noteBrowser(browser.id);
+      return browser;
+    }
     refuseBrowser();
     const browser = browsers.get(String(id));
     if (!browser) throw new Error(`Browser is not available: ${id}`);
     noteBrowser(browser.id);
     return browser;
+  }
+
+  function refreshTab(tab) {
+    const info = tab.page?.info?.();
+    if (info) {
+      if (typeof info.url === "string") tab.url = info.url;
+      if (typeof info.title === "string") tab.title = info.title;
+    }
+    return tab;
   }
 
   function attachExtensionBrowser(pageFactory, info = {}) {
@@ -122,6 +152,19 @@ export function createDispatch(sky, hooks = {}) {
     };
     browsers.set(id, browser);
     return browser;
+  }
+
+  if (mossBrowser && !browsers.has("extension")) {
+    browsers.set("extension", {
+      id: "extension",
+      family: "chrome",
+      name: "Chrome through Winter for Chrome",
+      profileName: discoveredProfile,
+      type: "extension",
+      metadata: { extensionInstanceId },
+      tabIds: [],
+      pageFactory: null,
+    });
   }
 
   if (!moss && !browsers.has("1")) {
@@ -141,18 +184,25 @@ export function createDispatch(sky, hooks = {}) {
     const browser = await ensureBrowser(browserId);
     const id = `tab-${++tabSeq}`;
     let page = null;
-    if (typeof browser.pageFactory === "function") {
+    if (mossBrowser && browser.id === "extension") {
+      const session = await openBrowserSession();
+      page = await session.tabs.new();
+      if (url && url !== "about:blank" && typeof page.goto === "function") {
+        await page.goto(url);
+      }
+    } else if (typeof browser.pageFactory === "function") {
       page = await browser.pageFactory(url);
     }
     const tab = {
       id,
       browserId: browser.id,
-      url: url ?? page?.url ?? "about:blank",
-      title: page?.title ?? "",
+      url: typeof page?.url === "string" ? page.url : (url ?? "about:blank"),
+      title: typeof page?.title === "string" ? page.title : "",
       page,
       deliverable: false,
       handoff: false,
     };
+    refreshTab(tab);
     tabs.set(id, tab);
     browser.tabIds.push(id);
     noteBrowser(browser.id);
@@ -162,7 +212,7 @@ export function createDispatch(sky, hooks = {}) {
   function requireTab(ref) {
     const id = typeof ref === "string" ? ref : ref?.id ?? ref?.tabId;
     const tab = id ? tabs.get(String(id)) : null;
-    if (!tab) throw new Error("Tab not found in browser 1.");
+    if (!tab) throw new Error(mossBrowser ? `Tab not found: ${id}. cua.listTabs() lists this session's tabs.` : "Tab not found in browser 1.");
     noteBrowser(tab.browserId);
     return tab;
   }
@@ -215,7 +265,7 @@ export function createDispatch(sky, hooks = {}) {
       if (name === "listApps" || name === "list_apps") return { value: await listApps() };
       if (name === "getState") {
         const apps = await listApps();
-        const listed = moss ? [] : [...browsers.values()].map((browser) => publicBrowser(browser, true));
+        const listed = moss && !mossBrowser ? [] : [...browsers.values()].map((browser) => publicBrowser(browser, true));
         for (const browser of listed) noteBrowser(browser.id);
         return { value: { apps, browsers: listed } };
       }
@@ -236,16 +286,24 @@ export function createDispatch(sky, hooks = {}) {
       }
       if (name === "createBrowserTab") {
         const tab = await createTab(args.browserId, args.url);
-        return { value: { id: tab.id, browserId: tab.browserId, url: tab.url } };
+        refreshTab(tab);
+        const emits = [];
+        if (typeof tab.page?.snapshot === "function") {
+          try {
+            const snapshot = await tab.page.snapshot();
+            if (typeof snapshot === "string" && snapshot) emits.push({ type: "text", text: snapshot });
+          } catch { /* the tab still opened; the model can snapshot it itself */ }
+        }
+        return { value: { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title }, emits };
       }
       if (name === "getTab") {
         refuseBrowser();
-        const tab = requireTab(args.ref);
+        const tab = refreshTab(requireTab(args.ref));
         return { value: { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title } };
       }
       if (name === "listTabs") {
-        if (moss) return { value: [] };
-        return { value: [...tabs.values()].map(publicTab) };
+        if (moss && !mossBrowser) return { value: [] };
+        return { value: [...tabs.values()].map((tab) => publicTab(refreshTab(tab))) };
       }
       if (name === "tab") {
         refuseBrowser();
@@ -375,26 +433,64 @@ export function createDispatch(sky, hooks = {}) {
     const method = args.method;
     const payload = args.payload ?? {};
     const page = tab.page;
-    if (method === "goto" && page?.goto) {
-      await page.goto(payload.url);
-      tab.url = payload.url;
-    } else if (method === "back" && page?.back) await page.back();
-    else if (method === "forward" && page?.forward) await page.forward();
-    else if (method === "reload" && page?.reload) await page.reload();
-    else if (method === "close") {
+    const known = ["paste", "pressKey", "typeText", "goto", "back", "forward", "reload", "close", "markDeliverable", "markHandoff",
+      "click", "type", "press", "scroll", "screenshot", "snapshot", "content", "wait", "url", "title"];
+    if (!known.includes(method)) throw new Error(`Unknown tab method ${method}`);
+    if (method === "markDeliverable") { tab.deliverable = true; return { value: null }; }
+    if (method === "markHandoff") { tab.handoff = true; return { value: null }; }
+    if (method === "close") {
       await page?.close?.();
       tabs.delete(tab.id);
-    } else if (method === "paste") {
-      if (page?.type) await page.type(payload.text ?? "");
-    } else if (method === "pressKey") {
-      if (page?.press) await page.press(payload.key);
-    } else if (method === "typeText") {
-      if (page?.type) await page.type(payload.text ?? "");
-    } else if (method === "markDeliverable") tab.deliverable = true;
-    else if (method === "markHandoff") tab.handoff = true;
-    else if (!["paste", "pressKey", "typeText", "goto", "back", "forward", "reload", "close", "markDeliverable", "markHandoff"].includes(method)) {
-      throw new Error(`Unknown tab method ${method}`);
+      const browser = browsers.get(tab.browserId);
+      if (browser) browser.tabIds = browser.tabIds.filter((item) => item !== tab.id);
+      return { value: null };
     }
+    if (!page) throw new Error("This tab has no page behind it; open a tab with browser.tabs.new(url) first.");
+    if (method === "goto") {
+      if (typeof page.goto !== "function") throw new Error("This tab cannot navigate; goto(url) is not available on it.");
+      const landed = await page.goto(payload.url);
+      tab.url = typeof landed === "string" ? landed : payload.url;
+    } else if (method === "back" || method === "forward" || method === "reload") {
+      if (typeof page[method] !== "function") throw new Error(method === "reload" ? "This tab cannot reload; navigate with goto(url) instead." : `This tab cannot go ${method}; navigate with goto(url) instead.`);
+      await page[method]();
+    } else if (method === "paste" || method === "typeText") {
+      if (page.type) await page.type(payload.text ?? "");
+    } else if (method === "type") {
+      if (typeof page.type !== "function") throw new Error("This tab cannot be typed into.");
+      await page.type(payload.text ?? "", payload.selector ? { selector: payload.selector } : {});
+    } else if (method === "pressKey" || method === "press") {
+      if (page.press) await page.press(payload.key);
+    } else if (method === "click") {
+      if (typeof page.click !== "function") throw new Error("This tab cannot be clicked; read its snapshot and act on what it lists.");
+      await page.click(payload.target ?? {});
+    } else if (method === "scroll") {
+      if (typeof page.scroll !== "function") throw new Error("This tab cannot be scrolled.");
+      await page.scroll(payload);
+    } else if (method === "wait") {
+      if (typeof page.wait !== "function") throw new Error("This tab cannot wait.");
+      await page.wait(payload);
+    } else if (method === "screenshot") {
+      if (typeof page.screenshot !== "function") throw new Error("This tab cannot be pictured.");
+      const shot = await page.screenshot();
+      const bytes = shot?.bytes instanceof Uint8Array ? shot.bytes : new Uint8Array(shot?.bytes ?? []);
+      const value = { width: shot?.width, height: shot?.height, mimeType: shot?.mimeType ?? "image/png", bytes };
+      return { value, emits: payload.emit === false ? [] : [{ type: "image", bytes, mimeType: value.mimeType }] };
+    } else if (method === "snapshot") {
+      if (typeof page.snapshot !== "function") throw new Error("This tab has no snapshot; read it with content().");
+      return { value: await page.snapshot() };
+    } else if (method === "content") {
+      if (typeof page.content !== "function") throw new Error("This tab has no page text to read.");
+      return { value: await page.content() };
+    } else if (method === "url") {
+      const value = typeof page.url === "function" ? await page.url() : refreshTab(tab).url;
+      tab.url = value;
+      return { value };
+    } else if (method === "title") {
+      const value = typeof page.title === "function" ? await page.title() : refreshTab(tab).title;
+      tab.title = value;
+      return { value };
+    }
+    refreshTab(tab);
     return { value: null };
   }
 }

@@ -66,7 +66,7 @@ export function listedTools(host) {
   return host === HOST_MOSS ? mossTools() : codexTools();
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser } = {}) {
   const moss = host === HOST_MOSS;
   let elicitSupported = false;
   let elicitSeq = 0;
@@ -85,6 +85,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     outputCharLimit,
     tokenLimit: OUTPUT_TOKEN_LIMIT,
     elicit: elicit ?? ((params) => ask(params)),
+    openBrowser,
   });
   let framing = "content-length";
   const finishedTurns = new Set();

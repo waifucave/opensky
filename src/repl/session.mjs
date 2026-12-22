@@ -85,6 +85,18 @@ export async function createReplSession(sky, options = {}) {
   let readyResolve = null;
   const pending = new Map();
   const touched = { sequence: [] };
+  // MOSS mode's browser attach: the browser runtime's one extension browser, created lazily on first use
+  // (connecting waits for Winter for Chrome, which a plain list must not pay for). An injected
+  // `options.openBrowser` replaces it in tests; the owned runtime's browser is closed with the session.
+  let ownedBrowserRuntime = null;
+  async function defaultOpenBrowser(name) {
+    ownedBrowserRuntime ??= (await import("../browser/runtime.mjs")).setupBrowserRuntime({
+      extensionSocketPath: process.env.OPENSKY_BROWSER_SOCKET,
+      extensionDev: process.env.OPENSKY_BROWSER_DEV === "1",
+    });
+    const { agent } = await ownedBrowserRuntime;
+    return agent.browsers.get(name);
+  }
   const dispatch = createDispatch(sky, {
     host: options.host,
     async elicit(query) {
@@ -93,6 +105,7 @@ export async function createReplSession(sky, options = {}) {
     },
     noteApp(id) { touched.sequence.push({ kind: "app", id: String(id) }); },
     noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
+    ...(moss ? { openBrowser: options.openBrowser ?? defaultOpenBrowser } : {}),
   });
 
   function failPending(error) {
@@ -302,6 +315,13 @@ export async function createReplSession(sky, options = {}) {
       const current = worker;
       worker = null;
       await current?.terminate();
+      if (ownedBrowserRuntime) {
+        try {
+          const { agent } = await ownedBrowserRuntime;
+          await agent.extensionBrowser?.close?.();
+        } catch { /* the session is closing either way */ }
+        ownedBrowserRuntime = null;
+      }
     },
   };
 }

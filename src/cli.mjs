@@ -16,7 +16,7 @@ const flags = parseFlags(args[0] && !args[0].startsWith("--") ? args.slice(1) : 
 if (command === "help" || flags.help) {
   console.log(`opensky commands
   repl              OpenSky's MCP server on stdio (js, js_add_node_module_dir, js_reset; turn_ended is for hooks)
-                    --host moss (or OPENSKY_HOST=moss): js and js_reset only, no prompts of its own, native apps only
+                    --host moss (or OPENSKY_HOST=moss): js and js_reset only, no prompts of its own, native apps and the browser attach
   doctor            Check the desktop backend
   js --code CODE    Evaluate one script against sky
   loop              OpenRouter tool loop. --model sonnet|deepseek. --mock when you have no key

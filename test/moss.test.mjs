@@ -18,7 +18,7 @@ function makeSky() {
   return { backend, sky: new Sky(backend, { sleep: async () => {}, now: () => 0 }) };
 }
 
-async function connect({ host = "moss", capabilities = {}, sky } = {}) {
+async function connect({ host = "moss", capabilities = {}, sky, openBrowser } = {}) {
   const local = sky ? { sky, backend: sky.backend } : makeSky();
   const input = new PassThrough();
   const output = new PassThrough();
@@ -29,7 +29,7 @@ async function connect({ host = "moss", capabilities = {}, sky } = {}) {
     raw.push(Buffer.from(chunk).toString("utf8"));
     parser(chunk);
   });
-  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined });
+  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined, openBrowser });
   let seq = 0;
   async function request(method, params) {
     const id = ++seq;
@@ -147,28 +147,86 @@ test("keys are released and a left-over clipboard is restored at the end of ever
   }
 });
 
-test("browser surfaces are refused with a plain message", async () => {
+test("MOSS mode lists the one browser attach, and every other browser is refused with a plain message", async () => {
   const mcp = await connect();
   try {
     const state = await mcp.js("const state = await cua.getState(); nodeRepl.write(JSON.stringify(state.browsers))");
-    assert.match(textOf(state), /\[\]/);
+    assert.match(textOf(state), /"extension"/);
     for (const code of [
       "await cua.getBrowser('chrome')",
       "await cua.getBrowser({ id: 'chromium' })",
       "await cua.createBrowserTab('chrome', 'https://example.com/')",
-      "await cua.getTab({ url: 'https://example.com/' }, { browser: 'x' })",
-      "await cua.browsers.get('extension')",
       "await agent.browsers.get('webkit')",
-      "await nodeRepl.rpc('browser', { type: 'x' })",
     ]) {
       const refused = await mcp.js(code);
       assert.equal(refused.result.isError, true, code);
-      assert.match(textOf(refused), /Web pages are not available here yet/, code);
+      assert.match(textOf(refused), /Browser is not available/, code);
+      assert.match(textOf(refused), /"extension"/, code);
     }
+    const noTab = await mcp.js("await cua.getTab('tab-99')");
+    assert.equal(noTab.result.isError, true);
+    assert.match(textOf(noTab), /Tab not found/);
+    const rpc = await mcp.js("await nodeRepl.rpc('browser', { type: 'x' })");
+    assert.equal(rpc.result.isError, true);
+    assert.match(textOf(rpc), /browser service is not available/);
     const listed = await mcp.js("nodeRepl.write(JSON.stringify([await cua.listBrowsers(), await cua.listTabs()]))");
-    assert.match(textOf(listed), /\[\[\],\[\]\]/);
+    assert.match(textOf(listed), /"extension"/);
+    assert.match(textOf(listed), /\[\]\]$/);
     const surfaces = await mcp.js("nodeRepl.write(nodeRepl.env.OPENSKY_SURFACES)");
-    assert.match(textOf(surfaces), /computer$/);
+    assert.match(textOf(surfaces), /browser,computer$/);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("a js call drives a tab on the browser attach: open, snapshot, act, picture, close", async () => {
+  const calls = [];
+  const tab = {
+    _url: "about:blank",
+    _title: "",
+    info() { return { url: this._url, title: this._title, closed: false }; },
+    async goto(url) { calls.push(["goto", url]); this._url = url; this._title = "Example"; return url; },
+    async click(target) { calls.push(["click", target]); },
+    async type(text, opts) { calls.push(["type", text, opts]); },
+    async press(key) { calls.push(["press", key]); },
+    async scroll(opts) { calls.push(["scroll", opts]); },
+    async screenshot() { calls.push(["screenshot"]); return { bytes: new Uint8Array([137, 80, 78, 71]), width: 4, height: 3, mimeType: "image/png" }; },
+    async snapshot() { return '[0] link "Go"'; },
+    async content() { return "page text"; },
+    async wait(opts) { calls.push(["wait", opts]); },
+    async url() { return this._url; },
+    async title() { return this._title; },
+    async close() { calls.push(["close"]); },
+  };
+  const fake = { name: "extension", tabs: { new: async () => { calls.push(["tabs.new"]); return tab; }, list: async () => [tab.info()] } };
+  const opened = [];
+  const mcp = await connect({ openBrowser: async (name) => { opened.push(name); return fake; } });
+  try {
+    const first = await mcp.js("const browser = await cua.browsers.get(\"extension\");\nconst tab = await browser.tabs.new(\"https://example.com/\");\nnodeRepl.write(await tab.snapshot());\nnodeRepl.write(await tab.title());");
+    assert.equal(first.result.isError, false, textOf(first));
+    assert.match(textOf(first), /link "Go"/);
+    assert.match(textOf(first), /Example/);
+    assert.deepEqual(opened, ["extension"]);
+    assert.ok(calls.some((call) => call[0] === "goto" && call[1] === "https://example.com/"));
+    const acted = await mcp.js(`await tab.click({ selector: "#go" }); await tab.type("hi", { selector: "#q" }); await tab.press("Enter"); await tab.scroll({ deltaY: 120 }); await tab.wait({ selector: "#done" }); nodeRepl.write(await tab.url()); nodeRepl.write(await tab.content());`);
+    assert.equal(acted.result.isError, false, textOf(acted));
+    assert.match(textOf(acted), /example\.com/);
+    assert.match(textOf(acted), /page text/);
+    assert.deepEqual(calls.filter((call) => ["click", "type", "press", "scroll", "wait"].includes(call[0])), [
+      ["click", { selector: "#go" }],
+      ["type", "hi", { selector: "#q" }],
+      ["press", "Enter"],
+      ["scroll", { deltaY: 120 }],
+      ["wait", { selector: "#done" }],
+    ]);
+    const shot = await mcp.js(`const s = await tab.screenshot(); nodeRepl.write(s.width + "x" + s.height + " " + s.mimeType);`);
+    assert.equal(shot.result.isError, false, textOf(shot));
+    assert.match(textOf(shot), /4x3 image\/png/);
+    assert.ok((shot.result.content ?? []).some((item) => item.type === "image"), "the picture prints itself");
+    const closed = await mcp.js(`await tab.close(); nodeRepl.write(JSON.stringify(await cua.listTabs()));`);
+    assert.equal(closed.result.isError, false, textOf(closed));
+    assert.match(textOf(closed), /\[\]/);
+    assert.ok(calls.some((call) => call[0] === "close"));
   } finally {
     mcp.close();
   }

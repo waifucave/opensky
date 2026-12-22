@@ -208,6 +208,22 @@ test("the session comes from the host's call, not from the code; a call without 
   assert.equal(accessRequest({ kind: "app", id: "x".repeat(5000), name: "y".repeat(5000) }).id.length, 512);
 });
 
+test("to a host that asks, OpenSky confirms that it will ask and says whether js has modules; to any other it says nothing", async () => {
+  async function initialize(capabilities, options = {}) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const answered = new Promise((resolve) => output.on("data", createFrameParser(resolve)));
+    const attached = await attachMcp({ input, output, sky: new Sky(createMemoryBackend(), { sleep: async () => {} }), host: "moss", ...options });
+    input.write(encodeMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities, clientInfo: { name: "test", version: "0" } } }));
+    const { result } = await answered;
+    attached.close();
+    return result.capabilities.experimental;
+  }
+  assert.deepEqual(await initialize(DECLARED), { [ACCESS_META]: { version: 1, modules: true } });
+  assert.deepEqual(await initialize(DECLARED, { modules: false }), { [ACCESS_META]: { version: 1, modules: false } });
+  assert.equal(await initialize({}), undefined);
+});
+
 test("a host that does not ask for access is asked nothing, and has no foreground mode", async () => {
   for (const capabilities of [{}, { elicitation: { form: {} } }, { experimental: { [ACCESS_META]: { version: 2 } } }, { experimental: { [ACCESS_META]: true } }]) {
     await using({ capabilities }, async (mcp) => {

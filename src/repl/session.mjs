@@ -224,7 +224,7 @@ export async function createReplSession(sky, options = {}) {
     const ready = new Promise((resolve) => {
       readyResolve = resolve;
     });
-    worker.postMessage({ op: "init", target: sky.target, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true });
+    worker.postMessage({ op: "init", target: sky.target, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true, modules: options.modules !== false });
     return ready;
   }
 
@@ -317,7 +317,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true, access: options.accessOn?.() === true }) : null;
+    const intro = needsDocs ? guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true, access: options.accessOn?.() === true, modules: options.modules !== false }) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { guardGrants } from "../src/backends/macos.mjs";
+import { guardGrants, hostHelperName } from "../src/backends/macos.mjs";
 import { SkyError } from "../src/errors.mjs";
 
 // A client stand-in: records each request and answers pings from `state`.
@@ -89,6 +89,43 @@ test("once the person grants them, the next request goes through and nothing is 
   assert.equal(pings(client).length, 3);
 });
 
+test("where the host asks for its own app, macOS is never made to ask: each call only looks, and the words name that app and the host's window", async () => {
+  const client = guardGrants(fakeClient({ accessibility: false, screenRecording: false }), { dontLaunch: true, hostName: "MOSS Screen" });
+  for (let i = 0; i < 2; i += 1) {
+    await assert.rejects(client.request("click"), (error) => {
+      assert.equal(error.code, "permission_missing");
+      assert.deepEqual(error.details?.missing ?? error.missing, ["accessibility", "screenRecording"]);
+      assert.match(error.message, /^MOSS Screen does not have Accessibility and Screen Recording yet\. MOSS asks the person for them in a window of its own/);
+      assert.match(error.message, /Run the code again once they have answered/);
+      assert.doesNotMatch(error.message, /OpenSky|System Settings/);
+      return true;
+    });
+  }
+  client.state.accessibility = true;
+  await assert.rejects(client.request("click"), /^SkyError: MOSS Screen does not have Screen Recording yet\. MOSS asks the person for it in/);
+  client.state.screenRecording = true;
+  assert.equal((await client.request("click")).cmd, "click");
+  assert.deepEqual(pings(client).map((c) => c.prompt), [false, false, false, false]);
+});
+
+test("nothing listening where the host asks: the person may be being asked, so try again after their answer; not a word about turning OpenSky off", async () => {
+  const client = guardGrants({ async request() { throw new SkyError("driver_unavailable", "No OpenSky helper is listening at /x."); } }, { dontLaunch: true, hostName: "MOSS Screen" });
+  await assert.rejects(client.request("list_apps"), (error) => {
+    assert.equal(error.code, "driver_unavailable");
+    assert.match(error.message, /^MOSS Screen is not ready\. While MOSS's window asks the person for its permissions/);
+    assert.match(error.message, /run the code again once they have answered/);
+    assert.doesNotMatch(error.message, /OpenSky|off and on/);
+    return true;
+  });
+});
+
+test("the host's name for its app: one plain line, or OpenSky Helper as before", () => {
+  assert.equal(hostHelperName({ OPENSKY_HELPER_NAME: " MOSS\n Screen " }), "MOSS Screen");
+  assert.equal(hostHelperName({}), null);
+  assert.equal(hostHelperName({ OPENSKY_HELPER_NAME: "" }), null);
+  assert.equal(hostHelperName({ OPENSKY_HELPER_NAME: "x".repeat(61) }), null);
+});
+
 test("a ping itself (doctor, permissions) is never held back", async () => {
   const client = guardGrants(fakeClient({ accessibility: false, screenRecording: false }));
   assert.equal((await client.request("ping", { prompt: false })).accessibility, false);
@@ -120,7 +157,7 @@ test("no helper listening, with none for the client to start: said in words that
   assert.deepEqual(await client.request("list_apps"), { ok: true });
 });
 
-test("the MOSS-mode server lists its tools with no helper there, and never connects or launches at startup", async () => {
+test("the MOSS-mode server lists its tools with no helper there, never connects or launches at startup, and a call says the host's app isn't ready", async () => {
   const { spawn } = await import("node:child_process");
   const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
@@ -130,7 +167,7 @@ test("the MOSS-mode server lists its tools with no helper there, and never conne
   const sock = path.join(dir, "h.sock");
   const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
   const child = spawn(process.execPath, [cli, "repl", "--host", "moss", "--backend", "macos"], {
-    env: { PATH: process.env.PATH, OPENSKY_HELPER_SOCKET: sock },
+    env: { PATH: process.env.PATH, OPENSKY_HELPER_SOCKET: sock, OPENSKY_HELPER_NAME: "MOSS Screen" },
     stdio: ["pipe", "pipe", "ignore"],
   });
   try {
@@ -155,6 +192,10 @@ test("the MOSS-mode server lists its tools with no helper there, and never conne
     const end = Date.now() + 10_000;
     while (!answers.has(2) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(answers.get(2).result.tools.map((t) => t.name), ["js", "js_reset"]);
+    assert.equal(existsSync(sock), false);
+    send({ id: 3, method: "tools/call", params: { name: "js", arguments: { code: 'await cua.getApp("TextEdit")' } } });
+    while (!answers.has(3) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    assert.match(JSON.stringify(answers.get(3).result), /MOSS Screen is not ready\. While MOSS's window asks the person/);
     assert.equal(existsSync(sock), false);
   } finally {
     child.kill("SIGTERM");

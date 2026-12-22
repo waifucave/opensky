@@ -17,9 +17,12 @@ jobs:
           node-version: 22
       - name: A desktop and ordinary apps
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb openbox xdotool xclip x11-utils libxss1 libxcomposite1 dbus-x11 at-spi2-core \
-            python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 mousepad thunar >/dev/null
+          # A slow mirror once took the job's whole time: each download has a limit and goes on where the last try stopped.
+          again() { for n in 1 2 3; do timeout 120 "$@" && return 0; echo "try $n of 3 ended: $1 $2 $3"; done; return 1; }
+          packages="xvfb openbox xdotool xclip x11-utils libxss1 libxcomposite1 dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 mousepad thunar"
+          again sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o DPkg::Lock::Timeout=30 update -qq
+          again sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o DPkg::Lock::Timeout=30 install -y -qq --download-only $packages
+          sudo apt-get install -y -qq --no-download $packages >/dev/null
           mkdir -p "$RUNNER_TEMP/electron" && cd "$RUNNER_TEMP/electron" && npm init -y >/dev/null && npm install --no-audit --no-fund electron >/dev/null && npx install-electron --no
       - name: Drive them
         run: |

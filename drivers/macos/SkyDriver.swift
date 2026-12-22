@@ -2424,6 +2424,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
     // Raise first. On a parked window this orders it below the active app and changes nothing visible.
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
     if let button = stripButton(containing: wid) {
+        stagedWindow = window
         _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
         // Minimised into the strip: that app is already front, so this does not run and it stays front.
         // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
@@ -2446,6 +2447,23 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
         if settle { waitUntilCGMatchesAX(window, wid) }
     }
     return ["omitFocus": omitFocus, "main": isMain, "front": targetFront, "restored": true, "minimized": minimized, "parked": parked]
+}
+
+/// The window last brought back from Stage Manager's strip. Its pile there holds all windows of the app, and another of them
+/// can come out in front; the one that was read stays the one in hand.
+var stagedWindow: AXUIElement?
+
+func keepStagedWindow() {
+    guard let window = stagedWindow else { return }
+    let settled = Date().addingTimeInterval(0.2)
+    while undoArmed && Date() < settled { pump(0.01) }
+    stagedWindow = nil
+    let root = AXUIElementCreateApplication(elementPid(window))
+    guard axFrame(window) != nil, let now = focusedWindow(root), !CFEqual(now, window) else { return }
+    _ = AXUIElementSetAttributeValue(window, "AXMain" as CFString, kCFBooleanTrue)
+    let deadline = Date().addingTimeInterval(0.3)
+    while let now = focusedWindow(root), !CFEqual(now, window), Date() < deadline { pump(0.01) }
+    trace("keepStagedWindow", "kept=\(focusedWindow(root).map { CFEqual($0, window) } ?? false)")
 }
 
 func windowIdentifierList(_ element: AXUIElement) -> [Int] {
@@ -2996,7 +3014,11 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
 }
 
 func postChunks(_ value: String, _ app: NSRunningApplication) throws {
-    for character in value {
+    for (typed, character) in value.enumerated() {
+        // The app is in front only for this; a person who starts to work meanwhile goes first.
+        if broughtForward && personIsActiveNow() {
+            try fail("interrupted", "The person started to use the mouse or keyboard after \(typed) of \(value.count) characters were typed. Look before typing the rest.")
+        }
         if character == "\n" || character == "\r" {
             try postKey(36, true, [], app)
             try postKey(36, false, [], app)
@@ -3230,9 +3252,20 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Act
     try refuseSecureField(focusedTarget ?? focusedBelongsToApp(app))
     if let focused = focusedTarget, !isAddressField(focused) {
         if webAncestor(focused) != nil { focusWebText(focused, app) }
+        let beforeInsert = attributeText(axCopy(focused, AX.value)) ?? ""
         if (try? insertText(focused, value)) == true { return }
         let afterInsert = attributeText(axCopy(focused, AX.value)) ?? ""
         if !value.isEmpty && afterInsert.contains(value) { return }
+        // A field of a page that takes no value from outside, such as an editor that draws its own text, takes real keys. Its
+        // app comes forward for them. What such an editor holds can't be read back.
+        if webAncestor(focused) != nil, afterInsert == beforeInsert, !appIsFrontmost(app) {
+            try briefly(app) {
+                if !elementIsFocused(focused, app) { focusWebText(focused, app) }
+                guard elementIsFocused(focused, app) else { try fail("no_focused_element", "The field did not take the focus; nothing was typed") }
+                try postChunks(value, app)
+            }
+            return
+        }
         if webAncestor(focused) != nil, mayPostKeyEvents(app) {
             let beforeKeys = afterInsert
             try postChunks(value, app)
@@ -3761,6 +3794,9 @@ func deliverPaste(_ app: NSRunningApplication) throws {
     try fail("type_failed", "Paste did not appear in the focused element")
 }
 
+/// Whether the app in front is there only for the act under way.
+var broughtForward = false
+
 /// Keys reach an app through macOS only while it is in front. For one that is not, it comes forward for this moment and the
 /// person's window is put back; not while the person is using the mouse or keyboard, or a question of macOS is open.
 func briefly(_ app: NSRunningApplication, _ act: () throws -> Void) throws {
@@ -3768,6 +3804,9 @@ func briefly(_ app: NSRunningApplication, _ act: () throws -> Void) throws {
     if systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; no key was sent.") }
     let previous = NSWorkspace.shared.frontmostApplication
     actBehind = nil
+    lastActHow = "brief"
+    broughtForward = true
+    defer { broughtForward = false }
     func inFront(_ one: NSRunningApplication) -> Bool {
         let deadline = Date().addingTimeInterval(1.5)
         while !appIsFrontmost(one) && !one.isTerminated && Date() < deadline { pump(0.01) }
@@ -3823,12 +3862,12 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let duration = number(message["duration"]) ?? 0
     if appIsFrontmost(app) { try postChord(app, resolvedFlags, codes, duration) } else {
         try briefly(app) { try postChord(app, resolvedFlags, codes, duration) }
-        lastActHow = "brief"
     }
 }
 
-/// How the last key act reached its app: "background", or "brief" when the app came forward for a moment.
-var lastActHow = "background"
+/// How the act of this request reached its app: "background", or "brief" when the app came forward for a moment. nil for a
+/// request that is no act.
+var lastActHow: String?
 
 func postChord(_ app: NSRunningApplication, _ resolvedFlags: CGEventFlags, _ codes: [CGKeyCode], _ duration: Double) throws {
     guard mayPostKeyEvents(app) else {
@@ -6030,7 +6069,6 @@ func scrollWebBriefly(_ app: NSRunningApplication, _ tree: ActionTree, _ point: 
         for _ in 0..<times { try postChord(app, [], [code], 0); pump(0.03) }
         pump(0.15)
     }
-    lastActHow = "brief"
     return true
 }
 
@@ -6388,6 +6426,7 @@ func personIsActiveNow() -> Bool {
 /// The person may be working in the very app an act is for; then the act is not sent.
 func leaveAppToPerson(_ app: NSRunningApplication) throws {
     if appIsFrontmost(app) && personIsActiveNow() { try fail("person_active", "The person is using this app") }
+    lastActHow = "background"
     let front = NSWorkspace.shared.frontmostApplication
     actBehind = front.flatMap { $0.processIdentifier == app.processIdentifier ? nil : ActBehind(pid: app.processIdentifier, front: $0) }
 }
@@ -6397,7 +6436,6 @@ struct ActBehind {
     var pid: pid_t
     var front: NSRunningApplication
     var until = TimeInterval.infinity
-    var cameForward = false
 }
 var actBehind: ActBehind?
 
@@ -6407,7 +6445,7 @@ func keepBehind(_ app: NSRunningApplication) {
     guard let act = actBehind, app.processIdentifier == act.pid, ProcessInfo.processInfo.systemUptime < act.until, !act.front.isTerminated else { return }
     func since(_ type: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type) }
     if since(.leftMouseDown) < 0.6 || since(.flagsChanged) < 0.3 { return }
-    actBehind?.cameForward = true
+    if act.until == .infinity { lastActHow = "brief" }
     reactivatePrevious(act.front)
     trace("keepBehind", "pid=\(act.pid)")
 }
@@ -6632,6 +6670,7 @@ func screenInput(_ message: [String: Any]) throws {
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
+    if message["query"] != nil { keepStagedWindow() }
     switch cmd {
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
@@ -6920,7 +6959,6 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        lastActHow = "background"
         let tree = try ActionTree.forAction(app)
         let window = try tree.window
         var point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
@@ -6944,7 +6982,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                         if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
                             try scrollWheel(aimed, app, tree)
                         }
-                        return ["ok": true, "how": lastActHow]
+                        return ["ok": true]
                     }
                 }
             }
@@ -6953,7 +6991,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
             try scrollWheel(message, app, tree)
         }
-        return ["ok": true, "how": lastActHow]
+        return ["ok": true]
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
@@ -6962,9 +7000,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        lastActHow = "background"
         try pressKey(message, app)
-        return ["ok": true, "targeted": true, "how": lastActHow]
+        return ["ok": true, "targeted": true]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
@@ -7052,10 +7089,9 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     var result: [String: Any]? = nil
     var failure: [String: Any]? = nil
     do {
+        lastActHow = nil
         result = try await handle(message)
-        if let act = actBehind, act.until == .infinity {
-            if result?["how"] as? String != "brief" { result?["how"] = act.cameForward ? "brief" : "background" }
-        }
+        if let how = lastActHow { result?["how"] = how }
     } catch let error as DriverError {
         failure = ["code": error.code, "message": error.message]
     } catch {

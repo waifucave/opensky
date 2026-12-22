@@ -72,6 +72,20 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
         must(store.cards.length === cards, "another card");
         return "open again, no new card";
       }],
+      ["three windows: typing goes to the one that was read", "background", async () => {
+        await quit(pids("-x", "TextEdit"));
+        const names = ["one", "two", "three"];
+        for (const name of names) writeFileSync(path.join(files, `${name}.txt`), `${name} words\n`);
+        open("-a", "TextEdit", ...names.map((name) => path.join(files, `${name}.txt`)));
+        await pause(2500);
+        const { text } = await js("globalThis.app = await cua.getApp('TextEdit');");
+        const read = /(\w+) words/.exec(text)?.[1];
+        must(names.includes(read), `none of the three is read: ${text.slice(0, 200)}`);
+        await js(`${FIND} await app.click(lineOf(await list(), /text entry area/)); await app.typeText('X');`);
+        const after = await list();
+        must(new RegExp(`Window: "${read}`).test(after) && new RegExp(`X\\w* ?words|${read}[^\\n]*X|X[^\\n]*${read}`).test(after), `read ${read}, typed into: ${after.slice(0, 300)}`);
+        return `${read}.txt was read and has the text`;
+      }],
     ] });
   });
 
@@ -153,7 +167,7 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
       open("-n", "-a", "Visual Studio Code", "--args", `--user-data-dir=${profile}`, `--extensions-dir=${path.join(out, "code-extensions")}`, text);
       try {
         await app("Visual Studio Code", "Visual Studio Code", { ready: 9000, shows: /code\.txt/, steps: [["type into the editor and save", "background", async () => {
-          await js(`${FIND} await app.click(lineOf(await list(), /(text|entry|area|field)[^\\n]*(code\\.txt|editor|alpha)/i)); await app.pressKey('super+Up'); await app.typeText('typed '); await app.pressKey('super+s');`);
+          await js(`${FIND} await app.click(lineOf(await list(), /text entry area/)); await app.pressKey('super+Up'); await app.typeText('typed '); await app.pressKey('super+s');`);
           await pause(1200);
           const saved = readFileSync(text, "utf8");
           must(saved.startsWith("typed alpha"), `the file holds: ${saved}`);

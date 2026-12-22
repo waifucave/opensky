@@ -495,6 +495,21 @@ func identifyApp(_ query: String) -> [String: Any]? {
     return ["id": id, "displayName": name, "path": url.path, "isRunning": false]
 }
 
+/// An app's own icon as a small PNG in base64, for a host that shows it beside its question; nil when no such app is here.
+@MainActor
+func appIcon(_ query: String) -> String? {
+    guard let path = (firstRunning(where: { match($0, query) })?.bundleURL ?? applicationURL(query))?.path else { return nil }
+    let side = 64
+    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    context.imageInterpolation = .high
+    NSWorkspace.shared.icon(forFile: path).draw(in: NSRect(x: 0, y: 0, width: side, height: side), from: .zero, operation: .sourceOver, fraction: 1)
+    NSGraphicsContext.restoreGraphicsState()
+    return bitmap.representation(using: .png, properties: [:])?.base64EncodedString()
+}
+
 func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
     let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     if let app = firstRunning(where: { match($0, query, folded) }) { return app }
@@ -6721,6 +6736,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["app": publicApp(app)]
     case "identify_app":
         return ["app": identifyApp(text(message["query"]) ?? "") ?? NSNull()]
+    case "app_icon":
+        return ["png": appIcon(text(message["query"]) ?? "") ?? NSNull()]
     case "screen_info":
         return screenInfo()
     case "screen_app_at":

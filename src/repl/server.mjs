@@ -1,5 +1,5 @@
 import { register } from "node:module";
-import { ACCESS_META, ACCESS_VERSION, accessAnswer, accessElicitation, hostAsksForAccess } from "../access.mjs";
+import { ACCESS_META, ACCESS_VERSION, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess } from "../access.mjs";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
@@ -162,6 +162,13 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     }
     if (message.method === "ping") {
       send({ jsonrpc: "2.0", id: message.id, result: {} });
+      return;
+    }
+    // The host shows an app by its own icon beside its question (../access.mjs); an icon that can't be had is none.
+    if (accessOn && message.method === ICON_REQUEST) {
+      const id = message.params?.id;
+      const png = typeof id === "string" && id !== "" && id.length <= 512 ? await sky.appIcon(id).catch(() => null) : null;
+      send({ jsonrpc: "2.0", id: message.id, result: { png } });
       return;
     }
     if (message.method === "resources/list") {

@@ -204,6 +204,11 @@ export class Sky {
     return found && !found.guessed ? found : null;
   }
 
+  // An app's own icon as a small PNG in base64, or null where the system gives none.
+  async appIcon(id) {
+    return typeof this.backend.appIcon === "function" ? (await this.backend.appIcon(id)) || null : null;
+  }
+
   async setOverlay(active) {
     this.overlay = { active: Boolean(active), cursor: Boolean(active), border: Boolean(active), pill: Boolean(active) };
     await this.backend.setOverlay?.(Boolean(active));

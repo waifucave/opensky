@@ -19,6 +19,8 @@
 //     session  the calling session, as the host named it in the call's `_meta["moss/session"]`, or null
 //     note     only when there is one: a line to show with the question, such as "This app can run commands."
 //     app      foreground only: { id, name } of the app the act would land in, or null when it is unknown
+// - The host may ask back for the app's icon with the request `opensky/icon` { id }: { png } is a small PNG in base64,
+//   or null where the system gives none (the mouse and keyboard, the person's own browser, an app that is gone).
 // - The host answers `accept`, `decline`, or `cancel` for "no answer yet" (its card stays open).
 //
 // What the host keeps, per session where it says so:
@@ -31,6 +33,7 @@
 
 export const ACCESS_META = "opensky/access";
 export const ACCESS_VERSION = 1;
+export const ICON_REQUEST = "opensky/icon";
 export const KIND_APP = "app";
 export const KIND_FOREGROUND = "foreground";
 export const FOREGROUND_ID = "foreground";

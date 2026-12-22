@@ -1,7 +1,7 @@
 // MOSS mode on Windows and Linux: the words fit the system, and a computer where apps can't be used says why in one line while browser
 // tabs go on. The drivers themselves are proved on real windows (scripts/desktop-proof.mjs).
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -71,6 +71,27 @@ test("Linux: a host that runs as a service gets the desktop from the person's se
   } finally {
     await client.close();
     Object.assign(process.env, before);
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("Linux: a program's name means the app itself, not its settings; each entry's own name means that entry", { skip: process.platform === "win32" }, async () => {
+  const folder = mkdtempSync(path.join(tmpdir(), "osd-"));
+  const entries = path.join(folder, ".local/share/applications");
+  mkdirSync(entries, { recursive: true });
+  const picture = (name) => { const file = path.join(folder, name); writeFileSync(file, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from(name)])); return file; };
+  const entry = (id, name, exec, icon) => writeFileSync(path.join(entries, `${id}.desktop`), `[Desktop Entry]\nType=Application\nName=${name}\nExec=${exec}\nIcon=${icon}\n`);
+  entry("org.example.pad-settings", "Pad Settings", "examplepad --preferences", picture("settings.png"));
+  entry("org.example.pad", "Text Pad", "examplepad %U", picture("pad.png"));
+  const home = process.env.HOME;
+  process.env.HOME = folder;
+  const client = new DriverClient("python3", ["-u", path.join(path.dirname(fileURLToPath(import.meta.url)), "../drivers/linux/driver.py")]);
+  try {
+    const icon = async (query) => Buffer.from((await client.request("app_icon", { query })).png ?? "", "base64").subarray(8).toString();
+    assert.deepEqual([await icon("examplepad"), await icon("Text Pad"), await icon("org.example.pad"), await icon("Pad Settings")], ["pad.png", "pad.png", "pad.png", "settings.png"]);
+  } finally {
+    await client.close();
+    process.env.HOME = home;
     rmSync(folder, { recursive: true, force: true });
   }
 });

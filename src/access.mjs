@@ -7,6 +7,8 @@
 // The interface (version 1), over MCP:
 // - The host declares `capabilities.experimental["opensky/access"] = { version: 1 }` when it connects.
 //   Without that OpenSky asks nothing, as before.
+// - OpenSky answers under the same name in its own capabilities: { version: 1, modules: true or false }. Only then may
+//   the host take it that every app is asked for. `modules` says whether js has imports and fetch (repl/moss.mjs).
 // - OpenSky sends `elicitation/create` with a request under `_meta["opensky/access"]`:
 //     kind     "app" or "foreground"
 //     id       the app's one identifier on this system (a bundle id on a Mac), however the caller spelled

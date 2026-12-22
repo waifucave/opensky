@@ -1,5 +1,5 @@
 import { register } from "node:module";
-import { accessAnswer, accessElicitation, hostAsksForAccess } from "../access.mjs";
+import { ACCESS_META, ACCESS_VERSION, accessAnswer, accessElicitation, hostAsksForAccess } from "../access.mjs";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
@@ -147,7 +147,9 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
         id: message.id,
         result: {
           protocolVersion: "2025-06-18",
-          capabilities: { tools: { listChanged: true } },
+          // To a host that asks the person, OpenSky says that it will ask, and whether js has modules: so the host
+          // never takes a silent OpenSky for one that asks.
+          capabilities: { tools: { listChanged: true }, ...(accessOn ? { experimental: { [ACCESS_META]: { version: ACCESS_VERSION, modules: modules !== false } } } : {}) },
           serverInfo: { name: "opensky", version: packageVersion() },
           instructions: moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS,
         },

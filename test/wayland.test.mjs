@@ -11,8 +11,9 @@ test("Wayland: an app is read, its text written and its menu pressed in the back
     const app = await backend.ensureApp("Mousepad");
     const read = async () => (await backend.tree(app)).nodes;
     const box = (nodes) => nodes.find((node) => node.role === "text" && node.states?.includes("editable"));
-    const first = box(await read());
-    assert.ok(first, "its text field is in the list");
+    const seen = await read();
+    const first = box(seen);
+    assert.ok(first, `its text field is in the list: ${seen.map((node) => `${node.role} "${node.name}" ${node.states.join(" ")}`).join("; ").slice(0, 3000)}`);
     await backend.setValue({ app, elementIndex: first.index, value: "written on Wayland" });
     assert.equal(backend.lastHow, "background");
     await backend.click({ app, elementIndex: box(await read()).index });

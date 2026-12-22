@@ -1,0 +1,122 @@
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { BuiltinBrowser, BuiltinClient } from "../src/browser/builtin-client.mjs";
+
+/** A stand-in for the core broker: it connects into the client's listener and answers there,
+ *  the same JSON-line protocol over a real socket. */
+function fakeBroker(socket) {
+  const tabs = new Map();
+  const calls = [];
+  let seq = 0;
+  let secureFocus = false;
+  socket.setEncoding("utf8");
+  let buffer = "";
+  socket.on("data", (chunk) => {
+    buffer += chunk;
+    let at;
+    while ((at = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, at).trim();
+      buffer = buffer.slice(at + 1);
+      if (!line) continue;
+      const request = JSON.parse(line);
+      calls.push(request);
+      const reply = (result) => socket.write(`${JSON.stringify({ id: request.id, ok: true, result })}\n`);
+      const facts = (tab) => ({ url: tab.url, title: tab.title });
+      if (request.method === "create") {
+        const id = `tab-${++seq}`;
+        const tab = { id, url: request.url ?? "about:blank", title: "Example" };
+        tabs.set(id, tab);
+        reply({ tab: id, ...facts(tab), viewport: { width: 1280, height: 800 } });
+      } else if (request.method === "list") {
+        reply({ tabs: [...tabs.values()].map((tab) => ({ id: tab.id, ...facts(tab) })) });
+      } else if (request.method === "close") {
+        tabs.delete(request.tab);
+        reply({});
+      } else if (request.method === "navigate") {
+        const tab = tabs.get(request.tab);
+        tab.url = request.url;
+        reply({ tab: facts(tab) });
+      } else if (request.method === "facts") {
+        reply({ tab: facts(tabs.get(request.tab)) });
+      } else if (request.method === "eval") {
+        const expression = request.expression;
+        let value = null;
+        if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
+        else if (expression.includes("visit")) value = [{ index: 0, role: "link", name: "Go", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }];
+        else if (expression.includes("serialize")) value = "<html>ok</html>";
+        else if (expression.includes("Boolean(")) value = true;
+        else if (expression.includes("querySelector")) value = { x: 5, y: 6 };
+        reply({ value, tab: facts(tabs.get(request.tab)) });
+      } else if (request.method === "cdp") {
+        reply({});
+      } else if (request.method === "screenshot") {
+        reply({ data: Buffer.from("png-bytes").toString("base64"), width: 1280, height: 800, mimeType: "image/png" });
+      } else {
+        reply({});
+      }
+    }
+  });
+  return {
+    calls,
+    tabs,
+    setSecureFocus(value) { secureFocus = value; },
+  };
+}
+
+test("a builtin tab drives over the broker socket: open, snapshot, act, picture, close", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "osky-builtin-"));
+  const sock = path.join(dir, "builtin.sock");
+  const client = new BuiltinClient({ socketPath: sock, sessionOf: () => "s_a" });
+  await client.listen();
+  const brokerSocket = net.connect(sock);
+  await new Promise((resolve) => brokerSocket.once("connect", resolve));
+  const broker = fakeBroker(brokerSocket);
+  const browser = new BuiltinBrowser(client);
+  try {
+    const tab = await browser.tabs.new("https://example.com/");
+    assert.equal(tab.info().url, "https://example.com/");
+    assert.match(await tab.snapshot(), /\[0\] link "Go"/);
+    assert.equal(await tab.content(), "<html>ok</html>");
+    await tab.click({ selector: "#go" });
+    await tab.type("hello");
+    await tab.press("Enter");
+    await tab.scroll({ deltaY: 120 });
+    const shot = await tab.screenshot();
+    assert.equal(Buffer.from(shot.bytes).toString(), "png-bytes");
+    assert.equal(shot.width, 1280);
+    assert.equal((await browser.tabs.list()).length, 1);
+    assert.equal(broker.calls[0].session, "s_a");
+    broker.setSecureFocus(true);
+    await assert.rejects(() => tab.type("hunter2"), (error) => error.code === "not_allowed" && /password or payment field/.test(error.message));
+    await assert.rejects(() => tab.press("Enter"), (error) => error.code === "not_allowed");
+    broker.setSecureFocus(false);
+    await tab.type("ordinary words");
+    await tab.close();
+    assert.equal((await browser.tabs.list()).length, 0);
+    brokerSocket.destroy();
+    await assert.rejects(() => tab.snapshot(), (error) => error.code === "browser_disconnected" || error.code === "tab_closed");
+  } finally {
+    brokerSocket.destroy();
+    await client.close().catch(() => {});
+  }
+});
+
+test("with no broker connected, opening a tab says so in a plain sentence", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "osky-builtin-none-"));
+  const client = new BuiltinClient({ socketPath: path.join(dir, "builtin.sock"), sessionOf: () => "s_a" });
+  await client.listen();
+  const browser = new BuiltinBrowser(client);
+  try {
+    await assert.rejects(
+      () => client.request("create", {}, { connectWaitMs: 150 }),
+      (error) => error.code === "browser_disconnected" && /not connected/.test(error.message),
+    );
+    assert.equal(browser.disconnected, false);
+  } finally {
+    await client.close().catch(() => {});
+  }
+});

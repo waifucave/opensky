@@ -367,15 +367,15 @@ function makeBrowsers() {
   return publish({
     list() { return callHost("listBrowsers", {}); },
     async get(id) {
-      const row = await callHost("getBrowser", { id: moss() && (id == null || id === "") ? "extension" : id });
+      const row = await callHost("getBrowser", { id: moss() && (id == null || id === "") ? "builtin" : id });
       return moss() ? makeBrowser(row) : row;
     },
     async getDefault() {
-      const row = await callHost("getBrowser", { id: moss() ? "extension" : "1" });
+      const row = await callHost("getBrowser", { id: moss() ? "builtin" : "1" });
       return moss() ? makeBrowser(row) : row;
     },
     async getForUrl(_url) {
-      const row = await callHost("getBrowser", { id: moss() ? "extension" : "1" });
+      const row = await callHost("getBrowser", { id: moss() ? "builtin" : "1" });
       return moss() ? makeBrowser(row) : row;
     },
   });
@@ -407,7 +407,7 @@ function makeCua() {
     async listApps(_opts) { return callHost("listApps", {}); },
     async getBrowser(opts) {
       const id = typeof opts === "string" ? opts : opts?.id;
-      const row = await callHost("getBrowser", { id: state.host === HOST_MOSS && (id == null || id === "") ? "extension" : id });
+      const row = await callHost("getBrowser", { id: state.host === HOST_MOSS && (id == null || id === "") ? "builtin" : id });
       return state.host === HOST_MOSS ? makeBrowser(row) : row;
     },
     async createBrowserTab(browserId, url, _opts) {

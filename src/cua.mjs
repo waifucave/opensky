@@ -35,11 +35,11 @@ export function createDispatch(sky, hooks = {}) {
   // MOSS mode reaches the browser only through the host's attach (session.mjs wires `openBrowser` to the
   // browser runtime's extension attach). Without a provider the old refusal stands, unchanged.
   const mossBrowser = moss && typeof hooks.openBrowser === "function";
-  let browserSession = null;
+  const browserSessions = new Map();
 
-  async function openBrowserSession() {
-    browserSession ??= await hooks.openBrowser("extension");
-    return browserSession;
+  async function openBrowserSession(name) {
+    if (!browserSessions.has(name)) browserSessions.set(name, await hooks.openBrowser(name));
+    return browserSessions.get(name);
   }
 
   async function approve(query, action, options = {}) {
@@ -111,7 +111,7 @@ export function createDispatch(sky, hooks = {}) {
       profileName: browser.profileName || discoveredProfile,
       type: browser.type,
     };
-    if (withTabs) row.tabs = mossBrowser && browser.id === "extension"
+    if (withTabs) row.tabs = mossBrowser
       ? [...tabs.values()].filter((tab) => tab.browserId === browser.id && ownsTab(tab)).map(publicTab)
       : [];
     return row;
@@ -128,12 +128,13 @@ export function createDispatch(sky, hooks = {}) {
 
   async function ensureBrowser(id) {
     if (mossBrowser) {
-      const wanted = id == null || id === "" ? "extension" : String(id);
-      // "1" was the stub browser's id; in MOSS mode it names the one attach there is.
-      if (wanted !== "extension" && wanted !== "1") {
-        throw new Error(`Browser is not available: ${id}. Here the browser is "extension": the user's own browser through Winter for Chrome.`);
+      let wanted = id == null || id === "" ? "builtin" : String(id);
+      // "1" was the stub browser's id; in MOSS mode it names the default attach, MOSS's built-in browser.
+      if (wanted === "1") wanted = "builtin";
+      const browser = browsers.get(wanted);
+      if (!browser) {
+        throw new Error(`Browser is not available: ${id}. Here the browsers are "builtin" (MOSS's built-in browser, works at once) and "extension" (the user's own browser through Winter for Chrome).`);
       }
-      const browser = browsers.get("extension");
       noteBrowser(browser.id);
       return browser;
     }
@@ -180,6 +181,16 @@ export function createDispatch(sky, hooks = {}) {
       tabIds: [],
       pageFactory: null,
     });
+    browsers.set("builtin", {
+      id: "builtin",
+      family: "moss",
+      name: "MOSS browser",
+      profileName: "",
+      type: "builtin",
+      metadata: { extensionInstanceId },
+      tabIds: [],
+      pageFactory: null,
+    });
   }
 
   if (!moss && !browsers.has("1")) {
@@ -199,8 +210,8 @@ export function createDispatch(sky, hooks = {}) {
     const browser = await ensureBrowser(browserId);
     const id = `tab-${++tabSeq}`;
     let page = null;
-    if (mossBrowser && browser.id === "extension") {
-      const session = await openBrowserSession();
+    if (mossBrowser && (browser.id === "extension" || browser.id === "builtin")) {
+      const session = await openBrowserSession(browser.id);
       page = await session.tabs.new();
       if (url && url !== "about:blank" && typeof page.goto === "function") {
         await page.goto(url);

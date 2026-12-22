@@ -89,7 +89,24 @@ export async function createReplSession(sky, options = {}) {
   // (connecting waits for Winter for Chrome, which a plain list must not pay for). An injected
   // `options.openBrowser` replaces it in tests; the owned runtime's browser is closed with the session.
   let ownedBrowserRuntime = null;
+  let ownedBuiltinBrowser = null;
   async function defaultOpenBrowser(name) {
+    if (name === "builtin") {
+      if (!ownedBuiltinBrowser) {
+        const { BuiltinBrowser, BuiltinClient } = await import("../browser/builtin-client.mjs");
+        const client = new BuiltinClient({
+          socketPath: process.env.OPENSKY_BUILTIN_SOCKET,
+          sessionOf: () => {
+            const meta = sky.currentCallMeta;
+            const value = meta && typeof meta === "object" ? meta["moss/session"] : undefined;
+            return typeof value === "string" && value ? value : null;
+          },
+        });
+        await client.listen();
+        ownedBuiltinBrowser = new BuiltinBrowser(client);
+      }
+      return ownedBuiltinBrowser;
+    }
     ownedBrowserRuntime ??= (await import("../browser/runtime.mjs")).setupBrowserRuntime({
       extensionSocketPath: process.env.OPENSKY_BROWSER_SOCKET,
       extensionDev: process.env.OPENSKY_BROWSER_DEV === "1",
@@ -321,6 +338,10 @@ export async function createReplSession(sky, options = {}) {
           await agent.extensionBrowser?.close?.();
         } catch { /* the session is closing either way */ }
         ownedBrowserRuntime = null;
+      }
+      if (ownedBuiltinBrowser) {
+        try { await ownedBuiltinBrowser.close(); } catch { /* the session is closing either way */ }
+        ownedBuiltinBrowser = null;
       }
     },
   };

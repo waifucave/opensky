@@ -151,6 +151,7 @@ test("MOSS mode lists the one browser attach, and every other browser is refused
   const mcp = await connect();
   try {
     const state = await mcp.js("const state = await cua.getState(); nodeRepl.write(JSON.stringify(state.browsers))");
+    assert.match(textOf(state), /"builtin"/);
     assert.match(textOf(state), /"extension"/);
     for (const code of [
       "await cua.getBrowser('chrome')",
@@ -161,7 +162,7 @@ test("MOSS mode lists the one browser attach, and every other browser is refused
       const refused = await mcp.js(code);
       assert.equal(refused.result.isError, true, code);
       assert.match(textOf(refused), /Browser is not available/, code);
-      assert.match(textOf(refused), /"extension"/, code);
+      assert.match(textOf(refused), /"builtin"/, code);
     }
     const noTab = await mcp.js("await cua.getTab('tab-99')");
     assert.equal(noTab.result.isError, true);
@@ -282,6 +283,37 @@ test("two sessions share one browser runtime but only ever see and drive their o
     assert.equal(bStill.result.isError, false, textOf(bStill));
     assert.match(textOf(bStill), /in tab 2/);
     assert.match(textOf(bStill), /1$/);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("the default browser is builtin, and both browsers answer to the same tab calls", async () => {
+  const fakeFor = (label) => ({
+    name: label,
+    tabs: {
+      new: async () => ({
+        _url: "about:blank",
+        info() { return { url: this._url, title: label, closed: false }; },
+        async goto(url) { this._url = url; return url; },
+        async snapshot() { return `[0] link "in ${label}"`; },
+        async close() {},
+      }),
+      list: async () => [],
+    },
+  });
+  const opened = [];
+  const mcp = await connect({ openBrowser: async (name) => { opened.push(name); return fakeFor(name); } });
+  try {
+    const dflt = await mcp.js("const b = await cua.browsers.getDefault();\nconst t = await b.tabs.new(\"https://example.com/\");\nnodeRepl.write(await t.snapshot());\nnodeRepl.write(JSON.stringify((await cua.listBrowsers()).map((x) => x.id)));");
+    assert.equal(dflt.result.isError, false, textOf(dflt));
+    assert.match(textOf(dflt), /in builtin/);
+    assert.match(textOf(dflt), /builtin/);
+    assert.match(textOf(dflt), /extension/);
+    const ext = await mcp.js("const e = await agent.browsers.get(\"extension\");\nconst t2 = await e.tabs.new(\"https://example.org/\");\nnodeRepl.write(await t2.snapshot());");
+    assert.equal(ext.result.isError, false, textOf(ext));
+    assert.match(textOf(ext), /in extension/);
+    assert.deepEqual([...new Set(opened)].sort(), ["builtin", "extension"]);
   } finally {
     mcp.close();
   }

@@ -191,9 +191,19 @@ test("mac press_key sends the character instead of a US shift rewrite", async ()
 
 test("the mac driver posts key events only to the target pid", () => {
   const source = readFileSync(new URL("../drivers/macos/SkyDriver.swift", import.meta.url), "utf8");
-  assert.equal(source.includes("cghidEventTap"), false);
+  // Work in an attached app never goes through the person's own mouse and keyboard. Only foreground mode does,
+  // in one function, reached from its own section and from one command.
+  const start = source.indexOf("// MARK: - Foreground mode");
+  const end = source.indexOf("func handle(_ message", start);
+  assert.ok(start > 0 && end > start);
+  const attached = source.slice(0, start) + source.slice(end);
+  assert.equal(attached.includes("cghidEventTap"), false);
+  assert.equal(attached.includes(".post(tap:"), false);
   assert.equal(source.includes("cgSessionEventTap"), false);
-  assert.equal(source.includes(".post(tap:"), false);
+  assert.equal(source.split(".post(tap:").length - 1, 1);
+  for (const name of ["postForeground(", "foregroundMouse(", "foregroundType(", "holdingKeys("]) assert.equal(attached.includes(name), false, name);
+  assert.deepEqual(attached.match(/case "[a-z_]+":\n(?=\s+try screenInput\()/g), ['case "screen_input":\n']);
+  assert.equal(attached.split("screenInput(").length - 1, 1);
   assert.match(source, /func mayPostKeyEvents/);
   assert.match(source, /event\.postToPid\(pid\)/);
   assert.match(source, /no_focused_element/);

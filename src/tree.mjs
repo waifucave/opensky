@@ -704,6 +704,7 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   if (states.includes("disabled")) flags.push("disabled");
   if (states.includes("settable") || states.includes("editable") || ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric)) flags.push("settable");
   if (states.includes("expanded")) flags.push("expanded");
+  if (node.showsSelected === true) flags.push("selected");
   if ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
   const described = ["checkbox", "color well", "combo box"].includes(role);
@@ -815,7 +816,7 @@ function formatTreeAt(snapshot, options = {}) {
       && node.name === parent.name
       && humanRole(node.role) === "text";
     const line = formatLine(node, depth, showBounds, parent, nodes);
-    if (!duplicateText && line) into.push(line);
+    if (!duplicateText && line) { into.push(line); options.seen?.set(node.index, line); }
     const childDepth = line ? depth + 1 : depth;
     for (const child of orderedChildren(nodes, node, frame, web, title)) collect(child, childDepth, into, web);
   };
@@ -967,7 +968,28 @@ function diffTreesAt(previous, next, options = {}) {
     if (focus) lines.push(focus);
     return { kind: "diff", text: lines.join("\n") };
   }
-  return { kind: "full", text: formatTree(next, options) };
+  return changesOnly(previous, next, title, focus, options);
+}
+
+// What changed between two lists of one window, line by line as they are printed; the whole list again when that is not
+// clearly shorter. An element keeps its number, so the numbers of what is not repeated still hold.
+function changesOnly(previous, next, title, focus, options) {
+  const was = new Map();
+  const now = new Map();
+  formatTree(previous, { ...options, seen: was });
+  const full = { kind: "full", text: formatTree(next, { ...options, seen: now }) };
+  if (windowTitle(previous) !== title) return full;
+  const lines = [
+    `The following is a diff from the previous accessibility tree for Window: ${JSON.stringify(title)} with ~ and + representing changed and added elements, respectively. Removed elements are summarized by ID range.`,
+  ];
+  for (const [index, line] of now) {
+    if (was.get(index) !== line) lines.push(`${was.has(index) ? "~" : "+"}${line}`);
+  }
+  const gone = [...was.keys()].filter((index) => !now.has(index));
+  if (gone.length) lines.push(`Removed: ${idRanges(gone)}`);
+  if (focus) lines.push(focus);
+  const text = lines.join("\n");
+  return text.length * 2 < full.text.length ? { kind: "diff", text } : full;
 }
 
 export function findNode(snapshot, index) {

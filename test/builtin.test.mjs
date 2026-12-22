@@ -78,7 +78,7 @@ test("a builtin tab drives over the broker socket: open, snapshot, act, picture,
   const sock = path.join(dir, "builtin.sock");
   const client = new BuiltinClient({ socketPath: sock, sessionOf: () => "s_a" });
   await client.listen();
-  const brokerSocket = net.connect(sock);
+  const brokerSocket = net.connect(client.listenPath);
   await new Promise((resolve) => brokerSocket.once("connect", resolve));
   const broker = fakeBroker(brokerSocket);
   const browser = new BuiltinBrowser(client);

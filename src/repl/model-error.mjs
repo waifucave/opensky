@@ -15,6 +15,8 @@ export function modelMessage(error, query) {
   if (code === "missing_argument" && message.includes("element_index or both x and y")) {
     return "coordinate must include finite x and y coordinates";
   }
+  if (code === "person_active") return "The person is using the mouse or keyboard. Nothing was done; look again and go on when they stop.";
+  if (code === "secure_field") return "That is a password field. OpenSky never reads one or types into one: ask the person to fill it in.";
   if (code === "app_not_found") return `Invalid app: ${query ?? "app"}`;
   if (code === "missing_argument" && (message.includes("text is required") || message.includes("format") || message === "text is required")) {
     return "Invalid params";

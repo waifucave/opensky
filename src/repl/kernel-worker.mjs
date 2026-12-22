@@ -342,6 +342,28 @@ function makeComputer() {
   return publish(computer);
 }
 
+// Foreground mode: the person's own mouse and keyboard, in what is on the screen. No app is attached.
+function makeScreen() {
+  const act = (method, payload) => callHost("screen", { method, payload });
+  return publish({
+    getState(opts) { return callHost("screen", { method: "getState", payload: opts ?? {} }); },
+    getScreenshot(opts) {
+      return callHost("screen", { method: "getScreenshot", payload: opts ?? {} }).then((image) => bufferFrom(image?.bytes ?? []));
+    },
+    click(target, opts) { return act("click", { ...(opts ?? {}), target }); },
+    move(target) { return act("move", { target }); },
+    drag(from, to) { return act("drag", { from, to }); },
+    scroll(target, direction, pages) { return act("scroll", { target, direction, pages }); },
+    typeText(text) { return act("typeText", { text }); },
+    paste(text, opts) { return act("paste", { text, format: opts?.format }); },
+    async pressKey(key, opts) {
+      checks.pressKey(key);
+      if (modifierOnly(key)) throw hostError(`pressKey needs a key that is not only modifiers: ${JSON.stringify(key)}`);
+      return act("pressKey", { key, durationMs: opts?.durationMs });
+    },
+  });
+}
+
 function makeBrowser(row) {
   const browserId = row?.id ?? "extension";
   return publish({
@@ -424,6 +446,7 @@ function makeCua() {
     rewriteDocumentation() { state.rewrite = true; },
     browsers: null,
     computer: null,
+    screen: null,
   });
 }
 
@@ -485,6 +508,7 @@ function makeTab(info) {
 const cua = makeCua();
 cua.computer = makeComputer();
 cua.browsers = makeBrowsers();
+cua.screen = makeScreen();
 
 context.cua = cua;
 context.agent = publish({

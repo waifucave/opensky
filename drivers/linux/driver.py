@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Linux computer-use driver: AT-SPI trees plus XTest input via xdotool.
+"""OpenSky's Linux driver. JSON lines on stdin and stdout.
 
-Wayland-only sessions are detected. Input then uses ydotool when it exists
-(libei-based). Otherwise the driver returns a structured error instead of
-pretending XTest works.
+An act on an attached app goes through AT-SPI, the desktop's accessibility interface, and leaves the person's
+pointer, keyboard and front window alone. Only when the app offers no way to do it there does its window come to
+the front and XTest (xdotool) move the real pointer and keyboard. Every reply to an act says which it was:
+"background" or "foreground".
+
+The foreground needs X11. In a Wayland-only session AT-SPI still reads apps and acts on them; pointing, free
+typing and pictures are answered with a plain error.
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import glob
 import json
 import os
@@ -16,6 +22,7 @@ import subprocess
 import sys
 import time
 from configparser import ConfigParser
+from shutil import which
 
 try:
     import gi
@@ -30,28 +37,35 @@ else:
 
 MAX_NODES = 2500
 LOADING_ROLES = {"progress bar", "spinner", "animation"}
+SECURE_ROLE = "password text"
+PRESS_ACTIONS = ("click", "press", "activate", "jump", "toggle", "select", "expand or contract", "do default", "dodefault")
+# In a list, a click selects; opening is an action of its own.
+ITEM_ROLES = {"icon", "table cell", "list item", "tree item", "table row"}
+PERSON_QUIET_SECONDS = 0.8
+OWN_INPUT_MARGIN = 0.15
+BUTTONS = {"left": "1", "l": "1", "middle": "2", "m": "2", "right": "3", "r": "3"}
 
-
-def reply(message_id, ok, result=None, error=None):
-    payload = {"id": message_id, "ok": ok}
-    if ok:
-        payload["result"] = result
-    else:
-        payload["error"] = error
-    sys.stdout.write(json.dumps(payload) + "\n")
-    sys.stdout.flush()
-
-
-def fail(code, message, **details):
-    error = {"code": code, "message": message}
-    error.update(details)
-    raise DriverError(error)
+last_own_input = None
+held_keys = []
+chosen = {}  # app id -> the text field a click chose, where typing then goes
+identities = {}  # pid -> the app's identifier
 
 
 class DriverError(Exception):
     def __init__(self, error):
         super().__init__(error["message"])
         self.error = error
+
+
+def fail(code, message, **details):
+    raise DriverError({"code": code, "message": message, **details})
+
+
+def reply(message_id, ok, result=None, error=None):
+    payload = {"id": message_id, "ok": ok}
+    payload["result" if ok else "error"] = result if ok else error
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
 
 
 def display():
@@ -63,61 +77,105 @@ def wayland_only():
 
 
 def run(args, check=True, timeout=10):
-    completed = subprocess.run(
-        args,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
-    if check and completed.returncode != 0:
-        fail("input_failed", completed.stderr.strip() or completed.stdout.strip() or "command failed", command=args)
-    return completed
+    done = subprocess.run(args, check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if check and done.returncode != 0:
+        fail("input_failed", done.stderr.strip() or done.stdout.strip() or "command failed", command=args)
+    return done
+
+
+def until(done, seconds):
+    deadline = time.time() + seconds
+    while True:
+        if done():
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
+def enable_accessibility():
+    """Tells this session's apps that something reads them. Browsers and Electron apps build no tree otherwise."""
+    try:
+        from gi.repository import Gio, GLib
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        for name in ("IsEnabled", "ScreenReaderEnabled"):
+            bus.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Set",
+                          GLib.Variant("(ssv)", ("org.a11y.Status", name, GLib.Variant("b", True))), None, Gio.DBusCallFlags.NONE, 2000, None)
+    except Exception as exc:
+        sys.stderr.write(f"accessibility status not set: {exc}\n")
+
+
+# ---- which app
 
 
 def desktop_entries():
-    roots = [
-        os.path.expanduser("~/.local/share/applications"),
-        "/usr/share/applications",
-        "/usr/local/share/applications",
-    ]
     found = []
+    roots = ["~/.local/share/applications", "/usr/share/applications", "/usr/local/share/applications", "/var/lib/snapd/desktop/applications", "/var/lib/flatpak/exports/share/applications"]
     for root in roots:
-        for path in glob.glob(os.path.join(root, "*.desktop")):
-            parser = ConfigParser(interpolation=None)
+        for path in sorted(glob.glob(os.path.join(os.path.expanduser(root), "*.desktop"))):
+            parser = ConfigParser(interpolation=None, strict=False)
             try:
                 parser.read(path, encoding="utf-8")
+                section = parser["Desktop Entry"]
+                parts = [part for part in shlex.split(section.get("Exec", "")) if not part.startswith("%")]
             except Exception:
                 continue
-            if not parser.has_section("Desktop Entry"):
-                continue
-            section = parser["Desktop Entry"]
             if section.get("Type", "Application") != "Application":
                 continue
-            if section.get("NoDisplay", "false").lower() == "true":
-                continue
-            exec_line = section.get("Exec", "")
-            parts = [part for part in shlex.split(exec_line) if not part.startswith("%")]
-            found.append(
-                {
-                    "id": os.path.splitext(os.path.basename(path))[0],
-                    "displayName": section.get("Name", os.path.basename(path)),
-                    "path": path,
-                    "exec": parts,
-                    "isRunning": False,
-                    "pid": None,
-                }
-            )
+            found.append({
+                "id": os.path.splitext(os.path.basename(path))[0], "displayName": section.get("Name", os.path.basename(path)),
+                "path": path, "exec": parts, "wmClass": section.get("StartupWMClass", ""), "isRunning": False, "pid": None,
+                "hidden": section.get("NoDisplay", "false").lower() == "true",
+            })
     return found
 
 
-def cmdline(pid):
+def program_of(pid):
+    """The program file a process runs. Its command line can be rewritten by the program itself."""
     try:
-        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        return os.readlink(f"/proc/{pid}/exe")
     except OSError:
+        return (command_of(pid) or [""])[0]
+
+
+def command_of(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as source:
+            return [part.decode("utf-8", "replace") for part in source.read().split(b"\x00") if part]
+    except OSError:
+        return []
+
+
+def window_class(pid):
+    if not display() or not which("xprop"):
         return ""
-    return raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    for window in windows_of(pid)[:3]:
+        text = run(["xprop", "-id", window, "WM_CLASS"], check=False).stdout
+        if "=" in text:
+            return text.split("=", 1)[1].split(",")[-1].strip().strip('"')
+    return ""
+
+
+INTERPRETERS = ("python", "node", "bash", "sh", "perl", "ruby", "gjs", "java")
+
+
+def identity(pid, name):
+    """One identifier per app: its desktop entry's, else the program (or script) it runs, else its accessible name."""
+    if pid in identities:
+        return identities[pid]
+    command = command_of(pid)
+    program = program_of(pid)
+    script = next((part for part in command[1:] if os.path.isabs(part) and os.path.isfile(part)), "") if os.path.basename(program).startswith(INTERPRETERS) else ""
+    folded = window_class(pid).casefold()
+    base = os.path.basename(program).casefold()
+    entries = [] if script else desktop_entries()
+    entry = next((e for e in entries if folded and folded in (e["id"].casefold(), e["wmClass"].casefold())), None)
+    entry = entry or next((e for e in entries if e["exec"] and base and base == os.path.basename(e["exec"][0]).casefold() and base not in INTERPRETERS), None)
+    found = entry["id"] if entry else script or program or name
+    if found:
+        identities[pid] = found
+    return found or f"pid-{pid}"
 
 
 def running_apps():
@@ -129,43 +187,39 @@ def running_apps():
         child = desktop.get_child_at_index(index)
         if child is None:
             continue
-        pid = 0
         try:
             pid = int(child.get_process_id() or 0)
+            name = child.get_name() or ""
+            if child.get_child_count() == 0:
+                continue
         except Exception:
-            pid = 0
-        name = child.get_name() or ""
-        accessible_id = ""
-        try:
-            accessible_id = child.get_accessible_id() or ""
-        except Exception:
-            accessible_id = ""
-        apps.append(
-            {
-                "id": accessible_id or name or f"pid-{pid}",
-                "displayName": name or accessible_id or f"pid-{pid}",
-                "path": cmdline(pid),
-                "isRunning": True,
-                "pid": pid,
-                "atspi": child,
-            }
-        )
+            continue
+        command = command_of(pid)
+        apps.append({"id": identity(pid, name), "displayName": name or os.path.basename(command[0] if command else "") or f"pid-{pid}",
+                     "path": " ".join(command), "isRunning": True, "pid": pid, "atspi": child})
     return apps
 
 
-def window_title(app_node):
+def frame_of(app):
+    """The app's active window, else the first one that is showing."""
+    root = app["atspi"]
+    frames = [root.get_child_at_index(index) for index in range(root.get_child_count())]
+    frames = [frame for frame in frames if frame is not None]
+    for wanted in (Atspi.StateType.ACTIVE, Atspi.StateType.SHOWING):
+        for frame in frames:
+            try:
+                if frame.get_state_set().contains(wanted):
+                    return frame
+            except Exception:
+                continue
+    return frames[0] if frames else root
+
+
+def title_of(app):
     try:
-        count = app_node.get_child_count()
+        return frame_of(app).get_name() or ""
     except Exception:
         return ""
-    for index in range(count):
-        child = app_node.get_child_at_index(index)
-        if child is None:
-            continue
-        title = child.get_name() or ""
-        if title:
-            return title
-    return ""
 
 
 def matches(app, query):
@@ -173,443 +227,687 @@ def matches(app, query):
     if not needle:
         return False
     folded = needle.casefold()
-    values = [app.get("id", ""), app.get("displayName", ""), app.get("path", ""), app.get("title", "")]
-    if any(value == needle or value.casefold() == folded for value in values if value):
+    program = app["exec"][0] if app.get("exec") else program_of(app.get("pid"))
+    values = [app.get("id"), app.get("displayName"), app.get("path"), app.get("title"), os.path.basename(program), program]
+    if any(value and value.casefold() == folded for value in values):
         return True
-    path = app.get("path") or ""
-    if path and (needle in path or path.endswith(needle)):
-        return True
-    return False
+    return os.path.isabs(needle) and needle in (app.get("path") or "").split(" ")
+
+
+def find_running(query):
+    apps = running_apps()
+    for app in apps:
+        if matches(app, query):
+            return app
+    for app in apps:
+        app["title"] = title_of(app)
+        if matches(app, query):
+            return app
+    return None
+
+
+def find_installed(query):
+    entries = [entry for entry in desktop_entries() if matches(entry, query)]
+    if entries:
+        return next((entry for entry in entries if not entry["hidden"]), entries[0])
+    path = os.path.realpath(query) if os.path.isabs(str(query)) else None
+    if path and os.path.isfile(path) and (os.access(path, os.X_OK) or path.endswith(".py")):
+        return {"id": path, "displayName": os.path.basename(path), "path": path, "exec": [path] if os.access(path, os.X_OK) else ["python3", path], "isRunning": False, "pid": None}
+    return None
 
 
 def resolve(query, launch=False):
-    running = running_apps()
-    for app in running:
-        app["title"] = window_title(app["atspi"]) if app.get("atspi") is not None else ""
-        if matches(app, query) or matches({**app, "displayName": app.get("title", "")}, query):
+    app = find_running(query)
+    if app:
+        return app
+    entry = find_installed(query)
+    if entry:
+        app = next((item for item in running_apps() if item["id"] == entry["id"]), None)
+        if app:
             return app
-    for entry in desktop_entries():
-        if matches(entry, query):
-            if not launch:
-                return entry
+        if launch:
             return launch_entry(entry)
-    if launch and os.path.exists(query):
-        return launch_entry(
-            {
-                "id": os.path.basename(query),
-                "displayName": os.path.basename(query),
-                "path": query,
-                "exec": [query],
-            }
-        )
+        return entry
     fail("app_not_found", f"No app matches {query}")
 
 
 def launch_entry(entry):
-    if wayland_only():
-        fail("wayland_session", "Launch on a Wayland-only session is not wired to a tested portal")
     if not entry.get("exec"):
         fail("app_not_found", f"No executable for {entry.get('id')}")
+    before = active_window()
     env = os.environ.copy()
-    env.setdefault("GDK_BACKEND", "x11")
-    subprocess.Popen(
-        entry["exec"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        env=env,
-    )
-    deadline = time.time() + 5
+    env.setdefault("ACCESSIBILITY_ENABLED", "1")
+    child = subprocess.Popen(entry["exec"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=env)
     found = None
-    while time.time() < deadline:
+    deadline = time.time() + 15
+    while time.time() < deadline and found is None:
         time.sleep(0.2)
         for app in running_apps():
-            app["title"] = window_title(app["atspi"])
-            appeared = None
-            if app["pid"] and entry["exec"][0] in cmdline(app["pid"]):
-                appeared = app
-            elif matches(app, entry["displayName"]) or matches(app, entry["id"]):
-                appeared = app
-            if appeared is None:
-                continue
-            found = appeared
-            try:
-                if not is_loading(build_tree(appeared)):
-                    return appeared
-            except Exception:
-                pass
-            break
-    if found is not None:
-        return found
-    fail("launch_failed", f"Launched {entry['displayName']} but it did not appear in AT-SPI")
+            if app["id"] == entry["id"] or app["pid"] == child.pid or matches(app, entry["displayName"]):
+                identities[app["pid"]] = app["id"] = entry["id"]
+                found = app
+                break
+    if found is None:
+        fail("launch_failed", f"Started {entry['displayName']} but it did not appear in AT-SPI")
+    until(lambda: not is_loading(build_tree(found)), 2)
+    # A window manager gives a new window the focus; the person's window gets it back.
+    if before and active_window() != before:
+        run(["xdotool", "windowactivate", "--sync", before], check=False)
+    return found
+
+
+# ---- windows and the screen (X11)
+
+
+def windows_of(pid):
+    if not pid or not display() or not which("xdotool"):
+        return []
+    return [line for line in run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)], check=False).stdout.split() if line]
+
+
+def window_of(app, title=None):
+    ids = windows_of(app.get("pid"))
+    if title:
+        for window in ids:
+            if run(["xdotool", "getwindowname", window], check=False).stdout.strip() == title:
+                return window
+    return ids[-1] if ids else None
+
+
+def active_window():
+    if not display() or not which("xdotool"):
+        return None
+    done = run(["xdotool", "getactivewindow"], check=False)
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def gdk():
+    if not display():
+        fail("no_display", "Pictures and pointing need an X11 session; this one has none.")
+    try:
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkX11", "3.0")
+        from gi.repository import Gdk, GdkX11
+
+        return Gdk, GdkX11
+    except Exception as exc:
+        fail("gdk_unavailable", f"GTK 3's typelib is not installed: {exc}")
+
+
+redirected = set()
+
+
+def keep_contents(window):
+    """Asks the X server to keep this window's own picture, so it can be taken while other windows cover it."""
+    if window in redirected or not display():
+        return
+    redirected.add(window)
+    try:
+        x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+        composite = ctypes.CDLL(ctypes.util.find_library("Xcomposite"))
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        keep_contents.display = getattr(keep_contents, "display", None) or x11.XOpenDisplay(None)
+        composite.XCompositeRedirectWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+        composite.XCompositeRedirectWindow(keep_contents.display, int(window), 0)
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XSync(keep_contents.display, 0)
+        time.sleep(0.15)
+    except Exception as exc:
+        sys.stderr.write(f"covered windows cannot be pictured: {exc}\n")
+
+
+def save_picture(source, rect, path):
+    """Saves `rect` (relative to `source`'s own origin) as a PNG of exactly that size; what lies outside stays black."""
+    Gdk, _ = gdk()
+    from gi.repository import GdkPixbuf
+
+    x, y, width, height = rect
+    own_width, own_height = source.get_width(), source.get_height()
+    left, top, right, bottom = max(x, 0), max(y, 0), min(x + width, own_width), min(y + height, own_height)
+    if width < 2 or height < 2 or right <= left or bottom <= top:
+        fail("screenshot_failed", "The window has no visible size")
+    part = Gdk.pixbuf_get_from_window(source, left, top, right - left, bottom - top)
+    if part is None:
+        fail("screenshot_failed", "The window could not be pictured")
+    whole = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, width, height)
+    whole.fill(0x000000FF)
+    part.copy_area(0, 0, right - left, bottom - top, whole, left - x, top - y) if not part.get_has_alpha() else part.composite(
+        whole, left - x, top - y, right - left, bottom - top, left - x, top - y, 1, 1, GdkPixbuf.InterpType.NEAREST, 255)
+    whole.savev(path, "png", [], [])
+    return {"path": path, "width": width, "height": height, "fileWritten": True}
+
+
+def screenshot(app, path):
+    Gdk, GdkX11 = gdk()
+    tree = build_tree(app)
+    window = tree["windowId"]
+    if not window:
+        fail("screenshot_failed", "The app has no window on this screen")
+    keep_contents(window)
+    source = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(window))
+    if source is None:
+        fail("screenshot_failed", "The window is gone")
+    _, left, top = source.get_origin()
+    place = tree["window"]
+    return save_picture(source, (place["screenX"] - left, place["screenY"] - top, place["width"], place["height"]), path)
+
+
+# ---- reading
 
 
 def extents(node):
     try:
         rect = node.get_extents(Atspi.CoordType.SCREEN)
+        return {"x": int(rect.x), "y": int(rect.y), "width": int(rect.width), "height": int(rect.height)}
     except Exception:
         return None
-    return {"x": int(rect.x), "y": int(rect.y), "width": int(rect.width), "height": int(rect.height)}
 
 
-def text_value(node):
+def is_secure(node):
+    try:
+        return node is not None and node.get_role_name() == SECURE_ROLE
+    except Exception:
+        return False
+
+
+def refuse_secure(node):
+    if is_secure(node):
+        fail("secure_field", "A password field is filled in by the person")
+
+
+def text_value(node, limit=8000):
     try:
         count = int(node.get_character_count() or 0)
+        return Atspi.Text.get_text(node, 0, min(count, limit)) if count > 0 else None
     except Exception:
         return None
-    if count <= 0:
-        return None
-    try:
-        return Atspi.Text.get_text(node, 0, min(count, 8000))
-    except Exception:
-        return None
+
+
+def full_text(node):
+    return text_value(node, 10_000_000) or ""
 
 
 def action_names(node):
     try:
-        count = int(node.get_n_actions() or 0)
+        return [name for name in (node.get_action_name(index) for index in range(int(node.get_n_actions() or 0))) if name]
     except Exception:
         return []
-    names = []
-    for index in range(count):
-        try:
-            names.append(node.get_action_name(index))
-        except Exception:
-            continue
-    return [name for name in names if name]
 
 
 def state_names(node):
-    wanted = ["SHOWING", "EDITABLE", "FOCUSABLE", "FOCUSED", "ENABLED", "BUSY", "SELECTED", "EXPANDED"]
     try:
         states = node.get_state_set()
     except Exception:
         return []
-    found = []
-    for name in wanted:
-        state = getattr(Atspi.StateType, name, None)
-        if state is not None and states.contains(state):
-            found.append(name.lower())
-    return found
+    names = ["SHOWING", "EDITABLE", "FOCUSABLE", "FOCUSED", "ENABLED", "BUSY", "SELECTED", "EXPANDED", "CHECKED"]
+    return [name.lower() for name in names if getattr(Atspi.StateType, name, None) is not None and states.contains(getattr(Atspi.StateType, name))]
+
+
+def walk_tree(app):
+    """(element, depth, parent index) for every element of the app's window, in the order the numbers are given."""
+    out = []
+
+    def walk(node, depth, parent):
+        if node is None or len(out) >= MAX_NODES or depth > 120:
+            return
+        index = len(out)
+        out.append((node, depth, parent))
+        try:
+            children = [node.get_child_at_index(child) for child in range(min(node.get_child_count(), MAX_NODES))]
+        except Exception:
+            return
+        # A closed menu lists all it holds; only an open one is part of what is on the screen.
+        if safe(node.get_role_name) == "menu" and not any(child is not None and safe(lambda: child.get_state_set().contains(Atspi.StateType.SHOWING)) for child in children):
+            return
+        for child in children:
+            walk(child, depth + 1, index)
+
+    walk(frame_of(app), 0, None)
+    return out
 
 
 def build_tree(app):
-    root = app["atspi"]
-    frame = None
-    try:
-        if root.get_child_count():
-            frame = root.get_child_at_index(0)
-    except Exception:
-        frame = None
-    origin = extents(frame) if frame is not None else extents(root)
-    if origin is None:
-        origin = {"x": 0, "y": 0, "width": 0, "height": 0}
+    items = walk_tree(app)
+    origin = extents(items[0][0]) if items else None
+    origin = origin or {"x": 0, "y": 0, "width": 0, "height": 0}
     nodes = []
-
-    def walk(node, depth, parent_index):
-        if node is None or len(nodes) >= MAX_NODES:
-            return
-        rect = extents(node) or {"x": origin["x"], "y": origin["y"], "width": 0, "height": 0}
-        index = len(nodes)
-        nodes.append(
-            {
-                "index": index,
-                "role": node.get_role_name() or "unknown",
-                "name": node.get_name() or "",
-                "value": text_value(node),
-                "bounds": {
-                    "x": rect["x"] - origin["x"],
-                    "y": rect["y"] - origin["y"],
-                    "width": rect["width"],
-                    "height": rect["height"],
-                },
-                "screen": rect,
-                "actions": action_names(node),
-                "states": state_names(node),
-                "depth": depth,
-                "parentIndex": parent_index,
-            }
-        )
-        try:
-            count = node.get_child_count()
-        except Exception:
-            return
-        for child_index in range(count):
-            walk(node.get_child_at_index(child_index), depth + 1, index)
-
-    walk(frame if frame is not None else root, 0, None)
-    window_id = find_window_id(app.get("pid"), nodes[0]["name"] if nodes else "")
+    focused = None
+    for index, (node, depth, parent) in enumerate(items):
+        rect = extents(node) or {**origin, "width": 0, "height": 0}
+        states = state_names(node)
+        secure = is_secure(node)
+        if "focused" in states:
+            focused = index
+        nodes.append({
+            "index": index, "role": safe(node.get_role_name) or "unknown", "name": safe(node.get_name) or "",
+            # What is in a password field is never read, not even as dots.
+            "value": None if secure else (text_value(node) or "").replace("\ufffc", "") or None,
+            "description": "password field, filled in by the person" if secure else safe(node.get_description) or "",
+            "bounds": {"x": rect["x"] - origin["x"], "y": rect["y"] - origin["y"], "width": rect["width"], "height": rect["height"]},
+            "actions": action_names(node), "states": [state for state in states if not (secure and state == "editable")],
+            "depth": depth, "parentIndex": parent,
+        })
+    title = nodes[0]["name"] if nodes else ""
     return {
-        "app": app["id"],
-        "pid": app.get("pid"),
-        "windowId": window_id,
-        "window": {
-            "screenX": origin["x"],
-            "screenY": origin["y"],
-            "width": origin["width"],
-            "height": origin["height"],
-            "title": nodes[0]["name"] if nodes else app.get("displayName"),
-        },
+        "app": app["id"], "pid": app.get("pid"), "windowId": window_of(app, title), "windowTitle": title, "focusedIndex": focused,
+        "window": {"screenX": origin["x"], "screenY": origin["y"], "width": origin["width"], "height": origin["height"], "title": title or app.get("displayName")},
         "nodes": nodes,
     }
 
 
-def find_window_id(pid, title):
-    if not pid or not display():
+def safe(read):
+    try:
+        return read()
+    except Exception:
         return None
-    completed = run(["xdotool", "search", "--pid", str(pid)], check=False)
-    ids = [line for line in completed.stdout.split() if line]
-    if title:
-        for window in ids:
-            name = run(["xdotool", "getwindowname", window], check=False).stdout.strip()
-            if title in name:
-                return window
-    return ids[-1] if ids else None
 
 
-def node_by_index(tree, index):
-    for node in tree["nodes"]:
-        if node["index"] == index:
-            return node
-    fail("element_not_found", f"No element_index {index}")
+def element_at(app, index):
+    items = walk_tree(app)
+    if index < 0 or index >= len(items):
+        fail("element_not_found", f"No element_index {index}")
+    return items[index][0]
 
 
-def ensure_xtest():
+def is_loading(tree):
+    return any(node["role"] in LOADING_ROLES or "busy" in node["states"] for node in tree["nodes"])
+
+
+# ---- the real pointer and keyboard
+
+
+def need_pointer():
     if wayland_only():
-        if shutil_which("ydotool"):
-            return "ydotool"
-        fail(
-            "wayland_input_unavailable",
-            "This session is Wayland-only and ydotool is not installed. XTest is unavailable. Install ydotool (libei) or run under X11.",
-        )
+        fail("wayland_session", "This act needs the pointer or free typing, which a Wayland-only session does not offer here. The app's own actions and text fields still work.")
     if not display():
         fail("no_display", "DISPLAY is not set")
-    if not shutil_which("xdotool"):
+    if not which("xdotool"):
         fail("input_unavailable", "xdotool is not installed")
-    return "xdotool"
 
 
-def shutil_which(name):
-    from shutil import which
+def idle_seconds():
+    class Info(ctypes.Structure):
+        _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int), ("since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("mask", ctypes.c_ulong)]
 
-    return which(name)
-
-
-def activate(window_id):
-    if window_id and ensure_xtest() == "xdotool":
-        run(["xdotool", "windowactivate", "--sync", str(window_id)], check=False)
-
-
-def click(tree, x, y, button, count, key, duration):
-    backend = ensure_xtest()
-    button_map = {"left": "1", "l": "1", "middle": "2", "m": "2", "right": "3", "r": "3"}
-    if button not in button_map:
-        fail("invalid_argument", f"Unsupported button {button}")
-    activate(tree.get("windowId"))
-    if backend == "ydotool":
-        fail("wayland_input_unavailable", "ydotool is present but pointer routing is not implemented in this driver")
-    mods = [part for part in (key or "").split("+") if part]
-    for modifier in mods:
-        run(["xdotool", "keydown", modifier])
     try:
-        if duration and float(duration) > 0:
-            run(["xdotool", "mousemove", "--sync", str(int(x)), str(int(y)), "mousedown", button_map[button]])
-            time.sleep(float(duration))
-            run(["xdotool", "mouseup", button_map[button]])
-            extra = int(count) - 1
-            if extra > 0:
-                run(["xdotool", "click", "--repeat", str(extra), button_map[button]])
-        else:
-            run(
-                [
-                    "xdotool",
-                    "mousemove",
-                    "--sync",
-                    str(int(x)),
-                    str(int(y)),
-                    "click",
-                    "--repeat",
-                    str(int(count)),
-                    button_map[button],
-                ]
-            )
-    finally:
-        for modifier in reversed(mods):
-            run(["xdotool", "keyup", modifier], check=False)
+        x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+        saver = ctypes.CDLL(ctypes.util.find_library("Xss"))
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        saver.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(Info)]
+        idle_seconds.display = getattr(idle_seconds, "display", None) or x11.XOpenDisplay(None)
+        info = Info()
+        if not idle_seconds.display or not saver.XScreenSaverQueryInfo(idle_seconds.display, x11.XDefaultRootWindow(idle_seconds.display), ctypes.byref(info)):
+            return None
+        return info.idle / 1000
+    except Exception:
+        return None
 
 
-def type_text(tree, text):
-    ensure_xtest()
-    activate(tree.get("windowId"))
-    window = tree.get("windowId")
-    chunks = []
-    buffer = []
-    for char in text:
-        if char in "\n\r":
-            if buffer:
-                chunks.append(("text", "".join(buffer)))
-                buffer = []
-            chunks.append(("return", None))
-        else:
-            buffer.append(char)
-    if buffer:
-        chunks.append(("text", "".join(buffer)))
-    for kind, value in chunks:
-        if kind == "return":
-            args = ["xdotool", "key"]
-            if window:
-                args.extend(["--window", str(window)])
-            args.append("Return")
-            run(args)
-        else:
-            args = ["xdotool", "type", "--delay", "12", "--", value]
-            run(args)
-
-
-def press_key(tree, key, duration):
-    ensure_xtest()
-    activate(tree.get("windowId"))
-    window = tree.get("windowId")
-    if duration and float(duration) > 0:
-        parts = [part for part in key.split("+") if part]
-        for part in parts:
-            run(["xdotool", "keydown", part])
-        time.sleep(float(duration))
-        for part in reversed(parts):
-            run(["xdotool", "keyup", part], check=False)
+def leave_to_person():
+    idle = idle_seconds()
+    if idle is None or idle >= PERSON_QUIET_SECONDS:
         return
-    args = ["xdotool", "key"]
-    if window:
-        args.extend(["--window", str(window)])
-    args.append(key)
-    run(args)
+    own = None if last_own_input is None else time.monotonic() - last_own_input
+    if own is None or idle < own - OWN_INPUT_MARGIN:
+        fail("person_active", "The person is using the mouse or keyboard")
 
 
-def scroll(tree, x, y, direction, clicks):
-    ensure_xtest()
-    activate(tree.get("windowId"))
-    mapping = {"up": "4", "down": "5", "left": "6", "right": "7"}
-    if direction not in mapping:
+def send(*args):
+    global last_own_input
+    run(["xdotool", *[str(arg) for arg in args]], timeout=60)
+    last_own_input = time.monotonic()
+
+
+def bring_forward(app, title=None):
+    need_pointer()
+    leave_to_person()
+    window = window_of(app, title or title_of(app))
+    if not window:
+        fail("no_window", f"{app.get('displayName')} has no window on this screen")
+    if active_window() != window:
+        run(["xdotool", "windowactivate", "--sync", window], check=False)
+    if active_window() != window:
+        fail("not_in_front", f"{app.get('displayName')} did not come to the front. Nothing was done.")
+
+
+def release_keys():
+    while held_keys:
+        send("keyup", held_keys.pop())
+
+
+def holding(combo, body):
+    try:
+        for part in [part for part in (combo or "").split("+") if part]:
+            held_keys.append(part)
+            send("keydown", part)
+        body()
+    finally:
+        release_keys()
+
+
+def click_real(x, y, button, count, combo, duration):
+    number = BUTTONS.get(button)
+    if number is None:
+        fail("invalid_argument", f"Unsupported button {button}")
+    send("mousemove", "--sync", int(x), int(y))
+
+    def press():
+        for _ in range(max(1, int(count))):
+            send("mousedown", number)
+            time.sleep(max(0.015, min(float(duration or 0), 10)))
+            send("mouseup", number)
+            time.sleep(0.03)
+
+    holding(combo, press)
+
+
+def drag_real(x, y, to_x, to_y):
+    send("mousemove", "--sync", int(x), int(y))
+    send("mousedown", 1)
+    try:
+        for step in range(1, 13):
+            send("mousemove", int(x + (to_x - x) * step / 12), int(y + (to_y - y) * step / 12))
+            time.sleep(0.01)
+        time.sleep(0.1)
+    finally:
+        send("mouseup", 1)
+
+
+def wheel_real(x, y, direction, pages):
+    button = {"up": 4, "down": 5, "left": 6, "right": 7}.get(direction)
+    if button is None:
         fail("invalid_argument", f"Unsupported scroll direction {direction}")
-    run(
-        [
-            "xdotool",
-            "mousemove",
-            "--sync",
-            str(int(x)),
-            str(int(y)),
-            "click",
-            "--repeat",
-            str(max(1, int(clicks))),
-            mapping[direction],
-        ]
-    )
+    send("mousemove", "--sync", int(x), int(y))
+    send("click", "--repeat", max(1, min(200, round(float(pages or 1) * 5))), "--delay", 8, button)
 
 
-def full_text(node_index, tree, app):
-    element = element_at(app, tree, node_index)
+def type_real(text):
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for index, line in enumerate(lines):
+        if index:
+            send("key", "Return")
+        if line:
+            send("type", "--delay", 12, "--", line)
+
+
+def press_real(combo, duration):
+    holding(combo, lambda: time.sleep(max(0.02, min(float(duration or 0), 10))))
+
+
+def writes_text(combo):
+    parts = [part for part in (combo or "").split("+") if part]
+    modifiers = {part.lower() for part in parts[:-1]}
+    key = parts[-1] if parts else ""
+    if "ctrl" in modifiers:
+        return key.lower() == "v"
+    if modifiers & {"alt", "super"}:
+        return False
+    return len(key) == 1 or key in ("space", "Insert")
+
+
+# ---- acts on an attached app
+
+
+def is_text_field(node):
+    return is_secure(node) or "editable" in state_names(node)
+
+
+def select_item(node):
+    parent = safe(node.get_parent)
     try:
-        count = int(element.get_character_count() or 0)
+        return bool(parent and Atspi.Selection.select_child(parent, node.get_index_in_parent()))
     except Exception:
-        count = 0
-    if count <= 0:
-        return element, ""
-    return element, Atspi.Text.get_text(element, 0, count) or ""
+        return False
 
 
-def element_at(app, tree, index):
-    target = node_by_index(tree, index)
-    found = {"index": -1, "element": None}
+def do_press(node):
+    if safe(node.get_role_name) in ITEM_ROLES:
+        return select_item(node)
+    names = action_names(node)
+    folded = [name.casefold() for name in names]
+    for wanted in PRESS_ACTIONS:
+        if wanted.casefold() in folded:
+            return bool(node.do_action(folded.index(wanted.casefold())))
+    return False
 
-    def walk(node):
-        if node is None or found["element"] is not None:
-            return
-        found["index"] += 1
-        if found["index"] == target["index"]:
-            found["element"] = node
-            return
+
+def click(app, message):
+    x, y = message.get("x") or 0, message.get("y") or 0
+    button, count, combo, duration = message.get("button") or "left", message.get("count") or 1, message.get("combo"), message.get("duration") or 0
+    node = None
+    plain = button in ("left", "l") and int(count) == 1 and not combo and not duration
+    if message.get("elementIndex") is not None:
+        node = element_at(app, int(message["elementIndex"]))
+    elif plain:
+        best = None
+        for item, _, _ in walk_tree(app):
+            rect = extents(item)
+            if not rect or rect["width"] <= 0 or not (rect["x"] <= x < rect["x"] + rect["width"] and rect["y"] <= y < rect["y"] + rect["height"]):
+                continue
+            pressable = safe(item.get_role_name) in ITEM_ROLES or any(name.casefold() in [wanted.casefold() for wanted in PRESS_ACTIONS] for name in action_names(item))
+            if (pressable or is_text_field(item)) and "showing" in state_names(item) and (best is None or rect["width"] * rect["height"] <= best[0]):
+                best = (rect["width"] * rect["height"], item)
+        node = best[1] if best else None
+    if node is not None and plain:
+        if is_text_field(node):
+            chosen[app["id"]] = node
+            if active_window() is None or active_window() != window_of(app, title_of(app)):
+                return "background"
+        elif do_press(node):
+            chosen.pop(app["id"], None)
+            return "background"
+    if node is not None and message.get("elementIndex") is not None:
+        rect = extents(node)
+        if rect and rect["width"] > 0:
+            x, y = rect["x"] + rect["width"] // 2, rect["y"] + rect["height"] // 2
+    bring_forward(app)
+    click_real(x, y, button, count, combo, duration)
+    return "foreground"
+
+
+def typing_target(app):
+    node = chosen.get(app["id"])
+    if node is not None:
         try:
-            count = node.get_child_count()
+            # It stays the chosen field while it is scrolled out of sight; only a field that is gone is forgotten.
+            if not node.get_state_set().contains(Atspi.StateType.DEFUNCT) and node.get_role_name():
+                return node
         except Exception:
-            return
-        for child_index in range(count):
-            walk(node.get_child_at_index(child_index))
-
-    root = app["atspi"]
-    frame = root.get_child_at_index(0) if root.get_child_count() else root
-    walk(frame if frame is not None else root)
-    if found["element"] is None:
-        fail("element_not_found", f"Could not re-read element {index}")
-    return found["element"]
+            pass
+        chosen.pop(app["id"], None)
+    for item, _, _ in walk_tree(app):
+        if "focused" in state_names(item) and is_text_field(item):
+            return item
+    return None
 
 
-def locate_span(haystack, needle, prefix, suffix):
-    matches = []
-    start = 0
-    while start <= len(haystack):
-        at = haystack.find(needle, start)
-        if at < 0:
-            break
-        before = haystack[:at]
-        after = haystack[at + len(needle) :]
-        prefix_ok = prefix is None or before.endswith(prefix)
-        suffix_ok = suffix is None or after.startswith(suffix)
-        if prefix_ok and suffix_ok:
-            matches.append(at)
-        start = at + 1
-    if not matches:
-        fail("text_not_found", f"No match for {needle!r}")
-    if len(matches) > 1:
-        fail("ambiguous_match", f"More than one match for {needle!r}")
-    return matches[0], matches[0] + len(needle)
-
-
-def select_text(app, tree, index, text, prefix, suffix, selection_type):
-    element, haystack = full_text(index, tree, app)
-    start, end = locate_span(haystack, text, prefix, suffix)
+def replace_selection(node, value):
+    """Puts `value` where the field's caret or selection is, through its own text interface. True only when the field then
+    holds exactly that; False leaves the typing to the foreground, where the app itself knows the place."""
+    before = full_text(node)
     try:
-        selections = int(Atspi.Text.get_n_selections(element) or 0)
+        start = end = Atspi.Text.get_caret_offset(node)
+        if Atspi.Text.get_n_selections(node) > 0:
+            marked = Atspi.Text.get_selection(node, 0)
+            start, end = marked.start_offset, marked.end_offset
     except Exception:
-        selections = 0
-    for selection in range(selections):
-        try:
-            Atspi.Text.remove_selection(element, 0)
-        except Exception:
-            break
-    if selection_type == "cursor_before":
-        element.set_caret_offset(start)
-    elif selection_type == "cursor_after":
-        element.set_caret_offset(end)
-    else:
-        ok = element.add_selection(start, end)
-        if not ok:
-            fail("not_editable", "The element rejected the text selection")
-    return {"start": start, "end": end}
+        return False
+    if start < 0 or end < start or end > len(before):
+        if before:
+            return False
+        start = end = 0
+    wanted = before[:start] + value + before[end:]
+    if wanted == before:
+        return True
+
+    def insert():
+        if end > start:
+            Atspi.EditableText.delete_text(node, start, end)
+        if value:
+            Atspi.EditableText.insert_text(node, start, value, len(value.encode("utf-8")))
+
+    safe(insert)
+    if not until(lambda: full_text(node) == wanted, 0.4):
+        # Browsers take a field's whole text, not an insertion.
+        safe(lambda: node.set_text_contents(wanted))
+        if not until(lambda: full_text(node) == wanted, 0.4):
+            return False
+    safe(lambda: node.set_caret_offset(start + len(value)))
+    return True
 
 
-def set_value(app, tree, index, value):
-    element = element_at(app, tree, index)
-    ok = False
+def type_text(app, value):
+    if not value:
+        return "background"
+    node = typing_target(app)
+    refuse_secure(node)
+    if node is not None and "editable" in state_names(node) and replace_selection(node, value):
+        return "background"
+    bring_forward(app)
+    if node is not None:
+        safe(node.grab_focus)
+        time.sleep(0.05)
+    type_real(value)
+    return "foreground"
+
+
+def press_key(app, combo, duration):
+    node = typing_target(app)
+    if writes_text(combo):
+        refuse_secure(node)
+    if node is not None and not duration and "editable" in state_names(node):
+        key = (combo or "").casefold()
+        if key == "ctrl+a":
+            if safe(lambda: Atspi.Text.get_n_selections(node)):
+                safe(lambda: Atspi.Text.remove_selection(node, 0))
+            if safe(lambda: node.add_selection(0, len(full_text(node)))):
+                return "background"
+        if key == "ctrl+v":
+            text = clipboard_get()["text"]
+            if text and replace_selection(node, text):
+                return "background"
+        if key == "return" and node.get_state_set().contains(Atspi.StateType.MULTI_LINE) and replace_selection(node, "\n"):
+            return "background"
+    bring_forward(app)
+    if app["id"] in chosen and node is not None:
+        safe(node.grab_focus)
+        time.sleep(0.05)
+    press_real(combo, duration)
+    return "foreground"
+
+
+def scroll(app, message):
+    direction, pages = message.get("direction") or "down", float(message.get("pages") or 1)
+    x, y = message.get("x") or 0, message.get("y") or 0
+    vertical = direction in ("up", "down")
+    items = walk_tree(app)
+    start = element_at(app, int(message["elementIndex"])) if message.get("elementIndex") is not None else None
+    # The scroll bar of the innermost scrolled area that holds the element or the point.
+    areas = []
+    node = start
+    while node is not None and len(areas) < 60:
+        areas.append(node)
+        node = safe(node.get_parent)
+    if start is None:
+        inside = [item for item, _, _ in items if (rect := extents(item)) and rect["width"] > 0 and rect["x"] <= x < rect["x"] + rect["width"] and rect["y"] <= y < rect["y"] + rect["height"]]
+        areas = list(reversed(inside))
+    for area in areas:
+        # A web page offers scrolling as actions of its own.
+        names = action_names(area)
+        wanted = f"scroll{direction.capitalize()}"
+        if wanted in names:
+            done = [safe(lambda: area.do_action(names.index(wanted))) for _ in range(max(1, min(50, round(pages))))]
+            if all(done):
+                return "background"
+        for index in range(min(safe(area.get_child_count) or 0, 50)):
+            bar = safe(lambda: area.get_child_at_index(index))
+            if bar is None or safe(bar.get_role_name) != "scroll bar":
+                continue
+            upright = bar.get_state_set().contains(Atspi.StateType.VERTICAL)
+            if upright != vertical:
+                continue
+            try:
+                low, high, now = Atspi.Value.get_minimum_value(bar), Atspi.Value.get_maximum_value(bar), Atspi.Value.get_current_value(bar)
+                rect = extents(area)
+                page = rect["height" if vertical else "width"]
+                # GTK counts the bar's range in pixels of content, up to its end less one page.
+                step = pages * page * (1 if direction in ("down", "right") else -1)
+                wanted = max(low, min(high, now + step))
+                Atspi.Value.set_current_value(bar, wanted)
+                if wanted == now or until(lambda: Atspi.Value.get_current_value(bar) != now, 0.4):
+                    return "background"
+            except Exception:
+                continue
+    bring_forward(app)
+    wheel_real(x, y, direction, pages)
+    return "foreground"
+
+
+def set_value(app, index, value):
+    node = element_at(app, index)
+    refuse_secure(node)
+    if "editable" in state_names(node):
+        ok = safe(lambda: node.set_text_contents(value))
+        if until(lambda: full_text(node) == value, 0.8):
+            return "background"
+        fail("not_editable", "Element value did not change" if ok else f"Element {index} did not accept a new value")
     try:
-        ok = bool(element.set_text_contents(value))
-    except Exception as exc:
-        fail("not_editable", str(exc))
-    if not ok:
+        Atspi.Value.set_current_value(node, float(value))
+        return "background"
+    except Exception:
         fail("not_editable", f"Element {index} did not accept a new value")
 
 
-def secondary(app, tree, index, action):
-    element = element_at(app, tree, index)
-    names = action_names(element)
-    if action not in names:
+def locate_span(haystack, needle, prefix, suffix):
+    found = []
+    at = haystack.find(needle)
+    while at >= 0:
+        if (prefix is None or haystack[:at].endswith(prefix)) and (suffix is None or haystack[at + len(needle):].startswith(suffix)):
+            found.append(at)
+        at = haystack.find(needle, at + 1)
+    if not found:
+        fail("text_not_found", f"No match for {needle!r}")
+    if len(found) > 1:
+        fail("ambiguous_match", f"More than one match for {needle!r}")
+    return found[0], found[0] + len(needle)
+
+
+def select_text(app, message):
+    index = int(message["elementIndex"])
+    node = element_at(app, index)
+    refuse_secure(node)
+    start, end = locate_span(full_text(node), message.get("text") or "", message.get("prefix"), message.get("suffix"))
+    for _ in range(int(safe(lambda: Atspi.Text.get_n_selections(node)) or 0)):
+        safe(lambda: Atspi.Text.remove_selection(node, 0))
+    mode = message.get("selectionType") or "text"
+    if mode == "text":
+        if not node.add_selection(start, end):
+            fail("not_editable", "The element rejected the text selection")
+    else:
+        node.set_caret_offset(start if mode == "cursor_before" else end)
+    if is_text_field(node):
+        chosen[app["id"]] = node
+    return {"start": start, "end": end, "caret": start if mode == "cursor_before" else end, "how": "background"}
+
+
+def secondary(app, index, action):
+    node = element_at(app, index)
+    names = action_names(node)
+    folded = [name.casefold() for name in names]
+    if action.casefold() not in folded:
         fail("unknown_action", f"Element {index} exposes {names}, not {action}")
-    ok = element.do_action(names.index(action))
-    if not ok:
+    if not node.do_action(folded.index(action.casefold())):
         fail("action_failed", f"Action {action} returned false")
+    return "background"
+
+
+# ---- clipboard
 
 
 def clipboard_get():
-    if not shutil_which("xclip"):
+    if not which("xclip"):
         return {"text": "", "html": "", "markdown": "", "format": "text"}
     text = run(["xclip", "-selection", "clipboard", "-o"], check=False).stdout
     html = run(["xclip", "-selection", "clipboard", "-t", "text/html", "-o"], check=False).stdout
@@ -617,214 +915,210 @@ def clipboard_get():
 
 
 def preserve_edge_spaces(fragment):
-    if not fragment:
+    core = fragment.strip(" ")
+    if not core or core == fragment:
         return fragment
-    start = 0
-    while start < len(fragment) and fragment[start] == " ":
-        start += 1
-    end = len(fragment)
-    while end > start and fragment[end - 1] == " ":
-        end -= 1
-    if start == 0 and end == len(fragment):
-        return fragment
-    lead = fragment[:start]
-    trail = fragment[end:]
-    core = fragment[start:end]
-    def span(spaces):
-        return '<span style="white-space:pre">' + spaces + "</span>"
-    return (span(lead) if lead else "") + core + (span(trail) if trail else "")
+    lead = len(fragment) - len(fragment.lstrip(" "))
+    trail = len(fragment) - len(fragment.rstrip(" "))
+    span = lambda count: f'<span style="white-space:pre">{" " * count}</span>' if count else ""
+    return span(lead) + core + span(trail)
 
 
 def clipboard_set(data):
-    if not shutil_which("xclip"):
+    if not which("xclip"):
         fail("clipboard_unavailable", "xclip is not installed")
-    text = data.get("text") or ""
-    fmt = data.get("format") or "text"
     html = data.get("html") or ""
-    if fmt in ("html", "md") and html:
-        proc_type = "text/html"
-        payload = preserve_edge_spaces(html)
-    else:
-        proc_type = "text/plain"
-        payload = text
-        if fmt == "md":
-            payload = data.get("markdown") or text
-    proc = subprocess.Popen(
-        ["xclip", "-selection", "clipboard", "-t", proc_type],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    rich = data.get("format") in ("html", "md") and html
+    kind, payload = ("text/html", preserve_edge_spaces(html)) if rich else ("UTF8_STRING", data.get("text") or "")
+    proc = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", kind], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
-        _, err = proc.communicate(payload.encode("utf-8"), timeout=2)
+        proc.communicate(payload.encode("utf-8"), timeout=2)
     except subprocess.TimeoutExpired:
         return
     if proc.returncode not in (0, None):
-        fail("clipboard_unavailable", (err or b"").decode() or "xclip failed")
+        fail("clipboard_unavailable", "xclip failed")
 
 
-def screenshot(tree, path):
-    window = tree["window"]
-    width = int(window["width"])
-    height = int(window["height"])
-    if width < 2 or height < 2:
-        fail("screenshot_failed", "Window has no visible size")
-    width -= width % 2
-    height -= height % 2
-    if not shutil_which("ffmpeg"):
-        fail("screenshot_failed", "ffmpeg is not installed")
-    screen = display()
-    if screen.startswith(":") and "." not in screen:
-        screen = f"{screen}.0"
-    spec = f"{screen}+{int(window['screenX'])},{int(window['screenY'])}"
-    completed = run(
-        [
-            "ffmpeg",
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "x11grab",
-            "-video_size",
-            f"{width}x{height}",
-            "-i",
-            spec,
-            "-frames:v",
-            "1",
-            path,
-        ],
-        check=False,
-        timeout=15,
-    )
-    if completed.returncode != 0 or not os.path.exists(path):
-        fail("screenshot_failed", completed.stderr.strip() or "ffmpeg failed")
-    return {"path": path, "width": width, "height": height, "fileWritten": True}
+# ---- foreground mode: no app attached
 
 
-def is_loading(tree):
-    for node in tree["nodes"]:
-        if node["role"] in LOADING_ROLES or "busy" in node["states"]:
-            return True
-        name = (node["name"] or "").lower()
-        if "loading" in name or "spinner" in name:
-            return True
-    return False
+def app_for_window(window):
+    if not window:
+        return None
+    pid = run(["xdotool", "getwindowpid", window], check=False).stdout.strip()
+    if not pid.isdigit():
+        return None
+    app = next((item for item in running_apps() if item["pid"] == int(pid)), None)
+    command = command_of(int(pid))
+    return app or {"id": identity(int(pid), ""), "displayName": run(["xdotool", "getwindowname", window], check=False).stdout.strip() or os.path.basename(command[0] if command else ""), "path": " ".join(command), "isRunning": True, "pid": int(pid)}
+
+
+def screen_info():
+    need_pointer()
+    Gdk, _ = gdk()
+    shown = Gdk.Display.get_default()
+    displays = []
+    for index in range(shown.get_n_monitors()):
+        monitor = shown.get_monitor(index)
+        place = monitor.get_geometry()
+        displays.append({"x": place.x, "y": place.y, "width": place.width, "height": place.height, "main": monitor.is_primary() or shown.get_n_monitors() == 1})
+    window = active_window()
+    app = app_for_window(window)
+    front = None
+    if app:
+        front = public_app(app)
+        place = dict(line.split("=", 1) for line in run(["xdotool", "getwindowgeometry", "--shell", window], check=False).stdout.splitlines() if "=" in line)
+        if "WIDTH" in place:
+            front["window"] = {"x": int(place["X"]), "y": int(place["Y"]), "width": int(place["WIDTH"]), "height": int(place["HEIGHT"])}
+    return {"displays": displays, "front": front}
+
+
+def app_at(x, y):
+    need_pointer()
+    Gdk, _ = gdk()
+    for window in reversed(Gdk.Screen.get_default().get_window_stack() or []):
+        place = window.get_frame_extents()
+        if place.x <= x < place.x + place.width and place.y <= y < place.y + place.height and window.is_viewable():
+            return app_for_window(str(window.get_xid()))
+    return None
+
+
+def screen_input(message):
+    kind = message.get("kind")
+    x, y = message.get("x") or 0, message.get("y") or 0
+    need_pointer()
+    leave_to_person()
+    there = app_for_window(active_window()) if kind in ("typeText", "pressKey") else app_at(x, y)
+    if message.get("expect") and (there is None or there["id"] != message["expect"]):
+        fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
+    if there and there.get("atspi") is not None and (kind == "typeText" or (kind == "pressKey" and writes_text(message.get("combo")))):
+        for node, _, _ in walk_tree(there):
+            if is_secure(node) and "focused" in state_names(node):
+                refuse_secure(node)
+    if kind == "move":
+        send("mousemove", "--sync", int(x), int(y))
+    elif kind == "click":
+        click_real(x, y, message.get("button") or "left", message.get("count") or 1, message.get("combo"), message.get("duration"))
+    elif kind == "drag":
+        drag_real(x, y, message["toX"], message["toY"])
+    elif kind == "scroll":
+        wheel_real(x, y, message.get("direction"), message.get("pages"))
+    elif kind == "typeText":
+        type_real(message.get("text") or "")
+    elif kind == "pressKey":
+        press_real(message.get("combo"), message.get("duration"))
+    else:
+        fail("unknown_command", f"Unknown screen input {kind}")
+    return {"ok": True, "how": "foreground"}
+
+
+def screen_picture(message):
+    Gdk, _ = gdk()
+    place = message["display"]
+    return save_picture(Gdk.get_default_root_window(), (int(place["x"]), int(place["y"]), int(place["width"]), int(place["height"])), message["path"])
 
 
 def public_app(app):
-    return {
-        "id": app.get("id"),
-        "displayName": app.get("displayName"),
-        "path": app.get("path"),
-        "isRunning": bool(app.get("isRunning", True)),
-        "pid": app.get("pid"),
-    }
+    return {"id": app.get("id"), "displayName": app.get("displayName"), "path": app.get("path"), "isRunning": bool(app.get("isRunning", True)), "pid": app.get("pid")}
+
+
+def list_apps():
+    running = running_apps()
+    seen = {app["id"].casefold() for app in running}
+    known = [entry for entry in desktop_entries() if not entry["hidden"] and entry["id"].casefold() not in seen]
+    return {"apps": [public_app(app) for app in running + known[:400]]}
+
+
+def identify(query):
+    app = find_running(query)
+    if app is None:
+        entry = find_installed(query)
+        app = entry and (next((item for item in running_apps() if item["id"] == entry["id"]), None) or entry)
+    return {"app": public_app(app) if app else None}
 
 
 def handle(message):
     cmd = message.get("cmd")
+    query = message.get("query")
     if cmd == "ping":
         return {"platform": "linux", "display": display(), "waylandOnly": wayland_only(), "atspi": Atspi is not None}
     if cmd == "list_apps":
-        running = [{k: v for k, v in app.items() if k != "atspi"} | {"isRunning": True, "title": window_title(app["atspi"])} for app in running_apps()]
-        known = []
-        seen = {(app.get("displayName") or "").casefold() for app in running}
-        for entry in desktop_entries():
-            if entry["displayName"].casefold() in seen:
-                continue
-            known.append(entry)
-            if len(known) >= 200:
-                break
-        return {"apps": [public_app(app) for app in running + known]}
-    if cmd == "ensure_app":
-        app = resolve(message["query"], launch=True)
-        return {"app": public_app(app)}
-    if cmd == "tree":
-        app = resolve(message["query"], launch=True)
-        if not app.get("isRunning"):
-            fail("app_not_found", f"{message['query']} is not running")
-        return {"snapshot": build_tree(app)}
-    if cmd == "screenshot":
-        app = resolve(message["query"], launch=True)
-        return screenshot(build_tree(app), message["path"])
-    if cmd == "click":
-        app = resolve(message["query"], launch=True)
-        tree = build_tree(app)
-        click(tree, message["x"], message["y"], message.get("button") or "left", message.get("count") or 1, message.get("key"), message.get("duration") or 0)
-        return {"ok": True}
-    if cmd == "drag":
-        app = resolve(message["query"], launch=True)
-        tree = build_tree(app)
-        ensure_xtest()
-        activate(tree.get("windowId"))
-        run(["xdotool", "mousemove", "--sync", str(int(message["fromX"])), str(int(message["fromY"])), "mousedown", "1"])
-        run(["xdotool", "mousemove", "--sync", str(int(message["toX"])), str(int(message["toY"])), "mouseup", "1"])
-        return {"ok": True}
-    if cmd == "scroll":
-        app = resolve(message["query"], launch=True)
-        tree = build_tree(app)
-        scroll(tree, message["x"], message["y"], message["direction"], message["clicks"])
-        return {"ok": True, "clicks": message["clicks"], "direction": message["direction"]}
-    if cmd == "type_text":
-        app = resolve(message["query"], launch=True)
-        type_text(build_tree(app), message.get("text") or "")
-        return {"ok": True}
-    if cmd == "press_key":
-        app = resolve(message["query"], launch=True)
-        press_key(build_tree(app), message["key"], message.get("duration") or 0)
-        return {"ok": True, "targeted": True}
-    if cmd == "set_value":
-        app = resolve(message["query"], launch=True)
-        tree = build_tree(app)
-        set_value(app, tree, int(message["elementIndex"]), message.get("value") or "")
-        return {"ok": True}
-    if cmd == "select_text":
-        app = resolve(message["query"], launch=True)
-        tree = build_tree(app)
-        result = select_text(
-            app,
-            tree,
-            int(message["elementIndex"]),
-            message.get("text") or "",
-            message.get("prefix"),
-            message.get("suffix"),
-            message.get("selectionType") or "text",
-        )
-        return result
-    if cmd == "secondary":
-        app = resolve(message["query"], launch=True)
-        tree = build_tree(app)
-        secondary(app, tree, int(message["elementIndex"]), message["action"])
+        return list_apps()
+    if cmd == "identify_app":
+        return identify(query)
+    if cmd == "lookup_running":
+        app = find_running(query)
+        return {"app": public_app(app) if app else None}
+    if cmd == "app_terminated":
+        return {"terminated": find_running(query) is None}
+    if cmd == "is_loading":
+        app = find_running(query)
+        return {"loading": bool(app) and is_loading(build_tree(app))}
+    if cmd == "release_keys":
+        release_keys()
         return {"ok": True}
     if cmd == "clipboard_get":
         return clipboard_get()
     if cmd == "clipboard_set":
         clipboard_set(message)
         return {"ok": True}
-    if cmd == "is_loading":
-        app = resolve(message["query"], launch=False)
-        if not app.get("isRunning"):
-            return {"loading": False}
-        return {"loading": is_loading(build_tree(app))}
-    if cmd == "release_keys":
-        if shutil_which("xdotool") and display():
-            for key in ("ctrl", "alt", "shift", "super"):
-                run(["xdotool", "keyup", key], check=False)
-        return {"ok": True}
     if cmd == "cursor":
-        ensure_xtest()
-        completed = run(["xdotool", "getmouselocation", "--shell"])
-        location = {}
-        for line in completed.stdout.splitlines():
-            if "=" in line:
-                key, value = line.split("=", 1)
-                location[key] = int(value) if value.isdigit() else value
-        return location
-    fail("unknown_command", f"Unknown command {cmd}")
+        need_pointer()
+        place = dict(line.split("=", 1) for line in run(["xdotool", "getmouselocation", "--shell"]).stdout.splitlines() if "=" in line)
+        return {"X": int(place["X"]), "Y": int(place["Y"])}
+    if cmd == "screen_info":
+        return screen_info()
+    if cmd == "screen_app_at":
+        app = app_at(message["x"], message["y"])
+        return {"app": public_app(app) if app else None}
+    if cmd == "screen_picture":
+        return screen_picture(message)
+    if cmd == "screen_input":
+        return screen_input(message)
+    known = ("ensure_app", "tree", "screenshot", "click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary")
+    if cmd not in known:
+        fail("unknown_command", f"Unknown command {cmd}")
+    # An act on an app that was read and has quit since says so; it does not open it again.
+    if cmd == "ensure_app" and message.get("launch") is False:
+        found = resolve(query)
+        if not found.get("isRunning", True) or not found.get("pid"):
+            fail("app_not_running", f"{found.get('displayName', query)} is not running, so nothing was done. Reading it again opens it.")
+    app = resolve(query, launch=True)
+    if cmd == "ensure_app":
+        return {"app": public_app(app)}
+    if cmd == "tree":
+        tree = build_tree(app)
+        if tree["windowId"]:
+            keep_contents(tree["windowId"])
+        return {"snapshot": tree}
+    if cmd == "screenshot":
+        return screenshot(app, message["path"])
+    if active_window() and active_window() == window_of(app, title_of(app)):
+        leave_to_person()  # the person may be working in this very app
+    if cmd == "select_text":
+        return select_text(app, message)
+    if cmd == "click":
+        how = click(app, message)
+    elif cmd == "drag":
+        bring_forward(app)
+        drag_real(message["fromX"], message["fromY"], message["toX"], message["toY"])
+        how = "foreground"
+    elif cmd == "scroll":
+        how = scroll(app, message)
+    elif cmd == "type_text":
+        how = type_text(app, message.get("text") or "")
+    elif cmd == "press_key":
+        how = press_key(app, message.get("combo"), message.get("duration") or 0)
+    elif cmd == "set_value":
+        how = set_value(app, int(message["elementIndex"]), message.get("value") or "")
+    else:
+        how = secondary(app, int(message["elementIndex"]), message["action"])
+    return {"ok": True, "how": how}
 
 
 def main():
+    if Atspi is not None:
+        enable_accessibility()
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -839,7 +1133,7 @@ def main():
         except DriverError as exc:
             reply(message.get("id"), False, error=exc.error)
         except Exception as exc:
-            reply(message.get("id"), False, error={"code": "driver_error", "message": str(exc)})
+            reply(message.get("id"), False, error={"code": "driver_error", "message": f"{type(exc).__name__}: {exc}"})
 
 
 if __name__ == "__main__":

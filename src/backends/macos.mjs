@@ -53,7 +53,8 @@ const GRANT_PLACES = {
     name: "Screen Recording",
     steps:
       "Turn on OpenSky Helper in System Settings > Privacy & Security > Screen & System Audio Recording (add it with + if it is not listed). " +
-      "If macOS then offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own within a few seconds.",
+      "If macOS then offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own within a few seconds. " +
+      "At the first picture macOS asks once more whether OpenSky Helper may record the screen; choose Allow.",
   },
 };
 
@@ -114,8 +115,15 @@ export function createMacosBackend(options = {}) {
   }
   // Measurement only: see onReply in driver-client.mjs.
   if (typeof options.onReply === "function") client.onReply = options.onReply;
-  return {
+  // How the last act reached its app: "background", or "brief" when the app came forward for a moment.
+  const act = async (cmd, params) => {
+    const result = await client.request(cmd, params);
+    if (result?.how) backend.lastHow = result.how;
+    return result;
+  };
+  const backend = {
     platform: "macos",
+    lastHow: null,
     async close() {
       await client.close();
     },
@@ -129,11 +137,27 @@ export function createMacosBackend(options = {}) {
       const result = await client.request("list_apps", { runningOnly: options.all !== true });
       return result.apps;
     },
+    async identifyApp(query) {
+      return (await client.request("identify_app", { query })).app || null;
+    },
+    async screenInfo() {
+      return client.request("screen_info");
+    },
+    async screenAppAt({ x, y }) {
+      return (await client.request("screen_app_at", { x, y })).app || null;
+    },
+    async screenPicture({ display, path: file }) {
+      return client.request("screen_picture", { display, path: file }, 20000);
+    },
+    async screenInput({ app, key, modifiers, ...act }) {
+      const chord = key ?? modifiers;
+      return client.request("screen_input", { ...act, expect: app?.id, combo: chord ? toMacCombo(chord) : undefined }, 60000);
+    },
     async setOverlay(active) {
       return client.request("overlay", { active: Boolean(active) });
     },
-    async ensureApp(query) {
-      const result = await client.request("ensure_app", { query });
+    async ensureApp(query, options = {}) {
+      const result = await client.request("ensure_app", { query, launch: options.launch !== false });
       return result.app;
     },
     async appTerminated(app) {
@@ -154,6 +178,7 @@ export function createMacosBackend(options = {}) {
         warm: options.warm === true,
         tail: options.tail ?? "",
       });
+      for (const node of result.snapshot?.nodes ?? []) if (node.states?.includes("selected")) node.showsSelected = true;
       return result.snapshot;
     },
     async restoreMinimized(app, options = {}) {
@@ -175,7 +200,7 @@ export function createMacosBackend(options = {}) {
       }, 20000);
     },
     async click({ app, x, y, button, count, key, duration, elementIndex, accessibilityOnly }) {
-      return client.request("click", {
+      return act("click", {
         query: app.id,
         x,
         y,
@@ -188,22 +213,22 @@ export function createMacosBackend(options = {}) {
       });
     },
     async drag({ app, fromX, fromY, toX, toY }) {
-      return client.request("drag", { query: app.id, fromX, fromY, toX, toY });
+      return act("drag", { query: app.id, fromX, fromY, toX, toY });
     },
     async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
-      return client.request("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });
+      return act("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });
     },
     async typeText({ app, text }) {
-      return client.request("type_text", { query: app.id, text });
+      return act("type_text", { query: app.id, text });
     },
     async pressKey({ app, key, duration }) {
-      return client.request("press_key", { query: app.id, combo: toMacCombo(key), duration });
+      return act("press_key", { query: app.id, combo: toMacCombo(key), duration });
     },
     async setValue({ app, elementIndex, value }) {
-      return client.request("set_value", { query: app.id, elementIndex, value });
+      return act("set_value", { query: app.id, elementIndex, value });
     },
     async selectText(args) {
-      return client.request("select_text", {
+      return act("select_text", {
         query: args.app.id,
         elementIndex: args.elementIndex,
         text: args.text,
@@ -213,7 +238,7 @@ export function createMacosBackend(options = {}) {
       });
     },
     async secondary({ app, elementIndex, action }) {
-      return client.request("secondary", { query: app.id, elementIndex, action });
+      return act("secondary", { query: app.id, elementIndex, action });
     },
     async clipboardGet() {
       return client.request("clipboard_get");
@@ -232,4 +257,5 @@ export function createMacosBackend(options = {}) {
       return client.request("cursor");
     },
   };
+  return backend;
 }

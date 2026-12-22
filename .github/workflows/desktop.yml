@@ -44,6 +44,8 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/wayland.sh" <<'S'
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/wl"; mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+          # Its own settings: the proof above ended Mousepad, which would first ask about that session.
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/wl/config" XDG_DATA_HOME="$RUNNER_TEMP/wl/data" XDG_STATE_HOME="$RUNNER_TEMP/wl/state"
           weston --backend=headless --socket=wayland-9 --idle-time=0 > "$RUNNER_TEMP/weston.log" 2>&1 &
           for n in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-9" ] && break; sleep 0.2; done
           [ -S "$XDG_RUNTIME_DIR/wayland-9" ] || { cat "$RUNNER_TEMP/weston.log"; exit 1; }

@@ -128,7 +128,7 @@ export function createAccess({ ask, waitMs = ANSWER_WAIT_MS, onWait }) {
     }
   }
   return {
-    async require(fields) {
+    async need(fields) {
       const request = accessRequest(fields);
       const key = JSON.stringify([request.session, request.kind, request.id, request.app?.id ?? null, request.action]);
       if (!open.has(key)) open.set(key, put(request).finally(() => open.delete(key)));

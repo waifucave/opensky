@@ -42,7 +42,8 @@ export async function setupBrowserRuntime(options = {}) {
 
 class Agent {
   constructor(options) {
-    this.launch = options.launch ?? defaultLaunch;
+    // Its own file, loaded on first use: a host that ships only the extension attach (MOSS) leaves it and Playwright out.
+    this.launch = options.launch ?? (async (spec) => (await import("./playwright-launch.mjs")).defaultLaunch(spec));
     this.viewport = options.viewport ?? { width: 1280, height: 720 };
     this.deviceScaleFactor = options.deviceScaleFactor ?? 1;
     this.extensionClient = options.extensionClient ?? null;
@@ -327,15 +328,4 @@ function deltas(options) {
   if (direction === "left" || direction === "l") return { x: -pixels, y: 0 };
   if (direction === "right" || direction === "r") return { x: pixels, y: 0 };
   throw new SkyError("invalid_argument", `Unknown scroll direction ${direction}`);
-}
-
-async function defaultLaunch({ engine, channel, viewport, deviceScaleFactor }) {
-  const { chromium, firefox, webkit } = await import("playwright");
-  const launcher = engine === "firefox" ? firefox : engine === "webkit" ? webkit : chromium;
-  const browser = await launcher.launch({ headless: true, channel });
-  const context = await browser.newContext({
-    viewport,
-    deviceScaleFactor,
-  });
-  return { browser, context };
 }

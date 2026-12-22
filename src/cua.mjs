@@ -1,11 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_FOREGROUND } from "./access.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
 import { BROWSER_ONLY_MESSAGE, HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
+
+const FOREGROUND_UNAVAILABLE = "Foreground mode is not available here: this host cannot ask the person for it. Attach to an app with cua.getApp(name) instead.";
+const SCREEN_ACTS = new Map([
+  ["click", "click"], ["move", "move"], ["drag", "drag"], ["scroll", "scroll"],
+  ["typeText", "type_text"], ["pressKey", "press_key"], ["paste", "paste"],
+]);
 
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
@@ -43,9 +50,17 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function approve(query, action, options = {}) {
+    const access = accessNow();
+    if (access) {
+      // One identifier per app, however the caller spelled it, and nothing is opened before the answer.
+      const known = await sky.identifyApp(query);
+      if (!known) throw new Error(`Invalid app: ${query}`);
+      await access.require({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey() });
+      return known;
+    }
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
     if (!found) throw new Error(`Invalid app: ${query}`);
-    // The host app decides before the call arrives; this runtime asks nothing itself.
+    // A MOSS host that does not ask for access decides before the call arrives; nothing is asked here.
     if (moss) return found;
     const params = appElicitation({
       action,
@@ -61,6 +76,25 @@ export function createDispatch(sky, hooks = {}) {
     const allowed = await hooks.elicit(params);
     if (allowed === false) throw new Error(`The user declined OpenSky for "${found.displayName || query}".`);
     return found;
+  }
+
+  // The host's permission interface (access.mjs), or null when this host does not ask for access.
+  function accessNow() {
+    return typeof hooks.access === "function" ? hooks.access() : null;
+  }
+
+  // The person's own browser asks like an app does. MOSS's built-in browser has its own rules and is not asked for.
+  async function askBrowser(browserId, action) {
+    const access = accessNow();
+    if (!access || browserId !== "extension") return;
+    await access.require({ kind: KIND_APP, id: EXTENSION_BROWSER_ID, name: EXTENSION_BROWSER_NAME, system: sky.target, action, session: callerKey() });
+  }
+
+  // The app the person answered about is the app the call goes to: a path keeps naming that copy, and any other
+  // spelling becomes the identifier the answer was given for.
+  function answered(found, query) {
+    if (!accessNow()) return query;
+    return String(query).startsWith("/") && found.path ? found.path : found.id;
   }
 
   function noteApp(appId) {
@@ -209,6 +243,7 @@ export function createDispatch(sky, hooks = {}) {
 
   async function createTab(browserId, url) {
     const browser = await ensureBrowser(browserId);
+    await askBrowser(browser.id, "open_tab");
     const id = `tab-${++tabSeq}`;
     let page = null;
     if (mossBrowser && (browser.id === "extension" || browser.id === "builtin")) {
@@ -277,7 +312,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function appState(app, options = {}) {
-    if (options.approve !== false) await approve(app, options.action || "get_app_state");
+    if (options.approve !== false) app = answered(await approve(app, options.action || "get_app_state"), app);
     sky.touchAppId = null;
     try {
       const state = await sky.get_app_state({
@@ -303,7 +338,8 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function callSky(method, args, query, approved = false) {
-    if (args?.app && !approved) await approve(args.app, method);
+    // With a host that asks, every call asks: the host answers at once when it already knows.
+    if (args?.app && (!approved || accessNow())) args = { ...args, app: answered(await approve(args.app, method), args.app) };
     sky.touchAppId = null;
     try {
       const value = await sky[method](args);
@@ -321,7 +357,7 @@ export function createDispatch(sky, hooks = {}) {
       return attachExtensionBrowser(...rest);
     },
     async dispatch(name, args = {}) {
-      if (hooks.browserOnly === true && (name === "app" || name === "computer" || name === "getApp")) {
+      if (hooks.browserOnly === true && (name === "app" || name === "computer" || name === "getApp" || name === "screen")) {
         throw new Error(BROWSER_ONLY_MESSAGE);
       }
       if (name === "listApps" || name === "list_apps") return { value: await listApps() };
@@ -342,6 +378,7 @@ export function createDispatch(sky, hooks = {}) {
       }
       if (name === "app") return appCall(args);
       if (name === "computer") return computerCall(args);
+      if (name === "screen") return screenCall(args);
       if (name === "listBrowsers") return { value: await listBrowsers() };
       if (name === "getBrowser") {
         const browser = await ensureBrowser(args.id);
@@ -387,10 +424,12 @@ export function createDispatch(sky, hooks = {}) {
   };
 
   async function appCall(args) {
-    const app = args.appId;
+    let app = args.appId;
     const method = args.method;
     const payload = args.payload ?? {};
     if (method === "approve") {
+      // The act that follows asks for itself, once its arguments are known to be good.
+      if (accessNow()) return { value: null };
       const found = await approve(app, payload.action || "click");
       noteApp(found.id);
       return { value: null };
@@ -401,7 +440,7 @@ export function createDispatch(sky, hooks = {}) {
       return { value: state.text, emits };
     }
     if (method === "getScreenshot") {
-      await approve(app, "get_app_state", { allowCache: true });
+      app = answered(await approve(app, "get_app_state", { allowCache: true }), app);
       const shot = await sky.captureFresh(app, { count: false });
       if (shot?.skip) return { value: null, emits: [] };
       noteApp(sky.lastResolvedAppId || app);
@@ -410,7 +449,7 @@ export function createDispatch(sky, hooks = {}) {
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
-      await approve(app, "get_app_state");
+      app = answered(await approve(app, "get_app_state"), app);
       const shot = await sky.captureFresh(app);
       if (shot?.skip) {
         const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
@@ -464,6 +503,48 @@ export function createDispatch(sky, hooks = {}) {
     throw new Error(`Unknown app method ${method}`);
   }
 
+  // Foreground mode: the person's own mouse and keyboard, in whatever is on the screen, with no app attached.
+  async function askForeground(action, app) {
+    const access = accessNow();
+    if (access) {
+      await access.require({
+        kind: KIND_FOREGROUND, id: FOREGROUND_ID, name: FOREGROUND_NAME, system: sky.target, action, session: callerKey(),
+        app: app ? { id: app.id, name: app.displayName } : null,
+      });
+      return;
+    }
+    if (moss || typeof hooks.elicit !== "function") throw new Error(FOREGROUND_UNAVAILABLE);
+    const allowed = await hooks.elicit(appElicitation({ action, appId: FOREGROUND_ID, appName: FOREGROUND_NAME, meta: sky.currentCallMeta }));
+    if (allowed === false) throw new Error("The user declined foreground use.");
+  }
+
+  async function screenCall(args) {
+    const method = args.method;
+    const payload = args.payload ?? {};
+    if (typeof sky.backend.screenInfo !== "function") throw new Error(`Foreground mode is not available on this system (${sky.target}).`);
+    try {
+      if (method === "getState") {
+        const front = await sky.screenFront();
+        await askForeground("get_screen_state", front);
+        const state = await sky.screen_state(front);
+        return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
+      }
+      if (method === "getScreenshot") {
+        // The picture shows everything on that display, so one app's answer is not enough for it.
+        await askForeground("get_screenshot", null);
+        const image = await readShot(await sky.screen_picture({ display: payload.display }));
+        return { value: image, emits: payload.emit === false ? [] : [{ type: "image", ...image }] };
+      }
+      if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown screen method ${method}`);
+      const act = await sky.screenAct(method, payload);
+      await askForeground(SCREEN_ACTS.get(method), act.app);
+      await sky.screen_input(act);
+      return { value: null };
+    } catch (error) {
+      throw plainError(error);
+    }
+  }
+
   async function computerCall(args) {
     const method = args.method;
     const payload = args.payload ?? {};
@@ -500,6 +581,7 @@ export function createDispatch(sky, hooks = {}) {
     const known = ["paste", "pressKey", "typeText", "goto", "back", "forward", "reload", "close", "markDeliverable", "markHandoff",
       "click", "type", "press", "scroll", "screenshot", "snapshot", "content", "wait", "url", "title", "select"];
     if (!known.includes(method)) throw new Error(`Unknown tab method ${method}`);
+    if (method !== "close" && method !== "markDeliverable" && method !== "markHandoff") await askBrowser(tab.browserId, method);
     if (method === "markDeliverable") { tab.deliverable = true; return { value: null }; }
     if (method === "markHandoff") { tab.handoff = true; return { value: null }; }
     if (method === "close") {

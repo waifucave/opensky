@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
+import { createAccess } from "../access.mjs";
 import { createDispatch } from "../cua.mjs";
 import { HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
 
@@ -76,6 +77,42 @@ function capOutput(text, { charLimit } = {}) {
   return value;
 }
 
+/** A timer that can be held: `hold()` stops it and returns the call that lets it run on. */
+export function startClock(ms, fire) {
+  let left = ms;
+  let since = Date.now();
+  let holds = 0;
+  let over = false;
+  let timer = setTimeout(run, left);
+  function run() {
+    over = true;
+    fire();
+  }
+  return {
+    hold() {
+      if (over) return () => {};
+      if (holds === 0) {
+        clearTimeout(timer);
+        left = Math.max(1, left - (Date.now() - since));
+      }
+      holds += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        holds -= 1;
+        if (over || holds > 0) return;
+        since = Date.now();
+        timer = setTimeout(run, left);
+      };
+    },
+    stop() {
+      over = true;
+      clearTimeout(timer);
+    },
+  };
+}
+
 export async function createReplSession(sky, options = {}) {
   const moduleDirs = [];
   const moss = options.host === HOST_MOSS;
@@ -114,12 +151,19 @@ export async function createReplSession(sky, options = {}) {
     const { agent } = await ownedBrowserRuntime;
     return agent.browsers.get(name);
   }
+  // The running cell's clock. It stands still while the person reads a card, so an answer that takes a minute
+  // does not end the cell and reset the runtime.
+  let cellClock = null;
+  const access = typeof options.askAccess === "function"
+    ? createAccess({ ask: options.askAccess, waitMs: options.accessWaitMs, onWait: () => cellClock?.hold() })
+    : null;
   const dispatch = createDispatch(sky, {
     host: options.host,
     async elicit(query) {
       if (typeof options.elicit === "function") return options.elicit(query);
       throw new Error(ELICIT_UNAVAILABLE);
     },
+    access: () => (access && options.accessOn?.() !== false ? access : null),
     noteApp(id) { touched.sequence.push({ kind: "app", id: String(id) }); },
     noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
     ...(options.browserOnly === true ? { browserOnly: true } : {}),
@@ -230,7 +274,7 @@ export async function createReplSession(sky, options = {}) {
     touched.sequence.length = 0;
     const started = Date.now();
     const timeout = await new Promise((resolve, reject) => {
-      const timer = setTimeout(async () => {
+      const clock = startClock(timeoutMs, async () => {
         pending.delete(id);
         const dead = worker;
         worker = null;
@@ -245,14 +289,15 @@ export async function createReplSession(sky, options = {}) {
         const redacted = redactSource(code);
         console.error(`${timestampMicros()} ERROR opensky: js call timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
         resolve({ timeout: true });
-      }, timeoutMs);
+      });
+      cellClock = clock;
       pending.set(id, {
         resolve: (msg) => {
-          clearTimeout(timer);
+          clock.stop();
           resolve(msg);
         },
         reject: (error) => {
-          clearTimeout(timer);
+          clock.stop();
           reject(error);
         },
       });

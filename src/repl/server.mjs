@@ -1,4 +1,5 @@
 import { register } from "node:module";
+import { accessAnswer, accessElicitation, hostAsksForAccess } from "../access.mjs";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
@@ -66,9 +67,11 @@ export function listedTools(host, browserOnly) {
   return host === HOST_MOSS ? mossTools(browserOnly) : codexTools();
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, accessWaitMs } = {}) {
   const moss = host === HOST_MOSS;
   let elicitSupported = false;
+  // MOSS mode only: whether the host said it asks the person for access (../access.mjs). Off, nothing is asked.
+  let accessOn = false;
   let elicitSeq = 0;
   const elicitWaiters = new Map();
   let ask = async () => {
@@ -87,20 +90,26 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     elicit: elicit ?? ((params) => ask(params)),
     openBrowser,
     browserOnly: browserOnly === true,
+    askAccess: moss ? async (request) => accessAnswer(await askHost(accessElicitation(request))) : undefined,
+    accessOn: () => accessOn,
+    accessWaitMs,
   });
   let framing = "content-length";
   const finishedTurns = new Set();
   sky.overlay = sky.overlay ?? { active: false };
   const send = (message) => output.write(encodeMessage(message, framing));
+  function askHost(params) {
+    const id = elicitSeq++;
+    return new Promise((resolve) => {
+      elicitWaiters.set(id, resolve);
+      send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
+    });
+  }
   ask = async (params) => {
     if (!elicitSupported) {
       throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
     }
-    const id = elicitSeq++;
-    const response = await new Promise((resolve) => {
-      elicitWaiters.set(id, resolve);
-      send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
-    });
+    const response = await askHost(params);
     const failure = elicitationOutcome(response, params?._meta?.tool_params_display?.[0]?.value);
     if (failure) throw failure;
     return true;
@@ -131,6 +140,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     if (message.method === "notifications/initialized" || message.method === "notifications/cancelled") return;
     if (message.method === "initialize") {
       elicitSupported = !moss && Boolean(message.params?.capabilities?.elicitation);
+      accessOn = moss && hostAsksForAccess(message.params?.capabilities);
       send({
         jsonrpc: "2.0",
         id: message.id,

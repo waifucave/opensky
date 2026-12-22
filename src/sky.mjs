@@ -51,6 +51,15 @@ const DIRECTIONS = new Map([
   ["right", "right"], ["r", "right"],
 ]);
 
+const PERSON_WAIT_MS = 400;
+const PERSON_WAIT_TURNS = 8;
+
+function clipboardPayload(text, format) {
+  if (format === "md") return { text: markdownToPlain(text), format, markdown: text, html: preserveEdgeSpaces(markdownToHtml(text)) };
+  if (format === "html") return { text: htmlToPlain(text), format, html: preserveEdgeSpaces(text) };
+  return { text, format };
+}
+
 function required(value, name) {
   if (value == null || value === "") throw new SkyError("missing_argument", `${name} is required`);
   return value;
@@ -117,6 +126,8 @@ export class Sky {
     this.clickedFocus?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
+    this.screenPlace = null;
+    this.screenTree = null;
   }
 
   remembersApp(query) {
@@ -177,9 +188,19 @@ export class Sky {
       return found;
     }
     if (needle.startsWith("/") || /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(needle)) {
-      return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false };
+      return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false, guessed: true };
     }
     return null;
+  }
+
+  // The one installed or running app a name, path or identifier means, without opening it; null when there is none.
+  async identifyApp(query) {
+    if (typeof this.backend.identifyApp === "function") {
+      const app = await this.backend.identifyApp(query);
+      return app?.id ? app : null;
+    }
+    const found = await this.lookupApp(query);
+    return found && !found.guessed ? found : null;
   }
 
   async setOverlay(active) {
@@ -386,15 +407,7 @@ export class Sky {
     required(args.text, "text");
     const saved = await this.backend.clipboardGet();
     this.clipboardDirty = saved;
-    const payload = { text: args.text, format };
-    if (format === "md") {
-      payload.markdown = args.text;
-      payload.html = preserveEdgeSpaces(markdownToHtml(args.text));
-      payload.text = markdownToPlain(args.text);
-    } else if (format === "html") {
-      payload.html = preserveEdgeSpaces(args.text);
-      payload.text = htmlToPlain(args.text);
-    }
+    const payload = clipboardPayload(args.text, format);
     try {
       await this.backend.clipboardSet(payload);
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
@@ -502,6 +515,164 @@ export class Sky {
     if (typeof args.text !== "string") throw new SkyError("missing_argument", "text is required");
     await this.backend.typeText({ app, text: args.text });
     this.#markAction(app.id);
+  }
+
+  // Foreground mode. Points are pixels of the last screen picture or read, whose place on the desktop is kept here.
+  async screenFront() {
+    return (await this.backend.screenInfo()).front ?? null;
+  }
+
+  #display(info, wanted) {
+    const displays = info.displays ?? [];
+    if (wanted != null) {
+      const found = displays[wanted];
+      if (!Number.isInteger(wanted) || !found) throw new SkyError("invalid_argument", `There is no display ${wanted}; there are ${displays.length}, counted from 0`);
+      return found;
+    }
+    const window = info.front?.window;
+    const holds = (display) => window && window.x + window.width / 2 >= display.x && window.x + window.width / 2 < display.x + display.width
+      && window.y + window.height / 2 >= display.y && window.y + window.height / 2 < display.y + display.height;
+    return displays.find(holds) ?? displays.find((display) => display.main) ?? displays[0];
+  }
+
+  async screen_state(front) {
+    const info = await this.backend.screenInfo();
+    if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
+    const display = this.#display(info);
+    if (!display) throw new SkyError("no_display", "There is no display to work on.");
+    this.screenPlace = display;
+    this.screenTree = null;
+    const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.`];
+    if (!info.front) return { text: `${lines[0]} No app is in front.` };
+    lines.push(`In front: ${info.front.displayName} (${info.front.id}).`);
+    let raw = null;
+    try {
+      raw = await this.backend.tree(info.front);
+    } catch (error) {
+      lines.push(`Its window could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (raw) {
+      const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
+      this.screenTree = { appId: info.front.id, snapshot };
+      lines.push(formatTree(snapshot, {}));
+    }
+    return { text: lines.join("\n") };
+  }
+
+  async screen_picture({ display: wanted } = {}) {
+    const info = await this.backend.screenInfo();
+    const display = this.#display(info, wanted);
+    if (!display) throw new SkyError("no_display", "There is no display to work on.");
+    const shotDir = this.#captureDir();
+    await mkdir(shotDir, { recursive: true });
+    const ext = this.target === "mac" ? "jpeg" : "png";
+    const file = path.join(shotDir, `Screen ${screenshotStamp(this.now())} ${this.now()}.${ext}`);
+    const image = await this.backend.screenPicture({ display, path: file });
+    if (image?.error) return { url: null, error: image.error };
+    if (image?.bytes) await writeFile(file, image.bytes);
+    this.screenPlace = display;
+    return { url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height };
+  }
+
+  #screenPoint(target) {
+    if (Number.isInteger(target)) {
+      const tree = this.screenTree;
+      if (!tree) throw new SkyError("missing_argument", "Read the screen with cua.screen.getState() before using element numbers");
+      const node = findNode(tree.snapshot, target);
+      if (!node) throw new SkyError("element_not_found", `No element_index ${target} in the latest tree for the screen`);
+      const window = tree.snapshot.window;
+      return {
+        x: window.screenX + node.bounds.x + Math.floor(node.bounds.width / 2),
+        y: window.screenY + node.bounds.y + Math.floor(node.bounds.height / 2),
+        appId: tree.appId,
+      };
+    }
+    if (!Array.isArray(target) || !Number.isFinite(target[0]) || !Number.isFinite(target[1])) {
+      throw new SkyError("invalid_argument", "A target on the screen is an element number or a point [x, y]");
+    }
+    const place = this.screenPlace;
+    if (!place) throw new SkyError("missing_argument", "Look at the screen first, with cua.screen.getScreenshot() or getState()");
+    if (target[0] < 0 || target[1] < 0 || target[0] >= place.width || target[1] >= place.height) {
+      throw new SkyError("out_of_bounds", `Coordinate ${target[0]},${target[1]} is outside ${place.width}x${place.height}`);
+    }
+    return { x: place.x + target[0], y: place.y + target[1] };
+  }
+
+  // Works out an act and the app it lands in, before anything is asked or sent.
+  async screenAct(method, payload) {
+    const act = { kind: method };
+    if (method === "click" || method === "move" || method === "scroll") {
+      const at = this.#screenPoint(payload.target);
+      act.x = at.x;
+      act.y = at.y;
+      if (at.appId) act.elementApp = at.appId;
+    }
+    if (method === "click") {
+      act.button = payload.mouseButton ?? "left";
+      act.count = payload.clickCount ?? 1;
+      if (!BUTTONS.has(act.button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${act.button}`);
+      if (!Number.isInteger(act.count) || act.count < 1 || act.count > 10) throw new SkyError("invalid_argument", "clickCount must be an integer from 1 to 10");
+      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+      if (payload.key) act.modifiers = payload.key;
+    } else if (method === "drag") {
+      const from = this.#screenPoint(payload.from);
+      const to = this.#screenPoint(payload.to);
+      Object.assign(act, { x: from.x, y: from.y, toX: to.x, toY: to.y });
+    } else if (method === "scroll") {
+      act.direction = DIRECTIONS.get(payload.direction);
+      act.pages = payload.pages == null ? 1 : Number(payload.pages);
+      if (!act.direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
+      if (!Number.isFinite(act.pages) || act.pages <= 0) throw new SkyError("invalid_argument", "pages must be a positive number");
+    } else if (method === "typeText" || method === "paste") {
+      if (typeof payload.text !== "string" || !payload.text) throw new SkyError("missing_argument", "text is required");
+      act.text = payload.text;
+      if (method === "paste") {
+        act.format = payload.format;
+        if (!["text", "md", "html"].includes(act.format)) throw new SkyError("invalid_argument", "format must be text, md, or html");
+      }
+    } else if (method === "pressKey") {
+      act.key = this.target === "mac" ? required(payload.key, "key") : normalizeKeySpec(required(payload.key, "key"));
+      toMacCombo(act.key);
+      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+    }
+    const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
+    act.app = onKeys ? await this.screenFront() : await this.backend.screenAppAt({ x: act.x, y: act.y });
+    if (act.elementApp && act.app?.id !== act.elementApp) {
+      throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.");
+    }
+    if (method === "drag") {
+      const end = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
+      // A drag into another app touches both, so neither app's own answer is enough.
+      if (end?.id !== act.app?.id) act.app = null;
+    }
+    return act;
+  }
+
+  // Sends an act with the person's own mouse and keyboard. The person comes first: while they are using them the
+  // act waits a little and then gives up, with nothing done.
+  async screen_input(act) {
+    const send = async () => {
+      if (act.kind !== "paste") return this.backend.screenInput(act);
+      const saved = await this.backend.clipboardGet();
+      this.clipboardDirty = saved;
+      try {
+        await this.backend.clipboardSet(clipboardPayload(act.text, act.format));
+        await this.backend.screenInput({ kind: "pressKey", key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, app: act.app });
+      } finally {
+        await this.backend.clipboardSet(saved);
+        this.clipboardDirty = null;
+      }
+    };
+    for (let turn = 0; ; turn += 1) {
+      try {
+        await send();
+        this.screenTree = null;
+        return;
+      } catch (error) {
+        if (error?.code !== "person_active" || turn >= PERSON_WAIT_TURNS) throw error;
+        await this.sleep(PERSON_WAIT_MS);
+      }
+    }
   }
 
   async turnEnded(payload = {}) {

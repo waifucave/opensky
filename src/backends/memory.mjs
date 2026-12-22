@@ -55,6 +55,12 @@ export function createMemoryBackend() {
     });
   }
   seed();
+  // The screen for foreground mode: one display, the app in front, and a person who may be at the keyboard.
+  const screen = { displays: [{ x: 0, y: 0, width: 800, height: 600, main: true }], front: null, personActive: 0 };
+
+  function publicApp(app) {
+    return { id: app.id, displayName: app.displayName, path: app.path, pid: app.pid, isRunning: app.isRunning };
+  }
 
   function record(type, detail) {
     events.push({ type, ...detail });
@@ -103,6 +109,39 @@ export function createMemoryBackend() {
         path: app.path,
         isRunning: app.isRunning,
       }));
+    },
+    async identifyApp(query) {
+      const app = resolve(query);
+      return app ? publicApp(app) : null;
+    },
+    screen,
+    async screenInfo() {
+      const front = screen.front ? resolve(screen.front) : null;
+      return {
+        displays: screen.displays.map((display) => ({ ...display })),
+        front: front ? { ...publicApp(front), window: { x: front.window.screenX, y: front.window.screenY, width: front.window.width, height: front.window.height } } : null,
+      };
+    },
+    async screenAppAt({ x, y }) {
+      const front = screen.front ? resolve(screen.front) : null;
+      const inside = (app) => app?.isRunning && x >= app.window.screenX && y >= app.window.screenY
+        && x < app.window.screenX + app.window.width && y < app.window.screenY + app.window.height;
+      const found = inside(front) ? front : [...apps.values()].find(inside);
+      return found ? publicApp(found) : null;
+    },
+    async screenPicture({ display }) {
+      return { bytes: solidPng(display.width, display.height), width: display.width, height: display.height };
+    },
+    async screenInput(act) {
+      if (screen.personActive > 0) {
+        screen.personActive -= 1;
+        throw new SkyError("person_active", "The person is using the mouse or keyboard");
+      }
+      const target = act.app ? resolve(act.app.id) : null;
+      if (act.kind === "typeText" && target?.nodes[target.focusedIndex]?.secure) throw new SkyError("secure_field", "A password field has the focus");
+      const { app, ...rest } = act;
+      record("screen", { ...rest, app: app?.id ?? null });
+      if (act.kind === "typeText" && target) insertText(target, act.text);
     },
     async ensureApp(query, options = {}) {
       const app = resolve(query);

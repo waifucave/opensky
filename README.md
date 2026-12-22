@@ -15,7 +15,9 @@ npx playwright install chromium-headless-shell
 
 Playwright's headless Chromium is a separate download from the `chromium` browser package. `browsers.get("chromium")` and the browser tests need that shell.
 
-Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `xdotool`, `xclip`, and `ffmpeg` on X11. A Wayland-only session returns `wayland_input_unavailable` unless `ydotool` is installed, and pointer routing through ydotool is not implemented.
+Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `gir1.2-gtk-3.0`, `xdotool`, `xclip`, `libxss1` and `libxcomposite1`. In a Wayland-only session, pointing, free typing and pictures end with a plain error; acts through the accessibility interface are not run there yet.
+
+Windows needs nothing beyond Windows PowerShell 5.1, which compiles the driver (`drivers/windows/driver.cs`) when it starts.
 
 macOS builds the helper as its own app, **OpenSky Helper.app**:
 
@@ -23,6 +25,7 @@ macOS builds the helper as its own app, **OpenSky Helper.app**:
 npm run build:helper                 # build/OpenSky Helper.app, ad-hoc signed, hardened runtime
 npm run build:helper -- --dev        # com.waifucave.opensky.helper.dev, "OpenSky Helper Dev"
 npm run build:helper -- --out <dir> --sign "<identity>" --keychain <file>
+npm run build:helper -- --bundle-id <id> --name "<name>"   # a test build with permissions of its own
 ```
 
 The bundle id is `com.waifucave.opensky.helper`; the code-signing identifier is the same, and the build prints the designated requirement at the end. `--no-hardened` drops the hardened runtime. `node scripts/macos-smoke.mjs` compiles the old bare binary for its run.
@@ -44,8 +47,6 @@ open -g -j -n -a "build/OpenSky Helper.app" --args --socket "$HOME/run/h.sock" -
 - `--data <dir>` puts screenshot files there instead of the temp folder.
 - Node side: set `OPENSKY_HELPER_SOCKET` to the path (or pass `socket` to `createMacosBackend`). If nothing listens and `OPENSKY_HELPER_APP` names the app bundle, the client starts it with `open` and waits up to 10 s. A dropped connection is retried once per request.
 
-Windows runs `drivers/windows/driver.ps1` with PowerShell. That driver is unverified here.
-
 ## Permissions on a Mac
 
 The permissions belong to **OpenSky Helper**, not to your terminal.
@@ -57,6 +58,41 @@ The permissions belong to **OpenSky Helper**, not to your terminal.
 The first request that asks for permissions (`ping` with `prompt: true`) makes macOS show the prompts. Until both are granted, screenshots and clicks fail with a driver error. In MOSS mode (`--host moss`) the first call of a server run does that itself: with a grant missing it asks macOS for the prompts once, answers in words which grant is missing and where to give it (System Settings > Privacy & Security), and sends nothing to the app; later calls only look, never prompt again, and go through once both grants are there.
 
 An ad-hoc or development-signed helper loses its grants whenever its signature changes, which is every rebuild. Sign with a stable identity (`--sign`) so the designated requirement stays the same and the grants stay. When you started the helper from a terminal instead of Launch Services, macOS may attribute the permission to that terminal.
+
+## Asking the person
+
+OpenSky draws no window and keeps no answers. A host that wants to be asked declares `capabilities.experimental["opensky/access"] = { "version": 1 }` when it connects; before every call that reaches an app OpenSky then sends it an `elicitation/create` with the question under `_meta["opensky/access"]`. The host answers at once when it already knows, and otherwise shows a card. `src/access.mjs` holds the whole interface and a host in memory that keeps answers the way a host should.
+
+- One identifier per app, however the caller spelled it: a bundle id on a Mac; a packaged app's id or the program's file name on Windows; the desktop entry's name, or the program's path, on Linux. An app that does not exist is not asked about, and nothing is opened before the answer.
+- `accept`, `decline`, or `cancel` for "no answer yet". A call waits up to 45 seconds; that time does not count as the call's own. Then it ends in plain words, so that one open card does not hold up other sessions.
+- Always, this session, this turn, or never: the host keeps it, so a change in its settings counts from the next call.
+- The person's own browser, through the extension, is asked for like an app. MOSS's built-in browser is not.
+- A host that does not declare it is asked nothing and has no foreground mode. Codex mode keeps its own prompts.
+
+## Foreground mode
+
+`cua.screen` works with the person's own mouse and keyboard in what is on the screen, with no app attached: `getState()` (the app in front and its elements), `getScreenshot({ display })`, `click`, `move`, `drag`, `scroll`, `typeText`, `paste` and `pressKey`. Targets are element numbers from its `getState()` or points of its picture.
+
+It is asked for once, as "your mouse and keyboard". An app that is already allowed needs no second card when the act lands in it; an app the person refused stays refused. The picture shows the whole display, so it always needs the foreground answer itself. An act waits up to about three seconds for the person to stop using the mouse or keyboard and then gives up, with nothing done, and it is not sent when another app has come to that place in the meantime.
+
+Password fields are never read or typed into, in an attached app or in the foreground, on any system.
+
+## What works where
+
+"Background" leaves the person's pointer, keyboard and front window alone. The Windows and Linux rows were run on GitHub's runners by `scripts/desktop-proof.mjs` (workflow `Desktop`), with another window in front whose text box had to stay empty; "brief" means the app came to the front by itself for a moment and the person's window was put back.
+
+| | macOS | Windows | Linux (X11) |
+|---|---|---|---|
+| Read, and a picture while covered | background | background | background |
+| Press a button | background | background; browsers and Electron: brief | background |
+| Type, select, paste in a plain text editor | background | background | background |
+| Type into a web page's field | background when the field takes text | brief | see the workflow's table |
+| Select a file in the file manager | background | brief | Thunar lists no files: a point in the picture, foreground |
+| Scroll | background | browsers and Electron: brief | see the workflow's table |
+| Drag, right and double clicks, most shortcuts | clicks and drags in the background; shortcuts need the app in front | foreground | foreground |
+| Apps with no accessibility interface (games, canvases) | points in the picture | foreground | foreground |
+
+Run on Windows: Notepad, File Explorer, Chrome, Edge, and a small Electron app. Run on Linux: Mousepad, Thunar, Chrome, and the same Electron app. Nothing else was.
 
 ## Commands
 
@@ -80,7 +116,7 @@ node scripts/macos-smoke.mjs
 | Method | What it does |
 | --- | --- |
 | `list_apps()` | Running regular apps and recent apps, sorted by use. Background processes such as loginwindow are left out. |
-| `get_app_state({ app, disableDiff, showBounds })` | Launches the app in the background if needed. Returns a file URL of the key window itself (JPEG on macOS, PNG elsewhere) plus width and height, and accessibility text. `state.app` is the bundle path. The first Safari read includes the web content. Off-screen elements inside that web content stay in the tree. |
+| `get_app_state({ app, disableDiff, showBounds })` | (macOS words; the other systems differ where the table above says.) Launches the app in the background if needed. Returns a file URL of the key window itself (JPEG on macOS, PNG elsewhere) plus width and height, and accessibility text. `state.app` is the bundle path. The first Safari read includes the web content. Off-screen elements inside that web content stay in the tree. |
 | `click({ app, element_index, x, y, mouse_button, click_count, key, duration })` | `element_index` wins when both an index and a point are present. A left click on a text field sets `AXFocused` and presses the field when that action exists. |
 | `drag({ app, from_x, from_y, to_x, to_y })` | Window-relative points. |
 | `paste({ app, text, format })` | `format` is `text`, `md`, or `html`. Markdown and HTML are placed on the pasteboard as rich text and pasted with Command-V, so the document receives formatted text rather than the raw markup. The plain-text flavor is the text with the markup removed. A leading or trailing space is kept as a normal space. The previous clipboard is restored. |
@@ -108,7 +144,7 @@ Inside the REPL the cell global is `cua`; there is no `sky` global and no packag
 `opensky repl` is an MCP server on stdio named `opensky` (`serverInfo` is `{ name: "opensky", version }` from package.json), protocol `2025-06-18`. It accepts Content-Length frames and newline-delimited JSON, and it answers in the framing the client used. It has two host modes, and both use the text in `src/repl/text.mjs`:
 
 - Codex mode, the default: `tools/list` returns `js`, `js_add_node_module_dir`, `js_reset`, and `turn_ended`. The Codex plugin enables `js`, `js_reset`, and `turn_ended`, and `turn_ended` is hidden from the model with `_meta.ui.visibility`. Its Stop, Interrupt, and SubagentStop hooks call `turn_ended`, which releases held keys and restores a clipboard that a cut-off paste changed. The first action on each app asks the user through an MCP form elicitation; its Codex interop fields let Codex remember the answer for the session. The guide adds one line saying browsers are not available in a `js` call yet.
-- MOSS mode (`--host moss` or `OPENSKY_HOST=moss`): only `js` and `js_reset`, no prompts of its own, native apps and the browser attach, and the end-of-turn work after every call. In a `js` call, `cua.browsers.get("extension")` opens the user's browser through Winter for Chrome (below) and its tabs answer `goto`, `click`, `type`, `press`, `scroll`, `screenshot`, `snapshot`, `content`, `wait`, `url`, `title` and `close`; the client listens on `OPENSKY_BROWSER_SOCKET` when that is set (MOSS sets it inside its plugin data folder, and the host installer below bakes the same socket into the launcher when the variable is set at install time). `OPENSKY_BROWSER_ONLY=1` runs the same server with no native apps (memory sky, app calls refused in plain words, a browser-only guide): MOSS's browser-only plugin on Linux and Windows uses it, with `cua.browsers.get("builtin")` reaching MOSS's built-in browser over the attach socket below in place of the extension.
+- MOSS mode (`--host moss` or `OPENSKY_HOST=moss`): only `js` and `js_reset`, no prompts of its own (it asks through the host, above), native apps and the browser attach, and the end-of-turn work after every call. In a `js` call, `cua.browsers.get("extension")` opens the user's browser through Winter for Chrome (below) and its tabs answer `goto`, `click`, `type`, `press`, `scroll`, `screenshot`, `snapshot`, `content`, `wait`, `url`, `title` and `close`; the client listens on `OPENSKY_BROWSER_SOCKET` when that is set (MOSS sets it inside its plugin data folder, and the host installer below bakes the same socket into the launcher when the variable is set at install time). `OPENSKY_BROWSER_ONLY=1` runs the same server with no native apps (memory sky, app calls refused in plain words, a browser-only guide): MOSS's browser-only plugin on Linux and Windows uses it, with `cua.browsers.get("builtin")` reaching MOSS's built-in browser over the attach socket below in place of the extension.
 
 On darwin, `repl` uses the macOS backend. A `js` cell runs as one evaluation. The default limit is 30 seconds. On timeout the kernel resets. The first cell in a kernel, and the first after a reset or timeout, starts with the guide and the confirmation rules. `nodeRepl.env` contains only `OPENSKY_SURFACES`. Output is capped at 25000 tokens.
 
@@ -178,7 +214,7 @@ TextEdit may keep a document that contains the marker. The script does not close
 npm test
 ```
 
-`test/contract.test.mjs` covers the sky contract, the REPL, the computer-tool adapter, and browser selection rules on the memory double. `test/trees.test.mjs` renders every accessibility tree in `test/trees/` and compares it with the golden `.txt` next to it; after an intended renderer change, `OPENSKY_UPDATE_GOLDEN=1 node --test test/trees.test.mjs` writes them again. `test/extension-host.test.mjs` speaks the Winter native-messaging protocol to a fake extension. `test/linux.test.mjs` drives a GTK fixture when `DISPLAY` is set. `test/browser.test.mjs` launches Playwright. The macOS and Windows backends need a real machine; CI builds and checks the macOS helper.
+`test/contract.test.mjs` covers the sky contract, the REPL, the computer-tool adapter, and browser selection rules on the memory double. `test/trees.test.mjs` renders every accessibility tree in `test/trees/` and compares it with the golden `.txt` next to it; after an intended renderer change, `OPENSKY_UPDATE_GOLDEN=1 node --test test/trees.test.mjs` writes them again. `test/extension-host.test.mjs` speaks the Winter native-messaging protocol to a fake extension. `test/access.test.mjs` covers asking and foreground mode against a host in memory. `test/linux.test.mjs` drives a GTK fixture when `DISPLAY` is set. `test/browser.test.mjs` launches Playwright. The macOS backend needs a real machine; CI builds and checks its helper, and drives real apps on Windows and Linux.
 
 Install browsers before the browser test:
 
@@ -189,8 +225,9 @@ npx playwright install chromium-headless-shell
 
 ## Gaps
 
-- Linux input is XTest through xdotool after the window is activated. A grab by the window manager can still see a Super chord. ydotool is detected and then refused.
-- Windows implements launch, tree, click, drag, scroll, type, and clipboard. `set_value`, `select_text`, `perform_secondary_action`, and screenshot return `not_wired`. `press_key` uses SendKeys, which is not per-window.
+- Linux foreground input is XTest through xdotool. A grab by the window manager can still see a Super chord. Wayland has no foreground here.
+- Windows: an app running as administrator takes no input from a program that is not. Not run: packaged apps, several displays, scaling above 100%, and a person typing at the same time.
+- macOS foreground mode and the password rule in native apps compile and pass the helper's self-test, but have not run on a screen: the test helper has no permissions yet.
 - Anthropic `zoom`, cursor position, and mouse down or up are refused.
 - OpenRouter's public Messages schema used for this work did not list a native computer tool. Claude is given function tools, not a claim of native computer-tool passthrough.
 - macOS screenshots initialize CoreGraphics before ScreenCaptureKit. Capture uses the accessibility window's `CGWindowID` and that `SCWindow` only. A Stage Manager thumbnail of that same window is used when the full backing is blank or ScreenCaptureKit rejects the independent capture. An on-screen window is also tried as a display crop that includes only that window (`SCContentFilter(display:including:)`), cropped to its frame, so other windows are excluded. If that capture fails, a display-wide crop of the same frame is used only when `CGWindowListCopyWindowInfo` with `optionOnScreenAboveWindow` shows nothing overlapping it. A higher-layer window that overlaps, including a panel from the same app, also covers it. The Dock, Notification Center, menu bar, cursor, and Control Center do not. A Software Cursor window is ignored only when it belongs to the one known computer-use app whose cursor overlay `src/capture-error.mjs` names. WindowManager windows do not cover the target. A window from any other app still does, including one titled Software Cursor or Stage Manager. When that list cannot be read, the crop is skipped and no pixels are returned. Before any capture, a window whose own on-screen size is at most 140 points while the reported size is at least 200 points is not visible. That result is final: a later capture does not replace it, including when the crop fallback is the path that would have run. Action indexes use the elements from the last `get_app_state`. A skipped crop reports `The window is covered by another window.` when another window covers the frame, or `Could not determine whether the window is covered.` when the overlap cannot be determined. When ScreenCaptureKit has already rejected the window, that covered reason is appended after `Fallback:` and the rejection stays. The first capture error stays in `screenshot.error` and starts with `Could not capture this window. ScreenCaptureKit rejected the capture (invalid parameter)`. The window's layer, on-screen state, frame size, and sharing state follow. A later failure is appended after `Fallback:`. A blank image sets `screenshot.error` instead of returning white. `CGWindowListCreateImage` is not called. That path is not executed here.

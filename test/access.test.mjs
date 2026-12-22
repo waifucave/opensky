@@ -13,10 +13,10 @@ const DECLARED = { experimental: { [ACCESS_META]: { version: 1 } } };
 const NOTES = "com.opensky.Notes";
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function connect({ person = () => "later", capabilities = DECLARED, host = "moss", openBrowser, accessWaitMs, reply } = {}) {
+async function connect({ person = () => "later", readOnly, capabilities = DECLARED, host = "moss", openBrowser, accessWaitMs, reply } = {}) {
   const backend = createMemoryBackend();
   const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
-  const store = createMemoryAccessHost(person);
+  const store = createMemoryAccessHost(person, { readOnly });
   const input = new PassThrough();
   const output = new PassThrough();
   const replies = new Map();
@@ -176,6 +176,16 @@ test("calls made together ask once", () => using({ person: () => pause(30).then(
   const both = await mcp.js("await Promise.all([cua.getApp('Notes'), cua.getApp('notes')])");
   assert.equal(both.error, false, both.text);
   assert.equal(mcp.store.cards.length, 1);
+}));
+
+test("at a read-only level apps are read and never acted on, also when a read and an act come together", () => using({ person: () => "always", readOnly: () => true }, async (mcp) => {
+  assert.equal((await mcp.js("const app = await cua.getApp('Notes'); await app.getScreenshot();")).error, false);
+  for (const code of ["await app.click(2)", "await app.typeText('x')", "await app.setValue(1, 'x')", "await cua.computer.press_key({ app: 'Notes', key: 'a' })"]) assert.match((await mcp.js(code)).text, /does not allow/, code);
+  const mixed = await mcp.js("const both = await Promise.allSettled([app.getAXState(), app.click(2)]); nodeRepl.write(both.map((item) => item.status).join());");
+  assert.match(mixed.text, /fulfilled,rejected$/);
+  await mcp.js("await cua.screen.getScreenshot()");
+  assert.match((await mcp.js("await cua.screen.click([1, 1])")).text, /does not allow/);
+  assert.deepEqual(mcp.backend.events.filter((event) => !["release_keys", "launch"].includes(event.type)), []);
 }));
 
 test("only a clear yes is a yes", async () => {

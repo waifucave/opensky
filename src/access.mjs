@@ -22,6 +22,7 @@
 // - always: every session, until it is changed in settings.  - session: this session.
 // - once: this session, until the turn it was asked in ends. - refuse: kept and shown in settings.
 // - While a card for the same session and id is open, a repeated request shows no second card.
+// - At a read-only level every action but the reads (READ_ACTIONS) is declined, whatever was answered before.
 // - Foreground: an app the person refused stays refused; an app that is already allowed needs no
 //   foreground card of its own; anything else has the foreground answer, one row in the same list.
 
@@ -34,6 +35,9 @@ export const FOREGROUND_NAME = "your mouse and keyboard";
 /** The person's own browser, reached through its extension, is one row like an app. MOSS's built-in browser is not asked for here. */
 export const EXTENSION_BROWSER_ID = "browser-extension";
 export const EXTENSION_BROWSER_NAME = "your own browser";
+
+/** The actions that only look. Everything else acts. */
+export const READ_ACTIONS = ["get_app_state", "get_screen_state", "get_screenshot"];
 
 /** How long one call waits for a person before it ends with "no answer yet". One runtime serves every session. */
 export const ANSWER_WAIT_MS = 45_000;
@@ -99,8 +103,8 @@ export function accessError(answer, request) {
 }
 
 /**
- * Asks the host, with the cell's clock stopped while it waits. Requests for the same thing by the same
- * session share one question. `ask(request)` returns "allow", "refuse" or "later"; `onWait()` is called when a
+ * Asks the host, with the cell's clock stopped while it waits. The same action on the same thing by the same
+ * session shares one question. `ask(request)` returns "allow", "refuse" or "later"; `onWait()` is called when a
  * wait begins and returns what to call when it ends.
  */
 export function createAccess({ ask, waitMs = ANSWER_WAIT_MS, onWait }) {
@@ -119,7 +123,7 @@ export function createAccess({ ask, waitMs = ANSWER_WAIT_MS, onWait }) {
   return {
     async require(fields) {
       const request = accessRequest(fields);
-      const key = JSON.stringify([request.session, request.kind, request.id, request.app?.id ?? null]);
+      const key = JSON.stringify([request.session, request.kind, request.id, request.app?.id ?? null, request.action]);
       if (!open.has(key)) open.set(key, put(request).finally(() => open.delete(key)));
       const answer = await open.get(key);
       if (answer !== "allow") throw accessError(answer === "refuse" ? "refuse" : "later", request);
@@ -132,11 +136,12 @@ export function createAccess({ ask, waitMs = ANSWER_WAIT_MS, onWait }) {
  * A host in memory, for tests and as the reference for what a host keeps. `person(request)` is the card: it
  * returns "always", "session", "once", "refuse" or "later". `cards` holds every card shown.
  */
-export function createMemoryAccessHost(person = () => "later") {
+export function createMemoryAccessHost(person = () => "later", { readOnly = () => false } = {}) {
   const rows = new Map(); // id -> { kind, name, answer: "always" | "refuse" | "ask" }, the list in settings
   const session = new Map(); // session -> Set of ids allowed for the session
   const once = new Map(); // session -> Set of ids allowed until the turn ends
   const cards = [];
+  const showing = new Map(); // the card open now for a session and id
   const held = (map, key, id) => map.get(key)?.has(id) === true;
   const hold = (map, key, id) => { if (!map.has(key)) map.set(key, new Set()); map.get(key).add(id); };
 
@@ -159,14 +164,19 @@ export function createMemoryAccessHost(person = () => "later") {
     endSession(who) { once.delete(who); session.delete(who); },
     async ask(request) {
       const who = request.session;
+      if (readOnly(who) && !READ_ACTIONS.includes(request.action)) return "refuse";
       if (request.kind === KIND_FOREGROUND && request.app) {
         const app = known(who, request.app.id);
         if (app) return app;
       }
       const answered = known(who, request.id);
       if (answered) return answered;
-      cards.push(request);
-      const choice = await person(request);
+      const place = JSON.stringify([who, request.id]);
+      if (!showing.has(place)) {
+        cards.push(request);
+        showing.set(place, Promise.resolve(person(request)).finally(() => showing.delete(place)));
+      }
+      const choice = await showing.get(place);
       if (!["always", "session", "once", "refuse"].includes(choice)) return "later";
       rows.set(request.id, { kind: request.kind, name: request.name, answer: choice === "always" || choice === "refuse" ? choice : "ask" });
       if (choice === "session") hold(session, who, request.id);

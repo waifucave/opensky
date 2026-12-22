@@ -335,6 +335,7 @@ test("browser-only mode: browsers work, native apps are refused in plain words, 
   };
   const mcp = await connect({ browserOnly: true, openBrowser: async () => fake });
   try {
+    assert.match(mcp.init.result.instructions, /browser on this system/);
     const list = await mcp.request("tools/list");
     const desc = list.result.tools.find((tool) => tool.name === "js").description;
     assert.match(desc, /no native apps/);

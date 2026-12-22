@@ -40,6 +40,8 @@ Names declared at the top level are kept for later calls; \`js_reset\` or a time
 
 export const MOSS_SERVER_INSTRUCTIONS = TEXT.SERVER_INSTRUCTIONS;
 
+export const BROWSER_ONLY_SERVER_INSTRUCTIONS = TEXT.BROWSER_ONLY_SERVER_INSTRUCTIONS;
+
 export const MOSS_JS_DESCRIPTION = TEXT.JS_DESCRIPTION;
 
 export function confirmationLabels() {

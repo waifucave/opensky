@@ -5,6 +5,8 @@
 /** The MCP server's `instructions` in the initialize result. */
 export const SERVER_INSTRUCTIONS = "OpenSky operates this Mac through JavaScript you send to the js tool: native apps, and web pages where the guide's browser section applies. Start with one js call that opens an app or a browser tab, and read the guide that comes back with it.";
 
+export const BROWSER_ONLY_SERVER_INSTRUCTIONS = "OpenSky's browser on this system, through JavaScript you send to the js tool: web pages in browser tabs. Start with one js call that opens a browser tab, and read the guide that comes back with it.";
+
 /** The `js` tool's description. */
 export const JS_DESCRIPTION = `Run JavaScript that operates native Mac apps for the user through the \`cua\` object: open an app, read its window as a numbered list of elements, look at a picture of it, then click, type, scroll or fill in fields.
 

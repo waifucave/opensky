@@ -2,7 +2,7 @@ import { register } from "node:module";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
-import { HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
+import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
@@ -138,7 +138,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           protocolVersion: "2025-06-18",
           capabilities: { tools: { listChanged: true } },
           serverInfo: { name: "opensky", version: packageVersion() },
-          instructions: moss ? MOSS_SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS,
+          instructions: moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS,
         },
       });
       return;

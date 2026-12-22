@@ -4,6 +4,7 @@ import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
+import { forSystem } from "./text.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
@@ -63,8 +64,9 @@ export function createFrameParser(onMessage) {
   };
 }
 
-export function listedTools(host, browserOnly, access, modules) {
-  return host === HOST_MOSS ? mossTools(browserOnly, access, modules) : codexTools();
+export function listedTools(host, browserOnly, access, modules, words) {
+  const tools = host === HOST_MOSS ? mossTools(browserOnly, access, modules) : codexTools();
+  return JSON.parse(JSON.stringify(tools), (_, value) => (typeof value === "string" ? forSystem(value, words) : value));
 }
 
 export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, accessWaitMs } = {}) {
@@ -151,13 +153,13 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           // never takes a silent OpenSky for one that asks.
           capabilities: { tools: { listChanged: true }, ...(accessOn ? { experimental: { [ACCESS_META]: { version: ACCESS_VERSION, modules: modules !== false } } } : {}) },
           serverInfo: { name: "opensky", version: packageVersion() },
-          instructions: moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS,
+          instructions: forSystem(moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS, sky.backend?.words),
         },
       });
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false) } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false, sky.backend?.words) } });
       return;
     }
     if (message.method === "ping") {

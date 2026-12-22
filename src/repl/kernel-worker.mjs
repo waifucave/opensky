@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { renderValue } from "./render-value.mjs";
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
-import { NO_MODULES_MESSAGE } from "./text.mjs";
+import { NO_MODULES_MESSAGE, forSystem } from "./text.mjs";
 import { HOST_MOSS, confirmationParagraph, guideFor, levelOfMeta, mossConfirmationFor } from "./moss.mjs";
 
 const BUILTINS = new Set(builtinModules);
@@ -409,7 +409,7 @@ function makeDocumentation() {
   return publish({
     get(name) {
       const level = levelOfMeta(state.meta);
-      if (name == null || name === "api") return guideFor(state.host, { level, browserOnly: state.browserOnly === true, modules: state.modules });
+      if (name == null || name === "api") return forSystem(guideFor(state.host, { level, browserOnly: state.browserOnly === true, modules: state.modules }), state.words);
       if (name === "confirmation" || name === "confirmation-policy") return state.host === HOST_MOSS ? mossConfirmationFor(level) : confirmationParagraph();
       throw new Error(`No document named ${name}`);
     },
@@ -871,6 +871,7 @@ function resetKernel() {
 parentPort.on("message", async (msg) => {
   if (msg.op === "init") {
     state.target = msg.target ?? state.target;
+    state.words = msg.words ?? null;
     state.dirs = msg.dirs ?? [];
     state.host = msg.host ?? null;
     state.browserOnly = msg.browserOnly === true;

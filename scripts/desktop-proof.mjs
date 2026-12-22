@@ -60,7 +60,8 @@ output.on("data", createFrameParser(async (message) => {
     send({ jsonrpc: "2.0", id: message.id, result: { action: { allow: "accept", refuse: "decline", later: "cancel" }[answer] } });
   } else waiting.get(message.id)?.(message);
 }));
-await attachMcp({ input, output, sky, host: "moss" });
+// On Windows and Linux js has no modules, as MOSS runs it there.
+await attachMcp({ input, output, sky, host: "moss", modules: mac });
 let seq = 1000;
 const request = (method, params) => new Promise((resolve) => { const id = ++seq; waiting.set(id, resolve); send({ jsonrpc: "2.0", id, method, params }); });
 await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1 } } }, clientInfo: { name: "desktop-proof", version: "0" } });

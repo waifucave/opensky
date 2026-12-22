@@ -147,6 +147,27 @@ const MOSS_BROWSER_SECTION = `### Web pages: two browsers, the same tab calls
 - Keep handles in top-level consts; usable in later calls and after \`js_reset\`.
 - Password and payment fields: OpenSky never reads or types into one. Snapshot and page text leave their values out, typing is refused with a plain sentence, and the person fills those in themselves. Other sign-in steps follow the confirmation rules below.`;
 
+/** The words above for Windows and Linux: what they name otherwise, and how an act reaches an app there. */
+const DESKTOP_WORDS = {
+  "operates this Mac through": "operates this computer through",
+  "native Mac apps": "native apps",
+  'cua.getApp("Notes")': 'cua.getApp("Files")',
+  "OpenSky on this Mac": "OpenSky on this computer",
+  "the owner of this Mac": "the owner of this computer",
+  "with name, bundle id and running state": "with name, identifier and running state",
+  "by name, bundle id or path": "by name, identifier or path",
+  '"super+c" (super is Command)': '"ctrl+c"',
+};
+const DESKTOP_REACH = "Acts reach the app in the background where it offers a way. Else its window comes to the front for the act, with the real mouse and keyboard while the person isn't using them, and theirs comes back.";
+
+/** Any of this file's texts, as the system whose apps are driven (`backend.words`) should read. */
+export function forSystem(text, system) {
+  if (system !== "windows" && system !== "linux") return text;
+  let out = text.replaceAll(MAC_REACH, DESKTOP_REACH);
+  for (const [mac, here] of Object.entries(DESKTOP_WORDS)) out = out.replaceAll(mac, here);
+  return system === "windows" ? out.replaceAll('cua.getApp("Files")', 'cua.getApp("Notepad")') : out;
+}
+
 const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without bringing it forward. Typing, keys and paste go to its focused element: a text field is edited in the background. Shortcuts, other keys and scrolling some web pages bring the app forward for a moment.";
 
 /** Shown only to a host that asks the person for access (../access.mjs): what is asked, and foreground mode. */

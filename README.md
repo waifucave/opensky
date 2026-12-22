@@ -19,6 +19,8 @@ Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `gir1.2-gtk-3.0`, 
 
 Windows needs nothing beyond Windows PowerShell 5.1, which compiles the driver (`drivers/windows/driver.cs`) when it starts.
 
+Where apps can't be used (a missing package, no desktop, PowerShell not allowed to start the driver), a call on an app says why in one line and nothing is done; browser tabs go on. It is asked again with each call, so nothing has to be restarted once it is put right.
+
 macOS builds the helper as its own app, **OpenSky Helper.app**:
 
 ```bash

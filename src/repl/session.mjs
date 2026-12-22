@@ -317,7 +317,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true }) : null;
+    const intro = needsDocs ? guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true, access: options.accessOn?.() === true }) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

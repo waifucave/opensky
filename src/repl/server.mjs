@@ -63,8 +63,8 @@ export function createFrameParser(onMessage) {
   };
 }
 
-export function listedTools(host, browserOnly) {
-  return host === HOST_MOSS ? mossTools(browserOnly) : codexTools();
+export function listedTools(host, browserOnly, access) {
+  return host === HOST_MOSS ? mossTools(browserOnly, access) : codexTools();
 }
 
 export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, accessWaitMs } = {}) {
@@ -154,7 +154,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true) } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn) } });
       return;
     }
     if (message.method === "ping") {

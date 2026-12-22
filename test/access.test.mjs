@@ -281,3 +281,17 @@ test("the person's own browser is asked for like an app; the built-in one is not
     assert.equal((await mcp.js("await u.close()")).error, false, "its own tab can still be closed");
   });
 });
+
+test("the guide tells of cards and the foreground only to a host that asks, and fits a tool description", async () => {
+  for (const [capabilities, told] of [[DECLARED, true], [{}, false]]) {
+    await using({ capabilities, person: () => "session" }, async (mcp) => {
+      const js = (await mcp.request("tools/list")).result.tools.find((tool) => tool.name === "js");
+      for (const text of [js.description, ...Object.values(js._meta["moss/descriptionByLevel"])]) {
+        assert.equal(text.includes("cua.screen"), told);
+        assert.equal(text.includes("@@"), false);
+        assert.ok(text.length <= 8192, `${text.length}`);
+      }
+      assert.equal((await mcp.js("1")).text.includes("cua.screen"), told);
+    });
+  }
+});

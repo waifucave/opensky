@@ -394,9 +394,17 @@ func cachedAppIsTerminated(_ pid: pid_t, _ query: String) -> Bool {
     return known
 }
 
+/// One identifier per app: its bundle id, else its path (a program without a bundle id keeps the same one from one
+/// start to the next), else its process.
+func appIdentifier(_ app: NSRunningApplication) -> String {
+    if let id = app.bundleIdentifier, !id.isEmpty { return id }
+    if let path = app.bundleURL?.path ?? app.executableURL?.path, !path.isEmpty { return path }
+    return "pid:\(app.processIdentifier)"
+}
+
 func publicApp(_ app: NSRunningApplication) -> [String: Any] {
     [
-        "id": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "id": appIdentifier(app),
         "displayName": app.localizedName ?? "",
         "path": app.bundleURL?.path ?? "",
         "isRunning": !app.isTerminated,
@@ -410,7 +418,7 @@ func match(_ app: NSRunningApplication, _ query: String) -> Bool {
 
 /// `folded` is the query folded once by the caller, not once per running app.
 func match(_ app: NSRunningApplication, _ query: String, _ folded: String) -> Bool {
-    let values = [app.bundleIdentifier ?? "", app.localizedName ?? "", app.bundleURL?.path ?? ""]
+    let values = [appIdentifier(app), app.localizedName ?? "", app.bundleURL?.path ?? ""]
     return values.contains { value in
         value == query || value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) == folded
     }
@@ -444,7 +452,47 @@ func applicationURL(_ query: String) -> URL? {
         guard let found = names.first(where: { $0.caseInsensitiveCompare(fileName) == .orderedSame }) else { continue }
         return URL(fileURLWithPath: (root as NSString).appendingPathComponent(found))
     }
+    return applicationByShownName(trimmed)
+}
+
+/// An installed app by the name the person sees (which follows the system's language), or one that sits a folder
+/// deeper, as suites install themselves.
+func applicationByShownName(_ query: String) -> URL? {
+    let files = FileManager.default
+    func fold(_ value: String) -> String {
+        let folded = value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        return folded.hasSuffix(".app") ? String(folded.dropLast(4)) : folded
+    }
+    let wanted = fold(query)
+    func search(_ folder: String, _ deeper: Bool) -> URL? {
+        guard let names = try? files.contentsOfDirectory(atPath: folder) else { return nil }
+        for name in names where name.hasSuffix(".app") {
+            let path = (folder as NSString).appendingPathComponent(name)
+            if fold(name) == wanted || fold(files.displayName(atPath: path)) == wanted { return URL(fileURLWithPath: path) }
+        }
+        guard deeper else { return nil }
+        for name in names where !name.hasSuffix(".app") && !name.hasPrefix(".") {
+            if let found = search((folder as NSString).appendingPathComponent(name), false) { return found }
+        }
+        return nil
+    }
+    for root in applicationRoots() {
+        if let found = search(root, true) { return found }
+    }
     return nil
+}
+
+/// Which app a name, path or identifier means, without opening it. nil when it means none.
+func identifyApp(_ query: String) -> [String: Any]? {
+    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    if let app = firstRunning(where: { match($0, query, folded) }) { return publicApp(app) }
+    guard let url = applicationURL(query)?.standardizedFileURL.resolvingSymlinksInPath(),
+          url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url) else { return nil }
+    let id = bundle.bundleIdentifier ?? url.path
+    if let app = firstRunning(where: { appIdentifier($0) == id }) { return publicApp(app) }
+    var name = FileManager.default.displayName(atPath: url.path)
+    if name.lowercased().hasSuffix(".app") { name = String(name.dropLast(4)) }
+    return ["id": id, "displayName": name, "path": url.path, "isRunning": false]
 }
 
 func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
@@ -1220,7 +1268,9 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
                 nodeStates.append("settable")
             }
         }
-        var storedValue = info.value
+        // What is in a password field is never read, not even as dots.
+        let secure = info.subrole == secureFieldSubrole
+        var storedValue = secure ? NSNull() : info.value
         var rich = false
         if info.role == "AXTextArea" {
             if let markdown = attributedMarkdown(element) {
@@ -1348,7 +1398,7 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
     }
     if selected.isEmpty { selected = selectionText(window) }
     let snapshot: [String: Any] = [
-        "app": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "app": appIdentifier(app),
         "appName": app.localizedName ?? "",
         "windowTitle": axString(window, AX.title),
         "pid": Int(app.processIdentifier),
@@ -2748,7 +2798,20 @@ func valueWithInsert(_ before: String, _ location: Int, _ length: Int, _ typed: 
     return ns.replacingCharacters(in: NSRange(location: loc, length: len), with: typed)
 }
 
+let secureFieldSubrole = "AXSecureTextField"
+
+func isSecureField(_ element: AXUIElement?) -> Bool {
+    guard let element else { return false }
+    return axString(element, "AXSubrole") == secureFieldSubrole
+}
+
+/// Password fields are left to the person, whichever way the text would get there.
+func refuseSecureField(_ element: AXUIElement?) throws {
+    if isSecureField(element) { try fail("secure_field", "A password field is filled in by the person") }
+}
+
 func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool = false) throws -> Bool {
+    try refuseSecureField(element)
     guard valueIsSettable(element) else { return false }
     let rawValue = axCopy(element, AX.value)
     if !(rawValue is String || (rawValue == nil && isTextEntry(element))) { return false }
@@ -3121,6 +3184,7 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Act
         }
     }
     let focusedTarget = ownedFocusedText(app) ?? saved
+    try refuseSecureField(focusedTarget ?? focusedBelongsToApp(app))
     if let focused = focusedTarget, !isAddressField(focused) {
         if webAncestor(focused) != nil { focusWebText(focused, app) }
         if (try? insertText(focused, value)) == true { return }
@@ -3542,6 +3606,7 @@ func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ f
     if !flags.intersection([.maskCommand, .maskControl]).isEmpty { return false }
     let name = keys[0].0
     guard let glyph = keyGlyph(name) else { return false }
+    try refuseSecureField(focusedBelongsToApp(app))
     let explicit = !flags.intersection([.maskShift, .maskAlternate]).isEmpty
     let produced: String
     let send: () throws -> Void
@@ -3627,6 +3692,7 @@ func waitForOwnedText(_ app: NSRunningApplication) -> AXUIElement? {
 }
 
 func deliverPaste(_ app: NSRunningApplication) throws {
+    try refuseSecureField(focusedBelongsToApp(app))
     let rich = pasteboardHTML()
     if !rich.isEmpty {
         guard let focused = waitForOwnedText(app) else {
@@ -3712,6 +3778,7 @@ func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
+    try refuseSecureField(element)
     guard valueIsSettable(element) else {
         try fail("not_editable", "Element value is not settable")
     }
@@ -4856,6 +4923,16 @@ func runSelfTest() -> Bool {
         })
         return (ready, clock, checks)
     }
+    check("a person typing now is active", personIsActive(sinceAny: 0.2, sinceOwn: .infinity))
+    check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
+    check("the helper's own click is not the person", !personIsActive(sinceAny: 0.3, sinceOwn: 0.3))
+    check("a person who moves after the helper's click is active", personIsActive(sinceAny: 0.1, sinceOwn: 0.6))
+    check("command-v writes text, command-c does not", writesText(.maskCommand, [("v", 9)]) && !writesText(.maskCommand, [("c", 8)]))
+    check("a letter writes text, Return does not", writesText([], [("a", 0)]) && !writesText([], [("return", 36)]))
+    check("an app is identified without being opened", identifyApp("com.apple.TextEdit")?["id"] as? String == "com.apple.TextEdit")
+    check("name, path and case are the same app", ["TextEdit", "textedit", "/System/Applications/TextEdit.app", "/system/applications/textedit.app", "/System/Library/../Applications/TextEdit.app"].allSatisfy { identifyApp($0)?["id"] as? String == "com.apple.TextEdit" })
+    check("an app that is not there is not identified", identifyApp("com.example.missing") == nil && identifyApp("/Applications/Missing.app") == nil && identifyApp("/etc/hosts") == nil)
+
     let late = windowWait(appearsAt: 1.0)
     check("a window that appears after 1 s is waited for and read at 1 s", late.ready && abs(late.at - 1.0) < 0.000_001)
     let never = windowWait(appearsAt: nil)
@@ -6128,6 +6205,232 @@ func setOverlay(_ active: Bool) {
     overlayPanel?.orderFrontRegardless()
 }
 
+// MARK: - Foreground mode: the person's own mouse and keyboard
+
+/// How long the person must have left the mouse and keyboard alone before foreground input is sent.
+let personQuietSeconds = 0.8
+/// Input this helper posts reaches the same counter as the person's; anything later than this is theirs.
+let ownInputMargin = 0.15
+var lastOwnInput = -1.0
+var foregroundHeld: [(CGKeyCode, Bool)] = []
+
+/// Whether the last input on this Mac was the person's and is recent. `sinceAny` is seconds since any input,
+/// `sinceOwn` seconds since this helper last posted some.
+func personIsActive(sinceAny: Double, sinceOwn: Double) -> Bool {
+    sinceAny < personQuietSeconds && sinceAny < sinceOwn - ownInputMargin
+}
+
+func personIsActiveNow() -> Bool {
+    guard let any = CGEventType(rawValue: ~0) else { return false }
+    let sinceAny = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)
+    let sinceOwn = lastOwnInput < 0 ? .infinity : ProcessInfo.processInfo.systemUptime - lastOwnInput
+    return personIsActive(sinceAny: sinceAny, sinceOwn: sinceOwn)
+}
+
+func postForeground(_ event: CGEvent?) {
+    event?.post(tap: .cghidEventTap)
+    lastOwnInput = ProcessInfo.processInfo.systemUptime
+}
+
+func rectDictionary(_ rect: CGRect) -> [String: Any] {
+    ["x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)]
+}
+
+func screenInfo() -> [String: Any] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
+    let displays = ids.prefix(Int(count)).map { id -> [String: Any] in
+        var entry = rectDictionary(CGDisplayBounds(id))
+        entry["id"] = Int(id)
+        entry["main"] = CGDisplayIsMain(id) != 0
+        return entry
+    }
+    var info: [String: Any] = ["displays": displays, "front": NSNull()]
+    if let app = NSWorkspace.shared.frontmostApplication {
+        var front = publicApp(app)
+        if let window = focusedWindow(elementApp(app)), let frame = axFrame(window) { front["window"] = rectDictionary(frame) }
+        info["front"] = front
+    }
+    return info
+}
+
+/// The app that would get a click at this point.
+func appAt(_ point: CGPoint) -> NSRunningApplication? {
+    var hit: AXUIElement?
+    let wide = AXUIElementCreateSystemWide()
+    if AXUIElementCopyElementAtPosition(wide, Float(point.x), Float(point.y), &hit) == .success, let hit {
+        if let app = NSRunningApplication(processIdentifier: elementPid(hit)) { return app }
+    }
+    for record in cgWindowList() where cgOnScreen(record) && cgLayer(record) == 0 {
+        guard let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.contains(point) else { continue }
+        if let pid = record[kCGWindowOwnerPID as String] as? pid_t { return NSRunningApplication(processIdentifier: pid) }
+    }
+    return nil
+}
+
+func screenPicture(_ message: [String: Any]) async -> [String: Any] {
+    let place = message["display"] as? [String: Any] ?? [:]
+    let path = text(message["path"]) ?? defaultScreenshotPath()
+    let width = Int(number(place["width"]) ?? 0)
+    let height = Int(number(place["height"]) ?? 0)
+    do {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let id = CGDirectDisplayID(number(place["id"]) ?? 0)
+        guard let display = content.displays.first(where: { $0.displayID == id }), width > 0, height > 0 else {
+            return ["error": "That display is no longer there."]
+        }
+        let config = SCStreamConfiguration()
+        // One pixel per point, so a place in the picture is the same place on the screen.
+        config.width = width
+        config.height = height
+        config.showsCursor = true
+        config.capturesAudio = false
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        guard let data = jpegEncoded(image) else { return ["error": "Could not encode the picture of the screen."] }
+        try data.write(to: URL(fileURLWithPath: path))
+        return ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg"]
+    } catch {
+        return ["error": captureFailure(error)]
+    }
+}
+
+func releaseForegroundKeys() {
+    for (code, _) in foregroundHeld.reversed() {
+        postForeground(CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false))
+    }
+    foregroundHeld.removeAll()
+}
+
+func modifierCodes(_ flags: CGEventFlags) -> [(CGKeyCode, CGEventFlags)] {
+    [(55, .maskCommand), (56, .maskShift), (58, .maskAlternate), (59, .maskControl)].filter { flags.contains($0.1) }
+}
+
+/// Holds the modifiers (and keys) as a person does, runs `body`, and lets them go again.
+func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws -> Void) rethrows {
+    var down = CGEventFlags()
+    defer { releaseForegroundKeys() }
+    for (code, flag) in modifierCodes(flags) {
+        down.insert(flag)
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = down
+        foregroundHeld.append((code, true))
+        postForeground(event)
+    }
+    for code in codes {
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = flags
+        foregroundHeld.append((code, false))
+        postForeground(event)
+    }
+    try body()
+}
+
+func foregroundMouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ flags: CGEventFlags = [], clicks: Int = 1) {
+    let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
+    event?.flags = flags
+    event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+    postForeground(event)
+}
+
+func foregroundType(_ value: String) {
+    for character in value {
+        let code: CGKeyCode? = character == "\n" || character == "\r" ? 36 : (character == "\t" ? 48 : nil)
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: source(), virtualKey: code ?? 0, keyDown: down)
+            if code == nil {
+                var units = Array(String(character).utf16)
+                event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+            }
+            postForeground(event)
+        }
+        pump(0.008)
+    }
+}
+
+/// Whether this key chord would put a character, or the clipboard, into the focused field.
+func writesText(_ flags: CGEventFlags, _ keys: [(String, Int?)]) -> Bool {
+    if flags.contains(.maskCommand) { return keys.contains { $0.0.lowercased() == "v" } }
+    if flags.contains(.maskControl) { return false }
+    return keys.contains { keyGlyph($0.0) != nil }
+}
+
+func screenInput(_ message: [String: Any]) throws {
+    guard AXIsProcessTrusted() else { try fail("permission_missing", "OpenSky Helper does not have Accessibility yet.") }
+    let kind = text(message["kind"]) ?? ""
+    let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
+    let onKeys = kind == "typeText" || kind == "pressKey"
+    if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    // The answer was given for the app that was there a moment ago.
+    let there = onKeys ? NSWorkspace.shared.frontmostApplication : appAt(point)
+    if let expected = text(message["expect"]), there.map(appIdentifier) != expected {
+        try fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
+    }
+    let (eventFlags, keys) = combo(from: message)
+    if kind == "typeText" || (kind == "pressKey" && writesText(eventFlags, keys)) {
+        let focused = there.flatMap(focusedBelongsToApp)
+        try refuseSecureField(focused)
+        if focused == nil && IsSecureEventInputEnabled() { try fail("secure_field", "A password field may have the focus") }
+    }
+    switch kind {
+    case "move":
+        foregroundMouse(.mouseMoved, point, .left)
+    case "click":
+        let (flags, codes) = try resolvedKeys(message)
+        let mapped = buttonKind(text(message["button"]) ?? "left")
+        let count = max(Int(number(message["count"]) ?? 1), 1)
+        let hold = min(number(message["duration"]) ?? 0, 10)
+        foregroundMouse(.mouseMoved, point, .left)
+        pump(0.03)
+        holdingKeys(flags, codes) {
+            for click in 1...count {
+                foregroundMouse(mapped.1, point, mapped.0, flags, clicks: click)
+                pump(max(hold, 0.02))
+                foregroundMouse(mapped.2, point, mapped.0, flags, clicks: click)
+                if click < count { pump(0.05) }
+            }
+        }
+    case "drag":
+        let end = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
+        foregroundMouse(.mouseMoved, point, .left)
+        pump(0.05)
+        foregroundMouse(.leftMouseDown, point, .left)
+        pump(0.1)
+        let steps = 16
+        for step in 1...steps {
+            let part = CGFloat(step) / CGFloat(steps)
+            foregroundMouse(.leftMouseDragged, CGPoint(x: point.x + (end.x - point.x) * part, y: point.y + (end.y - point.y) * part), .left)
+            pump(0.012)
+        }
+        pump(0.1)
+        foregroundMouse(.leftMouseUp, end, .left)
+    case "scroll":
+        let direction = text(message["direction"]) ?? "down"
+        let vertical = direction == "up" || direction == "down"
+        let frame = there.flatMap { focusedWindow(elementApp($0)) }.flatMap(axFrame)
+        let span = Double(vertical ? frame?.height ?? 600 : frame?.width ?? 800) * 0.8
+        let pixels = Int32(max(1, min(((number(message["pages"]) ?? 1) * span).rounded(), 100_000)))
+        let signed = direction == "up" || direction == "left" ? pixels : -pixels
+        foregroundMouse(.mouseMoved, point, .left)
+        pump(0.03)
+        let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: vertical ? signed : 0, wheel2: vertical ? 0 : signed, wheel3: 0)
+        event?.location = point
+        postForeground(event)
+    case "typeText":
+        foregroundType(text(message["text"]) ?? "")
+    case "pressKey":
+        let (flags, codes) = try resolvedKeys(message)
+        if codes.isEmpty {
+            for key in keys { foregroundType(keyGlyph(key.0) ?? key.0) }
+            return
+        }
+        holdingKeys(flags, codes) { pump(max(min(number(message["duration"]) ?? 0, 10), 0.02)) }
+    default:
+        try fail("unknown_command", "Unknown screen input \(kind)")
+    }
+}
+
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
@@ -6174,6 +6477,18 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "ensure_app":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         return ["app": publicApp(app)]
+    case "identify_app":
+        return ["app": identifyApp(text(message["query"]) ?? "") ?? NSNull()]
+    case "screen_info":
+        return screenInfo()
+    case "screen_app_at":
+        let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
+        return ["app": appAt(point).map(publicApp) ?? NSNull()]
+    case "screen_picture":
+        return await screenPicture(message)
+    case "screen_input":
+        try screenInput(message)
+        return ["ok": true]
     case "lookup_running":
         let query = text(message["query"]) ?? ""
         if let app = firstRunning(where: { match($0, query) }) {
@@ -6456,6 +6771,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         return ["loading": cheapLoading(app)]
     case "release_keys":
+        releaseForegroundKeys()
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let pids = keyedPids
         keyedPids.removeAll()

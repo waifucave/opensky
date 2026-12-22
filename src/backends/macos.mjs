@@ -129,6 +129,22 @@ export function createMacosBackend(options = {}) {
       const result = await client.request("list_apps", { runningOnly: options.all !== true });
       return result.apps;
     },
+    async identifyApp(query) {
+      return (await client.request("identify_app", { query })).app || null;
+    },
+    async screenInfo() {
+      return client.request("screen_info");
+    },
+    async screenAppAt({ x, y }) {
+      return (await client.request("screen_app_at", { x, y })).app || null;
+    },
+    async screenPicture({ display, path: file }) {
+      return client.request("screen_picture", { display, path: file }, 20000);
+    },
+    async screenInput({ app, key, modifiers, ...act }) {
+      const chord = key ?? modifiers;
+      return client.request("screen_input", { ...act, expect: app?.id, combo: chord ? toMacCombo(chord) : undefined }, 60000);
+    },
     async setOverlay(active) {
       return client.request("overlay", { active: Boolean(active) });
     },

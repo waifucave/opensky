@@ -100,8 +100,8 @@ export function mossConfirmationFor(level) {
   return level === LEVEL_AUTOMATIC ? automaticConfirmationParagraph() : confirmationParagraph();
 }
 
-export function mossGuide(level, browserOnly = false) {
-  return TEXT.guideText({ confirmation: mossConfirmationFor(level), browserOnly });
+export function mossGuide(level, browserOnly = false, access = false) {
+  return TEXT.guideText({ confirmation: mossConfirmationFor(level), browserOnly, access });
 }
 
 /**
@@ -109,8 +109,8 @@ export function mossGuide(level, browserOnly = false) {
  * the short confirmation section ("automatic") or the full one; Codex mode never reads it. `browserOnly` (MOSS mode on a
  * system with no native apps) gives the browser-only guide instead of the apps one.
  */
-export function guideFor(host, { level, browserOnly } = {}) {
-  if (host === HOST_MOSS) return mossGuide(level, browserOnly === true);
+export function guideFor(host, { level, browserOnly, access } = {}) {
+  if (host === HOST_MOSS) return mossGuide(level, browserOnly === true, access === true);
   return TEXT.guideText({ confirmation: confirmationParagraph(), host: HOST_CODEX });
 }
 
@@ -186,8 +186,8 @@ export function codexTools() {
  * list has what it needs to use `js` well (one server process serves all of them, and only the first call of the day gets the
  * guide in its reply). `level` picks the short ask-first section ("automatic") or the full one.
  */
-export function mossJsDescription(level, browserOnly = false) {
-  return browserOnly ? `${BROWSER_ONLY_JS_DESCRIPTION}\n\n${mossGuide(level, true)}` : `${MOSS_JS_DESCRIPTION}\n\n${mossGuide(level)}`;
+export function mossJsDescription(level, browserOnly = false, access = false) {
+  return browserOnly ? `${BROWSER_ONLY_JS_DESCRIPTION}\n\n${mossGuide(level, true)}` : `${MOSS_JS_DESCRIPTION}\n\n${mossGuide(level, false, access)}`;
 }
 
 /** Whether this process is the browser-only MOSS mode (no native apps), as its environment says. */
@@ -201,19 +201,19 @@ export function browserOnlyEnv(env = process.env) {
  * full text too, for a reader that ignores `_meta`. Each text is held under 8192 characters. Codex mode keeps the shared
  * description alone.
  */
-export function mossDescriptionByLevel(browserOnly = browserOnlyEnv()) {
+export function mossDescriptionByLevel(browserOnly = browserOnlyEnv(), access = false) {
   return {
-    [LEVEL_AUTOMATIC]: mossJsDescription(LEVEL_AUTOMATIC, browserOnly),
-    "*": mossJsDescription(undefined, browserOnly),
+    [LEVEL_AUTOMATIC]: mossJsDescription(LEVEL_AUTOMATIC, browserOnly, access),
+    "*": mossJsDescription(undefined, browserOnly, access),
   };
 }
 
-export function mossTools(browserOnly = browserOnlyEnv()) {
+export function mossTools(browserOnly = browserOnlyEnv(), access = false) {
   return [
     {
       name: "js",
-      description: mossJsDescription(undefined, browserOnly),
-      _meta: { [DESCRIPTION_BY_LEVEL_META]: mossDescriptionByLevel(browserOnly) },
+      description: mossJsDescription(undefined, browserOnly, access),
+      _meta: { [DESCRIPTION_BY_LEVEL_META]: mossDescriptionByLevel(browserOnly, access) },
       inputSchema: {
         type: "object",
         additionalProperties: false,

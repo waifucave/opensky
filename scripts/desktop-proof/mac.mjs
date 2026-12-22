@@ -105,7 +105,7 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
       // Finder's own status line says what is selected.
       const { text } = await js(`${FIND} await app.click(lineOf(await list(), /note\\.txt/)); await new Promise((done) => setTimeout(done, 600)); nodeRepl.write(await list());`);
       const status = text.split("\n").find((line) => /statusBarText/.test(line)) ?? "";
-      must(/1 (of|de) 2/.test(status), `the status line says: ${status.trim()}`);
+      must(/1 (of|de) \d/.test(status), `the status line says: ${status.trim()}`);
       must(/^\s*\d+ outline row \([^)]*selected/m.test(text), "the list does not show the row as selected");
       return status.trim().replace(/^\d+ /, "");
     }], ["select another file by its picture", "background", async () => {

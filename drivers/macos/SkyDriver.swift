@@ -2449,23 +2449,6 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
     return ["omitFocus": omitFocus, "main": isMain, "front": targetFront, "restored": true, "minimized": minimized, "parked": parked]
 }
 
-/// The window last brought back from Stage Manager's strip. Its pile there holds all windows of the app, and another of them
-/// can come out in front; the one that was read stays the one in hand.
-var stagedWindow: AXUIElement?
-
-func keepStagedWindow() {
-    guard let window = stagedWindow else { return }
-    let settled = Date().addingTimeInterval(0.2)
-    while undoArmed && Date() < settled { pump(0.01) }
-    stagedWindow = nil
-    let root = AXUIElementCreateApplication(elementPid(window))
-    guard axFrame(window) != nil, let now = focusedWindow(root), !CFEqual(now, window) else { return }
-    _ = AXUIElementSetAttributeValue(window, "AXMain" as CFString, kCFBooleanTrue)
-    let deadline = Date().addingTimeInterval(0.3)
-    while let now = focusedWindow(root), !CFEqual(now, window), Date() < deadline { pump(0.01) }
-    trace("keepStagedWindow", "kept=\(focusedWindow(root).map { CFEqual($0, window) } ?? false)")
-}
-
 func windowIdentifierList(_ element: AXUIElement) -> [Int] {
     guard let raw = axCopy(element, "AXWindowsIDs") else { return [] }
     if let values = raw as? [Int] { return values }
@@ -2489,6 +2472,23 @@ func stripButton(containing wid: CGWindowID) -> AXUIElement? {
         }
     }
     return nil
+}
+
+/// The window last brought back from Stage Manager's strip. Its pile there holds all windows of the app, and another of them
+/// can come out in front; the one that was read stays the one in hand.
+var stagedWindow: AXUIElement?
+
+func keepStagedWindow() {
+    guard let window = stagedWindow else { return }
+    let settled = Date().addingTimeInterval(0.2)
+    while undoArmed && Date() < settled { pump(0.01) }
+    stagedWindow = nil
+    let root = AXUIElementCreateApplication(elementPid(window))
+    guard axFrame(window) != nil, let now = focusedWindow(root), !CFEqual(now, window) else { return }
+    _ = AXUIElementSetAttributeValue(window, "AXMain" as CFString, kCFBooleanTrue)
+    let deadline = Date().addingTimeInterval(0.3)
+    while let now = focusedWindow(root), !CFEqual(now, window), Date() < deadline { pump(0.01) }
+    trace("keepStagedWindow", "kept=\(focusedWindow(root).map { CFEqual($0, window) } ?? false)")
 }
 
 func reactivatePrevious(_ app: NSRunningApplication) {

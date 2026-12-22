@@ -5,10 +5,10 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { CONFIRMATION_CATEGORIES } from "../src/policy.mjs";
-import { AUTOMATIC_ASK_FIRST, AUTOMATIC_HAND_OFF, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, automaticConfirmationParagraph, confirmationLabels, confirmationParagraph, guideFor, mossDescriptionByLevel, mossGuide, mossJsDescription, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
+import { AUTOMATIC_ASK_FIRST, AUTOMATIC_HAND_OFF, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, automaticConfirmationParagraph, confirmationLabels, confirmationParagraph, guideFor, mossDescriptionByLevel, mossGuide, modulesEnv, mossJsDescription, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
-import { BROWSER_SECTION } from "../src/repl/text.mjs";
+import { BROWSER_SECTION, NO_MODULES_LINE, NO_MODULES_MESSAGE } from "../src/repl/text.mjs";
 
 const CLI = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const FORBIDDEN = ["ChatGPT", "Codex", "codex", "rmcp", "iab", "mcpapps", "@Chrome", "OpenAI"];
@@ -18,7 +18,7 @@ function makeSky() {
   return { backend, sky: new Sky(backend, { sleep: async () => {}, now: () => 0 }) };
 }
 
-async function connect({ host = "moss", capabilities = {}, sky, openBrowser, browserOnly } = {}) {
+async function connect({ host = "moss", capabilities = {}, sky, openBrowser, browserOnly, modules } = {}) {
   const local = sky ? { sky, backend: sky.backend } : makeSky();
   const input = new PassThrough();
   const output = new PassThrough();
@@ -29,7 +29,7 @@ async function connect({ host = "moss", capabilities = {}, sky, openBrowser, bro
     raw.push(Buffer.from(chunk).toString("utf8"));
     parser(chunk);
   });
-  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined, openBrowser, browserOnly });
+  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined, openBrowser, browserOnly, modules });
   let seq = 0;
   async function request(method, params) {
     const id = ++seq;
@@ -354,6 +354,48 @@ test("browser-only mode: browsers work, native apps are refused in plain words, 
   } finally {
     mcp.close();
   }
+});
+
+test("with modules off js has no imports and no fetch, says so in one line, and works on apps as before", async () => {
+  assert.equal(modulesEnv({}), true);
+  assert.equal(modulesEnv({ OPENSKY_MODULES: "off" }), false);
+  const mcp = await connect({ modules: false });
+  try {
+    for (const code of ["await import('node:fs')", "import fs from 'node:fs';", "await import('./notes.mjs')", "await import('left-pad')", "await fetch('https://example.com/')"]) {
+      const refused = await mcp.js(code);
+      assert.equal(refused.result.isError, true, code);
+      assert.ok(textOf(refused).includes(NO_MODULES_MESSAGE), `${code}: ${textOf(refused)}`);
+    }
+    const first = await mcp.js("const app = await cua.getApp('Notes');\nconst bytes = Buffer.from('kept').length;");
+    assert.equal(first.result.isError, false, textOf(first));
+    const kept = await mcp.js("await app.click(2); nodeRepl.write(`${bytes} ${typeof Buffer.from} ${new URL('https://example.com/a').pathname}`)");
+    assert.equal(kept.result.isError, false, textOf(kept));
+    assert.match(textOf(kept), /4 function \/a/);
+    const list = await mcp.request("tools/list");
+    const tool = list.result.tools.find((item) => item.name === "js");
+    for (const text of [tool.description, ...Object.values(tool._meta["moss/descriptionByLevel"])]) {
+      assert.ok(text.includes(NO_MODULES_LINE));
+      assert.equal(text.includes('await import("node:fs")'), false);
+      assert.ok(text.length <= 8192, `${text.length} characters`);
+    }
+  } finally {
+    mcp.close();
+  }
+});
+
+test("modules stay where the host leaves them on, and the browser-only guide carries the same line when they are off", async () => {
+  const mcp = await connect();
+  try {
+    const there = await mcp.js("const path = await import('node:path'); nodeRepl.write(path.basename('/a/b.txt'))");
+    assert.equal(there.result.isError, false, textOf(there));
+    assert.match(textOf(there), /b\.txt/);
+  } finally {
+    mcp.close();
+  }
+  assert.equal(mossGuide(undefined, true).includes(NO_MODULES_LINE), false);
+  assert.ok(mossGuide(undefined, true, true, false).includes(NO_MODULES_LINE));
+  assert.match(mossGuide(undefined, true, true), /first use of the user's own browser shows the person a card/);
+  assert.equal(/shows the person a card/.test(mossGuide(undefined, true)), false);
 });
 
 test("the description, the guide and every schema text avoid the old names", async () => {

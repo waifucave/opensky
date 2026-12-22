@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { renderValue } from "./render-value.mjs";
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
+import { NO_MODULES_MESSAGE } from "./text.mjs";
 import { HOST_MOSS, confirmationParagraph, guideFor, levelOfMeta, mossConfirmationFor } from "./moss.mjs";
 
 const BUILTINS = new Set(builtinModules);
@@ -27,6 +28,7 @@ const state = {
   output: [],
   rewrite: false,
   host: null,
+  modules: true,
 };
 const modules = new Map();
 let known = new Set();
@@ -407,7 +409,7 @@ function makeDocumentation() {
   return publish({
     get(name) {
       const level = levelOfMeta(state.meta);
-      if (name == null || name === "api") return guideFor(state.host, { level, browserOnly: state.browserOnly === true });
+      if (name == null || name === "api") return guideFor(state.host, { level, browserOnly: state.browserOnly === true, modules: state.modules });
       if (name === "confirmation" || name === "confirmation-policy") return state.host === HOST_MOSS ? mossConfirmationFor(level) : confirmationParagraph();
       throw new Error(`No document named ${name}`);
     },
@@ -702,6 +704,18 @@ function builtinImport(specifier) {
   return null;
 }
 
+/** The host turned modules off (modulesEnv): no import, no fetch, and the objects a cell is handed from out here
+ *  build no code from strings either, as the cell's own don't. */
+function turnModulesOff() {
+  state.modules = false;
+  const refuse = () => { throw new Error(NO_MODULES_MESSAGE); };
+  context.fetch = asRealmFunction(refuse);
+  const noCode = () => { throw new EvalError("Code generation from strings disallowed for this context"); };
+  for (const made of [function () {}, async function () {}, function* () {}, async function* () {}]) {
+    Object.defineProperty(Object.getPrototypeOf(made), "constructor", { value: noCode, writable: false, configurable: false });
+  }
+}
+
 async function dynamicLinker(specifier, referencingModule) {
   const mod = await linker(specifier, referencingModule);
   if (mod.status === "unlinked") await mod.link(dynamicLinker);
@@ -714,6 +728,7 @@ async function linker(specifier, referencingModule) {
     throw new Error(`Importing module ${JSON.stringify(specifier)} is not allowed in this runtime`);
   }
   if (specifier === prevUrl && prevModule) return prevModule;
+  if (!state.modules) throw new Error(NO_MODULES_MESSAGE);
   const builtin = builtinImport(specifier);
   if (builtin) {
     try {
@@ -859,6 +874,7 @@ parentPort.on("message", async (msg) => {
     state.dirs = msg.dirs ?? [];
     state.host = msg.host ?? null;
     state.browserOnly = msg.browserOnly === true;
+    if (msg.modules === false) turnModulesOff();
     cua.computer.target = state.target;
     parentPort.postMessage({ op: "ready" });
     return;

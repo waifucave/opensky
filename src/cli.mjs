@@ -7,7 +7,7 @@ import { anthropicTools, computerTool, jsTool } from "./openai/schema.mjs";
 import { resolveModel, runLoop } from "./loop.mjs";
 import { createReplSession } from "./repl/session.mjs";
 import { serveStdio } from "./repl/server.mjs";
-import { HOST_MOSS, resolveHost } from "./repl/moss.mjs";
+import { HOST_MOSS, modulesEnv, resolveHost } from "./repl/moss.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0] && !args[0].startsWith("--") ? args[0] : "help";
@@ -49,7 +49,7 @@ if (command === "repl") {
     process.exit(2);
   }
   const sky = await createSky({ backendName: chosen, grants: host === HOST_MOSS });
-  await serveStdio(sky, { host, browserOnly });
+  await serveStdio(sky, { host, browserOnly, modules: host !== HOST_MOSS || modulesEnv() });
 } else if (command === "doctor") {
   const sky = await createSky({ backendName });
   const report = await sky.backend.doctor?.() ?? { platform: sky.target };

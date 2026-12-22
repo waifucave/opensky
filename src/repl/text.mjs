@@ -137,7 +137,7 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 @@CLEANUP@@
 - If an app refuses, a dialog blocks the way, or the result is unclear, tell the user what you saw.
 - A \`const\`, \`let\`, \`function\` or \`class\` starting a line is kept for later calls, one name per line; destructured names are not. Kept names are read-only later; declare one again to change it.
-- \`nodeRepl.cwd\`, \`homeDir\` and \`tmpDir\` are path strings. There is no \`process\` or \`require\`; use \`await import("node:fs")\`. Building code from strings is blocked.
+- \`nodeRepl.cwd\`, \`homeDir\` and \`tmpDir\` are path strings. @@MODULES@@ Building code from strings is blocked.
 - A result shows element lists, then pictures, then your text.`;
 
 const MOSS_BROWSER_SECTION = `### Web pages: two browsers, the same tab calls
@@ -155,6 +155,17 @@ export const ACCESS_SECTION = `### Asking, and the foreground
 - \`cua.screen\` works with the person's own mouse and keyboard in what is on the screen, with its own card. Only for what an attached app cannot do: \`getState()\`, \`getScreenshot()\`, then \`click(target, opts)\`, \`move\`, \`drag(from, to)\`, \`scroll(target, direction, pages)\`, \`typeText\`, \`paste\`, \`pressKey\`. Points are pixels of the screen picture. It waits while the person is using them. Password fields are theirs.
 `;
 
+/** The same for a system where only the person's own browser is asked about. */
+export const BROWSER_ACCESS_SECTION = `### Asking
+- The first use of the user's own browser shows the person a card. "Does not allow": go on without it. "Has not answered yet": go on, try again later.
+`;
+
+const MODULES_LINE = "There is no `process` or `require`; use `await import(\"node:fs\")`.";
+
+/** Where the host turned modules off (OPENSKY_MODULES=off): the line the guide gives instead, and what an import or a fetch answers. */
+export const NO_MODULES_LINE = "There is no `process`, `require`, `import` or `fetch`: a picture you take is shown in the result, and files are written with your own file tools, not from js.";
+export const NO_MODULES_MESSAGE = "Modules and fetch are not allowed in this runtime: js works on apps and pages only. A picture you take is shown in the result; write files with your own file tools.";
+
 const MOSS_LINES = {
   state: "- `cua.getState()`: `{ apps, browsers }`; browsers lists `builtin` and `extension`.",
   browser: MOSS_BROWSER_SECTION,
@@ -167,8 +178,8 @@ const CODEX_LINES = {
   cleanup: "- When the turn ends, held keys are released and a clipboard left changed by a cut-off paste is restored.\n- The first action on an app asks the user through the host's approval prompt; if they decline, the call fails.",
 };
 
-function guideBody(lines, access = false) {
-  return GUIDE_TEMPLATE.replace("@@REACH@@", () => MAC_REACH).replace("@@SCREEN@@", () => (access ? ACCESS_SECTION : "")).replace("@@STATE@@", lines.state).replace("@@BROWSER@@", lines.browser).replace("@@CLEANUP@@", lines.cleanup);
+function guideBody(lines, access = false, modules = true) {
+  return GUIDE_TEMPLATE.replace("@@REACH@@", () => MAC_REACH).replace("@@MODULES@@", () => (modules ? MODULES_LINE : NO_MODULES_LINE)).replace("@@SCREEN@@", () => (access ? ACCESS_SECTION : "")).replace("@@STATE@@", lines.state).replace("@@BROWSER@@", lines.browser).replace("@@CLEANUP@@", lines.cleanup);
 }
 
 /** Codex mode only: the one line on browsers. */
@@ -181,7 +192,7 @@ export const ADD_MODULE_DIR_FIELD = "Absolute path of a folder named node_module
 export const TURN_ENDED_DESCRIPTION = "Called by the plugin's hooks when a turn stops: held keys are released and a clipboard left changed by a cut-off paste is restored. A repeat for the same session and turn does nothing.";
 
 /** The guide returned by the first `js` call and the first call after `js_reset`. */
-export function guideText({ confirmation, host, browserOnly, access } = {}) {
+export function guideText({ confirmation, host, browserOnly, access, modules } = {}) {
   if (host === "codex") return `${guideBody(CODEX_LINES)}\n\n${BROWSER_SECTION}\n\n${confirmation}`;
   if (browserOnly) {
     return `## OpenSky's browser on this system
@@ -190,13 +201,13 @@ This OpenSky has no native apps here: it works only in browser tabs, through \`c
 
 ${MOSS_BROWSER_SECTION}
 
-### Working rules
+${access === true ? `${BROWSER_ACCESS_SECTION}\n` : ""}### Working rules
 - Read, act, read again. After an action, re-read the tab before acting on element numbers from before it.
 - ${MOSS_LINES.cleanup.replace(/^- /, "")}
 - Keep working names in top-level consts, one per line; declare one again to change it.
-- A result shows element lists first, then pictures, then your written text.
+- A result shows element lists first, then pictures, then your written text.${modules === false ? `\n- ${NO_MODULES_LINE}` : ""}
 
 ${confirmation}`;
   }
-  return `${guideBody(MOSS_LINES, access === true)}\n\n${confirmation}`;
+  return `${guideBody(MOSS_LINES, access === true, modules !== false)}\n\n${confirmation}`;
 }

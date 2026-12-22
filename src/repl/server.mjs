@@ -63,11 +63,11 @@ export function createFrameParser(onMessage) {
   };
 }
 
-export function listedTools(host, browserOnly, access) {
-  return host === HOST_MOSS ? mossTools(browserOnly, access) : codexTools();
+export function listedTools(host, browserOnly, access, modules) {
+  return host === HOST_MOSS ? mossTools(browserOnly, access, modules) : codexTools();
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, accessWaitMs } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, accessWaitMs } = {}) {
   const moss = host === HOST_MOSS;
   let elicitSupported = false;
   // MOSS mode only: whether the host said it asks the person for access (../access.mjs). Off, nothing is asked.
@@ -90,6 +90,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     elicit: elicit ?? ((params) => ask(params)),
     openBrowser,
     browserOnly: browserOnly === true,
+    modules: modules !== false,
     askAccess: moss ? async (request) => accessAnswer(await askHost(accessElicitation(request))) : undefined,
     accessOn: () => accessOn,
     accessWaitMs,
@@ -154,7 +155,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn) } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false) } });
       return;
     }
     if (message.method === "ping") {
@@ -298,8 +299,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   };
 }
 
-export async function serveStdio(sky, { host, browserOnly } = {}) {
-  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly });
+export async function serveStdio(sky, { host, browserOnly, modules } = {}) {
+  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules });
   if (host === HOST_MOSS) {
     let stopping = false;
     const stop = async () => {

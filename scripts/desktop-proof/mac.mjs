@@ -100,6 +100,15 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
       const row = rows[rows.findIndex((line) => /second\.txt/.test(line)) - 1] ?? "";
       must(/selected/.test(row), `the row of second.txt says: ${row}`);
       return "second.txt is selected";
+    }], ["one click at a point selects a file and does not open it", "background", async () => {
+      const editors = pids("-x", "TextEdit").length;
+      const node = sky.trees.get("com.apple.finder").nodes.find((item) => item.value === "note.txt");
+      const { text } = await js(`await app.click([${node.bounds.x + 12}, ${node.bounds.y + Math.round(node.bounds.height / 2)}]); await new Promise((done) => setTimeout(done, 1200)); nodeRepl.write(await list());`);
+      const lines = text.split("\n");
+      const row = lines[lines.findIndex((line) => /note\.txt/.test(line)) - 2] ?? "";
+      must(/selected/.test(row), `the row of note.txt says: ${row}`);
+      must(pids("-x", "TextEdit").length === editors, "the file was opened");
+      return "note.txt is selected, nothing opened";
     }]] });
     // The Finder stays; this run's window goes, and only when it is the one in hand.
     await js(`${FIND} const shown = await list(); if (/second/.test(shown)) await app.click(lineOf(shown, /close button/));`).catch((error) => console.log(`the Finder window stays open: ${error.message}`));

@@ -115,7 +115,13 @@ export function createMacosBackend(options = {}) {
   }
   // Measurement only: see onReply in driver-client.mjs.
   if (typeof options.onReply === "function") client.onReply = options.onReply;
-  return {
+  // How the last act reached its app: "background", or "brief" when the app came forward for a moment.
+  const act = async (cmd, params) => {
+    const result = await client.request(cmd, params);
+    if (result?.how) backend.lastHow = result.how;
+    return result;
+  };
+  const backend = {
     platform: "macos",
     lastHow: null,
     async close() {
@@ -194,7 +200,7 @@ export function createMacosBackend(options = {}) {
       }, 20000);
     },
     async click({ app, x, y, button, count, key, duration, elementIndex, accessibilityOnly }) {
-      return client.request("click", {
+      return act("click", {
         query: app.id,
         x,
         y,
@@ -207,24 +213,22 @@ export function createMacosBackend(options = {}) {
       });
     },
     async drag({ app, fromX, fromY, toX, toY }) {
-      return client.request("drag", { query: app.id, fromX, fromY, toX, toY });
+      return act("drag", { query: app.id, fromX, fromY, toX, toY });
     },
     async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
-      return client.request("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });
+      return act("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });
     },
     async typeText({ app, text }) {
-      return client.request("type_text", { query: app.id, text });
+      return act("type_text", { query: app.id, text });
     },
     async pressKey({ app, key, duration }) {
-      const result = await client.request("press_key", { query: app.id, combo: toMacCombo(key), duration });
-      if (result?.how) this.lastHow = result.how;
-      return result;
+      return act("press_key", { query: app.id, combo: toMacCombo(key), duration });
     },
     async setValue({ app, elementIndex, value }) {
-      return client.request("set_value", { query: app.id, elementIndex, value });
+      return act("set_value", { query: app.id, elementIndex, value });
     },
     async selectText(args) {
-      return client.request("select_text", {
+      return act("select_text", {
         query: args.app.id,
         elementIndex: args.elementIndex,
         text: args.text,
@@ -234,7 +238,7 @@ export function createMacosBackend(options = {}) {
       });
     },
     async secondary({ app, elementIndex, action }) {
-      return client.request("secondary", { query: app.id, elementIndex, action });
+      return act("secondary", { query: app.id, elementIndex, action });
     },
     async clipboardGet() {
       return client.request("clipboard_get");
@@ -253,4 +257,5 @@ export function createMacosBackend(options = {}) {
       return client.request("cursor");
     },
   };
+  return backend;
 }

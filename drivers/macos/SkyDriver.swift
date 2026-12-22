@@ -1176,7 +1176,17 @@ struct BuiltTree {
     var windowElement: AXUIElement
 }
 
+/// When each process was asked to show its web pages to accessibility.
+var webAskedAt: [pid_t: TimeInterval] = [:]
+/// Chrome opens its pages two seconds after the last request, so a request with every read would put that off for good.
+let webAskAgain: TimeInterval = 30
+let webOpensWithin: TimeInterval = 3.5
+
 func enableWebAccessibility(_ root: AXUIElement) {
+    let pid = elementPid(root)
+    let now = ProcessInfo.processInfo.systemUptime
+    if let asked = webAskedAt[pid], now - asked < webAskAgain { return }
+    webAskedAt[pid] = now
     _ = AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 }
@@ -1185,6 +1195,8 @@ func looksLikeBrowser(_ app: NSRunningApplication) -> Bool {
     let id = (app.bundleIdentifier ?? "").lowercased()
     let name = (app.localizedName ?? "").lowercased()
     if name == "safari" || name.contains("chrome") || name.contains("firefox") || name.contains("edge") { return true }
+    // An app whose window is a web page, such as an editor built on Electron.
+    if let bundle = app.bundleURL, FileManager.default.fileExists(atPath: bundle.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) { return true }
     return ["safari", "chrome", "webkit", "firefox", "edge", "brave", "opera"].contains { id.contains($0) }
 }
 
@@ -1418,9 +1430,10 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         "nodes": nodes,
     ]
     if allowRetry && shouldRetryWeb(nodes, app) {
-        let deadline = Date().addingTimeInterval(0.6)
+        let asked = webAskedAt[app.processIdentifier] ?? 0
+        let opening = asked + webOpensWithin - ProcessInfo.processInfo.systemUptime
+        let deadline = Date().addingTimeInterval(max(0.6, opening))
         while Date() < deadline {
-            enableWebAccessibility(root)
             if let window = focusedWindow(root), hasWebArea(window, 0) { break }
             pump(0.12)
         }
@@ -1638,8 +1651,20 @@ var keyedPids = Set<pid_t>()
 var lastOwnInput = -1.0
 func noteOwnInput() { lastOwnInput = ProcessInfo.processInfo.systemUptime }
 
+/// Mouse and wheel events carry the window they are for: apps leave one without it unanswered.
+func addressToWindow(_ event: CGEvent, _ pid: pid_t) {
+    guard let app = NSRunningApplication(processIdentifier: pid),
+          let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return }
+    // Where NSEvent takes its windowNumber from; it has no name in the headers.
+    if let number = CGEventField(rawValue: 51) { event.setIntegerValueField(number, value: Int64(wid)) }
+    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(wid))
+    event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(wid))
+    trace("address", "type=\(event.type.rawValue) wid=\(wid) at=\(event.location) nsWindow=\(NSEvent(cgEvent: event)?.windowNumber ?? -1)")
+}
+
 func post(_ event: CGEvent?, _ pid: pid_t) {
     guard let event else { return }
+    addressToWindow(event, pid)
     event.postToPid(pid)
     noteOwnInput()
 }
@@ -1920,65 +1945,63 @@ func performedAccessibilityClick(_ message: [String: Any], _ tree: ActionTree) t
     guard let rawIndex = number(message["elementIndex"]) else { return false }
     let (eventFlags, keys) = combo(from: message)
     if !eventFlags.isEmpty || !keys.isEmpty { return false }
-    let element = try elementAt(tree, Int(rawIndex))
+    return try clickElement(try elementAt(tree, Int(rawIndex)), tree.pid, text(message["button"]) ?? "left", max(Int(number(message["count"]) ?? 1), 1))
+}
+
+/// The action a click means for an element with these actions. Opening takes a double click, as for the person.
+func clickAction(_ names: [String], _ button: String, _ count: Int) -> String? {
+    if button == "right" || button == "r" { return names.contains("AXShowMenu") ? "AXShowMenu" : nil }
+    guard button == "left" || button == "l" else { return nil }
+    if count > 1 && names.contains("AXOpen") { return "AXOpen" }
+    return ["AXPress", "AXConfirm"].first { names.contains($0) }
+}
+
+/// Clicks an element through accessibility. false when it does not take one that way.
+func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ count: Int) throws -> Bool {
     let names = rawActions(element)
-    let button = text(message["button"]) ?? "left"
-    let count = max(Int(number(message["count"]) ?? 1), 1)
-    if (button == "left" || button == "l") && isTextEntry(element) {
+    let left = button == "left" || button == "l"
+    let opens = count > 1 && names.contains("AXOpen")
+    // The field that was clicked is where typing goes, also when the app gives up its focus as it goes behind again.
+    lastSelectedText = nil
+    if left && !opens && isTextEntry(element) {
+        lastSelectedText = element
         let selected = selectRowAround(element)
         let focused = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue) == .success
         var pressed = false
         if names.contains("AXPress") {
             pressed = AXUIElementPerformAction(element, "AXPress" as CFString) == .success
         }
-        if focused || pressed || selected { return true }
-        return false
+        return focused || pressed || selected
     }
-    let action: String?
-    if button == "right" || button == "r" {
-        action = names.contains("AXShowMenu") ? "AXShowMenu" : nil
-    } else if button == "left" || button == "l" {
-        action = ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
-    } else {
-        action = nil
-    }
-    guard let action else {
+    guard let action = clickAction(names, button, count) else {
         // A mouse click does not reach the list of an app that is not in front; its row can still be selected.
-        let behind = NSWorkspace.shared.frontmostApplication?.processIdentifier != tree.pid
-        return behind && count == 1 && (button == "left" || button == "l") && selectRowAround(element)
+        let behind = NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+        return behind && left && count == 1 && selectRowAround(element)
     }
-    for _ in 0..<count {
+    for _ in 0..<(action == "AXOpen" ? 1 : count) {
         let error = AXUIElementPerformAction(element, action as CFString)
         if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
     }
     if roleName(element) == "AXMenuBarItem" {
-        rememberMenu(element, tree.pid)
+        rememberMenu(element, pid)
         waitForMenu(element)
     }
     return true
 }
 
-func clickAction(_ names: [String], _ button: String) -> String? {
-    if button == "right" || button == "r" {
-        return names.contains("AXShowMenu") ? "AXShowMenu" : nil
-    }
-    if button == "left" || button == "l" {
-        return ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
-    }
-    return nil
-}
-
-func elementAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String) -> (AXUIElement, String)? {
+/// The smallest element under a point that takes a click is clicked.
+func clickAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String, _ count: Int) throws -> Bool {
     var matches: [(AXUIElement, CGFloat)] = []
     for element in tree.elements {
         guard let frame = axFrame(element), frame.width > 0, frame.height > 0, frame.contains(point) else { continue }
         matches.append((element, frame.width * frame.height))
     }
     matches.sort { $0.1 < $1.1 }
-    for (element, _) in matches {
-        if let action = clickAction(rawActions(element), button) { return (element, action) }
+    for (element, _) in matches where clickAction(rawActions(element), button, count) != nil || isTextEntry(element) {
+        return try clickElement(element, tree.pid, button, count)
     }
-    return nil
+    guard let smallest = matches.first?.0 else { return false }
+    return try clickElement(smallest, tree.pid, button, count)
 }
 
 func isTypingName(_ name: String) -> Bool {
@@ -2697,13 +2720,7 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
     let pid = app.processIdentifier
     if eventFlags.isEmpty && codes.isEmpty {
         // A point names no element, so the window is walked to find what is under it.
-        if let (element, action) = elementAtPoint(try tree.full(), point, name) {
-            for _ in 0..<count {
-                let error = AXUIElementPerformAction(element, action as CFString)
-                if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
-            }
-            return
-        }
+        if try clickAtPoint(try tree.full(), point, name, count) { return }
     }
     if !codes.isEmpty || !eventFlags.isEmpty {
         guard mayPostKeyEvents(app) else {
@@ -2839,9 +2856,11 @@ func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool
     let replacesAll = ns.length == 0 || (range.location == 0 && range.length >= ns.length)
     let updated = replacesAll ? value : valueWithInsert(current, range.location, range.length, value)
     let atRead = valueWithInsert(current, rawRange.location, rawRange.length, value)
+    var bySelection = false
     if replacesAll {
         if AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString) != .success { return false }
     } else if attributeSettable(element, AX.selectedText) {
+        bySelection = true
         if AXUIElementSetAttributeValue(element, AX.selectedText as CFString, value as CFString) != .success {
             if AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString) != .success { return false }
         }
@@ -2865,9 +2884,15 @@ func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool
             }
             return true
         }
+        // A page can take the text for its selection and leave the field as it was; the field's value is written then.
+        if bySelection && !changed && Date() >= deadline.addingTimeInterval(-0.35) {
+            bySelection = false
+            _ = AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString)
+        }
         if Date() >= deadline { break }
         pump(0.05)
     }
+    trace("insertText", "current=\(current.count) updated=\(updated.count) range=\(range) raw=\(rawRange) now=\((axCopy(element, AX.value) as? String)?.count ?? -1)")
     try fail("type_failed", "Typed text did not appear in the focused element")
 }
 
@@ -3194,6 +3219,7 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Act
         saved = candidate
     }
     if ownedFocusedText(app) == nil, let saved {
+        try refuseSecureField(saved)
         if webAncestor(saved) != nil {
             focusWebText(saved, app)
         } else if !elementIsFocused(saved, app) {
@@ -3741,6 +3767,7 @@ func briefly(_ app: NSRunningApplication, _ act: () throws -> Void) throws {
     if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
     if systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; no key was sent.") }
     let previous = NSWorkspace.shared.frontmostApplication
+    actBehind = nil
     func inFront(_ one: NSRunningApplication) -> Bool {
         let deadline = Date().addingTimeInterval(1.5)
         while !appIsFrontmost(one) && !one.isTerminated && Date() < deadline { pump(0.01) }
@@ -3764,6 +3791,7 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let (eventFlags, keys) = combo(from: message)
     let names = keys.map { $0.0 }
     if names.contains(where: isNavigationKey) { clearRecentCaret() }
+    if names.contains(where: { $0.lowercased() == "tab" }) { lastSelectedText = nil }
     let (resolvedFlags, codes) = try resolvedKeys(message)
     if codes.isEmpty && eventFlags.isEmpty && !names.contains(where: isTypingName) {
         try fail("key_not_found", "keyNotFound(\"\")")
@@ -5884,6 +5912,7 @@ func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: St
     }
     guard let area, let areaFrame = axFrame(area) else { return false }
     let vertical = direction == "up" || direction == "down"
+    trace("scrollArea", "frame=\(areaFrame) bar=\(scrollBar(area, vertical) != nil) value=\(String(describing: scrollBar(area, vertical).flatMap(scrollValue)))")
     guard let bar = scrollBar(area, vertical), let current = scrollValue(bar) else { return false }
     let forward = direction == "down" || direction == "right"
     let viewport = Double(max(vertical ? areaFrame.height : areaFrame.width, 1))
@@ -5924,6 +5953,84 @@ func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: St
         if atEnd { return true }
         try fail("scroll_failed", "The scroll bar did not move")
     }
+    return true
+}
+
+/// Scrolls a web page that shows no scroll bar, by bringing the element about that many pages further into view. false when
+/// there is none or the page did not move.
+func scrollWebPage(_ tree: ActionTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+    let vertical = direction == "up" || direction == "down"
+    let forward = direction == "down" || direction == "right"
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != tree.pid, let view = try webView(tree, point) else { return false }
+    func middle(_ frame: CGRect) -> CGFloat { vertical ? frame.midY : frame.midX }
+    let span = vertical ? view.frame.height : view.frame.width
+    let goal = middle(view.frame) + (forward ? 1 : -1) * CGFloat(pages) * span * 0.9
+    var best: (element: AXUIElement, frame: CGRect)?
+    var left = 1500
+    func look(_ element: AXUIElement) {
+        for child in children(element) {
+            left -= 1
+            if left < 0 { return }
+            if let frame = axFrame(child), frame.width > 0, frame.height > 0, (vertical ? frame.height : frame.width) < span {
+                let further = forward ? middle(frame) > (vertical ? view.frame.maxY : view.frame.maxX) : middle(frame) < (vertical ? view.frame.minY : view.frame.minX)
+                if further, abs(middle(frame) - goal) < abs((best.map { middle($0.frame) } ?? .greatestFiniteMagnitude) - goal) { best = (child, frame) }
+            }
+            look(child)
+        }
+    }
+    look(view.page)
+    trace("scrollWebPage", "view=\(view.frame) goal=\(goal) best=\(String(describing: best?.frame)) looked=\(1500 - left)")
+    guard let best else { return false }
+    let status = AXUIElementPerformAction(best.element, "AXScrollToVisible" as CFString)
+    let did = status == .success && moved(best.element, from: best.frame)
+    trace("scrollWebPage", "status=\(status.rawValue) moved=\(did) now=\(String(describing: axFrame(best.element)))")
+    return did
+}
+
+/// The web page under a point and the part of the screen it is seen through.
+func webView(_ tree: ActionTree, _ point: CGPoint) throws -> (page: AXUIElement, frame: CGRect)? {
+    let window = try tree.window
+    for page in try tree.elements(role: "AXWebArea") {
+        guard let frame = axFrame(page), let seen = enclosingScrollArea(page).flatMap(axFrame) ?? Optional(frame) else { continue }
+        let visible = seen.intersection(window)
+        if visible.contains(point) { return (page, visible) }
+    }
+    return nil
+}
+
+func moved(_ element: AXUIElement, from before: CGRect) -> Bool {
+    let deadline = Date().addingTimeInterval(0.5)
+    while Date() < deadline {
+        if let now = axFrame(element), abs(now.minX - before.minX) > 1 || abs(now.minY - before.minY) > 1 { pump(0.08); return true }
+        pump(0.02)
+    }
+    return false
+}
+
+/// Some browsers take a wheel turn from the real pointer only. The app comes forward for a moment and the page is scrolled
+/// with its keys: whole pages with Page Up and Page Down, less than one with the arrows.
+func scrollWebBriefly(_ app: NSRunningApplication, _ tree: ActionTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+    guard !appIsFrontmost(app), let view = try webView(tree, point) else { return false }
+    let vertical = direction == "up" || direction == "down"
+    let byPage = vertical && pages >= 0.75
+    let span = Double(vertical ? view.frame.height : view.frame.width)
+    let code: CGKeyCode
+    switch direction {
+    case "up": code = byPage ? 116 : 126
+    case "left": code = 123
+    case "right": code = 124
+    default: code = byPage ? 121 : 125
+    }
+    let times = max(1, min(Int((byPage ? pages : pages * span / 40).rounded()), 200))
+    try briefly(app) {
+        // The keys go to the page, also when the address field had them.
+        if let focused = focusedBelongsToApp(app), webAncestor(focused) == nil, roleName(focused) != "AXWebArea" {
+            _ = AXUIElementSetAttributeValue(view.page, "AXFocused" as CFString, kCFBooleanTrue)
+        }
+        for _ in 0..<times { try postChord(app, [], [code], 0); pump(0.03) }
+        pump(0.15)
+    }
+    lastActHow = "brief"
     return true
 }
 
@@ -6281,6 +6388,28 @@ func personIsActiveNow() -> Bool {
 /// The person may be working in the very app an act is for; then the act is not sent.
 func leaveAppToPerson(_ app: NSRunningApplication) throws {
     if appIsFrontmost(app) && personIsActiveNow() { try fail("person_active", "The person is using this app") }
+    let front = NSWorkspace.shared.frontmostApplication
+    actBehind = front.flatMap { $0.processIdentifier == app.processIdentifier ? nil : ActBehind(pid: app.processIdentifier, front: $0) }
+}
+
+/// An act in an app that is not in front, and the app that has to stay there.
+struct ActBehind {
+    var pid: pid_t
+    var front: NSRunningApplication
+    var until = TimeInterval.infinity
+    var cameForward = false
+}
+var actBehind: ActBehind?
+
+/// Some apps come to the front by themselves when they are acted on; Safari does when a field of a page gets the focus. The
+/// window the person had in front goes back there, unless the person made the switch with a click or a Command key.
+func keepBehind(_ app: NSRunningApplication) {
+    guard let act = actBehind, app.processIdentifier == act.pid, ProcessInfo.processInfo.systemUptime < act.until, !act.front.isTerminated else { return }
+    func since(_ type: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type) }
+    if since(.leftMouseDown) < 0.6 || since(.flagsChanged) < 0.3 { return }
+    actBehind?.cameForward = true
+    reactivatePrevious(act.front)
+    trace("keepBehind", "pid=\(act.pid)")
 }
 
 func postForeground(_ event: CGEvent?) {
@@ -6791,6 +6920,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
+        lastActHow = "background"
         let tree = try ActionTree.forAction(app)
         let window = try tree.window
         var point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
@@ -6811,15 +6941,19 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                         var aimed = message
                         aimed["x"] = point.x
                         aimed["y"] = point.y
-                        try scrollWheel(aimed, app, tree)
-                        return ["ok": true]
+                        if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
+                            try scrollWheel(aimed, app, tree)
+                        }
+                        return ["ok": true, "how": lastActHow]
                     }
                 }
             }
         }
         if try scrollByAccessibility(tree, point, direction, pages) { return ["ok": true] }
-        try scrollWheel(message, app, tree)
-        return ["ok": true]
+        if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
+            try scrollWheel(message, app, tree)
+        }
+        return ["ok": true, "how": lastActHow]
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
@@ -6919,11 +7053,15 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     var failure: [String: Any]? = nil
     do {
         result = try await handle(message)
+        if let act = actBehind, act.until == .infinity {
+            if result?["how"] as? String != "brief" { result?["how"] = act.cameForward ? "brief" : "background" }
+        }
     } catch let error as DriverError {
         failure = ["code": error.code, "message": error.message]
     } catch {
         failure = ["code": "driver_error", "message": error.localizedDescription]
     }
+    if actBehind?.until == .infinity { actBehind?.until = ProcessInfo.processInfo.systemUptime + 1 }
     var timing: [String: Any]? = nil
     if timingReplies || traceCachedOn {
         let handleNs = spanNowNs() - handleStarted
@@ -6951,6 +7089,9 @@ for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTermin
     NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
         invalidateSpotlightCache()
     }
+}
+NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { note in
+    if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { keepBehind(app) }
 }
 NSWorkspace.shared.notificationCenter.addObserver(
     forName: NSWorkspace.didTerminateApplicationNotification,

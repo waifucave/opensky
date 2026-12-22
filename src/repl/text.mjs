@@ -171,7 +171,22 @@ export const ADD_MODULE_DIR_FIELD = "Absolute path of a folder named node_module
 export const TURN_ENDED_DESCRIPTION = "Called by the plugin's hooks when a turn stops: held keys are released and a clipboard left changed by a cut-off paste is restored. A repeat for the same session and turn does nothing.";
 
 /** The guide returned by the first `js` call and the first call after `js_reset`. */
-export function guideText({ confirmation, host } = {}) {
+export function guideText({ confirmation, host, browserOnly } = {}) {
   if (host === "codex") return `${guideBody(CODEX_LINES)}\n\n${BROWSER_SECTION}\n\n${confirmation}`;
+  if (browserOnly) {
+    return `## OpenSky's browser on this system
+
+This OpenSky has no native apps here: it works only in browser tabs, through \`cua\`. Every call returns a promise: \`await\` it.
+
+${MOSS_BROWSER_SECTION}
+
+### Working rules
+- Read, act, read again. After an action, re-read the tab before acting on element numbers from before it.
+- ${MOSS_LINES.cleanup.replace(/^- /, "")}
+- Keep working names in top-level consts, one per line; declare one again to change it.
+- A result shows element lists first, then pictures, then your written text.
+
+${confirmation}`;
+  }
   return `${guideBody(MOSS_LINES)}\n\n${confirmation}`;
 }

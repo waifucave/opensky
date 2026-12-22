@@ -18,7 +18,7 @@ function makeSky() {
   return { backend, sky: new Sky(backend, { sleep: async () => {}, now: () => 0 }) };
 }
 
-async function connect({ host = "moss", capabilities = {}, sky, openBrowser } = {}) {
+async function connect({ host = "moss", capabilities = {}, sky, openBrowser, browserOnly } = {}) {
   const local = sky ? { sky, backend: sky.backend } : makeSky();
   const input = new PassThrough();
   const output = new PassThrough();
@@ -29,7 +29,7 @@ async function connect({ host = "moss", capabilities = {}, sky, openBrowser } = 
     raw.push(Buffer.from(chunk).toString("utf8"));
     parser(chunk);
   });
-  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined, openBrowser });
+  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined, openBrowser, browserOnly });
   let seq = 0;
   async function request(method, params) {
     const id = ++seq;
@@ -314,6 +314,42 @@ test("the default browser is builtin, and both browsers answer to the same tab c
     assert.equal(ext.result.isError, false, textOf(ext));
     assert.match(textOf(ext), /in extension/);
     assert.deepEqual([...new Set(opened)].sort(), ["builtin", "extension"]);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("browser-only mode: browsers work, native apps are refused in plain words, and the guide says so", async () => {
+  const fake = {
+    name: "builtin",
+    tabs: {
+      new: async () => ({
+        _url: "about:blank",
+        info() { return { url: this._url, title: "Example", closed: false }; },
+        async goto(url) { this._url = url; return url; },
+        async snapshot() { return '[0] link "Go"'; },
+        async close() {},
+      }),
+      list: async () => [],
+    },
+  };
+  const mcp = await connect({ browserOnly: true, openBrowser: async () => fake });
+  try {
+    const list = await mcp.request("tools/list");
+    const desc = list.result.tools.find((tool) => tool.name === "js").description;
+    assert.match(desc, /no native apps/);
+    assert.equal(desc.includes("Finding apps"), false);
+    const refused = await mcp.js("await cua.getApp('Notes')");
+    assert.equal(refused.result.isError, true);
+    assert.match(textOf(refused), /browser-only/);
+    assert.match(textOf(refused), /Native apps are not available here/);
+    assert.match(textOf(refused), /browser on this system/);
+    const apps = await mcp.js("nodeRepl.write(JSON.stringify([await cua.listApps(), nodeRepl.env.OPENSKY_SURFACES]))");
+    assert.match(textOf(apps), /\[\]|browser/);
+    assert.match(textOf(apps), /"browser"/);
+    const tabbed = await mcp.js("const b = await cua.browsers.getDefault();\nconst t = await b.tabs.new(\"https://example.com/\");\nnodeRepl.write(await t.snapshot());");
+    assert.equal(tabbed.result.isError, false, textOf(tabbed));
+    assert.match(textOf(tabbed), /link "Go"/);
   } finally {
     mcp.close();
   }

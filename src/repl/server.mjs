@@ -62,11 +62,11 @@ export function createFrameParser(onMessage) {
   };
 }
 
-export function listedTools(host) {
-  return host === HOST_MOSS ? mossTools() : codexTools();
+export function listedTools(host, browserOnly) {
+  return host === HOST_MOSS ? mossTools(browserOnly) : codexTools();
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly } = {}) {
   const moss = host === HOST_MOSS;
   let elicitSupported = false;
   let elicitSeq = 0;
@@ -86,6 +86,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     tokenLimit: OUTPUT_TOKEN_LIMIT,
     elicit: elicit ?? ((params) => ask(params)),
     openBrowser,
+    browserOnly: browserOnly === true,
   });
   let framing = "content-length";
   const finishedTurns = new Set();
@@ -143,7 +144,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host) } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true) } });
       return;
     }
     if (message.method === "ping") {
@@ -287,8 +288,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   };
 }
 
-export async function serveStdio(sky, { host } = {}) {
-  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host });
+export async function serveStdio(sky, { host, browserOnly } = {}) {
+  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly });
   if (host === HOST_MOSS) {
     let stopping = false;
     const stop = async () => {

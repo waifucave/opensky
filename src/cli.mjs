@@ -41,14 +41,15 @@ if (command === "repl") {
     console.error(error.message);
     process.exit(2);
   }
-  const chosen = backendName ?? defaultBackendName();
+  const browserOnly = process.env.OPENSKY_BROWSER_ONLY === "1";
+  const chosen = browserOnly ? "memory" : (backendName ?? defaultBackendName());
   if (host === HOST_MOSS && (chosen === "macos" || chosen === "mac") && !process.env.OPENSKY_HELPER_SOCKET) {
     // MOSS starts the helper and passes its socket. Nothing here starts, builds or installs one.
     console.error("OPENSKY_HELPER_SOCKET is not set. In MOSS mode the app helper is reached over that socket.");
     process.exit(2);
   }
   const sky = await createSky({ backendName: chosen, grants: host === HOST_MOSS });
-  await serveStdio(sky, { host });
+  await serveStdio(sky, { host, browserOnly });
 } else if (command === "doctor") {
   const sky = await createSky({ backendName });
   const report = await sky.backend.doctor?.() ?? { platform: sky.target };

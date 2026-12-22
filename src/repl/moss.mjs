@@ -30,6 +30,14 @@ export function packageVersion() {
 
 export const MOSS_BROWSER_MESSAGE = "The browser service is not available here. For web pages use cua.browsers.get(\"extension\").";
 
+export const BROWSER_ONLY_MESSAGE = "Native apps are not available here: this OpenSky is browser-only on this system. Work in a browser tab instead (cua.browsers.get(\"builtin\") or cua.browsers.get(\"extension\")).";
+
+const BROWSER_ONLY_JS_DESCRIPTION = `Run JavaScript that operates web pages for the user through the \`cua\` object: open a browser tab, read its numbered elements, look at a picture of it, then click, type, scroll or fill in fields. This OpenSky has no native apps; browsers are its only surface.
+
+Your code runs as an async module, so \`await\` works at the top level. State reads print on their own. Print anything else with \`nodeRepl.write(value)\`.
+
+Names declared at the top level are kept for later calls; \`js_reset\` or a timeout clears them. A call stops after \`timeout_ms\`, 30 seconds unless you set it, and a timeout restarts the runtime. The first call, and the first after a reset, also returns a guide; read it before acting.`;
+
 export const MOSS_SERVER_INSTRUCTIONS = TEXT.SERVER_INSTRUCTIONS;
 
 export const MOSS_JS_DESCRIPTION = TEXT.JS_DESCRIPTION;
@@ -90,16 +98,17 @@ export function mossConfirmationFor(level) {
   return level === LEVEL_AUTOMATIC ? automaticConfirmationParagraph() : confirmationParagraph();
 }
 
-export function mossGuide(level) {
-  return TEXT.guideText({ confirmation: mossConfirmationFor(level) });
+export function mossGuide(level, browserOnly = false) {
+  return TEXT.guideText({ confirmation: mossConfirmationFor(level), browserOnly });
 }
 
 /**
  * The guide for a host: MOSS mode's, or Codex mode's with its own rules and the Browsers section. In MOSS mode `level` picks
- * the short confirmation section ("automatic") or the full one; Codex mode never reads it.
+ * the short confirmation section ("automatic") or the full one; Codex mode never reads it. `browserOnly` (MOSS mode on a
+ * system with no native apps) gives the browser-only guide instead of the apps one.
  */
-export function guideFor(host, { level } = {}) {
-  if (host === HOST_MOSS) return mossGuide(level);
+export function guideFor(host, { level, browserOnly } = {}) {
+  if (host === HOST_MOSS) return mossGuide(level, browserOnly === true);
   return TEXT.guideText({ confirmation: confirmationParagraph(), host: HOST_CODEX });
 }
 
@@ -175,8 +184,13 @@ export function codexTools() {
  * list has what it needs to use `js` well (one server process serves all of them, and only the first call of the day gets the
  * guide in its reply). `level` picks the short ask-first section ("automatic") or the full one.
  */
-export function mossJsDescription(level) {
-  return `${MOSS_JS_DESCRIPTION}\n\n${mossGuide(level)}`;
+export function mossJsDescription(level, browserOnly = false) {
+  return browserOnly ? `${BROWSER_ONLY_JS_DESCRIPTION}\n\n${mossGuide(level, true)}` : `${MOSS_JS_DESCRIPTION}\n\n${mossGuide(level)}`;
+}
+
+/** Whether this process is the browser-only MOSS mode (no native apps), as its environment says. */
+export function browserOnlyEnv(env = process.env) {
+  return env.OPENSKY_BROWSER_ONLY === "1";
 }
 
 /**
@@ -185,19 +199,19 @@ export function mossJsDescription(level) {
  * full text too, for a reader that ignores `_meta`. Each text is held under 8192 characters. Codex mode keeps the shared
  * description alone.
  */
-export function mossDescriptionByLevel() {
+export function mossDescriptionByLevel(browserOnly = browserOnlyEnv()) {
   return {
-    [LEVEL_AUTOMATIC]: mossJsDescription(LEVEL_AUTOMATIC),
-    "*": mossJsDescription(),
+    [LEVEL_AUTOMATIC]: mossJsDescription(LEVEL_AUTOMATIC, browserOnly),
+    "*": mossJsDescription(undefined, browserOnly),
   };
 }
 
-export function mossTools() {
+export function mossTools(browserOnly = browserOnlyEnv()) {
   return [
     {
       name: "js",
-      description: mossJsDescription(),
-      _meta: { [DESCRIPTION_BY_LEVEL_META]: mossDescriptionByLevel() },
+      description: mossJsDescription(undefined, browserOnly),
+      _meta: { [DESCRIPTION_BY_LEVEL_META]: mossDescriptionByLevel(browserOnly) },
       inputSchema: {
         type: "object",
         additionalProperties: false,

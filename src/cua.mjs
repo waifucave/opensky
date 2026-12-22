@@ -5,7 +5,7 @@ import { readChromeProfileName } from "./chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
-import { HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
+import { BROWSER_ONLY_MESSAGE, HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
 
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
@@ -87,6 +87,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function listApps() {
+    if (hooks.browserOnly === true) return [];
     const apps = await sky.list_apps();
     return apps.map((app) => ({
       displayName: app.displayName,
@@ -290,6 +291,9 @@ export function createDispatch(sky, hooks = {}) {
       return attachExtensionBrowser(...rest);
     },
     async dispatch(name, args = {}) {
+      if (hooks.browserOnly === true && (name === "app" || name === "computer" || name === "getApp")) {
+        throw new Error(BROWSER_ONLY_MESSAGE);
+      }
       if (name === "listApps" || name === "list_apps") return { value: await listApps() };
       if (name === "getState") {
         const apps = await listApps();

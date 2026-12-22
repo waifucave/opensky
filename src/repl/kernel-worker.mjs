@@ -192,7 +192,7 @@ function installNodeRepl() {
     cwd: process.cwd(),
     homeDir: homedir(),
     tmpDir: tmpdir(),
-    env: state.host === HOST_MOSS ? mossEnv : codexEnv,
+    env: state.host === HOST_MOSS ? (state.browserOnly === true ? Object.freeze({ OPENSKY_SURFACES: "browser" }) : mossEnv) : codexEnv,
     requestMeta: freezeMeta(state.meta),
     write(value, _itemId) { writeValue(value); },
     emitImage(image) {
@@ -385,7 +385,7 @@ function makeDocumentation() {
   return publish({
     get(name) {
       const level = levelOfMeta(state.meta);
-      if (name == null || name === "api") return guideFor(state.host, { level });
+      if (name == null || name === "api") return guideFor(state.host, { level, browserOnly: state.browserOnly === true });
       if (name === "confirmation" || name === "confirmation-policy") return state.host === HOST_MOSS ? mossConfirmationFor(level) : confirmationParagraph();
       throw new Error(`No document named ${name}`);
     },
@@ -831,6 +831,7 @@ parentPort.on("message", async (msg) => {
     state.target = msg.target ?? state.target;
     state.dirs = msg.dirs ?? [];
     state.host = msg.host ?? null;
+    state.browserOnly = msg.browserOnly === true;
     cua.computer.target = state.target;
     parentPort.postMessage({ op: "ready" });
     return;

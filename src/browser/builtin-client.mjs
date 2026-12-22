@@ -18,7 +18,7 @@ export function defaultBuiltinSocketPath({ env = process.env } = {}) {
  *  core broker hashes, so both ends meet. */
 export function builtinPipeName(socketPath) {
   let hash = 0x811c9dc5;
-  for (const ch of String(socketPath)) {
+  for (const ch of String(socketPath).replaceAll("\\", "/")) {
     hash ^= ch.codePointAt(0);
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }

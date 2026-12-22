@@ -79,7 +79,7 @@ export class BuiltinClient {
     const session = options.session ?? this.sessionOf();
     if (this.socket === null && !this.closing) {
       // The broker connects in on its own schedule; give it a brief chance, then say so plainly.
-      const deadline = Date.now() + (options.connectWaitMs ?? 3_000);
+      const deadline = Date.now() + (options.connectWaitMs ?? 10_000);
       while (this.socket === null && !this.closing && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 50));
       }

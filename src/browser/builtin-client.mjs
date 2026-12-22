@@ -165,6 +165,9 @@ export class BuiltinBrowser {
     this.viewport = { ...viewport };
     this.disconnected = false;
     this.pages = [];
+    // Act numbers are the browser's, never a tab's: they only ever rise in this process, so no act
+    // is ever mistaken for an earlier one after a tab is closed and another opened.
+    this.actSeq = 0;
     this.tabs = {
       new: (url) => this.#newTab(url),
       list: () => this.#list(),
@@ -233,7 +236,10 @@ class BuiltinTab {
     this.titleCache = made.title ?? "";
     this.viewport = made.viewport ?? browser.viewport;
     this.closed = false;
-    this.actSeq = 0;
+  }
+
+  nextAct() {
+    return ++this.browser.actSeq;
   }
 
   info() {
@@ -293,12 +299,12 @@ class BuiltinTab {
       if (!node) throw new SkyError("element_not_found", `No element_index ${target.element_index}`);
       point = { x: node.bounds.x + node.bounds.width / 2, y: node.bounds.y + node.bounds.height / 2, button: target.button, clickCount: target.clickCount };
     }
-    await this.#clickAt(point.x, point.y, point.button ?? "left", point.clickCount ?? 1, ++this.actSeq);
+    await this.#clickAt(point.x, point.y, point.button ?? "left", point.clickCount ?? 1, this.nextAct());
   }
 
   async type(text, options = {}) {
     this.#alive();
-    const act = ++this.actSeq;
+    const act = this.nextAct();
     if (options.selector) {
       const verdict = await this.#eval(`(${setFieldBySelector.toString()})(${JSON.stringify(options.selector)},${JSON.stringify(String(text))},"set")`);
       if (verdict === "ok") return;
@@ -351,7 +357,7 @@ class BuiltinTab {
   async press(key) {
     this.#alive();
     await this.#refuseSecureFocus();
-    const act = ++this.actSeq;
+    const act = this.nextAct();
     const parts = splitCombo(normalizeKeySpec(key));
     const mods = parts.filter((part) => MOD_KEY[part]);
     const keys = parts.filter((part) => !MOD_KEY[part]);

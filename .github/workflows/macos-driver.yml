@@ -15,6 +15,14 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+      # Node lists the global names a call adds in another place since then; the row about them holds on both.
+      - uses: actions/setup-node@v5
+        if: always()
+        with:
+          node-version: 26
+      - name: The js surface on a newer Node
+        if: always()
+        run: node --version && node --test test/surface.test.mjs
   swiftc:
     name: macOS driver
     runs-on: macos-latest

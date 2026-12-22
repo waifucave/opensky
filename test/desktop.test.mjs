@@ -1,7 +1,11 @@
 // MOSS mode on Windows and Linux: the words fit the system, and a computer where apps can't be used says why in one line while browser
 // tabs go on. The drivers themselves are proved on real windows (scripts/desktop-proof.mjs).
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { guardReady } from "../src/backends/desktop.mjs";
 import { DriverClient } from "../src/backends/driver-client.mjs";
 import { linuxNotReady } from "../src/backends/linux.mjs";
@@ -44,6 +48,31 @@ test("Linux: what is missing is said in one line, asked again each time, and onc
 test("a driver whose program isn't there: one line for the call, and the server goes on", async () => {
   const client = guardReady(new DriverClient("opensky-no-such-program", []), linuxNotReady);
   for (let i = 0; i < 2; i += 1) await assert.rejects(client.request("list_apps"), /^SkyError: Apps can't be used on this computer yet: OpenSky needs Python 3 \(python3\)\. Nothing was done\. Browser tabs work\.$/);
+});
+
+test("Linux: a host that runs as a service gets the desktop from the person's service manager, also when it starts later", { skip: process.platform === "win32" }, async () => {
+  const folder = mkdtempSync(path.join(tmpdir(), "osd-"));
+  const told = path.join(folder, "environment");
+  const manager = path.join(folder, "systemctl");
+  writeFileSync(manager, `#!/bin/sh\n[ "$1 $2" = "--user show-environment" ] && cat "${told}"\n`);
+  chmodSync(manager, 0o755);
+  writeFileSync(told, "HOME=/home/a\nLANG=C\n");
+  const driver = path.join(path.dirname(fileURLToPath(import.meta.url)), "../drivers/linux/driver.py");
+  const before = { ...process.env };
+  for (const name of ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]) delete process.env[name];
+  process.env.PATH = `${folder}${path.delimiter}${process.env.PATH}`;
+  const client = new DriverClient("python3", ["-u", driver]);
+  try {
+    assert.equal((await client.request("ping")).display, "");
+    writeFileSync(told, "HOME=/home/a\nDISPLAY=:77\nXAUTHORITY=/run/user/1000/auth\n");
+    assert.equal((await client.request("ping")).display, ":77");
+    writeFileSync(told, "DISPLAY=:78\n");
+    assert.equal((await client.request("ping")).display, ":77", "once joined, it stays");
+  } finally {
+    await client.close();
+    Object.assign(process.env, before);
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 test("Windows: a driver that can't start says so with PowerShell's own words", () => {

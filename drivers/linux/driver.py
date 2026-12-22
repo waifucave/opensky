@@ -76,6 +76,27 @@ def wayland_only():
     return bool(os.environ.get("WAYLAND_DISPLAY")) and not display()
 
 
+SESSION_NAMES = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP")
+
+
+def join_desktop():
+    """A host that runs as a service of the person's own has none of the desktop's names in its environment, and may have started before
+    the desktop did. The person's service manager is told them when the desktop starts, so it is asked, each time until there is one."""
+    if display() or os.environ.get("WAYLAND_DISPLAY"):
+        return
+    runtime = f"/run/user/{os.getuid()}"
+    if not os.environ.get("XDG_RUNTIME_DIR") and os.path.isdir(runtime):
+        os.environ["XDG_RUNTIME_DIR"] = runtime
+    try:
+        told = subprocess.run(["systemctl", "--user", "show-environment"], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    found = dict(line.split("=", 1) for line in told.splitlines() if "=" in line)
+    if found.get("DISPLAY") or found.get("WAYLAND_DISPLAY"):
+        # A value the manager had to quote is one no such name ever has.
+        os.environ.update({name: found[name] for name in SESSION_NAMES if found.get(name) and not found[name].startswith("$'")})
+
+
 def run(args, check=True, timeout=10):
     done = subprocess.run(args, check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if check and done.returncode != 0:
@@ -1073,6 +1094,7 @@ def handle(message):
     cmd = message.get("cmd")
     query = message.get("query")
     if cmd == "ping":
+        ready()
         return {"platform": "linux", "display": display(), "waylandOnly": wayland_only(), "atspi": Atspi is not None}
     if cmd == "list_apps":
         return list_apps()
@@ -1148,9 +1170,20 @@ def handle(message):
     return {"ok": True, "how": how}
 
 
-def main():
-    if Atspi is not None:
+accessibility_asked = False
+
+
+def ready():
+    """Joins the desktop, and has it switch accessibility on once there is one."""
+    global accessibility_asked
+    join_desktop()
+    if Atspi is not None and not accessibility_asked and (display() or os.environ.get("WAYLAND_DISPLAY")):
+        accessibility_asked = True
         enable_accessibility()
+
+
+def main():
+    ready()
     for line in sys.stdin:
         line = line.strip()
         if not line:

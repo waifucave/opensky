@@ -1,9 +1,9 @@
 import { SkyError } from "../errors.mjs";
-import { collectNodes, serializeDocument } from "./page-dom.mjs";
+import { collectNodes, focusedSecureField, serializeDocument } from "./page-dom.mjs";
 import { pngSize } from "../png.mjs";
 import { toPlaywrightCombo } from "../keys.mjs";
 import { ExtensionClient } from "./extension-client.mjs";
-import { ExtensionBrowser } from "./extension-session.mjs";
+import { ExtensionBrowser, FRAME_FOCUS_MESSAGE, SECURE_FIELD_MESSAGE } from "./extension-session.mjs";
 import { LISTENER_RETRY_CAP_MS } from "./native-host.mjs";
 
 /** Covers one full host retry gap, then the extension hello. */
@@ -245,12 +245,20 @@ class Tab {
   async type(text, options = {}) {
     this.#alive();
     if (options.selector) await this.playwright.click(options.selector);
+    await this.#refuseSecureFocus();
     await this.playwright.keyboard.type(String(text));
   }
 
   async press(key) {
     this.#alive();
+    await this.#refuseSecureFocus();
     await this.playwright.keyboard.press(toPlaywrightCombo(key));
+  }
+
+  async #refuseSecureFocus() {
+    const verdict = await this.playwright.evaluate(focusedSecureField);
+    if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+    if (verdict === "frame") throw new SkyError("not_allowed", FRAME_FOCUS_MESSAGE);
   }
 
   async scroll(options = {}) {

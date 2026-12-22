@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
-import { collectNodes, paragraphMentions, selectorPoint } from "../src/browser/page-dom.mjs";
+import { collectNodes, focusedSecureField, paragraphMentions, selectorPoint, serializeDocument } from "../src/browser/page-dom.mjs";
 
 function element(tag, rect, options = {}) {
   const node = {
@@ -295,4 +295,49 @@ test("a saved Wikipedia page keeps the heading and the lead paragraph", () => {
   assert.ok(headingAt < 5);
   assert.equal(paragraphMentions(nodes, "Ada Lovelace"), true);
   assert.ok(offscreenHeading > paragraphAt);
+});
+
+function field(tag, attrs, extra = {}) {
+  const node = element(tag, { x: 0, y: 0, width: 120, height: 20 }, { attrs, ...extra });
+  node.type = attrs.type ?? "";
+  node.attributes = Object.entries(attrs).map(([name, value]) => ({ name, value }));
+  return node;
+}
+
+test("typing into a password field is refused; an ordinary field works", () => {
+  const verdictFor = (focused) => run(focusedSecureField, { document: { activeElement: focused } })();
+  const password = field("input", { type: "password", value: "hunter2secret" });
+  assert.equal(verdictFor(password), "secure");
+  const card = field("input", { type: "text", autocomplete: "cc-number", value: "4111111111111111" });
+  assert.equal(verdictFor(card), "secure");
+  const code = field("input", { type: "text", autocomplete: "one-time-code", value: "123456" });
+  assert.equal(verdictFor(code), "secure");
+  const ordinary = field("input", { type: "text", value: "hello" });
+  assert.equal(verdictFor(ordinary), "");
+  const plain = field("textarea", {}, { text: "notes" });
+  plain.type = "";
+  assert.equal(verdictFor(plain), "");
+  const frame = field("iframe", { src: "https://js.stripe.com/frame.html" });
+  assert.equal(verdictFor(frame), "frame");
+});
+
+test("a snapshot and the page text leave a secure field's value out, and keep an ordinary field's words", () => {
+  const password = field("input", { type: "password", value: "hunter2secret", "aria-label": "Password" });
+  const search = field("input", { type: "search", value: "ordinary words", "aria-label": "Search" });
+  const cardArea = field("textarea", { autocomplete: "cc-number", "aria-label": "Card number" }, { text: "4111 1111 secret" });
+  cardArea.childNodes = [{ nodeType: 3, textContent: "4111 1111 secret" }];
+  const body = element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: [password, search, cardArea] });
+  body.attributes = [];
+  password.parentElement = body;
+  search.parentElement = body;
+  cardArea.parentElement = body;
+  const document = { body, documentElement: body };
+  const nodes = run(collectNodes, { document, window: { innerWidth: 800, innerHeight: 600 } })();
+  assert.equal(JSON.stringify(nodes).includes("hunter2secret"), false);
+  assert.equal(JSON.stringify(nodes).includes("4111 1111 secret"), false);
+  const html = run(serializeDocument, { document })();
+  assert.equal(html.includes("hunter2secret"), false);
+  assert.equal(html.includes("4111 1111 secret"), false);
+  assert.match(html, /value="ordinary words"/);
+  assert.equal(nodes.some((node) => node.name === "Search"), true);
 });

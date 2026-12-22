@@ -3,7 +3,10 @@ import { SkyError } from "../errors.mjs";
 import { normalizeKeySpec, splitCombo } from "../keys.mjs";
 import { pngSize } from "../png.mjs";
 import { assertPageUrl, CDP_EVENTS, isOpenskyGroup } from "./cdp-policy.mjs";
-import { collectNodes, selectorPoint, serializeDocument } from "./page-dom.mjs";
+import { collectNodes, focusedSecureField, selectorPoint, serializeDocument } from "./page-dom.mjs";
+
+export const SECURE_FIELD_MESSAGE = "That is a password or payment field. OpenSky never types into one or reads its value; ask the person to fill it in themselves.";
+export const FRAME_FOCUS_MESSAGE = "The focus is inside a frame on the page, which OpenSky cannot look into, so it could be a password or payment field. Click a field on the page itself, or pass its selector, and type again.";
 
 const MOD_BIT = { alt: 1, ctrl: 2, super: 4, shift: 8 };
 const MOD_KEY = {
@@ -245,12 +248,14 @@ class ExtensionTab {
       const point = await this.#selectorPoint(options.selector);
       await this.#clickAt(point.x, point.y, "left", 1);
     }
+    await this.#refuseSecureFocus();
     await this.#overlay();
     await this.#cdp("Input.insertText", { text: String(text) });
   }
 
   async press(key) {
     this.#alive();
+    await this.#refuseSecureFocus();
     await this.#overlay();
     const parts = splitCombo(normalizeKeySpec(key));
     const mods = parts.filter((part) => MOD_KEY[part]);
@@ -349,6 +354,12 @@ class ExtensionTab {
     if (this.stoppedByUser) {
       throw new SkyError("not_allowed", "the user stopped opensky from controlling this tab");
     }
+  }
+
+  async #refuseSecureFocus() {
+    const verdict = await this.#eval(`(${focusedSecureField.toString()})()`);
+    if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+    if (verdict === "frame") throw new SkyError("not_allowed", FRAME_FOCUS_MESSAGE);
   }
 
   async #ensureWorld() {

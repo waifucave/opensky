@@ -232,6 +232,61 @@ test("a js call drives a tab on the browser attach: open, snapshot, act, picture
   }
 });
 
+test("two sessions share one browser runtime but only ever see and drive their own tabs", async () => {
+  // MOSS serves every session from this one server process, so both sessions reach the same runtime
+  // (opened once, one listener) while each tab belongs to the session that opened it.
+  const made = [];
+  const makeTab = (label) => {
+    const tab = {
+      _url: "about:blank",
+      _title: label,
+      _closed: false,
+      info() { return { url: this._url, title: this._title, closed: this._closed }; },
+      async goto(url) { this._url = url; return url; },
+      async snapshot() { return `[0] link "in ${label}"`; },
+      async close() { this._closed = true; },
+    };
+    made.push(tab);
+    return tab;
+  };
+  const runtimeBrowser = { name: "extension", tabs: { new: async () => makeTab(`tab ${made.length + 1}`), list: async () => [] } };
+  const opened = [];
+  const mcp = await connect({ openBrowser: async (name) => { opened.push(name); return runtimeBrowser; } });
+  const jsAs = (session, code) => mcp.request("tools/call", { name: "js", arguments: { code }, _meta: { "moss/session": session } });
+  try {
+    const a = await jsAs("s_a", "const browser = await cua.browsers.get(\"extension\");\nconst tabA = await browser.tabs.new(\"https://a.example/\");\nnodeRepl.write(await tabA.snapshot());");
+    assert.equal(a.result.isError, false, textOf(a));
+    assert.match(textOf(a), /in tab 1/);
+    const b = await jsAs("s_b", "const tabB = await browser.tabs.new(\"https://b.example/\");\nnodeRepl.write(await tabB.snapshot());\nnodeRepl.write(JSON.stringify((await cua.listTabs()).map((t) => t.id)));");
+    assert.equal(b.result.isError, false, textOf(b));
+    assert.match(textOf(b), /in tab 2/);
+    assert.deepEqual(opened, ["extension"], "one runtime for both sessions, opened once");
+    assert.equal(made.length, 2);
+    const bLists = await jsAs("s_b", "nodeRepl.write(JSON.stringify(await cua.listTabs()));");
+    const bTabs = JSON.parse(textOf(bLists).trim());
+    assert.equal(bTabs.length, 1);
+    assert.match(bTabs[0].url, /b\.example/);
+    const bSteals = await jsAs("s_b", "await tabA.snapshot()");
+    assert.equal(bSteals.result.isError, true);
+    assert.match(textOf(bSteals), /Tab not found/);
+    const bGets = await jsAs("s_b", "await cua.getTab(tabA.id)");
+    assert.equal(bGets.result.isError, true);
+    assert.match(textOf(bGets), /Tab not found/);
+    const aStill = await jsAs("s_a", "nodeRepl.write(await tabA.snapshot());");
+    assert.equal(aStill.result.isError, false, textOf(aStill));
+    assert.match(textOf(aStill), /in tab 1/);
+    const aCloses = await jsAs("s_a", "await tabA.close(); nodeRepl.write(String((await cua.listTabs()).length));");
+    assert.equal(aCloses.result.isError, false, textOf(aCloses));
+    assert.match(textOf(aCloses), /0$/);
+    const bStill = await jsAs("s_b", "nodeRepl.write(await tabB.snapshot()); nodeRepl.write(String((await cua.listTabs()).length));");
+    assert.equal(bStill.result.isError, false, textOf(bStill));
+    assert.match(textOf(bStill), /in tab 2/);
+    assert.match(textOf(bStill), /1$/);
+  } finally {
+    mcp.close();
+  }
+});
+
 test("the description, the guide and every schema text avoid the old names", async () => {
   const mcp = await connect();
   try {

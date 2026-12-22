@@ -295,6 +295,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
   const messages = [];
   let hold = false;
   let badShot = false;
+  let secureFocus = false;
   let child;
   t.after(() => {
     child?.kill();
@@ -372,7 +373,8 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       assert.equal(params.contextId, 3);
       const expression = params.expression;
       let value = null;
-      if (expression.includes("outerHTML") || expression.includes("serialize")) value = "<html><body>ok</body></html>";
+      if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
+      else if (expression.includes("outerHTML") || expression.includes("serialize")) value = "<html><body>ok</body></html>";
       else if (expression.includes("document.readyState")) value = "complete";
       else if (expression.includes("document.title")) value = "Example";
       else if (expression.includes("location.href")) value = "https://example.com/";
@@ -508,6 +510,17 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     badShot = true;
     await assert.rejects(() => tab.screenshot(), (error) => error.code === "screenshot_size");
     badShot = false;
+    secureFocus = true;
+    await assert.rejects(
+      () => tab.type("hunter2"),
+      (error) => error.code === "not_allowed" && /password or payment field/.test(error.message) && /fill it in themselves/.test(error.message),
+    );
+    await assert.rejects(
+      () => tab.press("Enter"),
+      (error) => error.code === "not_allowed" && /password or payment field/.test(error.message),
+    );
+    secureFocus = false;
+    await tab.type("ordinary words");
     const listed = await browser.tabs.list();
     assert.deepEqual(listed.map((item) => item.tabKey), ["41"]);
 

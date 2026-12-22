@@ -139,12 +139,12 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 - A result shows element lists first, then pictures, then your written text.`;
 
 const MOSS_BROWSER_SECTION = `### Web pages, in the user's browser
-- \`const browser = await cua.browsers.get("extension")\`: the user's own Chromium browser through Winter for Chrome. It opens background tabs of its own in a group named "opensky · …" and never touches the user's own tabs or brings a tab forward. \`cua.listBrowsers()\` lists it; a first failure saying Winter for Chrome is not connected means its host is not installed or its popup switch "Let opensky use this browser too" is off: tell the user, do not retry in a loop.
-- \`const tab = await browser.tabs.new(url)\`: opens a tab and prints its snapshot. \`tab.snapshot()\` returns the page's numbered elements; \`tab.screenshot()\` shows a picture and returns \`{ width, height, mimeType }\`; \`tab.content()\` returns the page's text.
-- Act, then snapshot again: \`tab.click({ selector })\`, \`tab.click({ x, y })\` or \`tab.click(elementIndex)\` from a snapshot; \`tab.type(text, { selector })\`; \`tab.press(key)\`; \`tab.scroll({ deltaY })\` or \`{ direction, pages }\`; \`tab.wait({ selector })\` or \`{ ms }\`; \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.close()\`.
-- Keep tab handles in top-level consts; they stay usable in later calls and after \`js_reset\`. \`cua.listTabs()\` and \`cua.createBrowserTab("extension", url)\` do the same job.
-- Sign-in and password steps follow the confirmation rules below; never type into a password field yourself.
-- This is this Mac's browser. For a page in MOSS's browser panel, on the person's phone, or on another environment, use the Browser tool instead.`;
+- \`const browser = await cua.browsers.get("extension")\`: the user's Chromium browser through Winter for Chrome, in background tabs of its own ("opensky · …"); it never touches the user's own tabs or brings one forward. Not connected (host missing, or the popup switch "Let opensky use this browser too" off): tell the user once, then use the Browser tool instead. Tabs are this session's own; \`cua.listTabs()\` lists only yours.
+- \`const tab = await browser.tabs.new(url)\`: opens a tab, prints its snapshot. \`tab.snapshot()\` numbered elements; \`tab.screenshot()\` a picture, returns \`{ width, height, mimeType }\`; \`tab.content()\` the page's text.
+- Act, then snapshot again: \`tab.click({ selector })\`, \`{ x, y }\` or a snapshot elementIndex; \`tab.type(text, { selector })\`; \`tab.press(key)\`; \`tab.scroll({ deltaY })\`; \`tab.wait({ selector })\` or \`{ ms }\`; \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.close()\`.
+- Keep handles in top-level consts; usable in later calls and after \`js_reset\`.
+- Password and payment fields: OpenSky never reads or types into one. Snapshot and page text leave their values out, typing is refused with a plain sentence, and the person fills those in themselves. Other sign-in steps follow the confirmation rules below.
+- This is this Mac's browser, and the first place for ordinary web work here. For a page in MOSS's browser panel, on the person's phone, or on another environment, use the Browser tool instead.`;
 
 const MOSS_LINES = {
   state: "- `cua.getState()`: `{ apps, browsers }`; browsers lists this Mac's browser attach (`extension`).",

@@ -71,6 +71,21 @@ export function createDispatch(sky, hooks = {}) {
     hooks.noteBrowser?.(browserId);
   }
 
+  // MOSS serves every session from this one process (one channel per plugin server, the caller per
+  // request): the calling session rides each js call as `_meta["moss/session"]`, and a tab belongs to
+  // the session that opened it. Another session's tab is answered exactly as a tab that does not exist.
+  // A call with no session key (a library caller, Codex mode) owns nothing and is refused nothing.
+  function callerKey() {
+    const meta = sky.currentCallMeta;
+    const value = meta && typeof meta === "object" ? meta["moss/session"] : undefined;
+    return typeof value === "string" && value ? value : null;
+  }
+
+  function ownsTab(tab) {
+    const caller = callerKey();
+    return tab.owner == null || caller == null || tab.owner === caller;
+  }
+
   async function listApps() {
     const apps = await sky.list_apps();
     return apps.map((app) => ({
@@ -97,7 +112,7 @@ export function createDispatch(sky, hooks = {}) {
       type: browser.type,
     };
     if (withTabs) row.tabs = mossBrowser && browser.id === "extension"
-      ? [...tabs.values()].filter((tab) => tab.browserId === browser.id).map(publicTab)
+      ? [...tabs.values()].filter((tab) => tab.browserId === browser.id && ownsTab(tab)).map(publicTab)
       : [];
     return row;
   }
@@ -196,6 +211,7 @@ export function createDispatch(sky, hooks = {}) {
     const tab = {
       id,
       browserId: browser.id,
+      owner: callerKey(),
       url: typeof page?.url === "string" ? page.url : (url ?? "about:blank"),
       title: typeof page?.title === "string" ? page.title : "",
       page,
@@ -211,7 +227,8 @@ export function createDispatch(sky, hooks = {}) {
 
   function requireTab(ref) {
     const id = typeof ref === "string" ? ref : ref?.id ?? ref?.tabId;
-    const tab = id ? tabs.get(String(id)) : null;
+    const found = id ? tabs.get(String(id)) : null;
+    const tab = found && ownsTab(found) ? found : null;
     if (!tab) throw new Error(mossBrowser ? `Tab not found: ${id}. cua.listTabs() lists this session's tabs.` : "Tab not found in browser 1.");
     noteBrowser(tab.browserId);
     return tab;
@@ -303,7 +320,7 @@ export function createDispatch(sky, hooks = {}) {
       }
       if (name === "listTabs") {
         if (moss && !mossBrowser) return { value: [] };
-        return { value: [...tabs.values()].map((tab) => publicTab(refreshTab(tab))) };
+        return { value: [...tabs.values()].filter(ownsTab).map((tab) => publicTab(refreshTab(tab))) };
       }
       if (name === "tab") {
         refuseBrowser();

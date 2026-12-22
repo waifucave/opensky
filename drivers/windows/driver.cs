@@ -642,6 +642,24 @@ namespace OpenSky {
       while (true) { if (done()) return true; if (DateTime.UtcNow >= deadline) return false; Thread.Sleep(20); }
     }
 
+    // The field's text with `value` put where its caret or selection is. null when that place is not known; the text is
+    // then typed in front, where the app itself knows it.
+    static string Inserted(AutomationElement element, string before, string value) {
+      if (before.Length == 0) return value;
+      object pattern;
+      if (!element.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return null;
+      try {
+        var text = (TextPattern)pattern;
+        var selection = text.GetSelection();
+        if (selection.Length != 1) return null;
+        var lead = text.DocumentRange.Clone();
+        lead.MoveEndpointByRange(TextPatternRangeEndpoint.End, selection[0], TextPatternRangeEndpoint.Start);
+        int start = (lead.GetText(-1) ?? "").Length, length = (selection[0].GetText(-1) ?? "").Length;
+        if (start + length > before.Length || before.Substring(start, length) != (selection[0].GetText(-1) ?? "")) return null;
+        return before.Substring(0, start) + value + before.Substring(start + length);
+      } catch (InvalidOperationException) { return null; }
+    }
+
     static string TypeText(AppInfo app, string value) {
       if (value.Length == 0) return "background";
       var target = TypingTarget(app);
@@ -654,9 +672,10 @@ namespace OpenSky {
           if (before == null || Until(() => TextOf(target) != before, 1500)) return "background";
         }
         object pattern;
-        if (before != null && target.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && !((ValuePattern)pattern).Current.IsReadOnly) {
-          ((ValuePattern)pattern).SetValue(before + value);
-          if (Until(() => (TextOf(target) ?? "").Contains(value.Trim()), 800)) return "background";
+        var wanted = before == null ? null : Inserted(target, before, value);
+        if (wanted != null && target.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && !((ValuePattern)pattern).Current.IsReadOnly) {
+          ((ValuePattern)pattern).SetValue(wanted);
+          if (Until(() => TextOf(target) == wanted, 800)) return "background";
         }
       }
       Foreground(app);

@@ -36,6 +36,11 @@ const start = (program, args) => { const child = spawn(program, args, { stdio: "
 // ---- the server, as a host uses it
 
 const sky = await createSky({ captureRoot: path.join(out, "shots") });
+if (mac) {
+  // Without both permissions macOS would ask for them; this run never makes it ask.
+  const state = await sky.backend.doctor();
+  if (!state.accessibility || !state.screenRecording) { console.log(`the helper lacks a permission: ${JSON.stringify(state)}`); process.exit(2); }
+}
 const store = createMemoryAccessHost((request) => { console.log(`  card: ${request.kind} ${request.id} "${request.name}"`); return "session"; });
 const input = new PassThrough();
 const output = new PassThrough();
@@ -165,6 +170,12 @@ const web = [
     must(/saved Ada/.test(text), "the page did not change");
     return "the page says saved Ada";
   }],
+  ["select part of a field and type over it", "any", async () => {
+    const { text } = await js(`${FIND} await app.selectText(lineOf(await list(), /(field|entry|area)[^\\n]*Name/), 'da'); await app.typeText('nn'); await new Promise((done) => setTimeout(done, 300)); nodeRepl.write(await list());`);
+    const field = text.split("\n").find((line) => /(field|entry|area).*Name/.test(line)) ?? "";
+    must(/Ann\b/.test(field) && !/Ada/.test(field), `the field says: ${field}`);
+    return "Ada became Ann";
+  }],
   ["scroll a page", "any", async () => {
     const { text } = await js("await app.scroll([300, 300], 'down', 1); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());");
     must(/scrolled down/.test(text), "the page did not move");
@@ -228,6 +239,8 @@ try {
     }]] }));
     execFileSync("open", ["-g", files]);
     await app("Finder", "Finder", { ready: 2000, steps: folder, shows: /second/ });
+    // The Finder stays; this run's window goes, and only when it is the one in hand.
+    await js(`${FIND} const shown = await list(); if (/second/.test(shown)) await app.click(lineOf(shown, /close button/));`).catch((error) => console.log(`the Finder window stays open: ${error.message}`));
     await mine("Google Chrome", async () => {
       execFileSync("open", ["-g", "-n", "-a", "Google Chrome", "--args", `--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`]);
       await app("Chrome", "com.google.Chrome", { ready: 8000, steps: web, shows: /OpenSky page/ });

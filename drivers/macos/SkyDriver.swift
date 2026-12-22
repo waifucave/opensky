@@ -1634,9 +1634,14 @@ func combo(from message: [String: Any]) -> (CGEventFlags, [(String, Int?)]) {
 
 var keyedPids = Set<pid_t>()
 
+/// When this helper last posted input of any kind, so that its own events are never taken for the person's.
+var lastOwnInput = -1.0
+func noteOwnInput() { lastOwnInput = ProcessInfo.processInfo.systemUptime }
+
 func post(_ event: CGEvent?, _ pid: pid_t) {
     guard let event else { return }
     event.postToPid(pid)
+    noteOwnInput()
 }
 
 func appIsFrontmost(_ app: NSRunningApplication) -> Bool {
@@ -1662,6 +1667,7 @@ func mayPostKeyEvents(_ app: NSRunningApplication) -> Bool {
 func postKeyEvent(_ event: CGEvent?, _ pid: pid_t) {
     guard let event, pid > 0 else { return }
     event.postToPid(pid)
+    noteOwnInput()
     keyedPids.insert(pid)
 }
 
@@ -6247,7 +6253,6 @@ func setOverlay(_ active: Bool) {
 let personQuietSeconds = 0.8
 /// Input this helper posts reaches the same counter as the person's; anything later than this is theirs.
 let ownInputMargin = 0.15
-var lastOwnInput = -1.0
 var foregroundHeld: [(CGKeyCode, Bool)] = []
 
 /// Whether the last input on this Mac was the person's and is recent. `sinceAny` is seconds since any input,
@@ -6270,7 +6275,7 @@ func leaveAppToPerson(_ app: NSRunningApplication) throws {
 
 func postForeground(_ event: CGEvent?) {
     event?.post(tap: .cghidEventTap)
-    lastOwnInput = ProcessInfo.processInfo.systemUptime
+    noteOwnInput()
 }
 
 func rectDictionary(_ rect: CGRect) -> [String: Any] {

@@ -724,29 +724,37 @@ def typing_target(app):
 
 
 def replace_selection(node, value):
-    """Puts `value` where the field's caret or selection is, through its own text interface."""
+    """Puts `value` where the field's caret or selection is, through its own text interface. True only when the field then
+    holds exactly that; False leaves the typing to the foreground, where the app itself knows the place."""
     before = full_text(node)
     try:
-        caret = Atspi.Text.get_caret_offset(node)
+        start = end = Atspi.Text.get_caret_offset(node)
         if Atspi.Text.get_n_selections(node) > 0:
-            chosen_range = Atspi.Text.get_selection(node, 0)
-            if chosen_range.end_offset > chosen_range.start_offset:
-                Atspi.EditableText.delete_text(node, chosen_range.start_offset, chosen_range.end_offset)
-                caret = chosen_range.start_offset
-        caret = len(before) if caret is None or caret < 0 else caret
-        if value:
-            Atspi.EditableText.insert_text(node, caret, value, len(value.encode("utf-8")))
+            marked = Atspi.Text.get_selection(node, 0)
+            start, end = marked.start_offset, marked.end_offset
     except Exception:
         return False
-    if not until(lambda: full_text(node) != before, 0.4):
-        # Browsers take a field's whole text, not an insertion.
-        safe(lambda: node.set_text_contents(before[:caret] + value + before[caret:]))
-        if not until(lambda: full_text(node) != before, 0.4):
+    if start < 0 or end < start or end > len(before):
+        if before:
             return False
-    try:
-        node.set_caret_offset(caret + len(value))
-    except Exception:
-        pass
+        start = end = 0
+    wanted = before[:start] + value + before[end:]
+    if wanted == before:
+        return True
+
+    def insert():
+        if end > start:
+            Atspi.EditableText.delete_text(node, start, end)
+        if value:
+            Atspi.EditableText.insert_text(node, start, value, len(value.encode("utf-8")))
+
+    safe(insert)
+    if not until(lambda: full_text(node) == wanted, 0.4):
+        # Browsers take a field's whole text, not an insertion.
+        safe(lambda: node.set_text_contents(wanted))
+        if not until(lambda: full_text(node) == wanted, 0.4):
+            return False
+    safe(lambda: node.set_caret_offset(start + len(value)))
     return True
 
 

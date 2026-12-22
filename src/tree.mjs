@@ -704,6 +704,7 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   if (states.includes("disabled")) flags.push("disabled");
   if (states.includes("settable") || states.includes("editable") || ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric)) flags.push("settable");
   if (states.includes("expanded")) flags.push("expanded");
+  if (node.showsSelected === true) flags.push("selected");
   if ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
   const described = ["checkbox", "color well", "combo box"].includes(role);

@@ -131,6 +131,14 @@ def desktop_entries():
     return found
 
 
+def program_of(pid):
+    """The program file a process runs. Its command line can be rewritten by the program itself."""
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return (command_of(pid) or [""])[0]
+
+
 def command_of(pid):
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as source:
@@ -157,7 +165,7 @@ def identity(pid, name):
     if pid in identities:
         return identities[pid]
     command = command_of(pid)
-    program = command[0] if command else ""
+    program = program_of(pid)
     script = next((part for part in command[1:] if os.path.isabs(part) and os.path.isfile(part)), "") if os.path.basename(program).startswith(INTERPRETERS) else ""
     folded = window_class(pid).casefold()
     base = os.path.basename(program).casefold()
@@ -219,7 +227,7 @@ def matches(app, query):
     if not needle:
         return False
     folded = needle.casefold()
-    program = (app.get("exec") or command_of(app.get("pid")) or [""])[0]
+    program = app["exec"][0] if app.get("exec") else program_of(app.get("pid"))
     values = [app.get("id"), app.get("displayName"), app.get("path"), app.get("title"), os.path.basename(program), program]
     if any(value and value.casefold() == folded for value in values):
         return True

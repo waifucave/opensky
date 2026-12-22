@@ -147,8 +147,8 @@ const web = [
     must(/Ada/.test(text), "the text did not arrive");
     return "Ada is in the field";
   }],
-  ["press a button", "background", async () => {
-    const { text } = await js(`${FIND} await app.click(lineOf(await list(), /button.*Save|Save.*button/i)); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());`);
+  ["press a button", "any", async () => {
+    const { text } = await js(`${FIND} await app.click(lineOf(await list(), /button Save/)); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());`);
     must(/saved Ada/.test(text), "the page did not change");
     return "the page says saved Ada";
   }],
@@ -210,7 +210,7 @@ try {
   const electron = flag("--electron");
   if (electron) {
     start(electron, [...(windows ? [] : ["--no-sandbox"]), "--force-renderer-accessibility", out]);
-    await app("Electron app", windows ? "electron.exe" : "OpenSky page", { ready: 8000, steps: web });
+    await app("Electron app", windows ? "electron.exe" : electron, { ready: 8000, steps: web });
   }
   console.log("== Foreground mode");
   await personInFront();

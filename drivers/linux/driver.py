@@ -286,7 +286,7 @@ def awake(entry):
         return bool(found)
 
     if not until(built, 10):
-        fail("app_unreadable", f"{entry['displayName']} is open but gives no accessibility tree")
+        fail("app_unreadable", f"{entry['displayName']} is open, but it was started before accessibility was on, so it can't be read. Once the person has closed and opened it again, it can.")
     until(lambda: not is_loading(build_tree(found[0])), 2)
     return found[0]
 

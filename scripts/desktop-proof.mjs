@@ -149,6 +149,11 @@ const FIND = "const lineOf = (list, words) => { const line = list.split('\\n').f
 
 // ---- the apps
 
+/** The windows a class has on the screen (Linux). */
+function windowsOf(name) {
+  try { return execFileSync("xdotool", ["search", "--onlyvisible", "--class", name], { encoding: "utf8" }).split("\n").filter(Boolean); } catch { return []; }
+}
+
 async function app(label, query, { ready = 0, steps, shows, alone }) {
   console.log(`== ${label}`);
   if (ready) await pause(ready);
@@ -302,7 +307,9 @@ try {
     start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", "--force-renderer-accessibility", `file://${page}`]);
     // A browser is one process with the rest under it, which say their part in `--type=`.
     const browsers = () => execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => /^\/opt\/google\/chrome\/chrome( |$)/.test(line) && !line.includes("--type=")).length;
-    await app("Chrome", "google-chrome", { ready: 10000, steps: web, alone: browsers });
+    // The first start on a fresh machine can take longer than any fixed wait.
+    for (const until = Date.now() + 60000; Date.now() < until && !windowsOf("google-chrome").length;) await pause(500);
+    await app("Chrome", "google-chrome", { ready: 3000, steps: web, alone: browsers });
   }
   const electron = flag("--electron");
   if (electron && !mac) {

@@ -84,20 +84,21 @@ Password fields are never read or typed into, in an attached app or in the foreg
 
 ## What works where
 
-"Background" leaves the person's pointer, keyboard and front window alone. The Windows and Linux rows were run on GitHub's runners by `scripts/desktop-proof.mjs` (workflow `Desktop`), with another window in front whose text box had to stay empty; "brief" means the app came to the front by itself for a moment and the person's window was put back.
+"Background" leaves the person's pointer, keyboard and front window alone. The rows were run by `scripts/desktop-proof.mjs`, for Windows and Linux on GitHub's runners (workflow `Desktop`) and for macOS on a Mac with Stage Manager on, with another window in front whose text box had to stay empty; "brief" means the app came to the front by itself for a moment and the person's window was put back.
 
 | | macOS | Windows | Linux (X11) |
 |---|---|---|---|
 | Read, and a picture while covered | background | background | background |
 | Press a button | background | background; browsers and Electron: brief | background |
 | Type, select, paste in a plain text editor | background | background | background |
-| Type into a web page's field | background when the field takes text | brief | foreground |
+| Type into a web page's field | background; Safari: brief at times; an editor that draws its own text (Visual Studio Code): brief | brief | foreground |
 | Select a file in the file manager | background | brief | Thunar lists no files: a point in the picture, foreground |
-| Scroll | background | browsers and Electron: brief | background in browsers and Electron |
-| Drag, right and double clicks, most shortcuts | clicks and drags in the background; a shortcut that is in the app's menus too, others need the app in front | foreground | foreground |
-| Apps with no accessibility interface (games, canvases) | points in the picture | foreground | foreground |
+| Scroll | background; a page without a scroll bar (Chrome): brief, by its keys | browsers and Electron: brief | background in browsers and Electron |
+| Shortcuts | brief | foreground | foreground |
+| Drag, right and double clicks | sent to the app from behind (not run on macOS) | foreground | foreground |
+| Apps with no accessibility interface (games, canvases) | points in the picture (not run on macOS) | foreground | foreground |
 
-The macOS column is what the driver is built to do; `scripts/desktop-proof.mjs` has not run through on a Mac's screen yet.
+Run on macOS: TextEdit, Calculator, Finder, Preview, Chrome, Safari, Visual Studio Code, and a small program without a bundle id.
 
 Run on Windows: Notepad, File Explorer, Chrome, Edge, and a small Electron app. Run on Linux: Mousepad, Thunar, Chrome, and the same Electron app. Nothing else was.
 

@@ -738,8 +738,11 @@ def replace_selection(node, value):
             Atspi.EditableText.insert_text(node, caret, value, len(value.encode("utf-8")))
     except Exception:
         return False
-    if not until(lambda: full_text(node) != before, 0.6):
-        return False
+    if not until(lambda: full_text(node) != before, 0.4):
+        # Browsers take a field's whole text, not an insertion.
+        safe(lambda: node.set_text_contents(before[:caret] + value + before[caret:]))
+        if not until(lambda: full_text(node) != before, 0.4):
+            return False
     try:
         node.set_caret_offset(caret + len(value))
     except Exception:
@@ -803,6 +806,13 @@ def scroll(app, message):
         inside = [item for item, _, _ in items if (rect := extents(item)) and rect["width"] > 0 and rect["x"] <= x < rect["x"] + rect["width"] and rect["y"] <= y < rect["y"] + rect["height"]]
         areas = list(reversed(inside))
     for area in areas:
+        # A web page offers scrolling as actions of its own.
+        names = action_names(area)
+        wanted = f"scroll{direction.capitalize()}"
+        if wanted in names:
+            done = [safe(lambda: area.do_action(names.index(wanted))) for _ in range(max(1, min(50, round(pages))))]
+            if all(done):
+                return "background"
         for index in range(min(safe(area.get_child_count) or 0, 50)):
             bar = safe(lambda: area.get_child_at_index(index))
             if bar is None or safe(bar.get_role_name) != "scroll bar":

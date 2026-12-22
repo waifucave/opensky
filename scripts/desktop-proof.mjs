@@ -138,7 +138,11 @@ const editor = [
     must(text.includes("pasted"), "the paste did not arrive");
     return "pasted text is there";
   }],
-  ["a shortcut (undo)", "any", async () => { await js("await app.pressKey('ctrl+z');"); return ""; }],
+  ["a shortcut (undo)", "any", async () => {
+    const { text } = await js("const had = await list(); await app.pressKey('ctrl+z'); await new Promise((done) => setTimeout(done, 400)); nodeRepl.write(String(had !== await list()));");
+    must(/true/.test(text), "the text did not change");
+    return "the last change is undone";
+  }],
 ];
 
 const web = [
@@ -152,7 +156,11 @@ const web = [
     must(/saved Ada/.test(text), "the page did not change");
     return "the page says saved Ada";
   }],
-  ["scroll a page", "any", async () => { await js(`${FIND} await app.scroll([300, 300], 'down', 1);`); return ""; }],
+  ["scroll a page", "any", async () => {
+    const { text } = await js("await app.scroll([300, 300], 'down', 1); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());");
+    must(/scrolled down/.test(text), "the page did not move");
+    return "the page says scrolled down";
+  }],
   ["a password field is not read", "read", async () => {
     const { text } = await js("nodeRepl.write(await list());");
     must(/Secret/.test(text), "the field is not in the list");

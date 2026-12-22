@@ -29,6 +29,9 @@ jobs:
           node scripts/desktop-proof.mjs --out "$RUNNER_TEMP/proof" --electron "$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
           S
           xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/session.sh"
+      - name: Asking, and the browser attach, on Linux
+        if: always()
+        run: node --test test/access.test.mjs test/extension-host.test.mjs test/builtin.test.mjs
       - name: The fixture suite
         if: always()
         run: xvfb-run -a dbus-run-session -- bash -c 'openbox >/dev/null 2>&1 & sleep 1; node --test test/linux.test.mjs'
@@ -61,6 +64,10 @@ jobs:
       - name: Drive ordinary apps
         shell: pwsh
         run: node scripts/desktop-proof.mjs --out "$env:RUNNER_TEMP\proof" --electron "$env:RUNNER_TEMP\electron\node_modules\electron\dist\electron.exe"
+      - name: Asking, and the browser attach, on Windows
+        if: always()
+        shell: pwsh
+        run: node --test test/access.test.mjs test/extension-host.test.mjs test/builtin.test.mjs
       - if: always()
         shell: bash
         run: cat "$RUNNER_TEMP/proof/proof.md" >> "$GITHUB_STEP_SUMMARY" || true

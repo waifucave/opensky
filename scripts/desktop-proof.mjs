@@ -318,21 +318,6 @@ try {
     start(electron, [...(windows ? [] : ["--no-sandbox"]), "--force-renderer-accessibility", out]);
     await app("Electron app", windows ? "electron.exe" : electron, { ready: 8000, steps: web });
   }
-  if (!flag("--only") || flag("--only").includes("Foreground")) {
-  console.log("== Foreground mode");
-  await personInFront();
-  await row("Foreground mode", "picture, click and type in what is in front", "foreground", async () => {
-    const { text, pictures } = await js("const state = await cua.screen.getState(); await cua.screen.getScreenshot(); nodeRepl.write(state);");
-    must(pictures.length === 1, "no picture of the screen");
-    writeFileSync(path.join(out, "screen.png"), Buffer.from(pictures[0].data, "base64"));
-    must(/In front: /.test(text), text.slice(0, 200));
-    const front = await sky.screenFront();
-    await js(`await cua.screen.click([${Math.round(front.window.x + front.window.width / 2)}, ${Math.round(front.window.y + front.window.height / 2)}]); await cua.screen.typeText('typed in front');`);
-    await pause(600);
-    must(readFileSync(personFile, "utf8") === "typed in front", `the box holds: ${readFileSync(personFile, "utf8")}`);
-    must(store.cards.filter((card) => card.kind === "foreground").length === 1, "not one foreground card");
-    return "the text arrived; one foreground card";
-  });
   await row("Each app", "its own icon, for the card", "read", async () => {
     const said = [];
     for (const { id } of store.cards.filter((card) => card.kind === "app")) {
@@ -349,6 +334,21 @@ try {
       said.push(`${id}: ${picture ? `${picture.readUInt32BE(16)} px, ${picture.length} bytes` : "none"}`);
     }
     return said.join("; ");
+  });
+  if (!flag("--only") || flag("--only").includes("Foreground")) {
+  console.log("== Foreground mode");
+  await personInFront();
+  await row("Foreground mode", "picture, click and type in what is in front", "foreground", async () => {
+    const { text, pictures } = await js("const state = await cua.screen.getState(); await cua.screen.getScreenshot(); nodeRepl.write(state);");
+    must(pictures.length === 1, "no picture of the screen");
+    writeFileSync(path.join(out, "screen.png"), Buffer.from(pictures[0].data, "base64"));
+    must(/In front: /.test(text), text.slice(0, 200));
+    const front = await sky.screenFront();
+    await js(`await cua.screen.click([${Math.round(front.window.x + front.window.width / 2)}, ${Math.round(front.window.y + front.window.height / 2)}]); await cua.screen.typeText('typed in front');`);
+    await pause(600);
+    must(readFileSync(personFile, "utf8") === "typed in front", `the box holds: ${readFileSync(personFile, "utf8")}`);
+    must(store.cards.filter((card) => card.kind === "foreground").length === 1, "not one foreground card");
+    return "the text arrived; one foreground card";
   });
   }
 } catch (error) {

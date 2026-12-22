@@ -15,7 +15,7 @@ npx playwright install chromium-headless-shell
 
 Playwright's headless Chromium is a separate download from the `chromium` browser package. `browsers.get("chromium")` and the browser tests need that shell.
 
-Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `gir1.2-gtk-3.0`, `xdotool`, `xclip`, `libxss1` and `libxcomposite1`. In a Wayland-only session, pointing, free typing and pictures end with a plain error; acts through the accessibility interface are not run there yet.
+Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `gir1.2-gtk-3.0`, `xdotool`, `xclip`, `libxss1` and `libxcomposite1`. In a Wayland session, also one that runs X11 programs beside its own, pointing, free typing and pictures end with a plain error. Reading an app and acting through its accessibility interface work there; `test/wayland.test.mjs` runs that with Mousepad under Weston on GitHub's runner. No GNOME or KDE session was run.
 
 Windows needs nothing beyond Windows PowerShell 5.1, which compiles the driver (`drivers/windows/driver.cs`) when it starts.
 
@@ -238,7 +238,7 @@ npx playwright install chromium-headless-shell
 
 ## Gaps
 
-- Linux foreground input is XTest through xdotool. A grab by the window manager can still see a Super chord. Wayland has no foreground here.
+- Linux foreground input is XTest through xdotool. A grab by the window manager can still see a Super chord. A Wayland session has no foreground here, also where it runs X11 programs beside its own.
 - Windows: an app running as administrator takes no input from a program that is not. Not run: packaged apps, several displays, scaling above 100%, and a person typing at the same time.
 - macOS foreground mode and the password rule in native apps compile and pass the helper's self-test, but have not run on a screen: the test helper has no permissions yet.
 - Anthropic `zoom`, cursor position, and mouse down or up are refused.

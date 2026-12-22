@@ -6,8 +6,8 @@ pointer, keyboard and front window alone. Only when the app offers no way to do 
 the front and XTest (xdotool) move the real pointer and keyboard. Every reply to an act says which it was:
 "background" or "foreground".
 
-The foreground needs X11. In a Wayland-only session AT-SPI still reads apps and acts on them; pointing, free
-typing and pictures are answered with a plain error.
+The foreground needs an X11 session. In a Wayland session, also one that runs X11 programs, AT-SPI still reads
+apps and acts on them; pointing, free typing and pictures are answered with a plain error.
 """
 
 from __future__ import annotations
@@ -73,8 +73,9 @@ def display():
     return os.environ.get("DISPLAY") or ""
 
 
-def wayland_only():
-    return bool(os.environ.get("WAYLAND_DISPLAY")) and not display()
+def wayland():
+    """A Wayland session. It mostly has an X11 display as well, for older programs: what XTest and X11 say there holds for those alone."""
+    return bool(os.environ.get("WAYLAND_DISPLAY"))
 
 
 SESSION_NAMES = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP")
@@ -83,7 +84,7 @@ SESSION_NAMES = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_A
 def join_desktop():
     """A host that runs as a service of the person's own has none of the desktop's names in its environment, and may have started before
     the desktop did. The person's service manager is told them when the desktop starts, so it is asked, each time until there is one."""
-    if display() or os.environ.get("WAYLAND_DISPLAY"):
+    if display() or wayland():
         return
     runtime = f"/run/user/{os.getuid()}"
     if not os.environ.get("XDG_RUNTIME_DIR") and os.path.isdir(runtime):
@@ -401,13 +402,15 @@ def window_of(app, title=None):
 
 
 def active_window():
-    if not display() or not which("xdotool"):
+    if not display() or wayland() or not which("xdotool"):
         return None
     done = run(["xdotool", "getactivewindow"], check=False)
     return done.stdout.strip() if done.returncode == 0 else None
 
 
 def gdk():
+    if wayland():
+        fail("wayland_session", "OpenSky takes no pictures in a Wayland session. The app's element list says what is in its window.")
     if not display():
         fail("no_display", "Pictures and pointing need an X11 session; this one has none.")
     try:
@@ -425,7 +428,7 @@ redirected = set()
 
 def keep_contents(window):
     """Asks the X server to keep this window's own picture, so it can be taken while other windows cover it."""
-    if window in redirected or not display():
+    if window in redirected or not display() or wayland():
         return
     redirected.add(window)
     try:
@@ -603,8 +606,8 @@ def is_loading(tree):
 
 
 def need_pointer():
-    if wayland_only():
-        fail("wayland_session", "This act needs the pointer or free typing, which a Wayland-only session does not offer here. The app's own actions and text fields still work.")
+    if wayland():
+        fail("wayland_session", "This needs the mouse or the keyboard, which OpenSky can't use in a Wayland session. An app's own buttons and text fields still work.")
     if not display():
         fail("no_display", "DISPLAY is not set")
     if not which("xdotool"):
@@ -1128,7 +1131,7 @@ def handle(message):
     query = message.get("query")
     if cmd == "ping":
         ready()
-        return {"platform": "linux", "display": display(), "waylandOnly": wayland_only(), "atspi": Atspi is not None}
+        return {"platform": "linux", "display": display(), "wayland": wayland(), "atspi": Atspi is not None}
     if cmd == "list_apps":
         return list_apps()
     if cmd == "identify_app":
@@ -1212,7 +1215,7 @@ def ready():
     """Joins the desktop, and has it switch accessibility on once there is one."""
     global accessibility_asked
     join_desktop()
-    if Atspi is not None and not accessibility_asked and (display() or os.environ.get("WAYLAND_DISPLAY")):
+    if Atspi is not None and not accessibility_asked and (display() or wayland()):
         accessibility_asked = True
         enable_accessibility()
 

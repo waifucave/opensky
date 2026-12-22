@@ -11,7 +11,7 @@ export function linuxNotReady(state, failed) {
   if (failed?.code === "driver_missing") return "Apps can't be used on this computer yet: OpenSky needs Python 3 (python3).";
   if (failed) return `Apps can't be used on this computer: OpenSky's driver did not start (${String(failed.message).split("\n").pop().slice(0, 200)}).`;
   if (state.atspi !== true) return "Apps can't be used on this computer yet: OpenSky needs the desktop's accessibility interface for Python. On Debian and Ubuntu that is python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 xdotool xclip; on Fedora python3-gobject at-spi2-core gtk3 xdotool xclip.";
-  if (!state.display && state.waylandOnly !== true) return "Apps can't be used here: this session has no desktop.";
+  if (!state.display && state.wayland !== true) return "Apps can't be used here: this session has no desktop.";
   return null;
 }
 

@@ -534,6 +534,8 @@ export function createDispatch(sky, hooks = {}) {
         return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
       }
       if (method === "getScreenshot") {
+        // Where the screen can't be used at all, that is said before the person is asked.
+        await sky.backend.screenInfo();
         // The picture shows everything on that display, so one app's answer is not enough for it.
         await askForeground("get_screenshot", null);
         const image = await readShot(await sky.screen_picture({ display: payload.display }));

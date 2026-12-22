@@ -19,7 +19,7 @@ jobs:
         run: |
           # A slow mirror once took the job's whole time: each download has a limit and goes on where the last try stopped.
           again() { for n in 1 2 3; do timeout 120 "$@" && return 0; echo "try $n of 3 ended: $1 $2 $3"; done; return 1; }
-          packages="xvfb openbox xdotool xclip x11-utils libxss1 libxcomposite1 dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 mousepad thunar"
+          packages="xvfb openbox xdotool xclip x11-utils libxss1 libxcomposite1 dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 mousepad thunar weston"
           again sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o DPkg::Lock::Timeout=30 update -qq
           again sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o DPkg::Lock::Timeout=30 install -y -qq --download-only $packages
           sudo apt-get install -y -qq --no-download $packages >/dev/null
@@ -38,6 +38,18 @@ jobs:
       - name: The fixture suite
         if: always()
         run: xvfb-run -a dbus-run-session -- bash -c 'openbox >/dev/null 2>&1 & sleep 1; node --test test/linux.test.mjs'
+      # With an X11 display beside it, as a desktop's Wayland session has.
+      - name: A Wayland session
+        if: always()
+        run: |
+          cat > "$RUNNER_TEMP/wayland.sh" <<'S'
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/wl"; mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+          weston --backend=headless --socket=wayland-9 --idle-time=0 > "$RUNNER_TEMP/weston.log" 2>&1 &
+          for n in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-9" ] && break; sleep 0.2; done
+          [ -S "$XDG_RUNTIME_DIR/wayland-9" ] || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
+          WAYLAND_DISPLAY=wayland-9 XDG_SESSION_TYPE=wayland OPENSKY_WAYLAND=1 timeout 180 node --test test/wayland.test.mjs
+          S
+          xvfb-run -a dbus-run-session -- bash "$RUNNER_TEMP/wayland.sh"
       - if: always()
         run: cat "$RUNNER_TEMP/proof/proof.md" >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4

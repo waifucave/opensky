@@ -24,17 +24,17 @@ export function renderAll(impl, first, next, options = {}) {
   };
 }
 
+/** Whether the current text is what the reference prints, or the changes alone where the reference repeated the whole list. */
+export function agrees(got, want, key) {
+  if (got[key] === want[key]) return true;
+  return key === "diff" && want.diff === want.second && got.diff.startsWith("The following is a diff") && got.diff.length * 2 < want.diff.length;
+}
+
 export function assertSame(first, next, label, options = {}) {
   const want = renderAll(reference, first, next, options);
   const got = renderAll(current, first, next, options);
   for (const key of Object.keys(want)) {
-    // The reference repeated the whole list after any change of words; now the changes alone come when they are clearly
-    // shorter (test/changes.test.mjs).
-    if (key === "diff" && got.diff !== want.diff && got.diff.startsWith("The following is a diff")) {
-      assert.equal(want.diff, want.second, `${label}: ${key} differs`);
-      assert.ok(got.diff.length * 2 < want.diff.length, `${label}: the changes are not clearly shorter`);
-      continue;
-    }
-    assert.equal(got[key], want[key], `${label}: ${key} differs`);
+    // What the changes alone look like is in test/changes.test.mjs.
+    if (!agrees(got, want, key)) assert.equal(got[key], want[key], `${label}: ${key} differs`);
   }
 }

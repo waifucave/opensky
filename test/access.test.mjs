@@ -325,6 +325,17 @@ test("an act on an app that quit since it was read says so and does not open it 
   });
 });
 
+test("an app that quit is not opened again by an act while another app is in hand", async () => {
+  const backend = createMemoryBackend();
+  const sky = new Sky(backend, {});
+  await sky.get_app_state({ app: "Notes", capture: false });
+  sky.resolvedApp = { id: "com.example.other", displayName: "Other", isRunning: true };
+  backend.configure("Notes", { isRunning: false });
+  const before = backend.events.filter((event) => event.type === "launch").length;
+  for (const name of ["Notes", "notes", "com.opensky.Notes"]) await assert.rejects(sky.type_text({ app: name, text: "late" }), /is not running, so nothing was done/);
+  assert.equal(backend.events.filter((event) => event.type === "launch").length, before);
+});
+
 test("an app is not off limits because of the name it shows", async () => {
   assert.equal(isOffLimits({ id: "com.example.notes", displayName: "MOSS" }), false);
   assert.equal(isOffLimits({ id: "com.waifucave.mossy", displayName: "Mossy" }), false);

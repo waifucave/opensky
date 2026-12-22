@@ -87,6 +87,7 @@ export class Sky {
     this.trees = new Map();
     this.idTables = new Map();
     this.previousTextRead = new Map();
+    this.readApps = new Map();
     this.captureFailures = 0;
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
@@ -246,6 +247,7 @@ export class Sky {
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
+    this.readApps.set(app.id, { id: app.id, path: app.path, displayName: app.displayName });
     await this.#settle(app.id);
     // Only this restoring read omits the focus line, and only when AXMain was false
     // before the restore. A later getAXState keeps the line. getScreenshot does not
@@ -703,7 +705,7 @@ export class Sky {
 
   async #app(query) {
     // An app that was read and has quit since is not opened again by an act: what the act was meant for is gone.
-    const wasRead = this.trees.has(required(query, "app")) || this.trees.has(this.remembersApp(query)?.id);
+    const wasRead = this.#wasRead(required(query, "app"));
     const app = await this.backend.ensureApp(query, { background: true, launch: !wasRead });
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
@@ -712,6 +714,11 @@ export class Sky {
     }
     app.window = this.trees.get(app.id).window;
     return app;
+  }
+
+  #wasRead(query) {
+    const name = String(query).toLowerCase();
+    return [...this.readApps.values()].some((app) => this.trees.has(app.id) && [app.id, app.path, app.displayName].some((known) => String(known ?? "").toLowerCase() === name));
   }
 
   #node(app, index) {

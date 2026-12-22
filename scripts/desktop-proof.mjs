@@ -183,6 +183,19 @@ const editor = [
   }],
 ];
 
+// An act on an app that has quit since it was read does not open it again. Only what this run started is ended.
+const quits = (end, name) => ["the app quits: the next act says so, and nothing is opened", "read", async () => {
+  end();
+  await pause(2500);
+  let said = "";
+  try { await js("await app.typeText('late');"); } catch (error) { said = error.message; }
+  must(/is not running/.test(said), `the act said: ${said || "nothing"}`);
+  await pause(1500);
+  const running = await sky.identifyApp(name);
+  must(!running?.isRunning, "it was opened again");
+  return said;
+}];
+
 const web = [
   ["type into a field", "any", async () => {
     const { text } = await js(`${FIND} const name = lineOf(await list(), /(field|entry|area)[^\\n]*Name/); await app.click(name); await app.typeText('Ada'); nodeRepl.write(await list());`);
@@ -248,7 +261,7 @@ try {
     await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, steps: { editor, folder, web }, only: flag("--only")?.split(",") });
   } else if (windows) {
     start("notepad.exe", [note]);
-    await app("Notepad", "notepad", { ready: 3000, steps: editor });
+    await app("Notepad", "notepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("taskkill", ["/F", "/IM", "notepad.exe"]), "notepad")] });
     start("explorer.exe", [files]);
     await app("File Explorer", "explorer.exe", { ready: 5000, steps: folder });
     const profile = (name) => [`--user-data-dir=${path.join(out, name)}`, "--no-first-run", "--no-default-browser-check", `file:///${page.replace(/\\/g, "/")}`];
@@ -258,7 +271,7 @@ try {
     await app("Edge", "msedge.exe", { ready: 9000, steps: web });
   } else {
     start("mousepad", [note]);
-    await app("Mousepad", "mousepad", { ready: 3000, steps: editor });
+    await app("Mousepad", "mousepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("pkill", ["-x", "mousepad"]), "mousepad")] });
     start("thunar", [files]);
     await app("Thunar", "thunar", { ready: 4000, steps: folderByPicture });
     start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", "--force-renderer-accessibility", `file://${page}`]);

@@ -111,7 +111,7 @@ You drive native apps through \`cua\`. Every call returns a promise: \`await\` i
 - \`cua.getApp(name)\`: by name, bundle id or path. Opens a closed app without bringing it forward, prints its element list and returns a handle to keep in a top-level const.
 
 ### Reading a window
-- \`app.getAXState()\` prints the element list. After the first read it shows only changes: \`~\` changed, \`+\` new. \`{ disableDiffing: true }\` shows the whole list.
+- \`app.getAXState()\` prints the element list. After the first read it shows only changes: \`~\` changed, \`+\` new, "Removed" gone. \`{ disableDiffing: true }\` shows the whole list.
 - \`app.getScreenshot()\` shows a picture of the window; \`app.getAXStateAndScreenshot()\` does both.
 
 With \`emit: false\` these print nothing and hand back text and picture bytes; show bytes with \`nodeRepl.emitImage({ bytes, mimeType: "image/jpeg" })\`.
@@ -147,7 +147,7 @@ const MOSS_BROWSER_SECTION = `### Web pages: two browsers, the same tab calls
 - Keep handles in top-level consts; usable in later calls and after \`js_reset\`.
 - Password and payment fields: OpenSky never reads or types into one. Snapshot and page text leave their values out, typing is refused with a plain sentence, and the person fills those in themselves. Other sign-in steps follow the confirmation rules below.`;
 
-const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without bringing it forward. Typing, keys and paste go to its focused element: a text field is edited in the background, other key presses arrive only when the app is in front. Otherwise the call fails and sends nothing.";
+const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without bringing it forward. Typing, keys and paste go to its focused element: a text field is edited in the background. Shortcuts, other keys and scrolling some web pages bring the app forward for a moment.";
 
 /** Shown only to a host that asks the person for access (../access.mjs): what is asked, and foreground mode. */
 export const ACCESS_SECTION = `### Asking, and the foreground

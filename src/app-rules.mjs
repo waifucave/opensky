@@ -6,7 +6,8 @@
 // Terminals are asked for like any app; the question carries one line saying what makes them different.
 
 const MOSS_IDS = /^com\.waifucave\.moss(\.|$)/;
-const MOSS_PROGRAMS = new Set(["moss", "moss-app", "moss-code", "moss code", "moss host", "moss dev", "moss code dev"]);
+// The programs that draw them on Windows and Linux: both apps, the helper that draws cards and the island, the screen helper, and each one's dev build.
+const MOSS_PROGRAM = /^moss([ -](app|code|host|screen|dev))*$/;
 
 const SYSTEM_PROMPTS = new Set([
   // macOS
@@ -35,7 +36,7 @@ function names(app) {
 }
 
 export function isOffLimits(app) {
-  return names(app).some((name) => MOSS_IDS.test(name) || MOSS_PROGRAMS.has(name) || SYSTEM_PROMPTS.has(name));
+  return names(app).some((name) => MOSS_IDS.test(name) || MOSS_PROGRAM.test(name) || SYSTEM_PROMPTS.has(name));
 }
 
 export function noteFor(app) {

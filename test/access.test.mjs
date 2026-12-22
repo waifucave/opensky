@@ -308,7 +308,7 @@ test("foreground mode: points need a picture or a read first, and stay on the di
 }));
 
 test("MOSS's own windows and the system's prompts are refused without a question, attached or in the foreground", async () => {
-  for (const id of ["com.waifucave.moss", "com.waifucave.moss.code", "com.waifucave.moss.code.dev", "com.waifucave.MOSS.host", "MOSS Code.exe", "/opt/moss/moss-app", "com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "consent.exe"]) {
+  for (const id of ["com.waifucave.moss", "com.waifucave.moss.code", "com.waifucave.moss.code.dev", "com.waifucave.MOSS.host", "MOSS Code.exe", "/opt/moss/moss-app", "moss-host.exe", "/opt/moss-code/resources/host/moss-host", "MOSS Code Dev.exe", "com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "consent.exe"]) {
     await using({ person: () => "always" }, async (mcp) => {
       mcp.backend.configure("Notes", { id, isRunning: true });
       mcp.backend.screen.front = "Notes";
@@ -355,6 +355,7 @@ test("an app that quit is not opened again by an act while another app is in han
 test("an app is not off limits because of the name it shows", async () => {
   assert.equal(isOffLimits({ id: "com.example.notes", displayName: "MOSS" }), false);
   assert.equal(isOffLimits({ id: "com.waifucave.mossy", displayName: "Mossy" }), false);
+  for (const id of ["mossy.exe", "/usr/bin/moss-garden", "/home/moss/bin/notes"]) assert.equal(isOffLimits({ id }), false, id);
 });
 
 test("a terminal is asked for like any app, and the question says it can run commands", async () => {

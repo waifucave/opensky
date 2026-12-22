@@ -262,13 +262,42 @@ def resolve(query, launch=False):
         return app
     entry = find_installed(query)
     if entry:
-        app = next((item for item in running_apps() if item["id"] == entry["id"]), None)
+        app = next((item for item in running_apps() if item["id"] == entry["id"]), None) or awake(entry)
         if app:
             return app
         if launch:
             return launch_entry(entry)
         return entry
     fail("app_not_found", f"No app matches {query}")
+
+
+def awake(entry):
+    """An open app that has built no accessibility tree yet: browsers and others build theirs only once something looks. It is waited
+    for and never started again, because a second copy opens a window of its own in front of the person."""
+    if not has_window(entry["id"]):
+        return None
+    found = []
+
+    def built():
+        found[:] = [app for app in running_apps() if app["id"] == entry["id"]]
+        return bool(found)
+
+    if not until(built, 10):
+        fail("app_unreadable", f"{entry['displayName']} is open but gives no accessibility tree")
+    until(lambda: not is_loading(build_tree(found[0])), 2)
+    return found[0]
+
+
+def has_window(app_id):
+    """Whether a window in this session belongs to the app, whatever accessibility says of it."""
+    if not display() or not which("xprop") or not which("xdotool"):
+        return False
+    windows = run(["xprop", "-root", "_NET_CLIENT_LIST"], check=False).stdout.partition("#")[2]
+    for window in windows.replace(",", " ").split():
+        pid = run(["xdotool", "getwindowpid", window], check=False).stdout.strip()
+        if pid.isdigit() and identity(int(pid), "") == app_id:
+            return True
+    return False
 
 
 def launch_entry(entry):

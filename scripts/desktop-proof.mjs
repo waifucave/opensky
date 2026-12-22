@@ -149,7 +149,7 @@ const FIND = "const lineOf = (list, words) => { const line = list.split('\\n').f
 
 // ---- the apps
 
-async function app(label, query, { ready = 0, steps, shows }) {
+async function app(label, query, { ready = 0, steps, shows, alone }) {
   console.log(`== ${label}`);
   if (ready) await pause(ready);
   await personInFront();
@@ -171,6 +171,7 @@ async function app(label, query, { ready = 0, steps, shows }) {
     return `${text.split("\n").length} lines`;
   });
   if (!attached) return;
+  if (alone) await row(label, "an open app is not started again", "any", async () => { must(alone() === 1, `${alone()} copies are running`); return "one copy"; });
   await row(label, "picture while covered", "read", async () => {
     const { pictures } = await js("await app.getScreenshot();");
     must(pictures.length === 1, "no picture");
@@ -299,7 +300,9 @@ try {
     start("thunar", [files]);
     await app("Thunar", "thunar", { ready: 4000, steps: folderByPicture });
     start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", "--force-renderer-accessibility", `file://${page}`]);
-    await app("Chrome", "google-chrome", { ready: 10000, steps: web });
+    // A browser is one process with the rest under it, which say their part in `--type=`.
+    const browsers = () => execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => line.startsWith("/opt/google/chrome/chrome") && !line.includes("--type=")).length;
+    await app("Chrome", "google-chrome", { ready: 10000, steps: web, alone: browsers });
   }
   const electron = flag("--electron");
   if (electron && !mac) {

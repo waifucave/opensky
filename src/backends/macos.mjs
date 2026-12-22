@@ -44,6 +44,15 @@ export function createMacosClient(options = {}) {
   return new DriverClient(binary, []);
 }
 
+const HELPER_NAME = "OpenSky Helper";
+
+// The name of the host's own app that holds macOS's permissions and does the work in place of OpenSky Helper, or null. A host that
+// gives one (OPENSKY_HELPER_NAME) also asks the person for the permissions, in a window of its own: OpenSky then never makes macOS ask.
+export function hostHelperName(env = process.env) {
+  const name = String(env.OPENSKY_HELPER_NAME ?? "").replace(/[\p{C}\s]+/gu, " ").trim();
+  return name && name.length <= 60 ? name : null;
+}
+
 const GRANT_PLACES = {
   accessibility: {
     name: "Accessibility",
@@ -66,11 +75,24 @@ function grantWords(missing, asked) {
   const names = missing.map((name) => GRANT_PLACES[name].name);
   const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names[0];
   const lead = asked
-    ? `macOS is asking for ${list} for OpenSky Helper.`
-    : `OpenSky Helper does not have ${list} yet.`;
+    ? `macOS is asking for ${list} for ${HELPER_NAME}.`
+    : `${HELPER_NAME} does not have ${list} yet.`;
   const steps = missing.map((name) => GRANT_PLACES[name].steps).join(" ");
   return `${lead} ${steps} Then run the code again. Nothing was done in the app.`;
 }
+
+// The same where the host asks: what is missing, and that the answer is the person's.
+function hostGrantWords(name, missing) {
+  const names = missing.map((grant) => GRANT_PLACES[grant].name);
+  return `${name} does not have ${names.join(" and ")} yet. MOSS asks the person for ${names.length === 2 ? "them" : "it"} in a window of its own; ` +
+    "if they closed it, they can open it again in MOSS's Settings, under Devices. Run the code again once they have answered. Nothing was done in the app.";
+}
+
+// The host's app doesn't run while the person is being asked, so nothing listening is mostly that.
+const hostDownWords = (name) =>
+  `${name} is not ready. While MOSS's window asks the person for its permissions, Accessibility and Screen Recording, it does not run: ` +
+  "run the code again once they have answered; if they closed the window, they can open it again in MOSS's Settings, under Devices. " +
+  "If it has both, MOSS is starting it again: run the code again in a few seconds. Nothing was done in the app.";
 
 const HELPER_DOWN_WORDS =
   "OpenSky Helper is not running right now. MOSS starts it again on its own within a few seconds; run the code again then. If this keeps happening, turn OpenSky off and on in MOSS.";
@@ -79,8 +101,9 @@ const HELPER_DOWN_WORDS =
 // grants are there, a request is answered in words and not sent; the helper is asked to show macOS's prompts once for
 // this server, and later requests only look (a ping without a prompt) and say again what is missing. Once both are
 // there, requests go straight through. MOSS owns the helper in this mode (`dontLaunch`: this client starts none), so a
-// helper that is down is MOSS's to start again, and the words say so.
-export function guardGrants(client, { dontLaunch = false } = {}) {
+// helper that is down is MOSS's to start again, and the words say so. With `hostName` (`hostHelperName`) the host asks for the
+// permissions itself: no prompt is raised here at all.
+export function guardGrants(client, { dontLaunch = false, hostName = null } = {}) {
   const request = client.request.bind(client);
   let granted = false;
   let asked = false;
@@ -88,7 +111,7 @@ export function guardGrants(client, { dontLaunch = false } = {}) {
     try {
       return await request(cmd, params, timeoutMs);
     } catch (error) {
-      if (dontLaunch && error?.code === "driver_unavailable") throw new SkyError("driver_unavailable", HELPER_DOWN_WORDS);
+      if (dontLaunch && error?.code === "driver_unavailable") throw new SkyError("driver_unavailable", hostName ? hostDownWords(hostName) : HELPER_DOWN_WORDS);
       throw error;
     }
   };
@@ -100,6 +123,7 @@ export function guardGrants(client, { dontLaunch = false } = {}) {
       granted = true;
       return send(cmd, params, timeoutMs);
     }
+    if (hostName) throw new SkyError("permission_missing", hostGrantWords(hostName, missing), { missing });
     const first = !asked;
     asked = true;
     if (first) await send("ping", { prompt: true }).catch(() => {});
@@ -111,7 +135,7 @@ export function guardGrants(client, { dontLaunch = false } = {}) {
 export function createMacosBackend(options = {}) {
   const client = createMacosClient(options);
   if (options.grants === true && client instanceof SocketClient) {
-    guardGrants(client, { dontLaunch: !client.appPath });
+    guardGrants(client, { dontLaunch: !client.appPath, hostName: hostHelperName(options.env) });
   }
   // Measurement only: see onReply in driver-client.mjs.
   if (typeof options.onReply === "function") client.onReply = options.onReply;

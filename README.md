@@ -58,6 +58,8 @@ The permissions belong to **OpenSky Helper**, not to your terminal.
 
 The first request that asks for permissions (`ping` with `prompt: true`) makes macOS show the prompts. Until both are granted, screenshots and clicks fail with a driver error. In MOSS mode (`--host moss`) the first call of a server run does that itself: with a grant missing it asks macOS for the prompts once, answers in words which grant is missing and where to give it (System Settings > Privacy & Security), and sends nothing to the app; later calls only look, never prompt again, and go through once both grants are there.
 
+A host whose own app does the helper's work, and asks the person for the permissions itself, gives that app's name in `OPENSKY_HELPER_NAME` (at most 60 characters). In MOSS mode OpenSky then makes macOS ask nothing: it only looks, names that app in what it says is missing, and says that the host asks in a window of its own. The helper's own errors use the same name, or the name of the app it is part of. Without the variable everything stays as above.
+
 An ad-hoc or development-signed helper loses its grants whenever its signature changes, which is every rebuild. Sign with a stable identity (`--sign`) so the designated requirement stays the same and the grants stay. When you started the helper from a terminal instead of Launch Services, macOS may attribute the permission to that terminal.
 
 ## Asking the person

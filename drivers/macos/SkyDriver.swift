@@ -6606,8 +6606,14 @@ func systemPromptShows() -> Bool {
     }
 }
 
+/// What this program is called where the person sees it: the name the host gave it, its app's own, or OpenSky Helper.
+let helperName: String = {
+    let given = [ProcessInfo.processInfo.environment["OPENSKY_HELPER_NAME"], text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName")), text(Bundle.main.object(forInfoDictionaryKey: "CFBundleName"))]
+    return given.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty && $0.count <= 60 } ?? "OpenSky Helper"
+}()
+
 func screenInput(_ message: [String: Any]) throws {
-    guard AXIsProcessTrusted() else { try fail("permission_missing", "OpenSky Helper does not have Accessibility yet.") }
+    guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
     let kind = text(message["kind"]) ?? ""
     let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
     let onKeys = kind == "typeText" || kind == "pressKey"

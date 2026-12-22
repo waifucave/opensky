@@ -445,11 +445,14 @@ def walk_tree(app):
         index = len(out)
         out.append((node, depth, parent))
         try:
-            count = node.get_child_count()
+            children = [node.get_child_at_index(child) for child in range(min(node.get_child_count(), MAX_NODES))]
         except Exception:
             return
-        for child in range(min(count, MAX_NODES)):
-            walk(node.get_child_at_index(child), depth + 1, index)
+        # A closed menu lists all it holds; only an open one is part of what is on the screen.
+        if safe(node.get_role_name) == "menu" and not any(child is not None and safe(lambda: child.get_state_set().contains(Atspi.StateType.SHOWING)) for child in children):
+            return
+        for child in children:
+            walk(child, depth + 1, index)
 
     walk(frame_of(app), 0, None)
     return out
@@ -470,7 +473,7 @@ def build_tree(app):
         nodes.append({
             "index": index, "role": safe(node.get_role_name) or "unknown", "name": safe(node.get_name) or "",
             # What is in a password field is never read, not even as dots.
-            "value": None if secure else text_value(node),
+            "value": None if secure else (text_value(node) or "").replace("\ufffc", "") or None,
             "description": "password field, filled in by the person" if secure else safe(node.get_description) or "",
             "bounds": {"x": rect["x"] - origin["x"], "y": rect["y"] - origin["y"], "width": rect["width"], "height": rect["height"]},
             "actions": action_names(node), "states": [state for state in states if not (secure and state == "editable")],
@@ -700,7 +703,8 @@ def typing_target(app):
     node = chosen.get(app["id"])
     if node is not None:
         try:
-            if node.get_state_set().contains(Atspi.StateType.SHOWING):
+            # It stays the chosen field while it is scrolled out of sight; only a field that is gone is forgotten.
+            if not node.get_state_set().contains(Atspi.StateType.DEFUNCT) and node.get_role_name():
                 return node
         except Exception:
             pass

@@ -3,7 +3,8 @@
 //
 // An act on an attached app goes through UI Automation, or a message to the control's own window, and leaves the
 // person's pointer, keyboard and front window alone. Only when the app offers neither does it come to the front and
-// use the real pointer and keyboard. Every reply to an act says which it was: "background" or "foreground".
+// use the real pointer and keyboard. Every reply to an act says which it was: "background", "foreground", or "brief"
+// when the app came to the front by itself for a moment and the person's window was put back.
 
 using System;
 using System.Collections;
@@ -771,6 +772,17 @@ namespace OpenSky {
       }
       if (hits.Count == 0) throw new DriverError("text_not_found", "No match for \"" + needle + "\"");
       if (hits.Count > 1) throw new DriverError("ambiguous_match", "More than one match for \"" + needle + "\"");
+      int start = hits[0], end = start + needle.Length, caret = end;
+      var mode = Text(message, "selectionType");
+      if (mode == "cursor_before") caret = start;
+      var hwnd = new IntPtr(item.Element.Current.NativeWindowHandle);
+      if (WindowClass(hwnd) == "Edit" || WindowClass(hwnd).StartsWith("WindowsForms10.EDIT", StringComparison.OrdinalIgnoreCase)) {
+        // A plain edit control takes the selection as a message, and stays where it is.
+        IntPtr result;
+        Native.SendMessageTimeout(hwnd, 0x00B1, new IntPtr(mode == "cursor_after" ? end : start), new IntPtr(mode == "cursor_before" ? start : end), 2, 1000, out result);
+        chosen[app.Id] = item.Element;
+        return Map("start", start, "end", end, "caret", caret, "how", "background");
+      }
       var rest = all.Clone(); TextPatternRange found = null;
       for (int i = 0; i <= wanted; i++) {
         found = rest.FindText(needle, false, false);
@@ -778,9 +790,7 @@ namespace OpenSky {
         rest.MoveEndpointByRange(TextPatternRangeEndpoint.Start, found, TextPatternRangeEndpoint.Start);
         rest.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, 1);
       }
-      int start = hits[0], end = start + needle.Length, caret = end;
-      var mode = Text(message, "selectionType");
-      if (mode == "cursor_before") { found.MoveEndpointByRange(TextPatternRangeEndpoint.End, found, TextPatternRangeEndpoint.Start); caret = start; }
+      if (mode == "cursor_before") found.MoveEndpointByRange(TextPatternRangeEndpoint.End, found, TextPatternRangeEndpoint.Start);
       if (mode == "cursor_after") found.MoveEndpointByRange(TextPatternRangeEndpoint.Start, found, TextPatternRangeEndpoint.End);
       found.Select();
       chosen[app.Id] = item.Element;
@@ -893,6 +903,17 @@ namespace OpenSky {
 
     static object Done(string how) { return Map("ok", true, "how", how); }
 
+    // Some apps come to the front by themselves when their accessibility interface is used. The person's window goes
+    // straight back in front, and the reply says it happened.
+    static object Act(AppInfo app, Func<string> body) {
+      var before = Native.GetForegroundWindow();
+      var how = body();
+      if (how != "background" || before == app.Window || before == IntPtr.Zero || PidOf(before) == app.Pid) return Done(how);
+      if (!Until(() => PidOf(Native.GetForegroundWindow()) == app.Pid, 200)) return Done(how);
+      ToFront(before);
+      return Done("brief");
+    }
+
     static object Handle(Dictionary<string, object> message) {
       var cmd = Text(message, "cmd"); var query = Text(message, "query");
       int index = (int)Number(message, "elementIndex", -1);
@@ -905,14 +926,19 @@ namespace OpenSky {
         case "ensure_app": return Map("app", Public(Resolve(query, true)));
         case "tree": return Map("snapshot", Tree(Resolve(query, true)));
         case "screenshot": return Screenshot(Resolve(query, true), Text(message, "path"));
-        case "click": return Done(Click(message, Resolve(query, true)));
+        case "click": { var app = Resolve(query, true); return Act(app, () => Click(message, app)); }
         case "drag": { var app = Resolve(query, true); Foreground(app); DragReal(Number(message, "fromX", 0), Number(message, "fromY", 0), Number(message, "toX", 0), Number(message, "toY", 0)); return Done("foreground"); }
-        case "scroll": return Done(Scroll(message, Resolve(query, true)));
-        case "type_text": return Done(TypeText(Resolve(query, true), Text(message, "text")));
-        case "press_key": return Done(PressKey(message, Resolve(query, true)));
-        case "set_value": return Done(SetValue(Resolve(query, true), index, Text(message, "value")));
-        case "select_text": return SelectText(message, Resolve(query, true));
-        case "secondary": return Done(Secondary(Resolve(query, true), index, Text(message, "action")));
+        case "scroll": { var app = Resolve(query, true); return Act(app, () => Scroll(message, app)); }
+        case "type_text": { var app = Resolve(query, true); return Act(app, () => TypeText(app, Text(message, "text"))); }
+        case "press_key": { var app = Resolve(query, true); return Act(app, () => PressKey(message, app)); }
+        case "set_value": { var app = Resolve(query, true); return Act(app, () => SetValue(app, index, Text(message, "value"))); }
+        case "select_text": {
+          var app = Resolve(query, true); Dictionary<string, object> selected = null;
+          var done = (Dictionary<string, object>)Act(app, () => { selected = (Dictionary<string, object>)SelectText(message, app); return "background"; });
+          selected["how"] = done["how"];
+          return selected;
+        }
+        case "secondary": { var app = Resolve(query, true); return Act(app, () => Secondary(app, index, Text(message, "action"))); }
         case "clipboard_get": return ClipboardGet();
         case "clipboard_set": return ClipboardSet(Text(message, "text"), Text(message, "html"));
         case "is_loading": { var app = Running(query); return Map("loading", app != null && Loading(app)); }

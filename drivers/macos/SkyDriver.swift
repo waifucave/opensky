@@ -6227,6 +6227,11 @@ func personIsActiveNow() -> Bool {
     return personIsActive(sinceAny: sinceAny, sinceOwn: sinceOwn)
 }
 
+/// The person may be working in the very app an act is for; then the act is not sent.
+func leaveAppToPerson(_ app: NSRunningApplication) throws {
+    if appIsFrontmost(app) && personIsActiveNow() { try fail("person_active", "The person is using this app") }
+}
+
 func postForeground(_ event: CGEvent?) {
     event?.post(tap: .cghidEventTap)
     lastOwnInput = ProcessInfo.processInfo.systemUptime
@@ -6701,10 +6706,12 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try click(message, app, try ActionTree.forAction(app))
         return ["ok": true]
     case "drag":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         let pid = app.processIdentifier
         let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
         let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
@@ -6714,6 +6721,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         let tree = try ActionTree.forAction(app)
         let window = try tree.window
         var point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
@@ -6745,21 +6753,26 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try typeText(message, app, try ActionTree.forAction(app))
         return ["ok": true]
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try pressKey(message, app)
         return ["ok": true, "targeted": true]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try setValue(message, try ActionTree.forAction(app))
         return ["ok": true]
     case "select_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         return try selectText(message, try ActionTree.forAction(app))
     case "secondary":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try secondary(message, try ActionTree.forAction(app))
         return ["ok": true]
     case "clipboard_get":

@@ -81,6 +81,13 @@ export function createMemoryBackend() {
     return app;
   }
 
+  // The person working in this very app, as the drivers see it.
+  function leaveToPerson(app) {
+    if (screen.front == null || resolve(screen.front) !== app || screen.personActive <= 0) return;
+    screen.personActive -= 1;
+    throw new SkyError("person_active", "The person is using this app");
+  }
+
   function insertText(app, text) {
     const node = app.nodes[app.focusedIndex];
     if (!node?.editable) return;
@@ -188,6 +195,7 @@ export function createMemoryBackend() {
     async settleRestored() {},
     async click({ app, x, y, button, count, key, duration, elementIndex }) {
       const found = requireApp(app);
+      leaveToPerson(found);
       found.focused = true;
       record("click", { app: found.id, x, y, button, count, key, duration, elementIndex, targeted: true });
       const localX = x - found.window.screenX;
@@ -211,11 +219,13 @@ export function createMemoryBackend() {
     },
     async typeText({ app, text }) {
       const found = requireApp(app);
+      leaveToPerson(found);
       record("type", { app: found.id, text, targeted: true });
       insertText(found, text);
     },
     async pressKey({ app, key, duration }) {
       const found = requireApp(app);
+      leaveToPerson(found);
       record("key", { app: found.id, key, duration, targeted: true });
       if (key === "ctrl+v" || key === "super+v") {
         const pasted = clipboard.format === "html" ? clipboard.html || clipboard.text : clipboard.text;

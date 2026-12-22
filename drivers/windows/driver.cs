@@ -907,6 +907,7 @@ namespace OpenSky {
     // straight back in front, and the reply says it happened.
     static object Act(AppInfo app, Func<string> body) {
       var before = Native.GetForegroundWindow();
+      if (before == app.Window) LeaveToPerson(); // the person may be working in this very app
       var how = body();
       if (how != "background" || before == app.Window || before == IntPtr.Zero || PidOf(before) == app.Pid) return Done(how);
       if (!Until(() => PidOf(Native.GetForegroundWindow()) == app.Pid, 200)) return Done(how);

@@ -1080,6 +1080,8 @@ def handle(message):
         return {"snapshot": tree}
     if cmd == "screenshot":
         return screenshot(app, message["path"])
+    if active_window() and active_window() == window_of(app, title_of(app)):
+        leave_to_person()  # the person may be working in this very app
     if cmd == "select_text":
         return select_text(app, message)
     if cmd == "click":

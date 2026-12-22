@@ -75,6 +75,8 @@ OpenSky draws no window and keeps no answers. A host that wants to be asked decl
 
 It is asked for once, as "your mouse and keyboard". An app that is already allowed needs no second card when the act lands in it; an app the person refused stays refused. The picture shows the whole display, so it always needs the foreground answer itself. An act waits up to about three seconds for the person to stop using the mouse or keyboard and then gives up, with nothing done, and it is not sent when another app has come to that place in the meantime.
 
+In an attached app too, an act waits and then gives up while the person is using the mouse or keyboard in that same app. Reading goes on.
+
 Password fields are never read or typed into, in an attached app or in the foreground, on any system.
 
 ## What works where

@@ -367,7 +367,7 @@ export class Sky {
     const node = args.element_index == null ? null : this.#node(app, args.element_index);
     const accessibilityOnly = node != null && (menuRole(node.role) || !this.#insideWindow(app, node));
     const point = accessibilityOnly ? { screenX: 0, screenY: 0 } : this.#point(app, args, true);
-    await this.backend.click({
+    await this.#unlessPerson(() => this.backend.click({
       app,
       x: point.screenX,
       y: point.screenY,
@@ -377,7 +377,7 @@ export class Sky {
       accessibilityOnly,
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
-    });
+    }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
   }
@@ -387,13 +387,13 @@ export class Sky {
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
-    await this.backend.drag({
+    await this.#unlessPerson(() => this.backend.drag({
       app,
       fromX: from.screenX,
       fromY: from.screenY,
       toX: to.screenX,
       toY: to.screenY,
-    });
+    }));
     this.#markAction(app.id);
   }
 
@@ -411,7 +411,7 @@ export class Sky {
     try {
       await this.backend.clipboardSet(payload);
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
-      await this.backend.pressKey({ app, key: combo, duration: 0 });
+      await this.#unlessPerson(() => this.backend.pressKey({ app, key: combo, duration: 0 }));
     } finally {
       await this.backend.clipboardSet(saved);
       this.clipboardDirty = null;
@@ -433,7 +433,7 @@ export class Sky {
         { actions: available },
       );
     }
-    await this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted });
+    await this.#unlessPerson(() => this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted }));
     this.#markAction(app.id);
   }
 
@@ -446,7 +446,7 @@ export class Sky {
     const duration = durationSeconds(args.duration);
     this.heldKeys.push({ app: app.id, key });
     try {
-      await this.backend.pressKey({ app, key, duration });
+      await this.#unlessPerson(() => this.backend.pressKey({ app, key, duration }));
     } finally {
       this.heldKeys = this.heldKeys.filter((item) => item.key !== key || item.app !== app.id);
     }
@@ -466,7 +466,7 @@ export class Sky {
       ? (node?.bounds?.height || app.window?.height || 400)
       : (node?.bounds?.width || app.window?.width || 400);
     const clicks = Math.max(1, Math.round((pages * span) / 100));
-    await this.backend.scroll({
+    await this.#unlessPerson(() => this.backend.scroll({
       app,
       x: point.screenX,
       y: point.screenY,
@@ -474,7 +474,7 @@ export class Sky {
       clicks,
       pages,
       elementIndex: node == null ? undefined : driverIndex(node),
-    });
+    }));
     this.#markAction(app.id);
   }
 
@@ -487,14 +487,14 @@ export class Sky {
     if (!["text", "cursor_before", "cursor_after"].includes(selectionType)) {
       throw new SkyError("invalid_argument", "selection_type must be text, cursor_before, or cursor_after");
     }
-    const selected = await this.backend.selectText({
+    const selected = await this.#unlessPerson(() => this.backend.selectText({
       app,
       elementIndex: driverIndex(node),
       text,
       prefix: args.prefix,
       suffix: args.suffix,
       selectionType,
-    });
+    }));
     this.#markAction(app.id);
     if (!selected) return null;
     return { caret: selected.caret, end: selected.end, start: selected.start };
@@ -505,7 +505,7 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
-    await this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value) });
+    await this.#unlessPerson(() => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value) }));
     this.#markAction(app.id);
   }
 
@@ -513,7 +513,7 @@ export class Sky {
     const app = await this.#app(args?.app);
     await this.#guard("type_text", args);
     if (typeof args.text !== "string") throw new SkyError("missing_argument", "text is required");
-    await this.backend.typeText({ app, text: args.text });
+    await this.#unlessPerson(() => this.backend.typeText({ app, text: args.text }));
     this.#markAction(app.id);
   }
 
@@ -663,11 +663,16 @@ export class Sky {
         this.clipboardDirty = null;
       }
     };
+    await this.#unlessPerson(send);
+    this.screenTree = null;
+  }
+
+  // The person at the keyboard comes first: a driver refuses an act (`person_active`, with nothing sent) while they are
+  // using the app it is for. The act waits a little for them to stop and then gives up.
+  async #unlessPerson(send) {
     for (let turn = 0; ; turn += 1) {
       try {
-        await send();
-        this.screenTree = null;
-        return;
+        return await send();
       } catch (error) {
         if (error?.code !== "person_active" || turn >= PERSON_WAIT_TURNS) throw error;
         await this.sleep(PERSON_WAIT_MS);

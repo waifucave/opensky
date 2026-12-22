@@ -257,6 +257,19 @@ test("foreground mode waits for a person at the keyboard, and then leaves it to 
   assert.equal(mcp.events("screen").length, 1);
 }));
 
+test("an attached app is left to the person while they are working in it, and only then", () => using({ person: () => "always" }, async (mcp) => {
+  await mcp.js("const app = await cua.getApp('Notes')");
+  mcp.backend.screen.personActive = 2;
+  assert.equal((await mcp.js("await app.click(2)")).error, false, "they are working in another app");
+  assert.equal(mcp.backend.screen.personActive, 2);
+  mcp.backend.screen.front = "Notes";
+  assert.equal((await mcp.js("await app.typeText('ok')")).error, false, "they stop after a moment");
+  mcp.backend.screen.personActive = 100;
+  assert.match((await mcp.js("await app.typeText('no')")).text, /person is using the mouse or keyboard/);
+  assert.deepEqual(mcp.events("type").map((event) => event.text), ["ok"]);
+  assert.equal((await mcp.js("await app.getAXState()")).error, false, "reading goes on");
+}));
+
 test("foreground mode never types into a password field, and puts the clipboard back after a paste", () => using({ person: () => "always" }, async (mcp) => {
   await mcp.js("await cua.getApp('Notes')");
   mcp.backend.screen.front = "Notes";

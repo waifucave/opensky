@@ -54,6 +54,7 @@ The permissions belong to **OpenSky Helper**, not to your terminal.
 1. Open System Settings, then Privacy & Security, then Accessibility, and enable OpenSky Helper (add it with + if it is not listed).
 2. Open Screen & System Audio Recording and enable OpenSky Helper.
 3. Quit and start the helper again, then run the command again.
+4. At the first picture macOS asks once more, in a window of its own, whether OpenSky Helper may record the screen directly. Only the person answers it; choose Allow. macOS can ask again later.
 
 The first request that asks for permissions (`ping` with `prompt: true`) makes macOS show the prompts. Until both are granted, screenshots and clicks fail with a driver error. In MOSS mode (`--host moss`) the first call of a server run does that itself: with a grant missing it asks macOS for the prompts once, answers in words which grant is missing and where to give it (System Settings > Privacy & Security), and sends nothing to the app; later calls only look, never prompt again, and go through once both grants are there.
 
@@ -95,6 +96,8 @@ Password fields are never read or typed into, in an attached app or in the foreg
 | Scroll | background | browsers and Electron: brief | background in browsers and Electron |
 | Drag, right and double clicks, most shortcuts | clicks and drags in the background; a shortcut that is in the app's menus too, others need the app in front | foreground | foreground |
 | Apps with no accessibility interface (games, canvases) | points in the picture | foreground | foreground |
+
+The macOS column is what the driver is built to do; `scripts/desktop-proof.mjs` has not run through on a Mac's screen yet.
 
 Run on Windows: Notepad, File Explorer, Chrome, Edge, and a small Electron app. Run on Linux: Mousepad, Thunar, Chrome, and the same Electron app. Nothing else was.
 

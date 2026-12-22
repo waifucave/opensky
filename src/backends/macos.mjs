@@ -53,7 +53,8 @@ const GRANT_PLACES = {
     name: "Screen Recording",
     steps:
       "Turn on OpenSky Helper in System Settings > Privacy & Security > Screen & System Audio Recording (add it with + if it is not listed). " +
-      "If macOS then offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own within a few seconds.",
+      "If macOS then offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own within a few seconds. " +
+      "At the first picture macOS asks once more whether OpenSky Helper may record the screen; choose Allow.",
   },
 };
 

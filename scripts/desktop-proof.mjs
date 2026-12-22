@@ -2,16 +2,19 @@
 // worked and how. A window of "the person" sits in front with an empty text box: an act counts as background only if
 // that window is still in front afterwards, its box is still empty and the pointer has not moved. "brief" is an app that
 // came to the front by itself for a moment, after which the person's window was put back.
-//   node scripts/desktop-proof.mjs --out <folder> [--electron <electron program>]
-// Needs a desktop nobody is using. Writes proof.md, proof.json and a picture per app.
+//   node scripts/desktop-proof.mjs --out <folder> [--electron <electron program>] [--only <app,app>]
+// Needs a desktop nobody is using. On a Mac the helper needs both permissions, and macOS's own question at an app's first
+// picture must have been answered: the run ends when such a window is open. Writes proof.md, proof.json and a picture per app.
 import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { ACCESS_META, createMemoryAccessHost } from "../src/access.mjs";
+import { isOffLimits } from "../src/app-rules.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { createSky } from "../src/sky.mjs";
+import { macApps } from "./desktop-proof/mac.mjs";
 
 const here = path.join(path.dirname(fileURLToPath(import.meta.url)), "desktop-proof");
 const flag = (name) => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at + 1] : null; };
@@ -39,7 +42,12 @@ const sky = await createSky({ captureRoot: path.join(out, "shots") });
 if (mac) {
   // Without both permissions macOS would ask for them; this run never makes it ask.
   const state = await sky.backend.doctor();
-  if (!state.accessibility || !state.screenRecording) { console.log(`the helper lacks a permission: ${JSON.stringify(state)}`); process.exit(2); }
+  if (state.accessibility !== true || state.screenRecording !== true) { console.log(`the helper lacks a permission: ${JSON.stringify(state)}`); process.exit(2); }
+}
+// The Mac driver sends no word on how it reached an app: only the foreground calls take the pointer and the keys.
+if (mac) {
+  const input = sky.backend.screenInput;
+  sky.backend.screenInput = (act) => { sky.backend.lastHow = "foreground"; return input(act); };
 }
 const store = createMemoryAccessHost((request) => { console.log(`  card: ${request.kind} ${request.id} "${request.name}"`); return "session"; });
 const input = new PassThrough();
@@ -85,8 +93,18 @@ async function personInFront() {
   await pause(1000);
 }
 
+// A question of macOS itself on the screen, or MOSS in front, is the person's: the run ends there and leaves it as it is.
+function stopForThePerson() {
+  if (!mac) return;
+  const { front, frontId, owners } = macSees();
+  if (isOffLimits({ id: frontId })) throw new Error(`stopped: ${front} is in front, which only the person answers`);
+  const asking = owners.split(" ").find((id) => id.startsWith("com.apple.") && isOffLimits({ id }));
+  if (asking) throw new Error(`stopped: a window of ${asking} is open, which only the person answers`);
+}
+
 const rows = [];
 async function row(app, what, expected, body) {
+  stopForThePerson();
   const before = { front: inFront(), pointer: pointer() };
   sky.backend.lastHow = null;
   let detail = "";
@@ -100,6 +118,7 @@ async function row(app, what, expected, body) {
   const right = ok && (how === "foreground" || untouched) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
   rows.push({ app, what, how, worked: ok, untouched, right, detail: detail.replace(/\s+/g, " ").slice(0, 300), before, after });
   console.log(`${right ? "ok  " : "FAIL"} ${app} | ${what} | ${how} | person untouched: ${untouched} | ${detail.replace(/\s+/g, " ").slice(0, 240)}`);
+  stopForThePerson();
   if (how === "foreground" || !untouched) await personInFront();
 }
 const must = (condition, message) => { if (!condition) throw new Error(message); };
@@ -116,10 +135,10 @@ async function app(label, query, { ready = 0, steps, shows }) {
   await row(label, "attach and read", "read", async () => {
     await js(`globalThis.app = await cua.getApp(${JSON.stringify(query)}); globalThis.list = async () => app.getAXState({ emit: false, disableDiffing: true });`);
     const text = (await js("nodeRepl.write(await list());")).text;
-    writeFileSync(path.join(out, `${label.replace(/\W+/g, "-")}.txt`), text);
     must(text.split("\n").length > 3, `almost nothing to read: ${text.slice(0, 200)}`);
-    // Only a window of this run is worked in.
+    // Only a window of this run is worked in, and only its text is kept.
     if (shows) must(shows.test(text), "another window of that app is in front; nothing was done in it");
+    writeFileSync(path.join(out, `${label.replace(/\W+/g, "-")}.txt`), text);
     attached = true;
     return `${text.split("\n").length} lines`;
   });
@@ -221,30 +240,7 @@ await pause(5000);
 
 try {
   if (mac) {
-    // Everything is opened behind the person's window, with files and profiles of this run's own.
-    // An app the person already has open is left alone, and only what this run started is quit.
-    const pids = (name) => { try { return execFileSync("pgrep", ["-x", name], { encoding: "utf8" }).split("\n").filter(Boolean); } catch { return []; } };
-    const mine = async (name, run) => {
-      if (pids(name).length) { console.log(`== ${name}: already open, left alone`); return; }
-      try { await run(); } finally { for (const pid of pids(name)) process.kill(Number(pid), "SIGTERM"); }
-    };
-    await mine("TextEdit", async () => {
-      execFileSync("open", ["-g", "-a", "TextEdit", note]);
-      await app("TextEdit", "TextEdit", { ready: 3000, steps: editor, shows: /alpha beta/ });
-    });
-    await mine("Calculator", () => app("Calculator", "Calculator", { steps: [["add on its keys", "background", async () => {
-      const { text } = await js("await app.typeText('12+30='); nodeRepl.write(await list());");
-      must(/42/.test(text), "42 is not on the display");
-      return "42 is on the display";
-    }]] }));
-    execFileSync("open", ["-g", files]);
-    await app("Finder", "Finder", { ready: 2000, steps: folder, shows: /second/ });
-    // The Finder stays; this run's window goes, and only when it is the one in hand.
-    await js(`${FIND} const shown = await list(); if (/second/.test(shown)) await app.click(lineOf(shown, /close button/));`).catch((error) => console.log(`the Finder window stays open: ${error.message}`));
-    await mine("Google Chrome", async () => {
-      execFileSync("open", ["-g", "-n", "-a", "Google Chrome", "--args", `--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`]);
-      await app("Chrome", "com.google.Chrome", { ready: 8000, steps: web, shows: /OpenSky page/ });
-    });
+    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, FIND, steps: { editor, folder, web }, only: flag("--only")?.split(",") });
   } else if (windows) {
     start("notepad.exe", [note]);
     await app("Notepad", "notepad", { ready: 3000, steps: editor });
@@ -264,13 +260,13 @@ try {
     await app("Chrome", "google-chrome", { ready: 10000, steps: web });
   }
   const electron = flag("--electron");
-  if (electron) {
+  if (electron && !mac) {
     start(electron, [...(windows ? [] : ["--no-sandbox"]), "--force-renderer-accessibility", out]);
     await app("Electron app", windows ? "electron.exe" : electron, { ready: 8000, steps: web });
   }
+  if (!flag("--only") || flag("--only").includes("Foreground")) {
   console.log("== Foreground mode");
   await personInFront();
-  const cards = store.cards.length;
   await row("Foreground mode", "picture, click and type in what is in front", "foreground", async () => {
     const { text, pictures } = await js("const state = await cua.screen.getState(); await cua.screen.getScreenshot(); nodeRepl.write(state);");
     must(pictures.length === 1, "no picture of the screen");
@@ -280,9 +276,13 @@ try {
     await js(`await cua.screen.click([${Math.round(front.window.x + front.window.width / 2)}, ${Math.round(front.window.y + front.window.height / 2)}]); await cua.screen.typeText('typed in front');`);
     await pause(600);
     must(readFileSync(personFile, "utf8") === "typed in front", `the box holds: ${readFileSync(personFile, "utf8")}`);
-    must(store.cards.length === cards + 1 && store.cards.at(-1).kind === "foreground", "not one foreground card");
+    must(store.cards.filter((card) => card.kind === "foreground").length === 1, "not one foreground card");
     return "the text arrived; one foreground card";
   });
+  }
+} catch (error) {
+  console.log(`\n${error.message}`);
+  rows.push({ app: "The run", what: "to its end", how: "read", worked: false, untouched: true, right: false, detail: error.message });
 } finally {
   const failed = rows.filter((item) => !item.right);
   const table = ["| App | What | Reached it in the | Person untouched | Result |", "|---|---|---|---|---|",

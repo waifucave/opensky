@@ -1,0 +1,260 @@
+// The Mac's part of the proof. Everything is opened behind the person's window, with files and profiles of this run's own.
+// An app the person already has open is left alone, and only what this run started is quit.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { createMacosBackend } from "../../src/backends/macos.mjs";
+
+const quiet = { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] };
+const pids = (...args) => { try { return execFileSync("pgrep", args, quiet).split("\n").filter(Boolean).map(Number); } catch { return []; } };
+
+// A two-page PDF with a line of text on each page.
+function pdf(lines) {
+  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", `<< /Type /Pages /Kids [${lines.map((_, i) => `${4 + i * 2} 0 R`).join(" ")}] /Count ${lines.length} >>`, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  for (const [i, line] of lines.entries()) {
+    const text = `BT /F1 28 Tf 60 700 Td (${line}) Tj ET`;
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + i * 2} 0 R >>`, `<< /Length ${text.length} >>\nstream\n${text}\nendstream`);
+  }
+  let body = "%PDF-1.4\n";
+  const at = objects.map((object, i) => { const start = body.length; body += `${i + 1} 0 obj\n${object}\nendobj\n`; return start; });
+  const table = body.length;
+  return `${body}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${at.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n`;
+}
+
+export async function macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, steps, FIND, only }) {
+  const wanted = (name) => !only || only.includes(name);
+  const open = (...args) => execFileSync("open", ["-g", ...args]);
+  const quit = async (list) => {
+    for (const pid of list) { try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ } }
+    for (let turn = 0; turn < 20 && list.some((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } }); turn += 1) await pause(250);
+  };
+  const mine = async (name, run) => {
+    if (!wanted(name)) return;
+    if (pids("-x", name).length) { console.log(`== ${name}: already open, left alone`); return; }
+    try { await run(); } finally { await quit(pids("-x", name)); }
+  };
+  const list = async () => (await js("nodeRepl.write(await list());")).text;
+
+  await mine("TextEdit", async () => {
+    open("-a", "TextEdit", note);
+    await app("TextEdit", "TextEdit", { ready: 3000, shows: /alpha beta/, steps: [...steps.editor,
+      ["a second read shows only what changed", "background", async () => {
+        const whole = (await list()).length;
+        await js("await app.getAXState({ emit: false }); await app.typeText('Z');");
+        const { text } = await js("nodeRepl.write(await app.getAXState({ emit: false }));");
+        must(/^\s*[~+]/m.test(text), `no change marks: ${text.slice(0, 200)}`);
+        must(text.length < whole, `${text.length} characters against ${whole}`);
+        return `${text.length} characters instead of ${whole}`;
+      }],
+      ["the app opens another window: the next read is that window", "read", async () => {
+        open("-a", "TextEdit", path.join(files, "second.txt"));
+        await pause(2000);
+        const text = await list();
+        must(/second/.test(text), text.slice(0, 300));
+        return "second.txt is read";
+      }],
+      ["the app quits: the next act says so, and nothing is opened", "read", async () => {
+        await quit(pids("-x", "TextEdit"));
+        let said = "";
+        try { await js("await app.typeText('late');"); } catch (error) { said = error.message; }
+        must(said, "the act went through");
+        await pause(1000);
+        must(pids("-x", "TextEdit").length === 0, `it was opened again; the act said: ${said}`);
+        return said;
+      }],
+      ["asked for again, it opens in the background without a new card", "read", async () => {
+        const cards = store.cards.length;
+        await js("globalThis.app = await cua.getApp('TextEdit');");
+        must(pids("-x", "TextEdit").length === 1, "it did not open");
+        must(store.cards.length === cards, "another card");
+        return "open again, no new card";
+      }],
+    ] });
+  });
+
+  await mine("Calculator", () => app("Calculator", "Calculator", { steps: [["add on its keys", "background", async () => {
+    const { text } = await js("await app.typeText('12+30='); await new Promise((done) => setTimeout(done, 400)); nodeRepl.write(await list());");
+    must(/42/.test(text), "42 is not on the display");
+    return "42 is on the display";
+  }], ["press its buttons", "background", async () => {
+    const { text } = await js(`${FIND} for (const name of [/button (All )?Clear/i, /button (Seven|7)\\b/, /button (Multiply|×)/, /button (Six|6)\\b/, /button (Equals|=)/]) await app.click(lineOf(await list(), name)); await new Promise((done) => setTimeout(done, 400)); nodeRepl.write(await list());`);
+    must(/42/.test(text), `42 is not on the display: ${text.slice(0, 300)}`);
+    return "7 x 6 is 42";
+  }]] }));
+
+  if (wanted("Finder")) {
+    open(files);
+    await app("Finder", "Finder", { ready: 2000, steps: steps.folder, shows: /second/ });
+    // The Finder stays; this run's window goes, and only when it is the one in hand.
+    await js(`${FIND} const shown = await list(); if (/second/.test(shown)) await app.click(lineOf(shown, /close button/));`).catch((error) => console.log(`the Finder window stays open: ${error.message}`));
+  }
+
+  await mine("Preview", async () => {
+    const file = path.join(files, "pages.pdf");
+    writeFileSync(file, pdf(["First page words", "Second page words"]));
+    open("-a", "Preview", file);
+    await app("Preview", "Preview", { ready: 3000, shows: /pages/, steps: [["zoom with a shortcut", "background", async () => {
+      const size = async () => { const { pictures } = await js("await app.getScreenshot();"); return pictures[0].data; };
+      const before = await size();
+      await js("await app.pressKey('super+shift+='); await new Promise((done) => setTimeout(done, 900));");
+      const after = await size();
+      writeFileSync(path.join(out, "Preview-zoomed.png"), Buffer.from(after, "base64"));
+      must(before !== after, "the picture did not change");
+      return "the page is larger";
+    }]] });
+  });
+
+  await mine("Google Chrome", async () => {
+    open("-n", "-a", "Google Chrome", "--args", `--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`);
+    await app("Chrome", "com.google.Chrome", { ready: 8000, steps: steps.web, shows: /OpenSky page/ });
+  });
+
+  await mine("Safari", async () => {
+    open("-a", "Safari", page);
+    await app("Safari", "Safari", { ready: 6000, steps: steps.web, shows: /OpenSky page/ });
+    // Only the page of this run is closed.
+    await js(`if (/OpenSky page/.test(await list())) await app.pressKey('super+w');`).catch((error) => console.log(`the Safari page stays open: ${error.message}`));
+    await pause(800);
+  });
+
+  if (wanted("Visual Studio Code") && existsSync("/Applications/Visual Studio Code.app")) {
+    const profile = path.join(out, "code-profile");
+    if (pids("-f", "/Visual Studio Code.app/Contents/MacOS/").length) console.log("== Visual Studio Code: already open, left alone");
+    else {
+      mkdirSync(path.join(profile, "User"), { recursive: true });
+      writeFileSync(path.join(profile, "User", "settings.json"), JSON.stringify({ "workbench.startupEditor": "none", "security.workspace.trust.enabled": false, "telemetry.telemetryLevel": "off", "update.mode": "none", "chat.disableAIFeatures": true, "extensions.autoUpdate": false, "extensions.autoCheckUpdates": false }));
+      const text = path.join(files, "code.txt");
+      writeFileSync(text, "alpha beta\n");
+      open("-n", "-a", "Visual Studio Code", "--args", `--user-data-dir=${profile}`, `--extensions-dir=${path.join(out, "code-extensions")}`, text);
+      try {
+        await app("Visual Studio Code", "Visual Studio Code", { ready: 9000, shows: /code\.txt/, steps: [["type into the editor and save", "background", async () => {
+          await js(`${FIND} await app.click(lineOf(await list(), /(text|entry|area|field)[^\\n]*(code\\.txt|editor|alpha)/i)); await app.pressKey('super+Up'); await app.typeText('typed '); await app.pressKey('super+s');`);
+          await pause(1200);
+          const saved = readFileSync(text, "utf8");
+          must(saved.startsWith("typed alpha"), `the file holds: ${saved}`);
+          return "the saved file starts with the typed text";
+        }]] });
+      } finally { await quit(pids("-f", `user-data-dir=${profile}`)); }
+    }
+  }
+
+  if (!wanted("Plain")) return;
+  // A program without a bundle: known by its path. It also stands for the app the person is working in.
+  const program = path.join(out, "Plain");
+  const said = path.join(out, "plain.txt");
+  rmSync(said, { force: true });
+  execFileSync("swiftc", ["-o", program, path.join(here, "plain.swift")]);
+  const child = start(program, [said]);
+  const forward = async () => { writeFileSync(`${said}.front`, ""); await pause(1500); };
+  const field = () => readFileSync(said, "utf8");
+  // Another copy of the helper stands for the person's own hands: what it sends is not the first one's input.
+  const hands = createMacosBackend({ socket: `${process.env.OPENSKY_HELPER_SOCKET}.hands`, dataDir: path.join(out, "hands") });
+  mkdirSync(path.join(out, "hands"), { recursive: true });
+  // The person stops for this long before the next act of the test, so that one row does not count into the next.
+  const rest = () => pause(1500);
+  try {
+    await app("An app without a bundle id", program, { ready: 2000, shows: /Plain/, steps: [
+      ["type into a field", "background", async () => {
+        await js(`${FIND} await app.click(lineOf(await list(), /(field|entry|area)[^\\n]*Name/)); await app.typeText('Ada');`);
+        await pause(400);
+        must(field() === "Ada", `the field holds: ${field()}`);
+        return `its id is ${store.cards.at(-1).id.split("/").slice(-1)[0]}, by its path`;
+      }],
+      ["its password field is not read", "read", async () => {
+        const text = await list();
+        must(/Secret/.test(text), "the field is not in the list");
+        must(!/dummy123|•{3}/.test(text), "its content is in the list");
+        return "listed without its content";
+      }],
+      ["its password field is not typed into", "any", async () => {
+        let refused = "";
+        try { await js(`${FIND} await app.click(lineOf(await list(), /Secret/)); await app.typeText('more');`); } catch (error) { refused = error.message; }
+        must(/password field/.test(refused), `not refused: ${refused}`);
+        return "refused";
+      }],
+      ["a button opens another window: the next read is that window", "background", async () => {
+        await js(`${FIND} await app.click(lineOf(await list(), /button Open another/));`);
+        await pause(800);
+        const text = await list();
+        must(/Text of the second window/.test(text), text.slice(0, 300));
+        await js(`${FIND} await app.click(lineOf(await list(), /close button/));`);
+        await pause(500);
+        must(/Name/.test(await list()), "the first window is not read after the second closed");
+        return "read, closed, and the first window is back";
+      }],
+    ] });
+
+    console.log("== The person works in the same app");
+    await forward();
+    await rest();
+    await row("The app in front", "five acts one after another", "background", async () => {
+      await js(`${FIND} await app.click(lineOf(await list(), /(field|entry|area)[^\\n]*Name/));`);
+      const from = Date.now();
+      await js("for (const letter of ['1', '2', '3', '4', '5']) await app.typeText(letter);");
+      const took = Date.now() - from;
+      await pause(300);
+      must(field().endsWith("12345"), `the field holds: ${field()}`);
+      must(took < 4000, `they took ${took} ms`);
+      return `${took} ms for five`;
+    });
+    await forward();
+    await rest();
+    await row("The app in front", "an act waits until the person stops typing", "background", async () => {
+      const before = field();
+      const typing = (async () => { for (const letter of "person") { await hands.screenInput({ kind: "typeText", text: letter }).catch((error) => { throw new Error(`the person's hands: ${error.message}`); }); await pause(220); } })();
+      await pause(250);
+      await Promise.all([typing, js("await app.typeText('BOT');")]);
+      await pause(400);
+      const now = field();
+      must(/personBOT/.test(now), `the field held "${before}", now "${now}"`);
+      return "the person's word is whole, then the bot's";
+    });
+    await forward();
+    await rest();
+    await row("The app in front", "a person who keeps typing keeps the app", "background", async () => {
+      let going = true;
+      const typing = (async () => { while (going) { await hands.screenInput({ kind: "typeText", text: "p" }); await pause(220); } })();
+      let refused = "";
+      await pause(250);
+      try { await js("await app.typeText('BOT2');"); } catch (error) { refused = error.message; }
+      going = false;
+      await typing;
+      await pause(400);
+      must(refused, "the act went through");
+      must(!/BOT2/.test(field()), `the field holds: ${field()}`);
+      return refused;
+    });
+    await rest();
+    await row("Foreground mode", "waits while the person types", "foreground", async () => {
+      await forward();
+      await js("await cua.screen.getState();");
+      const typing = (async () => { for (const letter of "hands") { await hands.screenInput({ kind: "typeText", text: letter }); await pause(220); } })();
+      await pause(250);
+      await Promise.all([typing, js("await cua.screen.typeText('SCREEN');")]);
+      await pause(400);
+      must(/handsSCREEN/.test(field()), `the field holds: ${field()}`);
+      return "the person's word is whole, then the bot's";
+    });
+    await quit([child.pid]);
+    await row("An app without a bundle id", "it quits: the next act says so", "read", async () => {
+      let refused = "";
+      try { await js("await app.typeText('late');"); } catch (error) { refused = error.message; }
+      must(refused, "the act went through");
+      return refused;
+    });
+  } finally {
+    await quit([child.pid]);
+    await hands.close();
+    await quit(pids("-f", `--socket ${process.env.OPENSKY_HELPER_SOCKET}.hands`));
+  }
+
+  // MOSS's own window is only looked up by its name; nothing is done in it.
+  await row("MOSS's own window", "refused without a card", "read", async () => {
+    const cards = store.cards.length;
+    let refused = "";
+    try { await js("await cua.getApp('MOSS', { emit: false });"); } catch (error) { refused = error.message; }
+    must(/off limits/.test(refused), refused || "it was attached");
+    must(store.cards.length === cards, "a card was shown");
+    return refused;
+  });
+}

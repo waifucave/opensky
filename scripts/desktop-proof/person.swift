@@ -1,6 +1,7 @@
 // The person's window on a Mac: a text box that must stay empty. What reaches it is written to argument 1; four times a second
 // `<argument 1>.json` says which app is in front, whose windows are on the screen and where the pointer is. It comes to the front when `<argument 1>.front`
-// appears, as if the person had clicked it.
+// appears, as if the person had clicked it, and quits the programs whose numbers stand in `<argument 1>.quit` the ordinary
+// way: an app ended by a signal opens all its windows again the next time.
 import AppKit
 
 let file = CommandLine.arguments[1]
@@ -29,6 +30,10 @@ func look() {
     })
     let state: [String: String] = ["owners": owners.sorted().joined(separator: " "), "front": front?.localizedName ?? "", "frontId": front?.bundleIdentifier ?? "", "pointer": "\(Int(place.x)),\(Int(place.y))"]
     if let data = try? JSONSerialization.data(withJSONObject: state) { try? data.write(to: URL(fileURLWithPath: file + ".json"), options: .atomic) }
+    if let numbers = try? String(contentsOfFile: file + ".quit", encoding: .utf8) {
+        try? FileManager.default.removeItem(atPath: file + ".quit")
+        for number in numbers.split(separator: " ") { NSRunningApplication(processIdentifier: Int32(number) ?? -1)?.terminate() }
+    }
     if FileManager.default.fileExists(atPath: file + ".front") {
         try? FileManager.default.removeItem(atPath: file + ".front")
         app.activate(ignoringOtherApps: true)

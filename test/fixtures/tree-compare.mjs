@@ -28,6 +28,13 @@ export function assertSame(first, next, label, options = {}) {
   const want = renderAll(reference, first, next, options);
   const got = renderAll(current, first, next, options);
   for (const key of Object.keys(want)) {
+    // The reference repeated the whole list after any change of words; now the changes alone come when they are clearly
+    // shorter (test/changes.test.mjs).
+    if (key === "diff" && got.diff !== want.diff && got.diff.startsWith("The following is a diff")) {
+      assert.equal(want.diff, want.second, `${label}: ${key} differs`);
+      assert.ok(got.diff.length * 2 < want.diff.length, `${label}: the changes are not clearly shorter`);
+      continue;
+    }
     assert.equal(got[key], want[key], `${label}: ${key} differs`);
   }
 }

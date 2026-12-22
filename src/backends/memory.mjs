@@ -109,6 +109,9 @@ export function createMemoryBackend() {
     setLoading(value) {
       loading = value;
     },
+    async appTerminated(app) {
+      return resolve(app?.id)?.isRunning !== true;
+    },
     async listApps() {
       return [...apps.values()].map((app) => ({
         id: app.id,
@@ -153,6 +156,7 @@ export function createMemoryBackend() {
     async ensureApp(query, options = {}) {
       const app = resolve(query);
       if (!app) throw new SkyError("app_not_found", `No app matches ${query}`);
+      if (!app.isRunning && options.launch === false) throw new SkyError("app_not_running", `${app.displayName} is not running, so nothing was done. Reading it again opens it.`);
       if (!app.isRunning) {
         app.isRunning = true;
         record("launch", { app: app.id, background: options.background !== false, activate: false });

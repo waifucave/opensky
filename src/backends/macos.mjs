@@ -117,6 +117,7 @@ export function createMacosBackend(options = {}) {
   if (typeof options.onReply === "function") client.onReply = options.onReply;
   return {
     platform: "macos",
+    lastHow: null,
     async close() {
       await client.close();
     },
@@ -149,8 +150,8 @@ export function createMacosBackend(options = {}) {
     async setOverlay(active) {
       return client.request("overlay", { active: Boolean(active) });
     },
-    async ensureApp(query) {
-      const result = await client.request("ensure_app", { query });
+    async ensureApp(query, options = {}) {
+      const result = await client.request("ensure_app", { query, launch: options.launch !== false });
       return result.app;
     },
     async appTerminated(app) {
@@ -171,6 +172,7 @@ export function createMacosBackend(options = {}) {
         warm: options.warm === true,
         tail: options.tail ?? "",
       });
+      for (const node of result.snapshot?.nodes ?? []) if (node.states?.includes("selected")) node.showsSelected = true;
       return result.snapshot;
     },
     async restoreMinimized(app, options = {}) {
@@ -214,7 +216,9 @@ export function createMacosBackend(options = {}) {
       return client.request("type_text", { query: app.id, text });
     },
     async pressKey({ app, key, duration }) {
-      return client.request("press_key", { query: app.id, combo: toMacCombo(key), duration });
+      const result = await client.request("press_key", { query: app.id, combo: toMacCombo(key), duration });
+      if (result?.how) this.lastHow = result.how;
+      return result;
     },
     async setValue({ app, elementIndex, value }) {
       return client.request("set_value", { query: app.id, elementIndex, value });

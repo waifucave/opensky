@@ -1892,6 +1892,30 @@ func buttonKind(_ name: String) -> (CGMouseButton, CGEventType, CGEventType) {
     }
 }
 
+/// A click on something in a row of a list, such as a file's name, selects that row alone, as the person's click does.
+/// true when the row is selected afterwards; false when there is no such row or it does not take it.
+@discardableResult
+func selectRowAround(_ element: AXUIElement) -> Bool {
+    var row = element
+    for _ in 0..<5 where roleName(row) != "AXRow" {
+        guard let parent = axParent(row) else { return false }
+        row = parent
+    }
+    guard roleName(row) == "AXRow" else { return false }
+    var list = row
+    for _ in 0..<4 {
+        guard let parent = axParent(list) else { break }
+        list = parent
+        if attributeSettable(list, "AXSelectedRows") {
+            _ = AXUIElementSetAttributeValue(list, "AXSelectedRows" as CFString, [row] as CFArray)
+            break
+        }
+    }
+    if boolAttr(row, AX.selected) != true { _ = AXUIElementSetAttributeValue(row, AX.selected as CFString, kCFBooleanTrue) }
+    pump(0.02)
+    return boolAttr(row, AX.selected) == true
+}
+
 func performedAccessibilityClick(_ message: [String: Any], _ tree: ActionTree) throws -> Bool {
     guard let rawIndex = number(message["elementIndex"]) else { return false }
     let (eventFlags, keys) = combo(from: message)
@@ -1901,12 +1925,13 @@ func performedAccessibilityClick(_ message: [String: Any], _ tree: ActionTree) t
     let button = text(message["button"]) ?? "left"
     let count = max(Int(number(message["count"]) ?? 1), 1)
     if (button == "left" || button == "l") && isTextEntry(element) {
+        let selected = selectRowAround(element)
         let focused = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue) == .success
         var pressed = false
         if names.contains("AXPress") {
             pressed = AXUIElementPerformAction(element, "AXPress" as CFString) == .success
         }
-        if focused || pressed { return true }
+        if focused || pressed || selected { return true }
         return false
     }
     let action: String?
@@ -1917,7 +1942,11 @@ func performedAccessibilityClick(_ message: [String: Any], _ tree: ActionTree) t
     } else {
         action = nil
     }
-    guard let action else { return false }
+    guard let action else {
+        // A mouse click does not reach the list of an app that is not in front; its row can still be selected.
+        let behind = NSWorkspace.shared.frontmostApplication?.processIdentifier != tree.pid
+        return behind && count == 1 && (button == "left" || button == "l") && selectRowAround(element)
+    }
     for _ in 0..<count {
         let error = AXUIElementPerformAction(element, action as CFString)
         if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
@@ -2038,24 +2067,9 @@ func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
     earlyHidden = appIsHidden(app)
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
-    var lines: [String] = []
-    var chosen: AXUIElement?
-    var chosenRead: (MinimizedRead, CGWindowID, String)?
-    for window in windows {
-        let read = shelvedRead(window, front)
-        lines.append(read.2)
-        if read.0.minimized && chosenRead?.0.minimized != true {
-            chosen = window
-            chosenRead = read
-        } else if chosen == nil && read.0.reason == "parked" {
-            chosen = window
-            chosenRead = read
-        }
-    }
-    if chosen == nil, let focused = focusedWindow(elementApp(app)) {
-        chosen = focused
-        chosenRead = shelvedRead(focused, front)
-    }
+    let lines = traceCachedOn ? windows.map { shelvedRead($0, front).2 } : []
+    let chosen = focusedWindow(elementApp(app))
+    let chosenRead = chosen.map { shelvedRead($0, front) }
     if let read = chosenRead {
         earlyMinimized = read.0.minimized
         earlyMinimizedWid = read.1
@@ -2074,14 +2088,11 @@ func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
     return chosen
 }
 
+/// The window that is read is the one that is brought back. Another window the person has put away stays away.
 func windowForRestore(_ app: NSRunningApplication) -> AXUIElement? {
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
     if earlyMinimizedWid != 0, let match = windows.first(where: { axWindowID($0) == earlyMinimizedWid }) {
         return match
-    }
-    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-    if let shelved = windows.first(where: { shelvedRead($0, front).0.reason == "parked" || shelvedRead($0, front).0.minimized }) {
-        return shelved
     }
     return focusedWindow(elementApp(app))
 }
@@ -3724,38 +3735,29 @@ func deliverPaste(_ app: NSRunningApplication) throws {
     try fail("type_failed", "Paste did not appear in the focused element")
 }
 
-/// The modifiers a menu item's shortcut has, as accessibility states them: Command unless bit 3 says not.
-func menuModifiers(_ mask: Int) -> CGEventFlags {
-    var flags: CGEventFlags = mask & 8 == 0 ? .maskCommand : []
-    if mask & 1 != 0 { flags.insert(.maskShift) }
-    if mask & 2 != 0 { flags.insert(.maskAlternate) }
-    if mask & 4 != 0 { flags.insert(.maskControl) }
-    return flags
-}
-
-/// A shortcut to an app that is not in front: its menu item is pressed through accessibility, which needs no focus and
-/// moves nothing. false when no enabled menu item has that shortcut.
-func pressMenuShortcut(_ app: NSRunningApplication, _ flags: CGEventFlags, _ name: String) -> Bool {
-    guard name.count == 1, flags.contains(.maskCommand), let bar = axElement(elementApp(app), AX.menuBar) else { return false }
-    let wanted = flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
-    var left = 1500
-    func search(_ element: AXUIElement, _ depth: Int) -> AXUIElement? {
-        for child in children(element) {
-            left -= 1
-            if left < 0 { return nil }
-            if roleName(child) == "AXMenuItem", axString(child, "AXMenuItemCmdChar").lowercased() == name.lowercased(),
-               let mask = (axCopy(child, "AXMenuItemCmdModifiers") as? NSNumber)?.intValue, menuModifiers(mask) == wanted {
-                return boolAttr(child, AX.enabled) == false ? nil : child
-            }
-            if depth < 6, let found = search(child, depth + 1) { return found }
+/// Keys reach an app through macOS only while it is in front. For one that is not, it comes forward for this moment and the
+/// person's window is put back; not while the person is using the mouse or keyboard, or a question of macOS is open.
+func briefly(_ app: NSRunningApplication, _ act: () throws -> Void) throws {
+    if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    if systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; no key was sent.") }
+    let previous = NSWorkspace.shared.frontmostApplication
+    func inFront(_ one: NSRunningApplication) -> Bool {
+        let deadline = Date().addingTimeInterval(1.5)
+        while !appIsFrontmost(one) && !one.isTerminated && Date() < deadline { pump(0.01) }
+        return appIsFrontmost(one)
+    }
+    defer {
+        if let previous, previous.processIdentifier != app.processIdentifier, !previous.isTerminated {
+            reactivatePrevious(previous)
+            if !inFront(previous) { trace("briefly", "the window in front was not put back") }
         }
-        return nil
     }
-    // The Apple menu comes first and is the system's, not the app's.
-    for menu in children(bar).dropFirst() {
-        if let item = search(menu, 0) { return AXUIElementPerformAction(item, "AXPress" as CFString) == .success }
-    }
-    return false
+    reactivatePrevious(app)
+    guard inFront(app) else { try fail("no_focused_element", "The app did not come forward; no key was sent") }
+    let deadline = Date().addingTimeInterval(0.5)
+    while focusedBelongsToApp(app) == nil && Date() < deadline { pump(0.01) }
+    try act()
+    pump(0.1)
 }
 
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
@@ -3790,11 +3792,20 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     }
     if try deliverCharacter(app, keys, eventFlags) { return }
     if codes.isEmpty && resolvedFlags.isEmpty { return }
-    if !appIsFrontmost(app), names.count == 1, pressMenuShortcut(app, resolvedFlags, names[0]) { return }
+    let duration = number(message["duration"]) ?? 0
+    if appIsFrontmost(app) { try postChord(app, resolvedFlags, codes, duration) } else {
+        try briefly(app) { try postChord(app, resolvedFlags, codes, duration) }
+        lastActHow = "brief"
+    }
+}
+
+/// How the last key act reached its app: "background", or "brief" when the app came forward for a moment.
+var lastActHow = "background"
+
+func postChord(_ app: NSRunningApplication, _ resolvedFlags: CGEventFlags, _ codes: [CGKeyCode], _ duration: Double) throws {
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused element in the target app")
     }
-    let duration = number(message["duration"]) ?? 0
     let pid = app.processIdentifier
     for code in codes {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
@@ -4964,7 +4975,6 @@ func runSelfTest() -> Bool {
         })
         return (ready, clock, checks)
     }
-    check("a menu's shortcut masks are Command, with shift, option, control, or none", menuModifiers(0) == .maskCommand && menuModifiers(1) == [.maskCommand, .maskShift] && menuModifiers(2) == [.maskCommand, .maskAlternate] && menuModifiers(4) == [.maskCommand, .maskControl] && menuModifiers(8) == [])
     check("a person typing now is active", personIsActive(sinceAny: 0.2, sinceOwn: .infinity))
     check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
     check("the helper's own click is not the person", !personIsActive(sinceAny: 0.3, sinceOwn: 0.3))
@@ -6534,7 +6544,12 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let runningOnly = message["runningOnly"] as? Bool ?? true
         return ["apps": await listApps(runningOnly)]
     case "ensure_app":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let query = text(message["query"]) ?? ""
+        // An act on an app that was read and has quit since says so; it does not open it again.
+        if message["launch"] as? Bool == false, firstRunning(where: { match($0, query) }) == nil {
+            try fail("app_not_running", "\(applicationURL(query)?.deletingPathExtension().lastPathComponent ?? query) is not running, so nothing was done. Reading it again opens it.")
+        }
+        let app = try resolve(query, launch: true)
         return ["app": publicApp(app)]
     case "identify_app":
         return ["app": identifyApp(text(message["query"]) ?? "") ?? NSNull()]
@@ -6813,8 +6828,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
+        lastActHow = "background"
         try pressKey(message, app)
-        return ["ok": true, "targeted": true]
+        return ["ok": true, "targeted": true, "how": lastActHow]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)

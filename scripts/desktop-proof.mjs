@@ -240,7 +240,7 @@ await pause(5000);
 
 try {
   if (mac) {
-    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, FIND, steps: { editor, folder, web }, only: flag("--only")?.split(",") });
+    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, steps: { editor, folder, web }, only: flag("--only")?.split(",") });
   } else if (windows) {
     start("notepad.exe", [note]);
     await app("Notepad", "notepad", { ready: 3000, steps: editor });

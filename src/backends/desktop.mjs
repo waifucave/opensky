@@ -20,7 +20,7 @@ export function createDesktopBackend({ platform, client, combo }) {
     async identifyApp(query) { return (await client.request("identify_app", { query }, 60000)).app || null; },
     async lookupRunning(query) { return (await client.request("lookup_running", { query }, 60000)).app || null; },
     async appTerminated(app) { return (await client.request("app_terminated", { query: app?.id ?? "" })).terminated === true; },
-    async ensureApp(query) { return (await client.request("ensure_app", { query }, 60000)).app; },
+    async ensureApp(query, options = {}) { return (await client.request("ensure_app", { query, launch: options.launch !== false }, 60000)).app; },
     async tree(app) {
       const { snapshot } = await client.request("tree", { query: app.id }, 30000);
       // The list says which entry, tab or box is selected or ticked.

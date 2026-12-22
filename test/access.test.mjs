@@ -312,6 +312,19 @@ test("MOSS's own windows and the system's prompts are refused without a question
   });
 });
 
+test("an act on an app that quit since it was read says so and does not open it again", async () => {
+  await using({ person: () => "session" }, async (mcp) => {
+    await mcp.js("const app = await cua.getApp('Notes');");
+    mcp.backend.configure("Notes", { isRunning: false });
+    const before = mcp.events("launch").length;
+    assert.match((await mcp.js("await app.typeText('late')")).text, /Notes is not running, so nothing was done/);
+    assert.equal(mcp.events("launch").length, before);
+    assert.equal((await mcp.js("await app.getAXState()")).error, false);
+    assert.equal(mcp.events("launch").length, before + 1, "reading opens it");
+    assert.equal(mcp.store.cards.length, 1);
+  });
+});
+
 test("an app is not off limits because of the name it shows", async () => {
   assert.equal(isOffLimits({ id: "com.example.notes", displayName: "MOSS" }), false);
   assert.equal(isOffLimits({ id: "com.waifucave.mossy", displayName: "Mossy" }), false);

@@ -1078,6 +1078,11 @@ def handle(message):
     known = ("ensure_app", "tree", "screenshot", "click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary")
     if cmd not in known:
         fail("unknown_command", f"Unknown command {cmd}")
+    # An act on an app that was read and has quit since says so; it does not open it again.
+    if cmd == "ensure_app" and message.get("launch") is False:
+        found = resolve(query)
+        if not found.get("isRunning", True) or not found.get("pid"):
+            fail("app_not_running", f"{found.get('displayName', query)} is not running, so nothing was done. Reading it again opens it.")
     app = resolve(query, launch=True)
     if cmd == "ensure_app":
         return {"app": public_app(app)}

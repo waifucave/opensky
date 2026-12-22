@@ -274,6 +274,12 @@ namespace OpenSky {
       return null;
     }
 
+    static bool IsRunning(string query) {
+      if (Running(query) != null) return true;
+      var known = Known(query);
+      return known != null && Running(known.Id) != null;
+    }
+
     static AppInfo Resolve(string query, bool launch) {
       var app = Running(query);
       if (app != null) return app;
@@ -943,7 +949,15 @@ namespace OpenSky {
         case "identify_app": return Map("app", Identify(query));
         case "lookup_running": { var app = Running(query); return Map("app", app == null ? null : Public(app)); }
         case "app_terminated": return Map("terminated", Running(query) == null);
-        case "ensure_app": return Map("app", Public(Resolve(query, true)));
+        case "ensure_app": {
+          // An act on an app that was read and has quit since says so; it does not open it again.
+          object launch;
+          if (message.TryGetValue("launch", out launch) && launch is bool && !(bool)launch && !IsRunning(query)) {
+            var known = Known(query);
+            throw new DriverError("app_not_running", (known == null ? query : known.Name) + " is not running, so nothing was done. Reading it again opens it.");
+          }
+          return Map("app", Public(Resolve(query, true)));
+        }
         case "tree": return Map("snapshot", Tree(Resolve(query, true)));
         case "screenshot": return Screenshot(Resolve(query, true), Text(message, "path"));
         case "click": { var app = Resolve(query, true); return Act(app, () => Click(message, app)); }

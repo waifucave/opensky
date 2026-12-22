@@ -21,12 +21,15 @@ function pdf(lines) {
   return `${body}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${at.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n`;
 }
 
-export async function macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, steps, FIND, only }) {
+export async function macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, steps, FIND, only }) {
   const wanted = (name) => !only || only.includes(name);
   const open = (...args) => execFileSync("open", ["-g", ...args]);
+  const running = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const quit = async (list) => {
-    for (const pid of list) { try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ } }
-    for (let turn = 0; turn < 20 && list.some((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } }); turn += 1) await pause(250);
+    if (!list.length) return;
+    writeFileSync(`${personFile}.quit`, list.join(" "));
+    for (let turn = 0; turn < 24 && list.some(running); turn += 1) await pause(250);
+    for (const pid of list.filter(running)) { console.log(`  ${pid} did not quit and is ended`); process.kill(pid, "SIGTERM"); }
   };
   const mine = async (name, run) => {
     if (!wanted(name)) return;
@@ -40,7 +43,7 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
     await app("TextEdit", "TextEdit", { ready: 3000, shows: /alpha beta/, steps: [...steps.editor,
       ["a second read shows only what changed", "background", async () => {
         const whole = (await list()).length;
-        await js("await app.getAXState({ emit: false }); await app.typeText('Z');");
+        await js("nodeRepl.write((await app.getAXState({ emit: false })).slice(0, 1)); await app.typeText('Z');");
         const { text } = await js("nodeRepl.write(await app.getAXState({ emit: false }));");
         must(/^\s*[~+]/m.test(text), `no change marks: ${text.slice(0, 200)}`);
         must(text.length < whole, `${text.length} characters against ${whole}`);
@@ -77,14 +80,27 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
     must(/42/.test(text), "42 is not on the display");
     return "42 is on the display";
   }], ["press its buttons", "background", async () => {
-    const { text } = await js(`${FIND} for (const name of [/button (All )?Clear/i, /button (Seven|7)\\b/, /button (Multiply|×)/, /button (Six|6)\\b/, /button (Equals|=)/]) await app.click(lineOf(await list(), name)); await new Promise((done) => setTimeout(done, 400)); nodeRepl.write(await list());`);
+    const { text } = await js(`${FIND} for (const name of [/ID: (AllClear|Clear)/, /ID: Seven/, /button Multiply/, /ID: Six/, /button Equals/]) await app.click(lineOf(await list(), name)); await new Promise((done) => setTimeout(done, 400)); nodeRepl.write(await list());`);
     must(/42/.test(text), `42 is not on the display: ${text.slice(0, 300)}`);
     return "7 x 6 is 42";
   }]] }));
 
   if (wanted("Finder")) {
     open(files);
-    await app("Finder", "Finder", { ready: 2000, steps: steps.folder, shows: /second/ });
+    await app("Finder", "Finder", { ready: 2000, shows: /second/, steps: [["select a file", "background", async () => {
+      // Finder's own status line says what is selected.
+      const { text } = await js(`${FIND} await app.click(lineOf(await list(), /note\\.txt/)); await new Promise((done) => setTimeout(done, 600)); nodeRepl.write(await list());`);
+      const status = text.split("\n").find((line) => /statusBarText/.test(line)) ?? "";
+      must(/1 (of|de) 2/.test(status), `the status line says: ${status.trim()}`);
+      must(/^\s*\d+ outline row \([^)]*selected/m.test(text), "the list does not show the row as selected");
+      return status.trim().replace(/^\d+ /, "");
+    }], ["select another file by its picture", "background", async () => {
+      const { text } = await js(`${FIND} const lines = (await list()).split("\\n"); const at = lines.findIndex((line) => /second\\.txt/.test(line)); await app.click(lineOf(lines.slice(at).join("\\n"), /image/)); await new Promise((done) => setTimeout(done, 600)); nodeRepl.write(await list());`);
+      const rows = text.split("\n").filter((line) => /outline row|(note|second)\.txt/.test(line)).map((line) => line.trim());
+      const row = rows[rows.findIndex((line) => /second\.txt/.test(line)) - 1] ?? "";
+      must(/selected/.test(row), `the row of second.txt says: ${row}`);
+      return "second.txt is selected";
+    }]] });
     // The Finder stays; this run's window goes, and only when it is the one in hand.
     await js(`${FIND} const shown = await list(); if (/second/.test(shown)) await app.click(lineOf(shown, /close button/));`).catch((error) => console.log(`the Finder window stays open: ${error.message}`));
   }
@@ -96,7 +112,7 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
     await app("Preview", "Preview", { ready: 3000, shows: /pages/, steps: [["zoom with a shortcut", "background", async () => {
       const size = async () => { const { pictures } = await js("await app.getScreenshot();"); return pictures[0].data; };
       const before = await size();
-      await js("await app.pressKey('super+shift+='); await new Promise((done) => setTimeout(done, 900));");
+      await js("await app.pressKey('super+plus'); await new Promise((done) => setTimeout(done, 900));");
       const after = await size();
       writeFileSync(path.join(out, "Preview-zoomed.png"), Buffer.from(after, "base64"));
       must(before !== after, "the picture did not change");

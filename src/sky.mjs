@@ -239,8 +239,8 @@ export class Sky {
     // and, after the unpark, wait for a frame that shows the window has moved.
     // Front-app getApp still warms after the unpark. Plain get_app_state does not unpark.
     const restoreTail = args?.capture === false ? (args?.hold === true ? "auto" : "list") : "";
-    let app = this.remembersApp(query);
-    if (!app || app.isRunning === false) {
+    let app = await this.forgetIfQuit(query);
+    if (!app) {
       app = await this.backend.ensureApp(query, { background: true });
     }
     this.resolvedApp = app;
@@ -702,7 +702,9 @@ export class Sky {
   }
 
   async #app(query) {
-    const app = await this.backend.ensureApp(required(query, "app"), { background: true });
+    // An app that was read and has quit since is not opened again by an act: what the act was meant for is gone.
+    const wasRead = this.trees.has(required(query, "app")) || this.trees.has(this.remembersApp(query)?.id);
+    const app = await this.backend.ensureApp(query, { background: true, launch: !wasRead });
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
     if (!this.trees.has(app.id)) {

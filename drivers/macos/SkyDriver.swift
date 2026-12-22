@@ -3718,6 +3718,40 @@ func deliverPaste(_ app: NSRunningApplication) throws {
     try fail("type_failed", "Paste did not appear in the focused element")
 }
 
+/// The modifiers a menu item's shortcut has, as accessibility states them: Command unless bit 3 says not.
+func menuModifiers(_ mask: Int) -> CGEventFlags {
+    var flags: CGEventFlags = mask & 8 == 0 ? .maskCommand : []
+    if mask & 1 != 0 { flags.insert(.maskShift) }
+    if mask & 2 != 0 { flags.insert(.maskAlternate) }
+    if mask & 4 != 0 { flags.insert(.maskControl) }
+    return flags
+}
+
+/// A shortcut to an app that is not in front: its menu item is pressed through accessibility, which needs no focus and
+/// moves nothing. false when no enabled menu item has that shortcut.
+func pressMenuShortcut(_ app: NSRunningApplication, _ flags: CGEventFlags, _ name: String) -> Bool {
+    guard name.count == 1, flags.contains(.maskCommand), let bar = axElement(elementApp(app), AX.menuBar) else { return false }
+    let wanted = flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
+    var left = 1500
+    func search(_ element: AXUIElement, _ depth: Int) -> AXUIElement? {
+        for child in children(element) {
+            left -= 1
+            if left < 0 { return nil }
+            if roleName(child) == "AXMenuItem", axString(child, "AXMenuItemCmdChar").lowercased() == name.lowercased(),
+               let mask = (axCopy(child, "AXMenuItemCmdModifiers") as? NSNumber)?.intValue, menuModifiers(mask) == wanted {
+                return boolAttr(child, AX.enabled) == false ? nil : child
+            }
+            if depth < 6, let found = search(child, depth + 1) { return found }
+        }
+        return nil
+    }
+    // The Apple menu comes first and is the system's, not the app's.
+    for menu in children(bar).dropFirst() {
+        if let item = search(menu, 0) { return AXUIElementPerformAction(item, "AXPress" as CFString) == .success }
+    }
+    return false
+}
+
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let (eventFlags, keys) = combo(from: message)
     let names = keys.map { $0.0 }
@@ -3750,6 +3784,7 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     }
     if try deliverCharacter(app, keys, eventFlags) { return }
     if codes.isEmpty && resolvedFlags.isEmpty { return }
+    if !appIsFrontmost(app), names.count == 1, pressMenuShortcut(app, resolvedFlags, names[0]) { return }
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused element in the target app")
     }
@@ -4923,6 +4958,7 @@ func runSelfTest() -> Bool {
         })
         return (ready, clock, checks)
     }
+    check("a menu's shortcut masks are Command, with shift, option, control, or none", menuModifiers(0) == .maskCommand && menuModifiers(1) == [.maskCommand, .maskShift] && menuModifiers(2) == [.maskCommand, .maskAlternate] && menuModifiers(4) == [.maskCommand, .maskControl] && menuModifiers(8) == [])
     check("a person typing now is active", personIsActive(sinceAny: 0.2, sinceOwn: .infinity))
     check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
     check("the helper's own click is not the person", !personIsActive(sinceAny: 0.3, sinceOwn: 0.3))

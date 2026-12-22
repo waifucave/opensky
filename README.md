@@ -91,7 +91,7 @@ Password fields are never read or typed into, in an attached app or in the foreg
 | Type into a web page's field | background when the field takes text | brief | foreground |
 | Select a file in the file manager | background | brief | Thunar lists no files: a point in the picture, foreground |
 | Scroll | background | browsers and Electron: brief | background in browsers and Electron |
-| Drag, right and double clicks, most shortcuts | clicks and drags in the background; shortcuts need the app in front | foreground | foreground |
+| Drag, right and double clicks, most shortcuts | clicks and drags in the background; a shortcut that is in the app's menus too, others need the app in front | foreground | foreground |
 | Apps with no accessibility interface (games, canvases) | points in the picture | foreground | foreground |
 
 Run on Windows: Notepad, File Explorer, Chrome, Edge, and a small Electron app. Run on Linux: Mousepad, Thunar, Chrome, and the same Electron app. Nothing else was.

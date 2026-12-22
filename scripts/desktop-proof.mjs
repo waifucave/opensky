@@ -1,4 +1,4 @@
-// Runs ordinary apps on a Windows or Linux desktop through the MCP server, as a host does, and writes down what
+// Runs ordinary apps on a Windows, Linux or Mac desktop through the MCP server, as a host does, and writes down what
 // worked and how. A window of "the person" sits in front with an empty text box: an act counts as background only if
 // that window is still in front afterwards, its box is still empty and the pointer has not moved. "brief" is an app that
 // came to the front by itself for a moment, after which the person's window was put back.
@@ -18,6 +18,7 @@ const flag = (name) => { const at = process.argv.indexOf(name); return at > 0 ? 
 const out = path.resolve(flag("--out") ?? "desktop-proof-out");
 mkdirSync(out, { recursive: true });
 const windows = process.platform === "win32";
+const mac = process.platform === "darwin";
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const files = path.join(out, "files");
 mkdirSync(files, { recursive: true });
@@ -60,16 +61,21 @@ async function js(code) {
 // ---- the person's side, looked at without the driver
 
 function powershell(command) { return execFileSync("powershell.exe", ["-NoProfile", "-Command", command], { encoding: "utf8" }).trim(); }
+// On a Mac the person's own window writes down four times a second what is in front and where the pointer is.
+const macSees = () => JSON.parse(readFileSync(`${personFile}.json`, "utf8"));
 function pointer() {
+  if (mac) return macSees().pointer;
   return windows ? powershell("Add-Type -AssemblyName System.Windows.Forms; $p = [Windows.Forms.Cursor]::Position; \"$($p.X),$($p.Y)\"")
     : execFileSync("xdotool", ["getmouselocation"], { encoding: "utf8" }).split(" ").slice(0, 2).join(",");
 }
 function inFront() {
+  if (mac) return macSees().front;
   if (!windows) return execFileSync("xdotool", ["getactivewindow", "getwindowname"], { encoding: "utf8" }).trim();
   return powershell("Add-Type -Name W -Namespace P -MemberDefinition '[DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int GetWindowText(System.IntPtr h, System.Text.StringBuilder t, int n);'; $t = New-Object Text.StringBuilder 256; [void][P.W]::GetWindowText([P.W]::GetForegroundWindow(), $t, 256); $t.ToString()");
 }
 async function personInFront() {
-  if (!windows) execFileSync("xdotool", ["search", "--name", "^Person$", "windowactivate", "--sync"]);
+  if (mac) { writeFileSync(`${personFile}.front`, ""); await pause(700); }
+  else if (!windows) execFileSync("xdotool", ["search", "--name", "^Person$", "windowactivate", "--sync"]);
   else powershell("$s = New-Object -ComObject WScript.Shell; [void]$s.AppActivate('Person')");
   await pause(1000);
 }
@@ -81,7 +87,8 @@ async function row(app, what, expected, body) {
   let detail = "";
   let ok = false;
   try { detail = String(await body() ?? ""); ok = true; } catch (error) { detail = error instanceof Error ? error.message : String(error); }
-  const how = sky.backend.lastHow ?? "read";
+  if (mac) await pause(700);
+  const how = sky.backend.lastHow ?? (mac && expected !== "read" ? "background" : "read");
   const after = { front: inFront(), pointer: pointer() };
   const typed = existsSync(personFile) ? readFileSync(personFile, "utf8") : "";
   const untouched = before.front === after.front && before.pointer === after.pointer && typed === "";
@@ -95,7 +102,7 @@ const FIND = "const lineOf = (list, words) => { const line = list.split('\\n').f
 
 // ---- the apps
 
-async function app(label, query, { ready = 0, steps }) {
+async function app(label, query, { ready = 0, steps, shows }) {
   console.log(`== ${label}`);
   if (ready) await pause(ready);
   await personInFront();
@@ -106,6 +113,8 @@ async function app(label, query, { ready = 0, steps }) {
     const text = (await js("nodeRepl.write(await list());")).text;
     writeFileSync(path.join(out, `${label.replace(/\W+/g, "-")}.txt`), text);
     must(text.split("\n").length > 3, `almost nothing to read: ${text.slice(0, 200)}`);
+    // Only a window of this run is worked in.
+    if (shows) must(shows.test(text), "another window of that app is in front; nothing was done in it");
     attached = true;
     return `${text.split("\n").length} lines`;
   });
@@ -139,7 +148,7 @@ const editor = [
     return "pasted text is there";
   }],
   ["a shortcut (undo)", "any", async () => {
-    const { text } = await js("const had = await list(); await app.pressKey('ctrl+z'); await new Promise((done) => setTimeout(done, 400)); nodeRepl.write(String(had !== await list()));");
+    const { text } = await js(`const had = await list(); await app.pressKey('${mac ? "super" : "ctrl"}+z'); await new Promise((done) => setTimeout(done, 400)); nodeRepl.write(String(had !== await list()));`);
     must(/true/.test(text), "the text did not change");
     return "the last change is undone";
   }],
@@ -193,11 +202,37 @@ const folderByPicture = [
 ];
 
 if (windows) start("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(here, "person.ps1"), personFile]);
-else start("python3", [path.join(here, "person.py"), personFile]);
+else if (mac) {
+  execFileSync("swiftc", ["-o", path.join(out, "Person"), path.join(here, "person.swift")]);
+  start(path.join(out, "Person"), [personFile]);
+} else start("python3", [path.join(here, "person.py"), personFile]);
 await pause(5000);
 
 try {
-  if (windows) {
+  if (mac) {
+    // Everything is opened behind the person's window, with files and profiles of this run's own.
+    // An app the person already has open is left alone, and only what this run started is quit.
+    const pids = (name) => { try { return execFileSync("pgrep", ["-x", name], { encoding: "utf8" }).split("\n").filter(Boolean); } catch { return []; } };
+    const mine = async (name, run) => {
+      if (pids(name).length) { console.log(`== ${name}: already open, left alone`); return; }
+      try { await run(); } finally { for (const pid of pids(name)) process.kill(Number(pid), "SIGTERM"); }
+    };
+    await mine("TextEdit", async () => {
+      execFileSync("open", ["-g", "-a", "TextEdit", note]);
+      await app("TextEdit", "TextEdit", { ready: 3000, steps: editor, shows: /alpha beta/ });
+    });
+    await mine("Calculator", () => app("Calculator", "Calculator", { steps: [["add on its keys", "background", async () => {
+      const { text } = await js("await app.typeText('12+30='); nodeRepl.write(await list());");
+      must(/42/.test(text), "42 is not on the display");
+      return "42 is on the display";
+    }]] }));
+    execFileSync("open", ["-g", files]);
+    await app("Finder", "Finder", { ready: 2000, steps: folder, shows: /second/ });
+    await mine("Google Chrome", async () => {
+      execFileSync("open", ["-g", "-n", "-a", "Google Chrome", "--args", `--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`]);
+      await app("Chrome", "com.google.Chrome", { ready: 8000, steps: web, shows: /OpenSky page/ });
+    });
+  } else if (windows) {
     start("notepad.exe", [note]);
     await app("Notepad", "notepad", { ready: 3000, steps: editor });
     start("explorer.exe", [files]);

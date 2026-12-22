@@ -13,6 +13,8 @@ function fakeBroker(socket) {
   const calls = [];
   let seq = 0;
   let secureFocus = false;
+  let setterVerdict = "ok";
+  let pickerFacts = false;
   socket.setEncoding("utf8");
   let buffer = "";
   socket.on("data", (chunk) => {
@@ -45,7 +47,9 @@ function fakeBroker(socket) {
       } else if (request.method === "eval") {
         const expression = request.expression;
         let value = null;
-        if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
+        if (expression.includes("setFieldBySelector") || expression.includes("setFieldAtPoint")) value = setterVerdict;
+        else if (expression.includes("fieldFactsBySelector")) value = pickerFacts ? { secure: false, select: false, file: false, picker: true, editable: false } : { secure: false, select: false, file: false, picker: false, editable: false };
+        else if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
         else if (expression.includes("visit")) value = [{ index: 0, role: "link", name: "Go", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }];
         else if (expression.includes("serialize")) value = "<html>ok</html>";
         else if (expression.includes("Boolean(")) value = true;
@@ -64,6 +68,8 @@ function fakeBroker(socket) {
     calls,
     tabs,
     setSecureFocus(value) { secureFocus = value; },
+    setSetter(value) { setterVerdict = value; },
+    setPicker(value) { pickerFacts = value; },
   };
 }
 
@@ -90,6 +96,26 @@ test("a builtin tab drives over the broker socket: open, snapshot, act, picture,
     assert.equal(shot.width, 1280);
     assert.equal((await browser.tabs.list()).length, 1);
     assert.equal(broker.calls[0].session, "s_a");
+    await tab.select({ selector: "#country" }, "Canada");
+    broker.setSetter("secure");
+    await assert.rejects(() => tab.select({ selector: "#pw" }, "x"), (error) => error.code === "not_allowed" && /password or payment/.test(error.message));
+    await assert.rejects(() => tab.type("hunter2", { selector: "#pw" }), (error) => error.code === "not_allowed");
+    broker.setSetter("ok");
+    const beforeDate = broker.calls.length;
+    await tab.type("2026-01-01", { selector: "#when" });
+    assert.equal(broker.calls.slice(beforeDate).some((call) => call.method === "cdp" && call.cdpMethod === "Input.insertText"), false);
+    broker.setPicker(true);
+    await assert.rejects(() => tab.click({ selector: "#when" }), (error) => error.code === "not_allowed" && /native menu or picker/.test(error.message));
+    broker.setPicker(false);
+    const beforeClick = broker.calls.length;
+    await tab.click({ x: 1, y: 2 });
+    const clickCalls = broker.calls.slice(beforeClick).filter((call) => call.method === "cdp");
+    assert.equal(clickCalls.length, 3);
+    assert.ok(clickCalls.every((call) => call.act !== undefined && call.act === clickCalls[0].act));
+    const beforeClick2 = broker.calls.length;
+    await tab.click({ x: 3, y: 4 });
+    const clickCalls2 = broker.calls.slice(beforeClick2).filter((call) => call.method === "cdp");
+    assert.notEqual(clickCalls2[0].act, clickCalls[0].act);
     broker.setSecureFocus(true);
     await assert.rejects(() => tab.type("hunter2"), (error) => error.code === "not_allowed" && /password or payment field/.test(error.message));
     await assert.rejects(() => tab.press("Enter"), (error) => error.code === "not_allowed");

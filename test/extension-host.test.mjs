@@ -296,6 +296,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
   let hold = false;
   let badShot = false;
   let secureFocus = false;
+  let setterVerdict = "ok";
   let child;
   t.after(() => {
     child?.kill();
@@ -373,7 +374,9 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       assert.equal(params.contextId, 3);
       const expression = params.expression;
       let value = null;
-      if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
+      if (expression.includes("setFieldBySelector") || expression.includes("setFieldAtPoint")) value = setterVerdict;
+      else if (expression.includes("fieldFactsBySelector")) value = { secure: false, select: false, file: false, picker: false, editable: false };
+      else if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
       else if (expression.includes("outerHTML") || expression.includes("serialize")) value = "<html><body>ok</body></html>";
       else if (expression.includes("document.readyState")) value = "complete";
       else if (expression.includes("document.title")) value = "Example";
@@ -521,6 +524,13 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     );
     secureFocus = false;
     await tab.type("ordinary words");
+    await tab.select({ selector: "#country" }, "Canada");
+    setterVerdict = "secure";
+    await assert.rejects(
+      () => tab.select({ selector: "#pw" }, "x"),
+      (error) => error.code === "not_allowed" && /password or payment field/.test(error.message),
+    );
+    setterVerdict = "ok";
     const listed = await browser.tabs.list();
     assert.deepEqual(listed.map((item) => item.tabKey), ["41"]);
 

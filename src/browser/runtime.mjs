@@ -1,9 +1,9 @@
 import { SkyError } from "../errors.mjs";
-import { collectNodes, focusedSecureField, serializeDocument } from "./page-dom.mjs";
+import { collectNodes, fieldFactsBySelector, focusedSecureField, serializeDocument, setFieldAtPoint, setFieldBySelector } from "./page-dom.mjs";
 import { pngSize } from "../png.mjs";
 import { toPlaywrightCombo } from "../keys.mjs";
 import { ExtensionClient } from "./extension-client.mjs";
-import { ExtensionBrowser, FRAME_FOCUS_MESSAGE, SECURE_FIELD_MESSAGE } from "./extension-session.mjs";
+import { ExtensionBrowser, FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, PICKER_MESSAGE, SECURE_FIELD_MESSAGE } from "./extension-session.mjs";
 import { LISTENER_RETRY_CAP_MS } from "./native-host.mjs";
 
 /** Covers one full host retry gap, then the extension hello. */
@@ -219,6 +219,7 @@ class Tab {
 
   async click(target) {
     this.#alive();
+    await this.#refusePicker(target);
     if (target?.selector) {
       await this.playwright.click(target.selector, {
         button: mapButton(target.button ?? "left"),
@@ -245,9 +246,52 @@ class Tab {
 
   async type(text, options = {}) {
     this.#alive();
-    if (options.selector) await this.playwright.click(options.selector);
+    if (options.selector) {
+      const verdict = await this.playwright.evaluate(setFieldBySelector, [options.selector, String(text), "set"]);
+      if (verdict === "ok") return;
+      if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+      if (verdict === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
+      await this.playwright.click(options.selector);
+    }
     await this.#refuseSecureFocus();
     await this.playwright.keyboard.type(String(text));
+  }
+
+  async select(target, value) {
+    this.#alive();
+    const option = String(value ?? "");
+    let verdict;
+    if (target?.selector) {
+      verdict = await this.playwright.evaluate(setFieldBySelector, [target.selector, option, "select"]);
+    } else if (target?.element_index != null || typeof target === "number") {
+      const index = typeof target === "number" ? target : target.element_index;
+      const nodes = await this.#nodes();
+      const node = nodes.find((item) => item.index === index);
+      if (!node) throw new SkyError("element_not_found", `No element_index ${index}`);
+      verdict = await this.playwright.evaluate(setFieldAtPoint, [node.bounds.x + node.bounds.width / 2, node.bounds.y + node.bounds.height / 2, option, "select"]);
+    } else {
+      throw new SkyError("invalid_argument", "select names a drop-down by selector or snapshot element number, like select({ selector: \"#country\" }, \"Canada\")");
+    }
+    if (verdict === "ok") return;
+    if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+    if (verdict === "missing") throw new SkyError("element_not_found", "No element matches that selector");
+    if (verdict === "missing-option") throw new SkyError("element_not_found", `No option ${JSON.stringify(option)} in that drop-down.`);
+    throw new SkyError("not_allowed", "That isn't a drop-down OpenSky can choose in; pass the drop-down's selector or snapshot element number.");
+  }
+
+  async #refusePicker(target) {
+    if (target?.selector) {
+      const facts = await this.playwright.evaluate(fieldFactsBySelector, target.selector).catch(() => null);
+      if (facts?.file) throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
+      if (facts?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+      return;
+    }
+    if (target?.element_index != null || typeof target === "number") {
+      const index = typeof target === "number" ? target : target.element_index;
+      const node = (await this.#nodes()).find((item) => item.index === index);
+      if (node?.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
+      if (node?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+    }
   }
 
   async press(key) {

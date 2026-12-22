@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
-import { collectNodes, focusedSecureField, paragraphMentions, selectorPoint, serializeDocument } from "../src/browser/page-dom.mjs";
+import { collectNodes, fieldFactsBySelector, focusedSecureField, paragraphMentions, selectorPoint, serializeDocument, setFieldBySelector } from "../src/browser/page-dom.mjs";
 
 function element(tag, rect, options = {}) {
   const node = {
@@ -319,6 +319,40 @@ test("typing into a password field is refused; an ordinary field works", () => {
   assert.equal(verdictFor(plain), "");
   const frame = field("iframe", { src: "https://js.stripe.com/frame.html" });
   assert.equal(verdictFor(frame), "frame");
+});
+
+test("choosing from a drop-down sets it, a date field is set directly, and a picker click is refused by its facts", () => {
+  const events = [];
+  class FakeEvent { constructor(type) { this.type = type; } }
+  const select = field("select", { id: "country" });
+  select.options = [{ value: "ca", text: "Canada", label: "Canada" }, { value: "us", text: "United States", label: "United States" }];
+  select.dispatchEvent = (e) => { events.push(e.type); return true; };
+  const date = field("input", { type: "date", id: "when" });
+  date.dispatchEvent = (e) => { events.push(e.type); return true; };
+  const password = field("input", { type: "password", id: "pw", value: "hunter2secret" });
+  password.value = "hunter2secret";
+  const byId = { country: select, when: date, pw: password };
+  const document = {
+    querySelector(sel) { return byId[sel.replace(/^#/, "")] ?? null; },
+    body: null,
+    documentElement: null,
+  };
+  const ctx = { document, Event: FakeEvent };
+  assert.equal(run(setFieldBySelector, ctx)("#country", "Canada", "select"), "ok");
+  assert.equal(select.value, "ca");
+  assert.deepEqual(events, ["input", "change"]);
+  assert.equal(run(setFieldBySelector, ctx)("#country", "Atlantis", "select"), "missing-option");
+  assert.equal(run(setFieldBySelector, ctx)("#when", "2026-01-01", "set"), "ok");
+  assert.equal(date.value, "2026-01-01");
+  assert.equal(run(setFieldBySelector, ctx)("#pw", "whatever", "set"), "secure");
+  assert.equal(password.value, "hunter2secret");
+  const whenFacts = run(fieldFactsBySelector, ctx)("#when");
+  assert.equal(whenFacts.picker, true);
+  assert.equal(whenFacts.secure, false);
+  assert.equal(whenFacts.select, false);
+  assert.equal(run(fieldFactsBySelector, ctx)("#country").select, true);
+  assert.equal(run(fieldFactsBySelector, ctx)("#pw").secure, true);
+  assert.equal(run(fieldFactsBySelector, ctx)("#missing"), null);
 });
 
 test("a snapshot and the page text leave a secure field's value out, and keep an ordinary field's words", () => {

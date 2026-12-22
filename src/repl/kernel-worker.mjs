@@ -455,6 +455,9 @@ function makeTab(info) {
     async click(target, opts) {
       await callHost("tab", { tabId, method: "click", payload: { target: tabClickTarget(target, opts) } });
     },
+    async select(target, option) {
+      await callHost("tab", { tabId, method: "select", payload: { target: tabClickTarget(target), value: option } });
+    },
     async type(text, opts) {
       await callHost("tab", { tabId, method: "type", payload: { text, selector: opts?.selector } });
     },

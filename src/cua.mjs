@@ -237,6 +237,36 @@ export function createDispatch(sky, hooks = {}) {
     return tab;
   }
 
+  // Tabs the builtin attach still holds from before a js_reset or a restart of this process are
+  // adopted into this session's list on first ask, so a half-done form can be come back to.
+  async function ensureBuiltinTabs() {
+    if (!mossBrowser || !browserSessions.has("builtin")) return;
+    const sess = browserSessions.get("builtin");
+    if (typeof sess?.tabById !== "function" || typeof sess?.tabs?.list !== "function") return;
+    let infos;
+    try { infos = await sess.tabs.list(); } catch { return; }
+    for (const info of infos ?? []) {
+      const key = String(info.tabKey ?? info.id ?? "");
+      if (!key) continue;
+      const wrapper = sess.tabById(key);
+      if (!wrapper || [...tabs.values()].some((tab) => tab.page === wrapper)) continue;
+      const id = `tab-${++tabSeq}`;
+      const tab = {
+        id,
+        browserId: "builtin",
+        owner: callerKey(),
+        url: typeof info.url === "string" ? info.url : "about:blank",
+        title: typeof info.title === "string" ? info.title : "",
+        page: wrapper,
+        deliverable: false,
+        handoff: false,
+      };
+      refreshTab(tab);
+      tabs.set(id, tab);
+      browsers.get("builtin")?.tabIds.push(id);
+    }
+  }
+
   function requireTab(ref) {
     const id = typeof ref === "string" ? ref : ref?.id ?? ref?.tabId;
     const found = id ? tabs.get(String(id)) : null;
@@ -297,6 +327,7 @@ export function createDispatch(sky, hooks = {}) {
       if (name === "listApps" || name === "list_apps") return { value: await listApps() };
       if (name === "getState") {
         const apps = await listApps();
+        await ensureBuiltinTabs();
         const listed = moss && !mossBrowser ? [] : [...browsers.values()].map((browser) => publicBrowser(browser, true));
         for (const browser of listed) noteBrowser(browser.id);
         return { value: { apps, browsers: listed } };
@@ -335,6 +366,7 @@ export function createDispatch(sky, hooks = {}) {
       }
       if (name === "listTabs") {
         if (moss && !mossBrowser) return { value: [] };
+        await ensureBuiltinTabs();
         return { value: [...tabs.values()].filter(ownsTab).map((tab) => publicTab(refreshTab(tab))) };
       }
       if (name === "tab") {
@@ -466,7 +498,7 @@ export function createDispatch(sky, hooks = {}) {
     const payload = args.payload ?? {};
     const page = tab.page;
     const known = ["paste", "pressKey", "typeText", "goto", "back", "forward", "reload", "close", "markDeliverable", "markHandoff",
-      "click", "type", "press", "scroll", "screenshot", "snapshot", "content", "wait", "url", "title"];
+      "click", "type", "press", "scroll", "screenshot", "snapshot", "content", "wait", "url", "title", "select"];
     if (!known.includes(method)) throw new Error(`Unknown tab method ${method}`);
     if (method === "markDeliverable") { tab.deliverable = true; return { value: null }; }
     if (method === "markHandoff") { tab.handoff = true; return { value: null }; }
@@ -495,6 +527,9 @@ export function createDispatch(sky, hooks = {}) {
     } else if (method === "click") {
       if (typeof page.click !== "function") throw new Error("This tab cannot be clicked; read its snapshot and act on what it lists.");
       await page.click(payload.target ?? {});
+    } else if (method === "select") {
+      if (typeof page.select !== "function") throw new Error("This tab can't choose in drop-downs; open the page in the builtin or extension browser.");
+      await page.select(payload.target ?? {}, payload.value);
     } else if (method === "scroll") {
       if (typeof page.scroll !== "function") throw new Error("This tab cannot be scrolled.");
       await page.scroll(payload);

@@ -4,8 +4,8 @@ import path from "node:path";
 import { SkyError } from "../errors.mjs";
 import { normalizeKeySpec, splitCombo } from "../keys.mjs";
 import { assertPageUrl } from "./cdp-policy.mjs";
-import { FRAME_FOCUS_MESSAGE, SECURE_FIELD_MESSAGE, keyInfo } from "./extension-session.mjs";
-import { collectNodes, focusedSecureField, selectorPoint, serializeDocument } from "./page-dom.mjs";
+import { FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, PICKER_MESSAGE, SECURE_FIELD_MESSAGE, keyInfo } from "./extension-session.mjs";
+import { collectNodes, fieldFactsBySelector, focusedSecureField, selectorPoint, serializeDocument, setFieldAtPoint, setFieldBySelector } from "./page-dom.mjs";
 import { isPipePath } from "./paths.mjs";
 
 /** The socket a MOSS-mode `js` call's builtin attach listens on, when the host sets none. */
@@ -204,8 +204,23 @@ export class BuiltinBrowser {
   async #list() {
     this.assertConnected();
     const { tabs } = await this.client.request("list", {});
-    const mine = new Set(this.pages.filter((tab) => !tab.closed).map((tab) => tab.id));
-    return (tabs ?? []).filter((tab) => mine.has(tab.id));
+    for (const row of tabs ?? []) {
+      if (!this.pages.some((tab) => tab.id === String(row.id) && !tab.closed)) {
+        this.pages.push(new BuiltinTab(this, { tab: row.id, url: row.url, title: row.title, viewport: this.viewport }));
+      }
+    }
+    return this.pages.filter((tab) => !tab.closed && (tabs ?? []).some((row) => String(row.id) === tab.id)).map((tab) => tab.info());
+  }
+
+  /** The wrapper for a broker tab this browser object did not open (after a reset or a restart
+   *  of the attach process, the session's tabs are still there to come back to). */
+  tabById(id) {
+    const wanted = String(id);
+    const known = this.pages.find((tab) => tab.id === wanted && !tab.closed);
+    if (known) return known;
+    const tab = new BuiltinTab(this, { tab: wanted, url: "about:blank", title: "", viewport: this.viewport });
+    this.pages.push(tab);
+    return tab;
   }
 }
 
@@ -218,6 +233,7 @@ class BuiltinTab {
     this.titleCache = made.title ?? "";
     this.viewport = made.viewport ?? browser.viewport;
     this.closed = false;
+    this.actSeq = 0;
   }
 
   info() {
@@ -266,6 +282,7 @@ class BuiltinTab {
 
   async click(target) {
     this.#alive();
+    await this.#refusePicker(target);
     let point = target;
     if (target?.selector) {
       point = await this.#selectorPoint(target.selector);
@@ -276,39 +293,82 @@ class BuiltinTab {
       if (!node) throw new SkyError("element_not_found", `No element_index ${target.element_index}`);
       point = { x: node.bounds.x + node.bounds.width / 2, y: node.bounds.y + node.bounds.height / 2, button: target.button, clickCount: target.clickCount };
     }
-    await this.#clickAt(point.x, point.y, point.button ?? "left", point.clickCount ?? 1);
+    await this.#clickAt(point.x, point.y, point.button ?? "left", point.clickCount ?? 1, ++this.actSeq);
   }
 
   async type(text, options = {}) {
     this.#alive();
+    const act = ++this.actSeq;
     if (options.selector) {
+      const verdict = await this.#eval(`(${setFieldBySelector.toString()})(${JSON.stringify(options.selector)},${JSON.stringify(String(text))},"set")`);
+      if (verdict === "ok") return;
+      if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+      if (verdict === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
       const point = await this.#selectorPoint(options.selector);
-      await this.#clickAt(point.x, point.y, "left", 1);
+      await this.#clickAt(point.x, point.y, "left", 1, act);
     }
     await this.#refuseSecureFocus();
-    await this.#cdp("Input.insertText", { text: String(text) });
+    await this.#cdp("Input.insertText", { text: String(text) }, act);
+  }
+
+  async select(target, value) {
+    this.#alive();
+    const option = String(value ?? "");
+    let verdict;
+    if (target?.selector) {
+      verdict = await this.#eval(`(${setFieldBySelector.toString()})(${JSON.stringify(target.selector)},${JSON.stringify(option)},"select")`);
+    } else if (target?.element_index != null || typeof target === "number") {
+      const index = typeof target === "number" ? target : target.element_index;
+      const nodes = await this.#nodes();
+      const node = nodes.find((item) => item.index === index);
+      if (!node) throw new SkyError("element_not_found", `No element_index ${index}`);
+      verdict = await this.#eval(`(${setFieldAtPoint.toString()})(${node.bounds.x + node.bounds.width / 2},${node.bounds.y + node.bounds.height / 2},${JSON.stringify(option)},"select")`);
+    } else {
+      throw new SkyError("invalid_argument", "select names a drop-down by selector or snapshot element number, like select({ selector: \"#country\" }, \"Canada\")");
+    }
+    if (verdict === "ok") return;
+    if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+    if (verdict === "missing") throw new SkyError("element_not_found", "No element matches that selector");
+    if (verdict === "missing-option") throw new SkyError("element_not_found", `No option ${JSON.stringify(option)} in that drop-down.`);
+    throw new SkyError("not_allowed", "That isn't a drop-down OpenSky can choose in; pass the drop-down's selector or snapshot element number.");
+  }
+
+  async #refusePicker(target) {
+    if (target?.selector) {
+      const facts = await this.#eval(`(${fieldFactsBySelector.toString()})(${JSON.stringify(target.selector)})`);
+      if (facts?.file) throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
+      if (facts?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+      return;
+    }
+    if (target?.element_index != null || typeof target === "number") {
+      const index = typeof target === "number" ? target : target.element_index;
+      const node = (await this.#nodes()).find((item) => item.index === index);
+      if (node?.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
+      if (node?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+    }
   }
 
   async press(key) {
     this.#alive();
     await this.#refuseSecureFocus();
+    const act = ++this.actSeq;
     const parts = splitCombo(normalizeKeySpec(key));
     const mods = parts.filter((part) => MOD_KEY[part]);
     const keys = parts.filter((part) => !MOD_KEY[part]);
     let modifiers = 0;
     for (const mod of mods) {
-      await this.#key("keyDown", MOD_KEY[mod], modifiers, false);
+      await this.#key("keyDown", MOD_KEY[mod], modifiers, false, act);
       modifiers |= MOD_BIT[mod];
     }
     const shift = mods.includes("shift");
     for (const name of keys) {
       const info = keyInfo(name, { shift });
-      await this.#key("keyDown", info, modifiers, true);
-      await this.#key("keyUp", info, modifiers, false);
+      await this.#key("keyDown", info, modifiers, true, act);
+      await this.#key("keyUp", info, modifiers, false, act);
     }
     for (const mod of [...mods].reverse()) {
       modifiers &= ~MOD_BIT[mod];
-      await this.#key("keyUp", MOD_KEY[mod], modifiers, false);
+      await this.#key("keyUp", MOD_KEY[mod], modifiers, false, act);
     }
   }
 
@@ -365,8 +425,8 @@ class BuiltinTab {
     return result?.value;
   }
 
-  async #cdp(method, params) {
-    const result = await this.client.request("cdp", { tab: this.id, cdpMethod: method, params });
+  async #cdp(method, params, act) {
+    const result = await this.client.request("cdp", { tab: this.id, cdpMethod: method, params, ...(act !== undefined ? { act } : {}) });
     this.#remember(result);
     return result;
   }
@@ -387,17 +447,17 @@ class BuiltinTab {
     if (verdict === "frame") throw new SkyError("not_allowed", FRAME_FOCUS_MESSAGE);
   }
 
-  async #clickAt(x, y, button, clickCount) {
+  async #clickAt(x, y, button, clickCount, act) {
     const name = mapButton(button);
-    await this.#cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-    await this.#cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: name, clickCount, buttons: buttonBit(name) });
-    await this.#cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: name, clickCount, buttons: 0 });
+    await this.#cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, act);
+    await this.#cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: name, clickCount, buttons: buttonBit(name) }, act);
+    await this.#cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: name, clickCount, buttons: 0 }, act);
   }
 
-  async #key(type, info, modifiers, includeText) {
+  async #key(type, info, modifiers, includeText, act) {
     const params = { type, key: info.key, code: info.code, windowsVirtualKeyCode: info.windowsVirtualKeyCode, modifiers };
     if (includeText && info.text) params.text = info.text;
-    await this.#cdp("Input.dispatchKeyEvent", params);
+    await this.#cdp("Input.dispatchKeyEvent", params, act);
   }
 }
 

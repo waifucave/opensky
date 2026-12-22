@@ -86,9 +86,9 @@ Password fields are never read or typed into, in an attached app or in the foreg
 | Read, and a picture while covered | background | background | background |
 | Press a button | background | background; browsers and Electron: brief | background |
 | Type, select, paste in a plain text editor | background | background | background |
-| Type into a web page's field | background when the field takes text | brief | see the workflow's table |
+| Type into a web page's field | background when the field takes text | brief | foreground |
 | Select a file in the file manager | background | brief | Thunar lists no files: a point in the picture, foreground |
-| Scroll | background | browsers and Electron: brief | see the workflow's table |
+| Scroll | background | browsers and Electron: brief | background in browsers and Electron |
 | Drag, right and double clicks, most shortcuts | clicks and drags in the background; shortcuts need the app in front | foreground | foreground |
 | Apps with no accessibility interface (games, canvases) | points in the picture | foreground | foreground |
 

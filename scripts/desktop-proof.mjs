@@ -6,6 +6,7 @@
 // Needs a desktop nobody is using. On a Mac the helper needs both permissions, and macOS's own question at an app's first
 // picture must have been answered: the run ends when such a window is open. Writes proof.md, proof.json and a picture per app.
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -337,7 +338,12 @@ try {
     for (const { id } of store.cards.filter((card) => card.kind === "app")) {
       const png = await sky.appIcon(id);
       const picture = png && Buffer.from(png, "base64");
-      if (picture) writeFileSync(path.join(out, `icon-${id.replace(/[^A-Za-z0-9.-]+/g, "_")}.png`), picture);
+      if (picture) {
+        const name = `icon-${path.basename(id).replace(/[^A-Za-z0-9.-]+/g, "_")}.png`;
+        writeFileSync(path.join(out, name), picture);
+        // Small enough for the run's log, where it can be looked at without fetching the run's files.
+        console.log(`@@BEGIN picture ${name} ${picture.length} ${createHash("sha256").update(picture).digest("hex")}\n${png.match(/.{1,3000}/g).map((part) => `@@D ${part}`).join("\n")}\n@@END`);
+      }
       // A program built for this run is none that was installed: it may have no icon of its own.
       must(picture ? picture.length <= 48 * 1024 && picture.subarray(1, 4).toString() === "PNG" : /electron/i.test(id), `${id} has no icon`);
       said.push(`${id}: ${picture ? `${picture.readUInt32BE(16)} px, ${picture.length} bytes` : "none"}`);

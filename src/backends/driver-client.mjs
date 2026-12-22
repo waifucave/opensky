@@ -53,6 +53,15 @@ export class DriverClient {
     this.child.stderr.on("data", (chunk) => {
       this.stderr = (this.stderr + chunk.toString()).slice(-4000);
     });
+    // The program itself is missing or can't be run: every waiting request hears it, and the next one tries again.
+    const child = this.child;
+    child.on("error", (error) => {
+      const pending = [...this.pending.values()];
+      this.pending.clear();
+      if (this.child === child) this.child = null;
+      for (const one of pending) one.reject(new SkyError("driver_missing", `${this.command} could not be started: ${error.message}`));
+    });
+    child.stdin.on("error", () => {});
     const lines = readline.createInterface({ input: this.child.stdout });
     lines.on("line", (line) => {
       let message;

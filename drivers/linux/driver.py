@@ -12,6 +12,7 @@ typing and pictures are answered with a plain error.
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import ctypes.util
 import glob
@@ -76,6 +77,27 @@ def wayland_only():
     return bool(os.environ.get("WAYLAND_DISPLAY")) and not display()
 
 
+SESSION_NAMES = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP")
+
+
+def join_desktop():
+    """A host that runs as a service of the person's own has none of the desktop's names in its environment, and may have started before
+    the desktop did. The person's service manager is told them when the desktop starts, so it is asked, each time until there is one."""
+    if display() or os.environ.get("WAYLAND_DISPLAY"):
+        return
+    runtime = f"/run/user/{os.getuid()}"
+    if not os.environ.get("XDG_RUNTIME_DIR") and os.path.isdir(runtime):
+        os.environ["XDG_RUNTIME_DIR"] = runtime
+    try:
+        told = subprocess.run(["systemctl", "--user", "show-environment"], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    found = dict(line.split("=", 1) for line in told.splitlines() if "=" in line)
+    if found.get("DISPLAY") or found.get("WAYLAND_DISPLAY"):
+        # A value the manager had to quote is one no such name ever has.
+        os.environ.update({name: found[name] for name in SESSION_NAMES if found.get(name) and not found[name].startswith("$'")})
+
+
 def run(args, check=True, timeout=10):
     done = subprocess.run(args, check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if check and done.returncode != 0:
@@ -126,7 +148,7 @@ def desktop_entries():
             found.append({
                 "id": os.path.splitext(os.path.basename(path))[0], "displayName": section.get("Name", os.path.basename(path)),
                 "path": path, "exec": parts, "wmClass": section.get("StartupWMClass", ""), "isRunning": False, "pid": None,
-                "hidden": section.get("NoDisplay", "false").lower() == "true",
+                "hidden": section.get("NoDisplay", "false").lower() == "true", "icon": section.get("Icon", ""),
             })
     return found
 
@@ -257,6 +279,38 @@ def find_installed(query):
     if path and os.path.isfile(path) and (os.access(path, os.X_OK) or path.endswith(".py")):
         return {"id": path, "displayName": os.path.basename(path), "path": path, "exec": [path] if os.access(path, os.X_OK) else ["python3", path], "isRunning": False, "pid": None}
     return None
+
+
+ICON_MAX_BYTES = 48 * 1024
+ICON_SIZES = ("64x64", "72x72", "96x96", "128x128", "48x48", "256x256", "512x512")
+
+
+def app_icon(query):
+    """The app's own icon as a small PNG in base64, from the file its desktop entry names; None where there is none."""
+    name = (find_installed(query) or {}).get("icon") or ""
+    data = [os.path.expanduser("~/.local/share"), *(os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"), "/usr/share", "/var/lib/flatpak/exports/share"]
+    if os.path.isabs(name):
+        files = [name]
+    elif name and "/" not in name:
+        files = [os.path.join(root, "icons/hicolor", size, "apps", f"{name}.png") for size in ICON_SIZES for root in data]
+        files += [os.path.join(root, "pixmaps", f"{name}.png") for root in data]
+        files += [os.path.join(root, place, f"{name}.svg") for place in ("icons/hicolor/scalable/apps", "pixmaps") for root in data]
+    else:
+        files = []
+    path = next((file for file in files if os.path.isfile(file)), None)
+    if path is None:
+        return None
+    if path.endswith(".png") and os.path.getsize(path) <= ICON_MAX_BYTES:
+        with open(path, "rb") as source:
+            picture = source.read()
+    else:
+        try:
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf
+            picture = bytes(GdkPixbuf.Pixbuf.new_from_file_at_size(path, 64, 64).save_to_bufferv("png", [], [])[1])
+        except Exception:
+            return None
+    return base64.b64encode(picture).decode() if picture.startswith(b"\x89PNG") and len(picture) <= ICON_MAX_BYTES else None
 
 
 def resolve(query, launch=False):
@@ -1073,11 +1127,14 @@ def handle(message):
     cmd = message.get("cmd")
     query = message.get("query")
     if cmd == "ping":
+        ready()
         return {"platform": "linux", "display": display(), "waylandOnly": wayland_only(), "atspi": Atspi is not None}
     if cmd == "list_apps":
         return list_apps()
     if cmd == "identify_app":
         return identify(query)
+    if cmd == "app_icon":
+        return {"png": app_icon(query)}
     if cmd == "lookup_running":
         app = find_running(query)
         return {"app": public_app(app) if app else None}
@@ -1148,9 +1205,20 @@ def handle(message):
     return {"ok": True, "how": how}
 
 
-def main():
-    if Atspi is not None:
+accessibility_asked = False
+
+
+def ready():
+    """Joins the desktop, and has it switch accessibility on once there is one."""
+    global accessibility_asked
+    join_desktop()
+    if Atspi is not None and not accessibility_asked and (display() or os.environ.get("WAYLAND_DISPLAY")):
+        accessibility_asked = True
         enable_accessibility()
+
+
+def main():
+    ready()
     for line in sys.stdin:
         line = line.strip()
         if not line:

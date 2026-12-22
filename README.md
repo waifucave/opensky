@@ -19,6 +19,8 @@ Linux also needs `python3`, `python3-gi`, `gir1.2-atspi-2.0`, `gir1.2-gtk-3.0`, 
 
 Windows needs nothing beyond Windows PowerShell 5.1, which compiles the driver (`drivers/windows/driver.cs`) when it starts.
 
+Where apps can't be used (a missing package, no desktop, PowerShell not allowed to start the driver), a call on an app says why in one line and nothing is done; browser tabs go on. It is asked again with each call, so nothing has to be restarted once it is put right. On Linux a host that runs as a service of the person's own needs no names of the desktop in its environment: the driver asks the person's service manager (`systemctl --user show-environment`) for them, also when the desktop starts later.
+
 macOS builds the helper as its own app, **OpenSky Helper.app**:
 
 ```bash
@@ -64,7 +66,7 @@ An ad-hoc or development-signed helper loses its grants whenever its signature c
 
 ## Asking the person
 
-OpenSky draws no window and keeps no answers. A host that wants to be asked declares `capabilities.experimental["opensky/access"] = { "version": 1 }` when it connects; OpenSky confirms it under the same name, and says there whether `js` has modules; before every call that reaches an app OpenSky then sends it an `elicitation/create` with the question under `_meta["opensky/access"]`. The host answers at once when it already knows, and otherwise shows a card. `src/access.mjs` holds the whole interface and a host in memory that keeps answers the way a host should.
+OpenSky draws no window and keeps no answers. A host that wants to be asked declares `capabilities.experimental["opensky/access"] = { "version": 1 }` when it connects; OpenSky confirms it under the same name, and says there whether `js` has modules; before every call that reaches an app OpenSky then sends it an `elicitation/create` with the question under `_meta["opensky/access"]`. The host answers at once when it already knows, and otherwise shows a card. For that card it may ask for the app's own icon with `opensky/icon` (`{ "id" }` gives `{ "png" }`, a small picture in base64, or null). `src/access.mjs` holds the whole interface and a host in memory that keeps answers the way a host should.
 
 - One identifier per app, however the caller spelled it: a bundle id on a Mac; a packaged app's id or the program's file name on Windows; the desktop entry's name, or the program's path, on Linux. An app that does not exist is not asked about, and nothing is opened before the answer.
 - `accept`, `decline`, or `cancel` for "no answer yet". A call waits up to 45 seconds; that time does not count as the call's own. Then it ends in plain words, so that one open card does not hold up other sessions.

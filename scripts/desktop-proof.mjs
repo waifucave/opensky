@@ -6,6 +6,7 @@
 // Needs a desktop nobody is using. On a Mac the helper needs both permissions, and macOS's own question at an app's first
 // picture must have been answered: the run ends when such a window is open. Writes proof.md, proof.json and a picture per app.
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -60,7 +61,8 @@ output.on("data", createFrameParser(async (message) => {
     send({ jsonrpc: "2.0", id: message.id, result: { action: { allow: "accept", refuse: "decline", later: "cancel" }[answer] } });
   } else waiting.get(message.id)?.(message);
 }));
-await attachMcp({ input, output, sky, host: "moss" });
+// On Windows and Linux js has no modules, as MOSS runs it there.
+await attachMcp({ input, output, sky, host: "moss", modules: mac });
 let seq = 1000;
 const request = (method, params) => new Promise((resolve) => { const id = ++seq; waiting.set(id, resolve); send({ jsonrpc: "2.0", id, method, params }); });
 await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1 } } }, clientInfo: { name: "desktop-proof", version: "0" } });
@@ -316,6 +318,23 @@ try {
     start(electron, [...(windows ? [] : ["--no-sandbox"]), "--force-renderer-accessibility", out]);
     await app("Electron app", windows ? "electron.exe" : electron, { ready: 8000, steps: web });
   }
+  await row("Each app", "its own icon, for the card", "read", async () => {
+    const said = [];
+    for (const { id } of store.cards.filter((card) => card.kind === "app")) {
+      const png = await sky.appIcon(id);
+      const picture = png && Buffer.from(png, "base64");
+      if (picture) {
+        const name = `icon-${path.basename(id).replace(/[^A-Za-z0-9.-]+/g, "_")}.png`;
+        writeFileSync(path.join(out, name), picture);
+        // Small enough for the run's log, where it can be looked at without fetching the run's files.
+        console.log(`@@BEGIN picture ${name} ${picture.length} ${createHash("sha256").update(picture).digest("hex")}\n${png.match(/.{1,3000}/g).map((part) => `@@D ${part}`).join("\n")}\n@@END`);
+      }
+      // A program built for this run is none that was installed: it may have no icon of its own.
+      must(picture ? picture.length <= 48 * 1024 && picture.subarray(1, 4).toString() === "PNG" : /electron/i.test(id), `${id} has no icon`);
+      said.push(`${id}: ${picture ? `${picture.readUInt32BE(16)} px, ${picture.length} bytes` : "none"}`);
+    }
+    return said.join("; ");
+  });
   if (!flag("--only") || flag("--only").includes("Foreground")) {
   console.log("== Foreground mode");
   await personInFront();

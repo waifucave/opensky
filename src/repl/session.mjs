@@ -4,6 +4,7 @@ import { Worker } from "node:worker_threads";
 import { createAccess } from "../access.mjs";
 import { createDispatch } from "../cua.mjs";
 import { HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
+import { forSystem } from "./text.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TOKEN_LIMIT = 25_000;
@@ -224,7 +225,7 @@ export async function createReplSession(sky, options = {}) {
     const ready = new Promise((resolve) => {
       readyResolve = resolve;
     });
-    worker.postMessage({ op: "init", target: sky.target, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true, modules: options.modules !== false });
+    worker.postMessage({ op: "init", target: sky.target, words: sky.backend?.words ?? null, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true, modules: options.modules !== false });
     return ready;
   }
 
@@ -317,7 +318,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true, access: options.accessOn?.() === true, modules: options.modules !== false }) : null;
+    const intro = needsDocs ? forSystem(guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true, access: options.accessOn?.() === true, modules: options.modules !== false }), sky.backend?.words) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

@@ -32,6 +32,12 @@ namespace OpenSky {
     public delegate bool EnumProc(IntPtr hwnd, IntPtr data);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int Width, Height; }
+    [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IShellItemImageFactory { [PreserveSig] int GetImage(SIZE size, int flags, out IntPtr bitmap); }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    public static extern void SHCreateItemFromParsingName(string path, IntPtr context, ref Guid id, [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory item);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr item);
     [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
     [StructLayout(LayoutKind.Sequential)] public struct GUITHREADINFO {
       public int cbSize; public int flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret;
@@ -311,6 +317,37 @@ namespace OpenSky {
       app = Running(known.Id);
       if (app != null) return Public(app);
       return Map("id", known.Id, "displayName", known.Name, "path", known.Target, "isRunning", false);
+    }
+
+    // The app's own icon as a small PNG in base64, as Windows shows it in the Start menu; null where there is none.
+    static string AppIcon(string query) {
+      var known = Known(query);
+      var running = known == null ? Running(query) : null;
+      if (running != null) known = Known(running.Path);
+      if (known == null) return null;
+      foreach (var place in new[] { "shell:AppsFolder\\" + known.Launch, known.Target }) {
+        if (place.Length == 0) continue;
+        var bitmap = IntPtr.Zero;
+        try {
+          var id = typeof(Native.IShellItemImageFactory).GUID;
+          Native.IShellItemImageFactory item;
+          Native.SHCreateItemFromParsingName(place, IntPtr.Zero, ref id, out item);
+          if (item.GetImage(new Native.SIZE { Width = 64, Height = 64 }, 4, out bitmap) != 0) continue; // 4: the icon alone, never a picture of a file
+          using (var flat = Image.FromHbitmap(bitmap)) {
+            var bits = flat.LockBits(new Rectangle(0, 0, flat.Width, flat.Height), ImageLockMode.ReadOnly, flat.PixelFormat);
+            try {
+              // The bitmap's fourth byte is its transparency, which FromHbitmap keeps and leaves unnamed.
+              using (var whole = Image.GetPixelFormatSize(flat.PixelFormat) == 32 ? new Bitmap(flat.Width, flat.Height, bits.Stride, PixelFormat.Format32bppPArgb, bits.Scan0) : new Bitmap(flat))
+              using (var clear = whole.Clone(new Rectangle(0, 0, whole.Width, whole.Height), PixelFormat.Format32bppArgb))
+              using (var png = new MemoryStream()) {
+                clear.Save(png, ImageFormat.Png);
+                if (png.Length <= 48 * 1024) return Convert.ToBase64String(png.ToArray());
+              }
+            } finally { flat.UnlockBits(bits); }
+          }
+        } catch (Exception) { } finally { if (bitmap != IntPtr.Zero) Native.DeleteObject(bitmap); }
+      }
+      return null;
     }
 
     static object ListApps() {
@@ -947,6 +984,7 @@ namespace OpenSky {
         case "ping": return Map("platform", "windows");
         case "list_apps": return Map("apps", ListApps());
         case "identify_app": return Map("app", Identify(query));
+        case "app_icon": return Map("png", AppIcon(query));
         case "lookup_running": { var app = Running(query); return Map("app", app == null ? null : Public(app)); }
         case "app_terminated": return Map("terminated", Running(query) == null);
         case "ensure_app": {

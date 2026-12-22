@@ -366,7 +366,7 @@ class BuiltinTab {
   }
 
   async #cdp(method, params) {
-    const result = await this.client.request("cdp", { tab: this.id, method, params });
+    const result = await this.client.request("cdp", { tab: this.id, cdpMethod: method, params });
     this.#remember(result);
     return result;
   }

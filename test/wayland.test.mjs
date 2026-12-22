@@ -9,6 +9,7 @@ test("Wayland: an app is read, its text written and its menu pressed in the back
   try {
     assert.equal((await backend.doctor()).wayland, true);
     const app = await backend.ensureApp("Mousepad");
+    assert.equal(app.id, "org.xfce.mousepad");
     const read = async () => (await backend.tree(app)).nodes;
     const box = (nodes) => nodes.find((node) => node.role === "text" && node.states?.includes("editable"));
     const seen = await read();

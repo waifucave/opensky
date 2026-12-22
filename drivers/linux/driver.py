@@ -50,6 +50,7 @@ last_own_input = None
 held_keys = []
 chosen = {}  # app id -> the text field a click chose, where typing then goes
 identities = {}  # pid -> the app's identifier
+known_names = {}  # pid -> the name the desktop shows for it
 
 
 class DriverError(Exception):
@@ -154,6 +155,12 @@ def desktop_entries():
     return found
 
 
+def main_first(entries):
+    """Several entries can run one program: a hidden double (Chrome has one), its settings, one per kind of document. The app itself is the
+    one people see that adds the fewest words of its own to the program."""
+    return sorted(entries, key=lambda entry: (entry["hidden"], len(entry["exec"]), len(entry["id"])))
+
+
 def program_of(pid):
     """The program file a process runs. Its command line can be rewritten by the program itself."""
     try:
@@ -192,11 +199,12 @@ def identity(pid, name):
     script = next((part for part in command[1:] if os.path.isabs(part) and os.path.isfile(part)), "") if os.path.basename(program).startswith(INTERPRETERS) else ""
     folded = window_class(pid).casefold()
     base = os.path.basename(program).casefold()
-    # An app can install a hidden double of its entry (Chrome does): the one people see names it.
-    entries = [] if script else sorted(desktop_entries(), key=lambda e: e["hidden"])
+    entries = [] if script else main_first(desktop_entries())
     entry = next((e for e in entries if folded and folded in (e["id"].casefold(), e["wmClass"].casefold())), None)
     entry = entry or next((e for e in entries if e["exec"] and base and base == os.path.basename(e["exec"][0]).casefold() and base not in INTERPRETERS), None)
     found = entry["id"] if entry else script or program or name
+    if entry:
+        known_names[pid] = entry["displayName"]
     if found:
         identities[pid] = found
     return found or f"pid-{pid}"
@@ -219,7 +227,7 @@ def running_apps():
         except Exception:
             continue
         command = command_of(pid)
-        apps.append({"id": identity(pid, name), "displayName": name or os.path.basename(command[0] if command else "") or f"pid-{pid}",
+        apps.append({"id": identity(pid, name), "ownName": name, "displayName": known_names.get(pid) or name or os.path.basename(command[0] if command else "") or f"pid-{pid}",
                      "path": " ".join(command), "isRunning": True, "pid": pid, "atspi": child})
     return apps
 
@@ -252,7 +260,7 @@ def matches(app, query):
         return False
     folded = needle.casefold()
     program = app["exec"][0] if app.get("exec") else program_of(app.get("pid"))
-    values = [app.get("id"), app.get("displayName"), app.get("path"), app.get("title"), os.path.basename(program), program]
+    values = [app.get("id"), app.get("displayName"), app.get("ownName"), app.get("path"), app.get("title"), os.path.basename(program), program]
     if any(value and value.casefold() == folded for value in values):
         return True
     return os.path.isabs(needle) and needle in (app.get("path") or "").split(" ")
@@ -273,7 +281,9 @@ def find_running(query):
 def find_installed(query):
     entries = [entry for entry in desktop_entries() if matches(entry, query)]
     if entries:
-        found = next((entry for entry in entries if not entry["hidden"]), entries[0])
+        folded = str(query).strip().casefold()
+        named = [entry for entry in entries if folded in (entry["id"].casefold(), entry["displayName"].casefold())]
+        found = next((entry for entry in main_first(named) if not entry["hidden"]), None) or main_first(entries)[0]
         # Asked for by its hidden double's name, it is still the same app.
         return next((entry for entry in desktop_entries() if found["hidden"] and not entry["hidden"] and entry["exec"] == found["exec"]), found)
     path = os.path.realpath(query) if os.path.isabs(str(query)) else None
@@ -372,6 +382,7 @@ def launch_entry(entry):
         for app in running_apps():
             if app["id"] == entry["id"] or app["pid"] == child.pid or matches(app, entry["displayName"]):
                 identities[app["pid"]] = app["id"] = entry["id"]
+                known_names[app["pid"]] = app["displayName"] = entry["displayName"]
                 found = app
                 break
     if found is None:

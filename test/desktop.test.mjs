@@ -37,7 +37,7 @@ function driver(pings) {
 test("Linux: what is missing is said in one line, asked again each time, and once it is there apps work", async () => {
   const yes = { atspi: true, display: ":0", waylandOnly: false };
   const client = guardReady(driver([{ ...yes, atspi: false }, { ...yes, display: "" }, yes]), linuxNotReady);
-  await assert.rejects(client.request("list_apps"), (e) => e.code === "apps_unavailable" && /python3-gi and gir1\.2-atspi-2\.0/.test(e.message) && /Browser tabs work\.$/.test(e.message));
+  await assert.rejects(client.request("list_apps"), (e) => e.code === "apps_unavailable" && /python3-gi gir1\.2-atspi-2\.0 gir1\.2-gtk-3\.0/.test(e.message) && /Browser tabs work\.$/.test(e.message));
   await assert.rejects(client.request("list_apps"), /this session has no desktop\. Nothing was done\. Browser tabs work\.$/);
   assert.deepEqual(await client.request("list_apps"), { ok: true });
   await client.request("tree");

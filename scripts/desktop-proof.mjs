@@ -332,6 +332,18 @@ try {
     must(store.cards.filter((card) => card.kind === "foreground").length === 1, "not one foreground card");
     return "the text arrived; one foreground card";
   });
+  await row("Each app", "its own icon, for the card", "read", async () => {
+    const said = [];
+    for (const { id } of store.cards.filter((card) => card.kind === "app")) {
+      const png = await sky.appIcon(id);
+      const picture = png && Buffer.from(png, "base64");
+      if (picture) writeFileSync(path.join(out, `icon-${id.replace(/[^A-Za-z0-9.-]+/g, "_")}.png`), picture);
+      // A program built for this run is none that was installed: it may have no icon of its own.
+      must(picture ? picture.length <= 48 * 1024 && picture.subarray(1, 4).toString() === "PNG" : /electron/i.test(id), `${id} has no icon`);
+      said.push(`${id}: ${picture ? `${picture.readUInt32BE(16)} px, ${picture.length} bytes` : "none"}`);
+    }
+    return said.join("; ");
+  });
   }
 } catch (error) {
   console.log(`\n${error.message}`);

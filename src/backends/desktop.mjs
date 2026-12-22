@@ -37,6 +37,7 @@ export function createDesktopBackend({ platform, client, combo }) {
     async doctor() { return client.request("ping", {}, 60000); },
     async listApps() { return (await client.request("list_apps", {}, 60000)).apps; },
     async identifyApp(query) { return (await client.request("identify_app", { query }, 60000)).app || null; },
+    async appIcon(query) { return (await client.request("app_icon", { query })).png || null; },
     async lookupRunning(query) { return (await client.request("lookup_running", { query }, 60000)).app || null; },
     async appTerminated(app) { return (await client.request("app_terminated", { query: app?.id ?? "" })).terminated === true; },
     async ensureApp(query, options = {}) { return (await client.request("ensure_app", { query, launch: options.launch !== false }, 60000)).app; },

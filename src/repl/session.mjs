@@ -173,7 +173,7 @@ export async function createReplSession(sky, options = {}) {
     ...(options.extensionLink ? { extensionConnected: () => Boolean(options.extensionLink.hello) } : {}),
     hostTakes: (kind) => options.hostTakes?.(kind) === true,
     whenFree: (who) => options.whenFree?.(who),
-    acted: (session) => options.acted?.(session),
+    acted: (session, id) => options.acted?.(session, id),
     ...(moss ? { openBrowser: options.openBrowser ?? defaultOpenBrowser } : {}),
   });
 

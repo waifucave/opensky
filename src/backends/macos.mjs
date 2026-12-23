@@ -280,6 +280,10 @@ export function createMacosBackend(options = {}) {
     async releaseKeys() {
       return client.request("release_keys");
     },
+    /** Seconds since the last touch of the mouse or the keyboard. */
+    async personIdle() {
+      return (await client.request("person_idle")).seconds ?? null;
+    },
     async cursor() {
       return client.request("cursor");
     },

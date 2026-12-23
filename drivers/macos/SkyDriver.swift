@@ -6746,6 +6746,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["png": appIcon(text(message["query"]) ?? "") ?? NSNull()]
     case "screen_info":
         return screenInfo()
+    case "person_idle":
+        guard let any = CGEventType(rawValue: ~0) else { return ["seconds": NSNull()] }
+        return ["seconds": CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)]
     case "screen_app_at":
         let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
         return ["app": appAt(point).map(publicApp) ?? NSNull()]

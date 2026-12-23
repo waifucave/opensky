@@ -1015,6 +1015,10 @@ namespace OpenSky {
         case "clipboard_set": return ClipboardSet(Text(message, "text"), Text(message, "html"));
         case "is_loading": { var app = Running(query); return Map("loading", app != null && Loading(app)); }
         case "release_keys": ReleaseKeys(); return Map("ok", true);
+        case "person_idle": {
+          var info = new Native.LASTINPUTINFO { cbSize = 8 };
+          return Map("seconds", Native.GetLastInputInfo(ref info) ? (object)(MsSince(unchecked((int)info.dwTime)) / 1000.0) : null);
+        }
         case "cursor": { Native.POINT point; Native.GetCursorPos(out point); return Map("X", point.X, "Y", point.Y); }
         case "screen_info": return ScreenInfo();
         case "screen_app_at": { var app = AppAt(Number(message, "x", 0), Number(message, "y", 0)); return Map("app", app == null ? null : Public(app)); }

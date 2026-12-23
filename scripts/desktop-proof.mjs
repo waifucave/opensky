@@ -32,6 +32,8 @@ writeFileSync(path.join(files, "second.txt"), "second\n");
 const page = path.join(out, "page.html");
 copyFileSync(path.join(here, "page.html"), page);
 copyFileSync(path.join(here, "electron-main.cjs"), path.join(out, "main.cjs"));
+const ownPage = path.join(out, "own.html");
+writeFileSync(ownPage, '<!doctype html><meta charset="utf-8"><title>Own tab</title><h1>A page of its own</h1><p><button onclick="this.textContent = \'pressed\'">Press me</button></p>');
 writeFileSync(path.join(out, "package.json"), JSON.stringify({ name: "opensky-page", version: "1.0.0", main: "main.cjs" }));
 const personFile = path.join(out, "person.txt");
 const children = [];
@@ -62,10 +64,13 @@ output.on("data", createFrameParser(async (message) => {
   } else waiting.get(message.id)?.(message);
 }));
 // On Windows and Linux js has no modules, as MOSS runs it there.
-await attachMcp({ input, output, sky, host: "moss", modules: mac });
+await attachMcp({ input, output, sky, host: "moss", modules: mac, extension: false });
 let seq = 1000;
 const request = (method, params) => new Promise((resolve) => { const id = ++seq; waiting.set(id, resolve); send({ jsonrpc: "2.0", id, method, params }); });
 await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1 } } }, clientInfo: { name: "desktop-proof", version: "0" } });
+// What an agent is told of the person's browser, in the tool's own description: the rows below use that call as it stands there.
+const { result: { tools } } = await request("tools/list");
+const [, GUIDE_BROWSER] = /const chrome = await cua\.getApp\("([^"]+)"\)/.exec(tools.find((tool) => tool.name === "js").description);
 async function js(code) {
   const { result } = await request("tools/call", { name: "js", arguments: { code, timeout_ms: 90000 }, _meta: { "moss/session": "proof" } });
   const text = result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
@@ -263,6 +268,39 @@ const web = [
   }],
 ];
 
+// The person's own browser, in the guide's words: a tab of the agent's own, and the person's tab as it was.
+const ownTab = [
+  ["a tab of its own, an address typed and a page read there", "any", async () => {
+    const { text } = await js(`${FIND} const wait = (ms) => new Promise((done) => setTimeout(done, ms)); await app.click(lineOf(await list(), /button New Tab/i)); await wait(1200); await app.typeText(${JSON.stringify(`file://${windows ? "/" : ""}${ownPage.replace(/\\/g, "/")}`)}, lineOf(await list(), /(field|entry)[^\\n]*[Aa]ddress/)); await app.pressKey('Return'); await wait(1800); nodeRepl.write(await list());`);
+    must(/A page of its own|Press me/.test(text), `its page is not there: ${text.split("\n").filter((line) => /tab|document|web|address/i.test(line)).slice(0, 12).join(" / ")}`);
+    return "the page is read in the new tab";
+  }],
+  ["press a button in its own tab", "any", async () => {
+    const { text } = await js(`${FIND} await app.click(lineOf(await list(), /button Press me/)); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());`);
+    must(/button pressed/.test(text), "the page did not change");
+    return "the page changed";
+  }],
+  ["its tab closed, the person's tab is there as it was", "any", async () => {
+    const { text } = await js(`${FIND} const lines = (await list()).split('\\n'); const at = lines.findIndex((line) => /(tab|radio|button)[^\\n]*Own tab/.test(line)); await app.click(lineOf(lines.slice(Math.max(at, 0)).join('\\n'), /button Close/)); await new Promise((done) => setTimeout(done, 1200)); nodeRepl.write(await list());`);
+    must(/^Window: "OpenSky page/.test(text), text.slice(0, 200));
+    must(!/Own tab/.test(text), "its tab is still open");
+    must(/scrolled down/.test(text), "the person's page is not where it was");
+    return "only the person's tab is left";
+  }],
+];
+// The person's word about their own browser counts for it as an app, at once and without a card.
+const refused = async (label, query) => row(label, "their own browser refused: refused as an app too", "read", async () => {
+  const cards = store.cards.length;
+  store.set("browser-extension", "refuse");
+  const said = [];
+  for (const code of [`await cua.getApp(${JSON.stringify(query)})`, "await app.typeText('no')"]) { try { await js(code); said.push(`went through: ${code}`); } catch (error) { said.push(error.message); } }
+  store.set("browser-extension", "ask");
+  must(said.every((text) => /does not allow you to use/.test(text)), said.join(" / "));
+  must(store.cards.length === cards, "a card was shown");
+  must((await js("nodeRepl.write(await list());")).text.includes("OpenSky page"), "it does not work again once the refusal is taken back");
+  return said[0].slice(0, 80);
+});
+
 const folder = [
   ["select a file", "background", async () => {
     const { text } = await js(`${FIND} await app.click(lineOf(await list(), /note(\\.txt)?/)); await new Promise((done) => setTimeout(done, 500)); nodeRepl.write(await list());`);
@@ -290,7 +328,7 @@ watchFronts();
 
 try {
   if (mac) {
-    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, steps: { editor, folder, web }, only: flag("--only")?.split(",") });
+    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, GUIDE_BROWSER, refused, steps: { editor, folder, web, ownTab }, only: flag("--only")?.split(",") });
   } else if (windows) {
     start("notepad.exe", [note]);
     await app("Notepad", "notepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("taskkill", ["/F", "/IM", "notepad.exe"]), "notepad")] });
@@ -298,20 +336,22 @@ try {
     await app("File Explorer", "explorer.exe", { ready: 5000, steps: folder });
     const profile = (name) => [`--user-data-dir=${path.join(out, name)}`, "--no-first-run", "--no-default-browser-check", `file:///${page.replace(/\\/g, "/")}`];
     start("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", profile("chrome-profile"));
-    await app("Chrome", "chrome.exe", { ready: 9000, steps: web });
+    await app("Chrome", GUIDE_BROWSER, { ready: 9000, steps: [...web, ...ownTab] });
+    await refused("Chrome", GUIDE_BROWSER);
     start("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", profile("edge-profile"));
-    await app("Edge", "msedge.exe", { ready: 9000, steps: web });
+    await app("Edge", "Microsoft Edge", { ready: 9000, steps: [...web, ...ownTab] });
   } else {
     start("mousepad", [note]);
     await app("Mousepad", "mousepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("pkill", ["-x", "mousepad"]), "mousepad")] });
     start("thunar", [files]);
     await app("Thunar", "thunar", { ready: 4000, steps: folderByPicture });
-    start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", "--force-renderer-accessibility", `file://${page}`]);
+    start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`]);
     // A browser is one process with the rest under it, which say their part in `--type=`.
     const browsers = () => execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => /^\/opt\/google\/chrome\/chrome( |$)/.test(line) && !line.includes("--type=")).length;
     // The first start on a fresh machine can take longer than any fixed wait.
     for (const until = Date.now() + 60000; Date.now() < until && !windowsOf("google-chrome").length;) await pause(500);
-    await app("Chrome", "google-chrome", { ready: 3000, steps: web, alone: browsers });
+    await app("Chrome", GUIDE_BROWSER, { ready: 3000, steps: [...web, ...ownTab], alone: browsers });
+    await refused("Chrome", GUIDE_BROWSER);
   }
   const electron = flag("--electron");
   if (electron && !mac) {

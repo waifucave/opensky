@@ -1149,6 +1149,8 @@ def handle(message):
         return identify(query)
     if cmd == "app_icon":
         return {"png": app_icon(query)}
+    if cmd == "person_idle":
+        return {"seconds": idle_seconds()}
     if cmd == "lookup_running":
         app = find_running(query)
         return {"app": public_app(app) if app else None}

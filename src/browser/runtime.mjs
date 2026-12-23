@@ -15,9 +15,7 @@ const DOCS = {
   "bootstrap-troubleshooting": [
     "opensky starts a local Playwright browser: chromium (the default), firefox or webkit, or Chrome or Edge as chrome and edge.",
     "An explicit browser name never falls back to a different browser.",
-    "extension drives the user's Chromium browser through Winter for Chrome.",
-    "Install the host with `opensky browser-host install`, then turn on “Let opensky use this browser too” in the Winter popup.",
-    "Installing the host does not grant access. opensky only drives tabs it opened.",
+    "extension drives the user's own Chromium browser through its extension, only in tabs opened here.",
   ].join("\n"),
   "chrome-troubleshooting": [
     "chrome uses Playwright's Chrome channel.",

@@ -14,7 +14,7 @@ const DECLARED = { experimental: { [ACCESS_META]: { version: 1 } } };
 const NOTES = "com.opensky.Notes";
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function connect({ person = () => "later", readOnly, capabilities = DECLARED, host = "moss", openBrowser, accessWaitMs, reply } = {}) {
+async function connect({ person = () => "later", readOnly, capabilities = DECLARED, host = "moss", openBrowser, accessWaitMs, reply, extension, freeWatch } = {}) {
   const backend = createMemoryBackend();
   const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
   const store = createMemoryAccessHost(person, { readOnly });
@@ -22,6 +22,7 @@ async function connect({ person = () => "later", readOnly, capabilities = DECLAR
   const output = new PassThrough();
   const replies = new Map();
   const asked = [];
+  const notices = [];
   const send = (message) => input.write(encodeMessage(message));
   const parser = createFrameParser(async (message) => {
     if (message.method === "elicitation/create") {
@@ -32,24 +33,25 @@ async function connect({ person = () => "later", readOnly, capabilities = DECLAR
       send({ jsonrpc: "2.0", id: message.id, result });
       return;
     }
+    if (message.method) notices.push(message);
     replies.get(message.id)?.(message);
   });
   output.on("data", (chunk) => parser(chunk));
-  const attached = await attachMcp({ input, output, sky, host, openBrowser, accessWaitMs });
+  const attached = await attachMcp({ input, output, sky, host, openBrowser, accessWaitMs, extension, freeWatch });
   let seq = 1000;
   const request = (method, params) => new Promise((resolve) => {
     const id = ++seq;
     replies.set(id, resolve);
     send({ jsonrpc: "2.0", id, method, params });
   });
-  await request("initialize", { protocolVersion: "2025-06-18", capabilities, clientInfo: { name: "test", version: "0" } });
+  const hello = await request("initialize", { protocolVersion: "2025-06-18", capabilities, clientInfo: { name: "test", version: "0" } });
   const js = async (code, { session = "s1", ...args } = {}) => {
     const response = await request("tools/call", { name: "js", arguments: { code, ...args }, ...(session ? { _meta: { "moss/session": session } } : {}) });
     const content = response.result.content;
     return { error: response.result.isError, text: content.filter((item) => item.type === "text").map((item) => item.text).join("\n"), images: content.filter((item) => item.type === "image").length };
   };
   const events = (type) => backend.events.filter((event) => event.type === type);
-  return { backend, sky, store, asked, js, request, events, close: () => attached.close() };
+  return { backend, sky, store, asked, notices, hello, js, request, events, close: () => attached.close() };
 }
 
 async function using(options, run) {
@@ -64,7 +66,7 @@ test("attaching to an app asks once, and later calls in the session go through w
   assert.equal(later.error, false, later.text);
   assert.equal(mcp.store.cards.length, 1);
   assert.deepEqual(mcp.store.cards[0], { version: 1, kind: "app", id: NOTES, name: "Notes", system: "linux", action: "get_app_state", session: "s1" });
-  assert.equal(mcp.asked[0].message, 'Allow OpenSky to use "Notes"?');
+  assert.equal(mcp.asked[0].message, 'Allow "Notes" to be used?');
 }));
 
 test("the answer outlives a reset of the runtime, but not the session it was given in", () => using({ person: () => "session" }, async (mcp) => {
@@ -95,7 +97,7 @@ test("allow once lasts until the turn ends; always allow lasts for every session
 test("a refused app is not opened, not touched and not asked for again, and the list shows it", () => using({ person: () => "refuse" }, async (mcp) => {
   const refused = await mcp.js("await cua.getApp('Notes')");
   assert.equal(refused.error, true);
-  assert.match(refused.text, /does not allow OpenSky to use "Notes"/);
+  assert.match(refused.text, /does not allow you to use "Notes"/);
   for (const code of ["await cua.getApp('Notes')", "await cua.computer.click({ app: 'Notes', element_index: 2 })", "await cua.computer.get_app_state({ app: 'Notes' })"]) {
     assert.match((await mcp.js(code)).text, /does not allow/, code);
   }
@@ -241,7 +243,7 @@ test("foreground mode asks once for the mouse and keyboard, then works in what i
   const acted = await mcp.js("await cua.screen.click([700, 500]); await cua.screen.move([10, 10]); await cua.screen.drag([1, 2], [3, 4]); await cua.screen.scroll([5, 6], 'down'); await cua.screen.pressKey('super+c'); await cua.screen.typeText('x');");
   assert.equal(acted.error, false, acted.text);
   assert.deepEqual(mcp.store.cards.map((card) => [card.kind, card.id, card.app]), [["foreground", "foreground", null]]);
-  assert.equal(mcp.asked[0].message, "Allow OpenSky to use your mouse and keyboard?");
+  assert.equal(mcp.asked[0].message, "Allow your mouse and keyboard to be used?");
   assert.deepEqual(mcp.events("screen").map((event) => [event.kind, event.x, event.y]), [["click", 700, 500], ["move", 10, 10], ["drag", 1, 2], ["scroll", 5, 6], ["pressKey", undefined, undefined], ["typeText", undefined, undefined]]);
   assert.deepEqual(mcp.store.rows().map((row) => row.kind), ["foreground"]);
 }));
@@ -418,3 +420,117 @@ test("a host that asks may have an app's icon, also while its question is open; 
     assert.equal((await mcp.request("opensky/icon", { id: NOTES })).error.code, -32601);
   });
 });
+
+// ---- the person's own browser as an app
+
+const CHROME = "com.google.Chrome";
+const TAKES = { experimental: { [ACCESS_META]: { version: 1, blocked: true, busy: true } } };
+const until = async (done) => { for (let n = 0; n < 200 && !done(); n += 1) await pause(10); };
+const withChrome = (options, run) => using({ extension: false, openBrowser: async () => ({ tabs: { new: async () => ({ info: () => ({ url: "", title: "" }), async close() {} }), list: async () => [] } }), ...options }, async (mcp) => {
+  mcp.backend.configure("Notes", { id: CHROME, displayName: "Google Chrome" });
+  await run(mcp);
+});
+
+test("the person's browser is an app with one card, and the direct connection is not spoken of where there is none", () => withChrome({ person: () => "session" }, async (mcp) => {
+  const listed = await mcp.js("nodeRepl.write(JSON.stringify((await cua.getState()).browsers.map((browser) => browser.id)))");
+  assert.match(listed.text, /\["builtin"\]$/);
+  const used = await mcp.js("const chrome = await cua.getApp('Google Chrome'); await chrome.click(2); await chrome.typeText('hi');");
+  assert.equal(used.error, false, used.text);
+  assert.deepEqual(mcp.store.cards.map((card) => [card.id, card.also]), [[CHROME, ["browser-extension"]]]);
+  const looked = await mcp.js("await cua.browsers.get('extension')");
+  assert.equal(looked.error, true);
+  assert.match(looked.text, /cua\.getApp\("Google Chrome"\)/);
+  assert.match(looked.text, /nothing to set up, so give them no steps/);
+}));
+
+test("refusing the person's own browser refuses it as an app too, and the other way round", async () => {
+  await withChrome({ person: () => "always" }, async (mcp) => {
+    mcp.store.set("browser-extension", "refuse");
+    for (const code of ["await cua.getApp('Google Chrome')", "await cua.computer.click({ app: 'Google Chrome', element_index: 2 })"]) assert.match((await mcp.js(code)).text, /does not allow you to use "Google Chrome"/, code);
+    assert.equal(mcp.store.cards.length, 0);
+    assert.equal(mcp.events("click").length + mcp.events("launch").length, 0);
+  });
+  await withChrome({ person: () => "always", extension: true }, async (mcp) => {
+    mcp.store.set(CHROME, "refuse");
+    assert.match((await mcp.js("const b = await cua.browsers.get('extension'); await b.tabs.new('https://example.com/');")).text, /does not allow you to use "your own browser"/);
+    assert.equal(mcp.store.cards.length, 0);
+  });
+});
+
+test("an always for one way to the browser is no yes for the other", () => withChrome({ person: () => "later" }, async (mcp) => {
+  mcp.store.set("browser-extension", "always");
+  assert.match((await mcp.js("await cua.getApp('Google Chrome')")).text, /has not answered yet/);
+  assert.equal(mcp.store.cards.length, 1);
+}));
+
+test("a browser that can't be used is told to the host, whose answer decides what the agent is told", async () => {
+  const cases = [
+    ["accept", /chose MOSS's own browser instead of "Google Chrome": go on there with `cua\.browsers\.get\("builtin"\)`/],
+    ["cancel", /can't be used right now.*give them no steps.*A message tells you what they chose/],
+    ["decline", /does not allow you to use "Google Chrome"/],
+  ];
+  for (const [action, words] of cases) {
+    await withChrome({ capabilities: TAKES, reply: (params) => ({ action: params._meta[ACCESS_META].kind === "app" ? "decline" : action }) }, async (mcp) => {
+      assert.match((await mcp.js("await cua.getApp('Google Chrome')")).text, words, action);
+      const { kind, id, name, why, session } = mcp.asked.at(-1)._meta[ACCESS_META];
+      assert.deepEqual({ kind, id, name, why, session }, { kind: "blocked", id: CHROME, name: "Google Chrome", why: "refused", session: "s1" });
+    });
+  }
+  for (const [code, why] of [["permission_missing", "permissions"], ["driver_unavailable", "permissions"], ["apps_unavailable", "unavailable"]]) {
+    await withChrome({ capabilities: TAKES, reply: () => ({ action: "cancel" }) }, async (mcp) => {
+      mcp.sky.backend.identifyApp = async () => { throw Object.assign(new Error("a paragraph with steps"), { code }); };
+      const said = await mcp.js("await cua.getApp('chrome')");
+      assert.match(said.text, /"chrome" can't be used right now/);
+      assert.doesNotMatch(said.text, /paragraph with steps/);
+      assert.equal(mcp.asked.at(-1)._meta[ACCESS_META].why, why);
+    });
+  }
+});
+
+test("another app that is refused, and a host that takes no such word, are as before", async () => {
+  await using({ capabilities: TAKES, reply: () => ({ action: "decline" }) }, async (mcp) => {
+    assert.match((await mcp.js("await cua.getApp('Notes')")).text, /does not allow you to use "Notes"/);
+    assert.equal(mcp.asked.length, 1);
+  });
+  await withChrome({ person: () => "refuse" }, async (mcp) => {
+    assert.match((await mcp.js("await cua.getApp('Google Chrome')")).text, /does not allow you to use "Google Chrome"/);
+    assert.equal(mcp.asked.length, 1);
+  });
+});
+
+test("a person using the app: the agent is told so in one line, and hears once when they have stopped", () => withChrome({ capabilities: TAKES, freeWatch: { lookMs: 10 }, reply: () => ({ action: "accept" }) }, async (mcp) => {
+  await mcp.js("const chrome = await cua.getApp('Google Chrome')");
+  mcp.backend.screen.front = "Google Chrome";
+  mcp.backend.screen.personActive = 100;
+  const kept = await mcp.js("await chrome.typeText('no')");
+  assert.match(kept.text, /The person is using Google Chrome right now, and nothing was done\. Tell them in one line that you go on when they stop/);
+  assert.equal(mcp.asked.at(-1)._meta[ACCESS_META].kind, "busy");
+  await pause(60);
+  assert.equal(mcp.notices.length, 0, "not while they are at it");
+  mcp.backend.screen.personActive = 0;
+  await until(() => mcp.notices.length > 0);
+  await pause(60);
+  assert.deepEqual(mcp.notices.map((notice) => [notice.method, notice.params._meta[ACCESS_META]]), [["notifications/opensky/free", { version: 1, id: CHROME, name: "Google Chrome", session: "s1" }]]);
+  assert.equal((await mcp.js("await chrome.typeText('yes')")).error, false);
+}));
+
+test("an agent that got through by itself hears nothing, nor does one whose host won't pass it on", async () => {
+  for (const action of ["accept", "cancel"]) {
+    await withChrome({ capabilities: TAKES, freeWatch: { lookMs: 80 }, reply: (params) => ({ action: params._meta[ACCESS_META].kind === "busy" ? action : "accept" }) }, async (mcp) => {
+      await mcp.js("const chrome = await cua.getApp('Google Chrome')");
+      mcp.backend.screen.front = "Google Chrome";
+      mcp.backend.screen.personActive = 100;
+      assert.match((await mcp.js("await chrome.typeText('no')")).text, action === "accept" ? /right now, and nothing was done/ : /look again and go on when they stop/);
+      mcp.backend.screen.personActive = 0;
+      assert.equal((await mcp.js("await chrome.typeText('yes')")).error, false);
+      await pause(200);
+      assert.equal(mcp.notices.length, 0);
+    });
+  }
+});
+
+test("nothing an agent reads names a command, a host, or a product it doesn't know", () => withChrome({ capabilities: TAKES, reply: () => ({ action: "decline" }) }, async (mcp) => {
+  const said = [mcp.hello.result.instructions, JSON.stringify((await mcp.request("tools/list")).result.tools)];
+  for (const code of ["await cua.getApp('Google Chrome')", "await cua.browsers.get('extension')", "await cua.browsers.get('chrome')", "await cua.screen.getState()"]) said.push((await mcp.js(code)).text);
+  assert.doesNotMatch(said.join("\n"), /opensky|winter|browser-host|native messaging|terminal|npm |popup/i);
+}));

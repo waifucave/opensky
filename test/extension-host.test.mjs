@@ -564,7 +564,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     await new Promise((resolve) => setTimeout(resolve, 30));
     await assert.rejects(
       () => tab.click({ x: 1, y: 1 }),
-      (error) => error.code === "not_allowed" && /stopped opensky/.test(error.message),
+      (error) => error.code === "not_allowed" && /stopped the work in this tab/.test(error.message),
     );
 
     hold = true;

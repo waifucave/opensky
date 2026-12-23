@@ -5,10 +5,10 @@ import { pngSize } from "../png.mjs";
 import { assertPageUrl, CDP_EVENTS, isOpenskyGroup } from "./cdp-policy.mjs";
 import { collectNodes, fieldFactsBySelector, focusedSecureField, selectorPoint, serializeDocument, setFieldAtPoint, setFieldBySelector } from "./page-dom.mjs";
 
-export const SECURE_FIELD_MESSAGE = "That is a password or payment field. OpenSky never types into one or reads its value; ask the person to fill it in themselves.";
-export const FRAME_FOCUS_MESSAGE = "The focus is inside a frame on the page, which OpenSky cannot look into, so it could be a password or payment field. Click a field on the page itself, or pass its selector, and type again.";
-export const PICKER_MESSAGE = "That opens a native menu or picker, which OpenSky can't drive. Use select(...) to choose in a drop-down, or type(text, { selector }) with the date, time or colour to set a picker field directly.";
-export const FILE_CHOOSER_MESSAGE = "That opens a file chooser, which OpenSky can't use. Ask the person to choose the file in the browser themselves.";
+export const SECURE_FIELD_MESSAGE = "That is a password or payment field. Nothing types into one or reads its value; ask the person to fill it in themselves.";
+export const FRAME_FOCUS_MESSAGE = "The focus is inside a frame on the page, which can't be looked into, so it could be a password or payment field. Click a field on the page itself, or pass its selector, and type again.";
+export const PICKER_MESSAGE = "That opens a native menu or picker, which can't be driven here. Use select(...) to choose in a drop-down, or type(text, { selector }) with the date, time or colour to set a picker field directly.";
+export const FILE_CHOOSER_MESSAGE = "That opens a file chooser, which can't be used here. Ask the person to choose the file in the browser themselves.";
 
 const MOD_BIT = { alt: 1, ctrl: 2, super: 4, shift: 8 };
 const MOD_KEY = {
@@ -35,10 +35,9 @@ const SPECIAL_KEY = {
 };
 
 const DOCS = [
-  "This browser is the user's Chrome, Edge, Brave, Arc, or another Chromium browser through Winter for Chrome.",
-  "opensky only drives tabs it opened. They stay in a group named “opensky · …”.",
+  "This browser is the user's Chrome, Edge, Brave, Arc, or another Chromium browser.",
+  "Only tabs opened here are driven. They stay in a group of their own.",
   "Page script runs in an isolated world named winter. It never runs in the page's main world.",
-  "Turn on “Let opensky use this browser too” in the Winter for Chrome popup. Installing the host does not grant access.",
 ].join("\n");
 
 export class ExtensionBrowser {
@@ -279,7 +278,7 @@ class ExtensionTab {
     if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
     if (verdict === "missing") throw new SkyError("element_not_found", "No element matches that selector");
     if (verdict === "missing-option") throw new SkyError("element_not_found", `No option ${JSON.stringify(option)} in that drop-down.`);
-    throw new SkyError("not_allowed", "That isn't a drop-down OpenSky can choose in; pass the drop-down's selector or snapshot element number.");
+    throw new SkyError("not_allowed", "That isn't a drop-down that can be chosen in here; pass the drop-down's selector or snapshot element number.");
   }
 
   async #refusePicker(target) {
@@ -396,7 +395,7 @@ class ExtensionTab {
     this.browser.assertConnected();
     if (this.closed) throw new SkyError("tab_closed", "This tab is closed");
     if (this.stoppedByUser) {
-      throw new SkyError("not_allowed", "the user stopped opensky from controlling this tab");
+      throw new SkyError("not_allowed", "the user stopped the work in this tab");
     }
   }
 

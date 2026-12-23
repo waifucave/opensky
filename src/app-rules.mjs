@@ -1,7 +1,11 @@
-// Two rules about particular apps, the same on every host.
+import { EXTENSION_BROWSER_ID } from "./access.mjs";
+
+// Three rules about particular apps, the same on every host.
 //
 // Off limits: MOSS's own windows, where the person answers cards, and the system's own permission and password
 // windows. They are refused without a question, attached or in the foreground.
+//
+// Browsers are the person's own browser however it is reached: as an app, or through its extension.
 //
 // Terminals are asked for like any app; the question carries one line saying what makes them different.
 
@@ -45,7 +49,32 @@ export function noteFor(app) {
 
 export function refuseOffLimits(app) {
   if (!isOffLimits(app)) return;
-  const error = new Error(`"${app.displayName || app.id}" is off limits to OpenSky: only the person works there. Nothing was done.`);
+  const error = new Error(`"${app.displayName || app.id}" is off limits: only the person works there. Nothing was done.`);
   error.code = "off_limits";
   throw error;
 }
+
+// The browsers that can carry the extension, and the others. By identifier: a bundle id on a Mac, the program's file name on
+// Windows, the desktop entry's name on Linux.
+const CHROMIUM = [
+  "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary", "org.chromium.Chromium", "com.microsoft.edgemac",
+  "com.brave.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "com.operasoftware.OperaGX", "company.thebrowser.Browser",
+  "chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "chromium.exe",
+  "google-chrome", "google-chrome-beta", "google-chrome-unstable", "chromium", "chromium-browser", "chromium_chromium", "microsoft-edge", "brave-browser", "brave_brave", "vivaldi-stable", "opera", "opera_opera",
+];
+const OTHERS = ["com.apple.Safari", "org.mozilla.firefox", "firefox.exe", "firefox", "firefox_firefox", "firefox-esr", "org.gnome.Epiphany", "app.zen-browser.zen", "zen.exe"];
+const BROWSERS = new Set([...CHROMIUM, ...OTHERS].map((id) => id.toLowerCase()));
+/** What a caller may type for one, when the app itself could not be looked up. */
+const BROWSER_NAMES = /^((google )?chrome|chromium|(microsoft )?edge|brave( browser)?|vivaldi|opera( gx)?|arc|safari|firefox)$/i;
+
+export function isBrowser(app) {
+  return names(app).some((name) => BROWSERS.has(name) || BROWSERS.has(`${name}.exe`)) || (app?.id === undefined && (BROWSER_NAMES.test(String(app?.displayName ?? "")) || BROWSERS.has(String(app?.displayName ?? "").toLowerCase())));
+}
+
+/** The other ways to the browser this app is; none for an app that is no browser. */
+export function otherWays(app) {
+  return isBrowser(app) ? [EXTENSION_BROWSER_ID] : [];
+}
+
+/** The apps a browser reached through its extension may be. */
+export const EXTENSION_BROWSER_APPS = CHROMIUM;

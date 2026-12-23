@@ -2,16 +2,12 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { SkyError } from "../errors.mjs";
+import { OWN_BROWSER_AS_APP } from "../repl/text.mjs";
 import { assertOpenskyMethod, timeoutFor } from "./cdp-policy.mjs";
 import { createLineParser, OUTBOUND_MAX, rpcError, rpcRequest, rpcResult } from "./native-frame.mjs";
 import { credentialPaths, defaultSocketPath, isPipePath } from "./paths.mjs";
 
-export const EXTENSION_MISSING_MESSAGE = [
-  "Winter for Chrome is not connected to opensky.",
-  "Install the host with `opensky browser-host install`, then open the Winter for Chrome popup and turn on “Let opensky use this browser too”.",
-  "That switch is off until you enable it. Installing the host does not grant access by itself.",
-  "If the browser was already open, quit it and open it again so it reloads native messaging hosts.",
-].join(" ");
+export const EXTENSION_MISSING_MESSAGE = OWN_BROWSER_AS_APP;
 
 const BACKEND = { id: "opensky", name: "opensky" };
 

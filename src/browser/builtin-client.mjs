@@ -25,7 +25,7 @@ export function builtinPipeName(socketPath) {
   return `\\\\.\\pipe\\moss-opensky-builtin-${hash.toString(16).padStart(8, "0")}`;
 }
 
-export const BUILTIN_NOT_CONNECTED = "MOSS's built-in browser attach is not connected. In MOSS it connects to OpenSky on its own; if this persists, restart MOSS.";
+export const BUILTIN_NOT_CONNECTED = "MOSS's built-in browser is not connected yet. It connects on its own; if this persists, restart MOSS.";
 
 const MOD_BIT = { alt: 1, ctrl: 2, super: 4, shift: 8 };
 const MOD_KEY = {
@@ -336,7 +336,7 @@ class BuiltinTab {
     if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
     if (verdict === "missing") throw new SkyError("element_not_found", "No element matches that selector");
     if (verdict === "missing-option") throw new SkyError("element_not_found", `No option ${JSON.stringify(option)} in that drop-down.`);
-    throw new SkyError("not_allowed", "That isn't a drop-down OpenSky can choose in; pass the drop-down's selector or snapshot element number.");
+    throw new SkyError("not_allowed", "That isn't a drop-down that can be chosen in here; pass the drop-down's selector or snapshot element number.");
   }
 
   async #refusePicker(target) {

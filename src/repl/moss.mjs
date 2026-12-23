@@ -198,14 +198,6 @@ export function modulesEnv(env = process.env) {
   return String(env.OPENSKY_MODULES ?? "").trim().toLowerCase() !== "off";
 }
 
-/**
- * Whether the person's browser can also be reached through its extension. Off unless the host says it is there: then nothing
- * mentions that way, and their browser is an app like any other.
- */
-export function extensionEnv(env = process.env) {
-  return String(env.OPENSKY_EXTENSION ?? "").trim().toLowerCase() === "on";
-}
-
 /** Whether this process is the browser-only MOSS mode (no native apps), as its environment says. */
 export function browserOnlyEnv(env = process.env) {
   return env.OPENSKY_BROWSER_ONLY === "1";

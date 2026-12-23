@@ -82,6 +82,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   let ask = async () => {
     throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
   };
+  /** Whether agents are told of the way through their browser's extension: with a link, once the host said that it takes that up. */
+  const way = () => (extensionLink ? takes.connect === true : extension !== false);
   const session = await createReplSession(sky, {
     host,
     // MOSS mode does the end-of-turn work after every call: held keys go up and a
@@ -98,7 +100,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     modules: modules !== false,
     askAccess: moss ? async (request) => accessAnswer(await askHost(accessElicitation(request))) : undefined,
     accessOn: () => accessOn,
-    extension: extension !== false,
+    get extension() { return way(); },
     extensionLink,
     hostTakes: (kind) => takes[kind] === true,
     whenFree: (who) => watch.start(who),
@@ -191,7 +193,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false, sky.backend?.words, extension !== false) } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false, sky.backend?.words, way()) } });
       return;
     }
     if (message.method === "ping") {
@@ -344,13 +346,13 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   };
 }
 
-export async function serveStdio(sky, { host, browserOnly, modules, extension } = {}) {
+export async function serveStdio(sky, { host, browserOnly, modules } = {}) {
   let extensionLink;
-  if (host === HOST_MOSS && extension === true) {
+  if (host === HOST_MOSS) {
     const { ExtensionClient } = await import("../browser/extension-client.mjs");
     extensionLink = new ExtensionClient({ socketPath: process.env.OPENSKY_BROWSER_SOCKET });
   }
-  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules, extension, extensionLink });
+  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules, extensionLink });
   if (host === HOST_MOSS) {
     let stopping = false;
     const stop = async () => {

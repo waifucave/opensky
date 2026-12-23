@@ -75,6 +75,8 @@ export function hostAsksForAccess(capabilities) {
 
 /** The notification that the person's browser is connected through its extension, or no longer. */
 export const CONNECTED_NOTICE = "notifications/opensky/browser";
+/** The host's request that opens the door for that extension, once the person connected their browser, or closes it: { open }. */
+export const CONNECT_REQUEST = "opensky/browser";
 
 /** Which of the two further kinds this host takes, and whether it hears of the connection to the person's browser. */
 export function hostTakes(capabilities) {

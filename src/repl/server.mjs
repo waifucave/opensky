@@ -1,5 +1,5 @@
 import { register } from "node:module";
-import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess, hostTakes } from "../access.mjs";
+import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, CONNECT_REQUEST, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess, hostTakes } from "../access.mjs";
 import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
@@ -112,10 +112,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     idle: () => sky.backend.personIdle(),
     tell: ({ id, name, session: who }) => send({ jsonrpc: "2.0", method: FREE_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, id, name, session: who } } } }),
   });
-  // The connection to the person's browser is open from the start, so that it is there when somebody needs it; the host hears of
-  // every change, and once at the beginning.
+  // The person's browser connects only after the host opened the door for it, which it does once the person asked for that. The host
+  // hears of every change, and once at the beginning.
+  const connection = (hello = extensionLink.hello) => ({ version: ACCESS_VERSION, open: extensionLink.server?.listening === true, connected: Boolean(hello), extension: hello?.extensionVersion ?? null, browser: hello?.browser ?? null });
   const noticeOf = (hello) => {
-    if (takes.connect) send({ jsonrpc: "2.0", method: CONNECTED_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, connected: Boolean(hello), extension: hello?.extensionVersion ?? null, browser: hello?.browser ?? null } } } });
+    if (takes.connect) send({ jsonrpc: "2.0", method: CONNECTED_NOTICE, params: { _meta: { [ACCESS_META]: connection(hello) } } });
   };
   extensionLink?.onHello(noticeOf);
   extensionLink?.onRelease(() => noticeOf(null));
@@ -181,6 +182,12 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           instructions: forSystem(moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS, sky.backend?.words),
         },
       });
+      return;
+    }
+    if (message.method === CONNECT_REQUEST && extensionLink && takes.connect) {
+      if (message.params?.open === true) await extensionLink.listen();
+      else await extensionLink.close();
+      send({ jsonrpc: "2.0", id: message.id, result: connection() });
       return;
     }
     if (message.method === "tools/list") {
@@ -342,8 +349,6 @@ export async function serveStdio(sky, { host, browserOnly, modules, extension } 
   if (host === HOST_MOSS && extension === true) {
     const { ExtensionClient } = await import("../browser/extension-client.mjs");
     extensionLink = new ExtensionClient({ socketPath: process.env.OPENSKY_BROWSER_SOCKET });
-    // Without it apps and MOSS's own browser still work.
-    try { await extensionLink.listen(); } catch (error) { console.error(`the connection to the person's browser is not available: ${error.message}`); }
   }
   const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules, extension, extensionLink });
   if (host === HOST_MOSS) {

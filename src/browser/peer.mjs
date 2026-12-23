@@ -44,6 +44,8 @@ json.dump(info, sys.stdout)
 export function readPeer(socket) {
   const fd = socket?._handle?.fd;
   if (typeof fd !== "number" || fd < 0) return { available: false };
+  // On a Mac without Apple's developer tools `python3` is a stand-in that puts their installer on the screen.
+  if (process.platform === "darwin" && !process.env.OPENSKY_PYTHON && spawnSync("/usr/bin/xcode-select", ["-p"], { stdio: "ignore", timeout: 2000 }).status !== 0) return { available: false };
   const result = spawnSync(process.env.OPENSKY_PYTHON ?? "python3", ["-c", PEER_PY], {
     stdio: ["ignore", "pipe", "pipe", fd],
     encoding: "utf8",

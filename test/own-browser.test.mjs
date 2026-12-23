@@ -27,7 +27,6 @@ test("a connected browser is there for the agent, MOSS hears of it, and both hea
   const folder = await mkdtemp(path.join(tmpdir(), "osky-own-"));
   const socketPath = path.join(folder, "browser.sock");
   const link = new ExtensionClient({ socketPath });
-  await link.listen();
   const input = new PassThrough();
   const output = new PassThrough();
   const replies = new Map();
@@ -46,22 +45,32 @@ test("a connected browser is there for the agent, MOSS hears of it, and both hea
     await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1, connect: true } } }, clientInfo: { name: "test", version: "0" } });
     input.write(encodeMessage({ jsonrpc: "2.0", method: "notifications/initialized" }));
     await until(() => heard.length === 1);
-    assert.equal(heard[0].connected, false);
+    assert.deepEqual([heard[0].open, heard[0].connected], [false, false]);
     assert.equal(await names(), "builtin");
     assert.match(await js("await cua.browsers.get('extension')"), /open it with cua\.getApp/);
 
+    assert.equal((await request("opensky/browser", { open: true })).result.open, true);
     browser = spawn(process.execPath, [hostScript, CHROME_STORE_ORIGIN], { env: { ...process.env, OPENSKY_BROWSER_SOCKET: socketPath, OPENSKY_BROWSER_RETRY_MS: "50" }, stdio: ["pipe", "pipe", "ignore"] });
     browser.stdout.on("data", nativeFrames({ onMessage(message) {
       if (message.method === "host.status" && message.params.daemon === "connected") browser.stdin.write(encodeFrame({ jsonrpc: "2.0", id: "h", method: "hello", params: { protocol: 1, extensionVersion: "1.3.0", browser: "chrome", instanceId: "i", features: [] } }));
     } }));
     await until(() => heard.length === 2);
-    assert.deepEqual(heard[1], { version: 1, connected: true, extension: "1.3.0", browser: "chrome" });
+    assert.deepEqual(heard[1], { version: 1, open: true, connected: true, extension: "1.3.0", browser: "chrome" });
     assert.equal(await names(), "extension,builtin");
 
-    browser.kill();
+    // The person takes the connection back.
+    const after = (await request("opensky/browser", { open: false })).result;
+    assert.deepEqual([after.open, after.connected], [false, false]);
     await until(() => heard.length === 3);
     assert.equal(heard[2].connected, false);
     assert.equal(await names(), "builtin");
+
+    // And connects it again: the browser finds its way back by itself.
+    await request("opensky/browser", { open: true });
+    await until(() => heard.at(-1).connected);
+    assert.equal(await names(), "extension,builtin");
+    browser.kill();
+    await until(() => !heard.at(-1).connected);
   } finally {
     browser?.kill();
     attached.close();

@@ -50,6 +50,7 @@ export class ExtensionClient {
 
   async listen() {
     if (this.server?.listening) return;
+    this.closing = false;
     const creds = credentialPaths(this.socketPath, { dev: this.dev, home: this.home });
     await mkdir(creds.dir, { recursive: true });
     if (!isPipePath(this.socketPath)) await chmod(creds.dir, 0o700);

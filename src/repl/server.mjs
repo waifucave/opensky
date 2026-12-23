@@ -1,5 +1,6 @@
 import { register } from "node:module";
-import { ACCESS_META, ACCESS_VERSION, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess } from "../access.mjs";
+import { ACCESS_META, ACCESS_VERSION, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess, hostTakes } from "../access.mjs";
+import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
@@ -64,16 +65,18 @@ export function createFrameParser(onMessage) {
   };
 }
 
-export function listedTools(host, browserOnly, access, modules, words) {
-  const tools = host === HOST_MOSS ? mossTools(browserOnly, access, modules) : codexTools();
+export function listedTools(host, browserOnly, access, modules, words, extension = true) {
+  const tools = host === HOST_MOSS ? mossTools(browserOnly, access, modules, extension) : codexTools();
   return JSON.parse(JSON.stringify(tools), (_, value) => (typeof value === "string" ? forSystem(value, words) : value));
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, accessWaitMs } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, extension, accessWaitMs, freeWatch } = {}) {
   const moss = host === HOST_MOSS;
   let elicitSupported = false;
   // MOSS mode only: whether the host said it asks the person for access (../access.mjs). Off, nothing is asked.
   let accessOn = false;
+  // What else that host takes from OpenSky: a browser that can't be used, and a person who is using the app themselves.
+  let takes = {};
   let elicitSeq = 0;
   const elicitWaiters = new Map();
   let ask = async () => {
@@ -95,10 +98,19 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     modules: modules !== false,
     askAccess: moss ? async (request) => accessAnswer(await askHost(accessElicitation(request))) : undefined,
     accessOn: () => accessOn,
+    extension: extension !== false,
+    hostTakes: (kind) => takes[kind] === true,
+    whenFree: (who) => watch.start(who),
+    acted: (session) => watch.stop(session),
     accessWaitMs,
   });
   let framing = "content-length";
   const finishedTurns = new Set();
+  const watch = createFreeWatch({
+    ...freeWatch,
+    idle: () => sky.backend.personIdle(),
+    tell: ({ id, name, session: who }) => send({ jsonrpc: "2.0", method: FREE_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, id, name, session: who } } } }),
+  });
   sky.overlay = sky.overlay ?? { active: false };
   const send = (message) => output.write(encodeMessage(message, framing));
   function askHost(params) {
@@ -144,6 +156,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     if (message.method === "initialize") {
       elicitSupported = !moss && Boolean(message.params?.capabilities?.elicitation);
       accessOn = moss && hostAsksForAccess(message.params?.capabilities);
+      takes = accessOn ? hostTakes(message.params?.capabilities) : {};
       send({
         jsonrpc: "2.0",
         id: message.id,
@@ -159,7 +172,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return;
     }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false, sky.backend?.words) } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false, sky.backend?.words, extension !== false) } });
       return;
     }
     if (message.method === "ping") {
@@ -289,6 +302,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
 
   let closing = null;
   async function shutdown() {
+    watch.close();
     // Let go of held keys and restore the clipboard, then stop the runtime.
     closing ??= (async () => {
       try {
@@ -305,13 +319,14 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     session,
     shutdown,
     close() {
+      watch.close();
       session.close();
     },
   };
 }
 
-export async function serveStdio(sky, { host, browserOnly, modules } = {}) {
-  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules });
+export async function serveStdio(sky, { host, browserOnly, modules, extension } = {}) {
+  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules, extension });
   if (host === HOST_MOSS) {
     let stopping = false;
     const stop = async () => {

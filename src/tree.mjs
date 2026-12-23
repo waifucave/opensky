@@ -792,6 +792,8 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
 }
 
 const TREE_CHAR_BUDGET = 15000;
+/** At most this much of it is kept for what is around a web page. */
+const AROUND_PAGE = 6000;
 
 export function formatTree(snapshot, options = {}) {
   return withLookups(() => formatTreeAt(snapshot, options));
@@ -816,12 +818,14 @@ function formatTreeAt(snapshot, options = {}) {
       && node.name === parent.name
       && humanRole(node.role) === "text";
     const line = formatLine(node, depth, showBounds, parent, nodes);
-    if (!duplicateText && line) { into.push(line); options.seen?.set(node.index, line); }
+    if (!duplicateText && line) { if (inWeb) ofPage.add(into.length); into.push(line); options.seen?.set(node.index, line); }
     const childDepth = line ? depth + 1 : depth;
     for (const child of orderedChildren(nodes, node, frame, web, title)) collect(child, childDepth, into, web);
   };
   const windowLines = [];
   const menuLines = [];
+  /** The window's lines that are inside a web page. */
+  const ofPage = new Set();
   for (const node of roots(nodes)) {
     const into = humanRole(node.role) === "menu bar" ? menuLines : windowLines;
     collect(node, 0, into);
@@ -851,7 +855,23 @@ function formatTreeAt(snapshot, options = {}) {
     used += line.length + 1;
     return true;
   };
-  for (const line of windowLines) {
+  // A page that is too long gives up its own lines first, so the browser's tabs, buttons and address field stay in the list.
+  const lengthOf = (lines) => lines.reduce((sum, line) => sum + line.length + 1, 0);
+  const around = Math.min(lengthOf(windowLines.filter((_, at) => !ofPage.has(at))), AROUND_PAGE);
+  const pageLimit = used + lengthOf(windowLines) > bodyLimit ? bodyLimit - around - 2 : Infinity;
+  let ofPageUsed = used;
+  let pageCut = false;
+  for (const [at, line] of windowLines.entries()) {
+    if (ofPage.has(at)) {
+      if (pageCut) continue;
+      ofPageUsed += line.length + 1;
+      if (ofPageUsed > pageLimit) {
+        pageCut = true;
+        if (windowLines.slice(at).some((_, rest) => !ofPage.has(at + rest))) push("…", bodyLimit);
+        else bodyCut = true;
+        continue;
+      }
+    }
     if (!push(line, bodyLimit)) {
       bodyCut = true;
       break;

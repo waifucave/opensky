@@ -11,7 +11,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { ACCESS_META, createMemoryAccessHost } from "../src/access.mjs";
+import { ACCESS_META, FREE_NOTICE, KIND_BUSY, createMemoryAccessHost } from "../src/access.mjs";
 import { isOffLimits } from "../src/app-rules.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { createSky } from "../src/sky.mjs";
@@ -32,6 +32,8 @@ writeFileSync(path.join(files, "second.txt"), "second\n");
 const page = path.join(out, "page.html");
 copyFileSync(path.join(here, "page.html"), page);
 copyFileSync(path.join(here, "electron-main.cjs"), path.join(out, "main.cjs"));
+const ownPage = path.join(out, "own.html");
+writeFileSync(ownPage, '<!doctype html><meta charset="utf-8"><title>Own tab</title><h1>A page of its own</h1><p><button onclick="this.textContent = \'pressed\'">Press me</button></p>');
 writeFileSync(path.join(out, "package.json"), JSON.stringify({ name: "opensky-page", version: "1.0.0", main: "main.cjs" }));
 const personFile = path.join(out, "person.txt");
 const children = [];
@@ -55,17 +57,25 @@ const input = new PassThrough();
 const output = new PassThrough();
 const waiting = new Map();
 const send = (message) => input.write(encodeMessage(message));
+/** The host's part besides the cards: which app it was told the person is using, and which it heard is free again. */
+const told = { busy: [], free: [] };
 output.on("data", createFrameParser(async (message) => {
-  if (message.method === "elicitation/create") {
-    const answer = await store.ask(message.params._meta[ACCESS_META]);
+  if (message.method === FREE_NOTICE) told.free.push(message.params._meta[ACCESS_META].id);
+  else if (message.method === "elicitation/create") {
+    const question = message.params._meta[ACCESS_META];
+    if (question.kind === KIND_BUSY) told.busy.push(question.id);
+    const answer = question.kind === KIND_BUSY ? "allow" : await store.ask(question);
     send({ jsonrpc: "2.0", id: message.id, result: { action: { allow: "accept", refuse: "decline", later: "cancel" }[answer] } });
   } else waiting.get(message.id)?.(message);
 }));
 // On Windows and Linux js has no modules, as MOSS runs it there.
-await attachMcp({ input, output, sky, host: "moss", modules: mac });
+await attachMcp({ input, output, sky, host: "moss", modules: mac, extension: false });
 let seq = 1000;
 const request = (method, params) => new Promise((resolve) => { const id = ++seq; waiting.set(id, resolve); send({ jsonrpc: "2.0", id, method, params }); });
-await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1 } } }, clientInfo: { name: "desktop-proof", version: "0" } });
+await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1, busy: true } } }, clientInfo: { name: "desktop-proof", version: "0" } });
+// What an agent is told of the person's browser, in the tool's own description: the rows below use that call as it stands there.
+const { result: { tools } } = await request("tools/list");
+const [, GUIDE_BROWSER] = /const chrome = await cua\.getApp\("([^"]+)"\)/.exec(tools.find((tool) => tool.name === "js").description);
 async function js(code) {
   const { result } = await request("tools/call", { name: "js", arguments: { code, timeout_ms: 90000 }, _meta: { "moss/session": "proof" } });
   const text = result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
@@ -147,7 +157,7 @@ async function row(app, what, expected, body) {
   if (how === "foreground" || !untouched) await personInFront();
 }
 const must = (condition, message) => { if (!condition) throw new Error(message); };
-const FIND = "const lineOf = (list, words) => { const line = list.split('\\n').find((text) => words.test(text)); const number = line && /^\\s*[~+]?\\s*(\\d+)\\s/.exec(line); if (!number) throw new Error('not in the list: ' + words + '\\n' + list.slice(0, 1500)); return Number(number[1]); };";
+const FIND = "const lineOf = (list, words) => { const line = list.split('\\n').find((text) => words.test(text)); const number = line && /^\\s*[~+]?\\s*(\\d+)\\s/.exec(line); if (!number) throw new Error('not in the list: ' + words + '\\n' + list.slice(0, 200) + ' ... ' + list.slice(-900)); return Number(number[1]); };";
 
 // ---- the apps
 
@@ -263,6 +273,64 @@ const web = [
   }],
 ];
 
+// The person's own browser, in the guide's words: a tab of the agent's own, and the person's tab as it was.
+const ownTab = [
+  ["a tab of its own, an address typed and a page read there", "any", async () => {
+    const { text } = await js(`${FIND} const wait = (ms) => new Promise((done) => setTimeout(done, ms)); await app.click(lineOf(await list(), /button New Tab/i)); await wait(1200); await app.typeText(${JSON.stringify(`file://${windows ? "/" : ""}${ownPage.replace(/\\/g, "/")}`)}, lineOf(await list(), /(field|entry)[^\\n]*[Aa]ddress/)); await app.pressKey('Return'); await wait(1800); nodeRepl.write(await list());`);
+    must(/A page of its own|Press me/.test(text), `its page is not there: ${text.split("\n").filter((line) => /tab|document|web|address/i.test(line)).slice(0, 12).join(" / ")}`);
+    must(mac || inFront() === "Person", `${inFront()} stayed in front`);
+    return "the page is read in the new tab, and the person's window is in front again";
+  }],
+  ["press a button in its own tab", "any", async () => {
+    const { text } = await js(`${FIND} await app.click(lineOf(await list(), /button Press me/)); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());`);
+    must(/button pressed/.test(text), "the page did not change");
+    return "the page changed";
+  }],
+  ["its tab closed, the person's tab is there as it was", "any", async () => {
+    const { text } = await js(`${FIND} const lines = (await list()).split('\\n'); const at = lines.findIndex((line) => /(tab|radio|button)[^\\n]*Own tab/.test(line)); if (at < 0) throw new Error('its tab is not in the list'); await app.click(lineOf(lines.slice(at).join('\\n'), /button Close/)); await new Promise((done) => setTimeout(done, 1200)); nodeRepl.write(await list());`);
+    must(/^Window: "OpenSky page/m.test(text), text.slice(0, 200));
+    must(!/Own tab/.test(text), "its tab is still open");
+    must(/scrolled down/.test(text), "the person's page is not where it was");
+    return "only the person's tab is left";
+  }],
+];
+// The person's word about their own browser counts for it as an app, at once and without a card.
+const refused = async (label, query) => row(label, "their own browser refused: refused as an app too", "read", async () => {
+  const cards = store.cards.length;
+  store.set("browser-extension", "refuse");
+  const said = [];
+  for (const code of [`await cua.getApp(${JSON.stringify(query)})`, "await app.typeText('no')"]) { try { await js(code); said.push(`went through: ${code}`); } catch (error) { said.push(error.message); } }
+  store.set("browser-extension", "ask");
+  must(said.every((text) => /does not allow you to use/.test(text)), said.join(" / "));
+  must(store.cards.length === cards, "a card was shown");
+  must(/button Save/.test((await js("nodeRepl.write(await list());")).text), "it does not work again once the refusal is taken back");
+  return said[0].slice(0, 80);
+});
+
+/** The word that the person has stopped, which comes once, a few seconds after their last key. */
+async function hearsFree() {
+  for (const until = Date.now() + 15000; Date.now() < until;) { if (told.free.length) return; await pause(200); }
+  throw new Error("no word that the person has stopped");
+}
+// The person works in the browser themselves: the act doesn't go through, the agent is told what to say, and hears when it can go on.
+const personAtIt = async (label) => row(label, "the person uses it: the agent is told, and hears when they have stopped", "read", async () => {
+  told.busy.length = told.free.length = 0;
+  const hands = windows
+    ? start("powershell.exe", ["-NoProfile", "-Command", "$s = New-Object -ComObject WScript.Shell; [void]$s.AppActivate('OpenSky page'); while ($true) { $s.SendKeys('{F15}'); Start-Sleep -Milliseconds 150 }"])
+    : start("sh", ["-c", "xdotool search --onlyvisible --name '^OpenSky page' windowactivate; while :; do xdotool key F15; sleep 0.15; done"]);
+  let said = "it went through";
+  try {
+    for (const until = Date.now() + 15000; Date.now() < until && !/OpenSky page/.test(inFront());) await pause(200);
+    try { await js("await app.typeText('no');"); } catch (error) { said = error.message; }
+    must(/is using/.test(said) && told.busy.length === 1, `${said}; the host heard of ${told.busy.length}`);
+    must(!told.free.length, "free, while they still use it");
+  } finally { hands.kill(); }
+  await hearsFree();
+  await personInFront();
+  must(told.free.length === 1, `heard ${told.free.length} times`);
+  return said.slice(0, 90);
+});
+
 const folder = [
   ["select a file", "background", async () => {
     const { text } = await js(`${FIND} await app.click(lineOf(await list(), /note(\\.txt)?/)); await new Promise((done) => setTimeout(done, 500)); nodeRepl.write(await list());`);
@@ -290,7 +358,7 @@ watchFronts();
 
 try {
   if (mac) {
-    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, steps: { editor, folder, web }, only: flag("--only")?.split(",") });
+    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, GUIDE_BROWSER, refused, told, hearsFree, steps: { editor, folder, web, ownTab }, only: flag("--only")?.split(",") });
   } else if (windows) {
     start("notepad.exe", [note]);
     await app("Notepad", "notepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("taskkill", ["/F", "/IM", "notepad.exe"]), "notepad")] });
@@ -298,20 +366,24 @@ try {
     await app("File Explorer", "explorer.exe", { ready: 5000, steps: folder });
     const profile = (name) => [`--user-data-dir=${path.join(out, name)}`, "--no-first-run", "--no-default-browser-check", `file:///${page.replace(/\\/g, "/")}`];
     start("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", profile("chrome-profile"));
-    await app("Chrome", "chrome.exe", { ready: 9000, steps: web });
+    await app("Chrome", GUIDE_BROWSER, { ready: 9000, steps: [...web, ...ownTab] });
+    await personAtIt("Chrome");
+    await refused("Chrome", GUIDE_BROWSER);
     start("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", profile("edge-profile"));
-    await app("Edge", "msedge.exe", { ready: 9000, steps: web });
+    await app("Edge", "Microsoft Edge", { ready: 9000, steps: [...web, ...ownTab] });
   } else {
     start("mousepad", [note]);
     await app("Mousepad", "mousepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("pkill", ["-x", "mousepad"]), "mousepad")] });
     start("thunar", [files]);
     await app("Thunar", "thunar", { ready: 4000, steps: folderByPicture });
-    start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", "--force-renderer-accessibility", `file://${page}`]);
+    start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`]);
     // A browser is one process with the rest under it, which say their part in `--type=`.
     const browsers = () => execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => /^\/opt\/google\/chrome\/chrome( |$)/.test(line) && !line.includes("--type=")).length;
     // The first start on a fresh machine can take longer than any fixed wait.
     for (const until = Date.now() + 60000; Date.now() < until && !windowsOf("google-chrome").length;) await pause(500);
-    await app("Chrome", "google-chrome", { ready: 3000, steps: web, alone: browsers });
+    await app("Chrome", GUIDE_BROWSER, { ready: 3000, steps: [...web, ...ownTab], alone: browsers });
+    await personAtIt("Chrome");
+    await refused("Chrome", GUIDE_BROWSER);
   }
   const electron = flag("--electron");
   if (electron && !mac) {

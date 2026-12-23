@@ -3,9 +3,9 @@
 // adds its own tool descriptions, its end-of-turn rules and one line on browsers.
 
 /** The MCP server's `instructions` in the initialize result. */
-export const SERVER_INSTRUCTIONS = "OpenSky operates this Mac through JavaScript you send to the js tool: native apps, and web pages where the guide's browser section applies. Start with one js call that opens an app or a browser tab, and read the guide that comes back with it.";
+export const SERVER_INSTRUCTIONS = "This operates this Mac through JavaScript you send to the js tool: native apps, the person's own browser among them, and web pages in tabs of your own. Start with one js call that opens an app or a browser tab, and read the guide that comes back with it.";
 
-export const BROWSER_ONLY_SERVER_INSTRUCTIONS = "OpenSky's browser on this system, through JavaScript you send to the js tool: web pages in browser tabs. Start with one js call that opens a browser tab, and read the guide that comes back with it.";
+export const BROWSER_ONLY_SERVER_INSTRUCTIONS = "Web pages in browser tabs, through JavaScript you send to the js tool. Start with one js call that opens a browser tab, and read the guide that comes back with it.";
 
 /** The `js` tool's description. */
 export const JS_DESCRIPTION = `Run JavaScript that operates native Mac apps for the user through the \`cua\` object: open an app, read its window as a numbered list of elements, look at a picture of it, then click, type, scroll or fill in fields.
@@ -101,7 +101,7 @@ export function automaticConfirmationText({ handoff, confirm }) {
   ].join("\n\n");
 }
 
-const GUIDE_TEMPLATE = `## OpenSky on this Mac
+const GUIDE_TEMPLATE = `## Apps on this Mac
 
 You drive native apps through \`cua\`. Every call returns a promise: \`await\` it. Element lists and pictures print themselves.
 
@@ -140,19 +140,30 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 - \`nodeRepl.cwd\`, \`homeDir\` and \`tmpDir\` are path strings. @@MODULES@@ Building code from strings is blocked.
 - A result shows element lists, then pictures, then your text.`;
 
-const MOSS_BROWSER_SECTION = `### Web pages: two browsers, the same tab calls
-- \`cua.browsers.get("builtin")\` (the default) is MOSS's built-in browser: it works at once, in tabs of your own in MOSS's panel, which the person can watch live and take over (while they hold a tab, its calls are refused until they give it back). \`cua.browsers.get("extension")\` is the user's own Chromium browser through Winter for Chrome, in background tabs of its own, for their sign-ins. Not connected (host missing, or its popup switch off): tell the user once, use \`builtin\` instead. Tabs are this session's own; \`cua.listTabs()\` lists only yours.
+/** What a caller is told that looks for a direct connection to the person's browser where there is none. */
+export const OWN_BROWSER_AS_APP = "The person's own browser is an app here: open it with cua.getApp(\"Google Chrome\"), or the browser they name or have open, and work in its window. They see one card for it and have nothing to set up, so give them no steps. For pages that need no sign-in of theirs, cua.browsers.get(\"builtin\") is MOSS's own browser.";
+
+const OWN_BROWSER_SECTION = `### The person's own browser
+"My Chrome", "my browser", pages behind their sign-ins: an app like any other. They see one card and set nothing up, so never give them steps.
+- \`const chrome = await cua.getApp("Google Chrome")\`, or the browser they name or have open.
+- Work in a tab of your own: click "New Tab", \`typeText(address, addressField)\`, \`pressKey("Return")\`, read again. Leave their tabs; close yours when done.
+
+`;
+const EXTENSION_LINE = ` \`get("extension")\` is their own browser, in background tabs of yours.`;
+
+const mossBrowserSection = (extension) => `### Web pages in tabs of your own
+- \`cua.browsers.get("builtin")\` is MOSS's browser: it works at once, in tabs the person can watch and take over (while they hold one, its calls are refused).${extension ? EXTENSION_LINE : ""} \`cua.listTabs()\` lists yours.
 - \`const tab = await browser.tabs.new(url)\`: opens a tab, prints its snapshot. \`tab.snapshot()\` numbered elements; \`tab.screenshot()\` a picture, returns \`{ width, height, mimeType }\`; \`tab.content()\` the page's text.
 - Act, then snapshot again: \`tab.click({ selector })\`, \`{ x, y }\` or a snapshot elementIndex; \`tab.type(text, { selector })\` (it also sets date, time and colour fields); \`tab.select({ selector }, option)\` chooses in a drop-down; \`tab.press(key)\`; \`tab.scroll({ deltaY })\`; \`tab.wait({ selector })\` or \`{ ms }\`; \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.close()\`.
 - Keep handles in top-level consts; usable in later calls and after \`js_reset\`.
-- Password and payment fields: OpenSky never reads or types into one. Snapshot and page text leave their values out, typing is refused with a plain sentence, and the person fills those in themselves. Other sign-in steps follow the confirmation rules below.`;
+- Password and payment fields are the person's to fill in: their values are left out and typing into one is refused. Other sign-in steps follow the rules below.`;
 
 /** The words above for Windows and Linux: what they name otherwise, and how an act reaches an app there. */
 const DESKTOP_WORDS = {
   "operates this Mac through": "operates this computer through",
   "native Mac apps": "native apps",
   'cua.getApp("Notes")': 'cua.getApp("Files")',
-  "OpenSky on this Mac": "OpenSky on this computer",
+  "Apps on this Mac": "Apps on this computer",
   "the owner of this Mac": "the owner of this computer",
   "with name, bundle id and running state": "with name, identifier and running state",
   "by name, bundle id or path": "by name, identifier or path",
@@ -184,12 +195,12 @@ export const BROWSER_ACCESS_SECTION = `### Asking
 const MODULES_LINE = "There is no `process` or `require`; use `await import(\"node:fs\")`.";
 
 /** Where the host turned modules off (OPENSKY_MODULES=off): the line the guide gives instead, and what an import or a fetch answers. */
-export const NO_MODULES_LINE = "There is no `process`, `require`, `import` or `fetch`: a picture you take is shown in the result, and files are written with your own file tools, not from js.";
+export const NO_MODULES_LINE = "There is no `process`, `require`, `import` or `fetch`: pictures you take show in the result, files are written with your own file tools.";
 export const NO_MODULES_MESSAGE = "Modules and fetch are not allowed in this runtime: js works on apps and pages only. A picture you take is shown in the result; write files with your own file tools.";
 
 const MOSS_LINES = {
-  state: "- `cua.getState()`: `{ apps, browsers }`; browsers lists `builtin` and `extension`.",
-  browser: MOSS_BROWSER_SECTION,
+  state: "- `cua.getState()`: `{ apps, browsers }`.",
+  browser: OWN_BROWSER_SECTION,
   cleanup: "- After every call, held keys are released and a clipboard left changed by a cut-off paste is restored.",
 };
 
@@ -199,8 +210,8 @@ const CODEX_LINES = {
   cleanup: "- When the turn ends, held keys are released and a clipboard left changed by a cut-off paste is restored.\n- The first action on an app asks the user through the host's approval prompt; if they decline, the call fails.",
 };
 
-function guideBody(lines, access = false, modules = true) {
-  return GUIDE_TEMPLATE.replace("@@REACH@@", () => MAC_REACH).replace("@@MODULES@@", () => (modules ? MODULES_LINE : NO_MODULES_LINE)).replace("@@SCREEN@@", () => (access ? ACCESS_SECTION : "")).replace("@@STATE@@", lines.state).replace("@@BROWSER@@", lines.browser).replace("@@CLEANUP@@", lines.cleanup);
+function guideBody(lines, access = false, modules = true, extension = true) {
+  return GUIDE_TEMPLATE.replace("@@REACH@@", () => MAC_REACH).replace("@@MODULES@@", () => (modules ? MODULES_LINE : NO_MODULES_LINE)).replace("@@SCREEN@@", () => (access ? ACCESS_SECTION : "")).replace("@@STATE@@", lines.state).replace("@@BROWSER@@", () => (lines.browser ? lines.browser + mossBrowserSection(extension) : "")).replace("@@CLEANUP@@", lines.cleanup);
 }
 
 /** Codex mode only: the one line on browsers. */
@@ -213,16 +224,16 @@ export const ADD_MODULE_DIR_FIELD = "Absolute path of a folder named node_module
 export const TURN_ENDED_DESCRIPTION = "Called by the plugin's hooks when a turn stops: held keys are released and a clipboard left changed by a cut-off paste is restored. A repeat for the same session and turn does nothing.";
 
 /** The guide returned by the first `js` call and the first call after `js_reset`. */
-export function guideText({ confirmation, host, browserOnly, access, modules } = {}) {
+export function guideText({ confirmation, host, browserOnly, access, modules, extension } = {}) {
   if (host === "codex") return `${guideBody(CODEX_LINES)}\n\n${BROWSER_SECTION}\n\n${confirmation}`;
   if (browserOnly) {
-    return `## OpenSky's browser on this system
+    return `## Web pages on this system
 
-This OpenSky has no native apps here: it works only in browser tabs, through \`cua\`. Every call returns a promise: \`await\` it.
+There are no native apps here: only browser tabs, through \`cua\`. Every call returns a promise: \`await\` it.
 
-${MOSS_BROWSER_SECTION}
+${mossBrowserSection(extension !== false)}
 
-${access === true ? `${BROWSER_ACCESS_SECTION}\n` : ""}### Working rules
+${access === true && extension !== false ? `${BROWSER_ACCESS_SECTION}\n` : ""}### Working rules
 - Read, act, read again. After an action, re-read the tab before acting on element numbers from before it.
 - ${MOSS_LINES.cleanup.replace(/^- /, "")}
 - Keep working names in top-level consts, one per line; declare one again to change it.
@@ -230,5 +241,5 @@ ${access === true ? `${BROWSER_ACCESS_SECTION}\n` : ""}### Working rules
 
 ${confirmation}`;
   }
-  return `${guideBody(MOSS_LINES, access === true, modules !== false)}\n\n${confirmation}`;
+  return `${guideBody(MOSS_LINES, access === true, modules !== false, extension !== false)}\n\n${confirmation}`;
 }

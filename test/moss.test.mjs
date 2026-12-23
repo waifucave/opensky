@@ -80,7 +80,7 @@ test("MOSS mode answers a client with no elicitation, and sends no elicitation t
     try {
       const first = await mcp.js("const app = await cua.getApp('Notes'); nodeRepl.write('opened')");
       assert.equal(first.result.isError, false);
-      assert.match(textOf(first), /## OpenSky on this Mac/);
+      assert.match(textOf(first), /## Apps on this Mac/);
       assert.match(textOf(first), /opened/);
       const second = await mcp.js("await app.click(2); await app.typeText('hello'); nodeRepl.write('acted')");
       assert.equal(second.result.isError, false, textOf(second));
@@ -109,7 +109,7 @@ test("a js call on the memory backend answers, and an empty call is refused with
     const reset = await mcp.request("tools/call", { name: "js_reset", arguments: {} });
     assert.equal(reset.result.isError, false);
     const again = await mcp.js("nodeRepl.write('fresh')");
-    assert.match(textOf(again), /## OpenSky on this Mac/);
+    assert.match(textOf(again), /## Apps on this Mac/);
   } finally {
     mcp.close();
   }
@@ -147,7 +147,7 @@ test("keys are released and a left-over clipboard is restored at the end of ever
   }
 });
 
-test("MOSS mode lists the one browser attach, and every other browser is refused with a plain message", async () => {
+test("MOSS mode lists its browser attaches, and every other browser is refused with a plain message", async () => {
   const mcp = await connect();
   try {
     const state = await mcp.js("const state = await cua.getState(); nodeRepl.write(JSON.stringify(state.browsers))");
@@ -161,7 +161,7 @@ test("MOSS mode lists the one browser attach, and every other browser is refused
     ]) {
       const refused = await mcp.js(code);
       assert.equal(refused.result.isError, true, code);
-      assert.match(textOf(refused), /Browser is not available/, code);
+      assert.match(textOf(refused), /There is no browser "/, code);
       assert.match(textOf(refused), /"builtin"/, code);
     }
     const noTab = await mcp.js("await cua.getTab('tab-99')");
@@ -335,16 +335,15 @@ test("browser-only mode: browsers work, native apps are refused in plain words, 
   };
   const mcp = await connect({ browserOnly: true, openBrowser: async () => fake });
   try {
-    assert.match(mcp.init.result.instructions, /browser on this system/);
+    assert.match(mcp.init.result.instructions, /^Web pages in browser tabs/);
     const list = await mcp.request("tools/list");
     const desc = list.result.tools.find((tool) => tool.name === "js").description;
     assert.match(desc, /no native apps/);
     assert.equal(desc.includes("Finding apps"), false);
     const refused = await mcp.js("await cua.getApp('Notes')");
     assert.equal(refused.result.isError, true);
-    assert.match(textOf(refused), /browser-only/);
-    assert.match(textOf(refused), /Native apps are not available here/);
-    assert.match(textOf(refused), /browser on this system/);
+    assert.match(textOf(refused), /Apps can't be used on this system\. Work in a tab of MOSS's browser/);
+    assert.match(textOf(refused), /## Web pages on this system/);
     const apps = await mcp.js("nodeRepl.write(JSON.stringify([await cua.listApps(), nodeRepl.env.OPENSKY_SURFACES]))");
     assert.match(textOf(apps), /\[\]|browser/);
     assert.match(textOf(apps), /"browser"/);

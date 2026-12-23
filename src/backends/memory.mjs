@@ -131,6 +131,8 @@ export function createMemoryBackend() {
       return resolve(query) ? MEMORY_ICON : null;
     },
     screen,
+    /** Still hands once nobody is at the keyboard. */
+    async personIdle() { return screen.personActive > 0 ? 0 : 60; },
     async screenInfo() {
       const front = screen.front ? resolve(screen.front) : null;
       return {

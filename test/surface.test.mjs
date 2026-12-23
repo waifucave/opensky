@@ -201,7 +201,7 @@ test("a timeout resets the kernel and the next cell shows the docs again", async
   assert.equal(timed.errorCode, "execution_timeout");
   const next = await session.eval("nodeRepl.write(String(typeof marker))");
   assert.equal(next.text, "undefined");
-  assert.match(next.intro, /## OpenSky on this Mac/);
+  assert.match(next.intro, /## Apps on this Mac/);
   } finally {
     await session.close();
   }
@@ -237,7 +237,7 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
   const session = await createReplSession(sky(), { elicit: async () => true });
   try {
     const intro = await session.eval("nodeRepl.write('ready')");
-    assert.match(intro.intro, /## OpenSky on this Mac/);
+    assert.match(intro.intro, /## Apps on this Mac/);
     assert.match(intro.intro, /### Finding apps/);
     assert.match(intro.intro, /### Acting/);
     assert.match(intro.intro, /Browsers are not available in a js call yet/);

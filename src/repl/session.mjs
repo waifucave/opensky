@@ -124,7 +124,7 @@ export async function createReplSession(sky, options = {}) {
   const pending = new Map();
   const touched = { sequence: [] };
   // MOSS mode's browser attach: the browser runtime's one extension browser, created lazily on first use
-  // (connecting waits for Winter for Chrome, which a plain list must not pay for). An injected
+  // (connecting waits for the extension, which a plain list must not pay for). An injected
   // `options.openBrowser` replaces it in tests; the owned runtime's browser is closed with the session.
   let ownedBrowserRuntime = null;
   let ownedBuiltinBrowser = null;
@@ -168,6 +168,10 @@ export async function createReplSession(sky, options = {}) {
     noteApp(id) { touched.sequence.push({ kind: "app", id: String(id) }); },
     noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
     ...(options.browserOnly === true ? { browserOnly: true } : {}),
+    ...(options.extension === false ? { extension: false } : {}),
+    hostTakes: (kind) => options.hostTakes?.(kind) === true,
+    whenFree: (who) => options.whenFree?.(who),
+    acted: (session) => options.acted?.(session),
     ...(moss ? { openBrowser: options.openBrowser ?? defaultOpenBrowser } : {}),
   });
 
@@ -225,7 +229,7 @@ export async function createReplSession(sky, options = {}) {
     const ready = new Promise((resolve) => {
       readyResolve = resolve;
     });
-    worker.postMessage({ op: "init", target: sky.target, words: sky.backend?.words ?? null, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true, modules: options.modules !== false });
+    worker.postMessage({ op: "init", target: sky.target, words: sky.backend?.words ?? null, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true, modules: options.modules !== false, extension: options.extension !== false });
     return ready;
   }
 
@@ -318,7 +322,7 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? forSystem(guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true, access: options.accessOn?.() === true, modules: options.modules !== false }), sky.backend?.words) : null;
+    const intro = needsDocs ? forSystem(guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true, extension: options.extension !== false, access: options.accessOn?.() === true, modules: options.modules !== false }), sky.backend?.words) : null;
     needsDocs = Boolean(timeout.rewrite);
     const text = capOutput(timeout.text ?? "", {
       charLimit: options.outputCharLimit,

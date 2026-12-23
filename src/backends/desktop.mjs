@@ -73,6 +73,8 @@ export function createDesktopBackend({ platform, client, combo }) {
     async clipboardSet(data) { return client.request("clipboard_set", data); },
     async isLoading(appId) { return Boolean((await client.request("is_loading", { query: appId })).loading); },
     async releaseKeys() { return client.request("release_keys"); },
+    // Seconds since the person last touched the mouse or the keyboard, or null where the system does not say.
+    async personIdle() { return (await client.request("person_idle")).seconds ?? null; },
     async cursor() { return client.request("cursor"); },
     async screenInfo() { return client.request("screen_info", {}, 60000); },
     async screenAppAt({ x, y }) { return (await client.request("screen_app_at", { x, y })).app || null; },

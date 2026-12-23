@@ -543,12 +543,58 @@ def state_names(node):
     return [name.lower() for name in names if getattr(Atspi.StateType, name, None) is not None and states.contains(getattr(Atspi.StateType, name))]
 
 
+opened_up = set()
+
+
+def open_up(app):
+    """A browser started the ordinary way shows only an empty window until something asks for more than a name: the window says that it
+    has a child, and hands out none. One question about the window's attributes makes it build the rest; it is asked once per program,
+    and waited for."""
+    frame = frame_of(app)
+    if frame is None or app.get("pid") in opened_up or not safe(frame.get_child_count) or len(walk_tree(app)) > 1:
+        return
+    opened_up.add(app.get("pid"))
+    safe(frame.get_attributes)
+
+    def filled():
+        safe(frame.clear_cache)
+        return len(walk_tree(app)) > 1
+
+    if until(filled, 5):
+        until(lambda: not is_loading(build_tree(app)), 2)
+
+
+def way_to_page(node, depth=0):
+    """The places of the children that lead from a window to its web page, or None. A browser's tabs, New Tab and address field are listed
+    before the page, which can be longer than a list may be."""
+    if node is None or depth > 40:
+        return None
+    if safe(node.get_role_name) == "document web":
+        return []
+    for index in range(min(safe(node.get_child_count) or 0, 200)):
+        child = safe(lambda: node.get_child_at_index(index))
+        if child is None or safe(lambda: child.get_state_set().contains(Atspi.StateType.VISIBLE)) is False:
+            continue
+        rest = way_to_page(child, depth + 1)
+        if rest is not None:
+            return [index, *rest]
+    return None
+
+
 def walk_tree(app):
     """(element, depth, parent index) for every element of the app's window, in the order the numbers are given."""
     out = []
+    frame = frame_of(app)
+    # Chrome and what is built on it list every button their window could have; only what is there now is part of it. A page's own parts
+    # are all kept: they say so for what is scrolled away too.
+    chromium = "chromium" in str(safe(lambda: frame.get_toolkit_name()) or "").casefold()
 
-    def walk(node, depth, parent):
+    way = way_to_page(frame) if chromium else None
+
+    def walk(node, depth, parent, page=False, way=None):
         if node is None or len(out) >= MAX_NODES or depth > 120:
+            return
+        if chromium and depth and not page and safe(lambda: node.get_state_set().contains(Atspi.StateType.VISIBLE)) is False:
             return
         index = len(out)
         out.append((node, depth, parent))
@@ -559,10 +605,11 @@ def walk_tree(app):
         # A closed menu lists all it holds; only an open one is part of what is on the screen.
         if safe(node.get_role_name) == "menu" and not any(child is not None and safe(lambda: child.get_state_set().contains(Atspi.StateType.SHOWING)) for child in children):
             return
-        for child in children:
-            walk(child, depth + 1, index)
+        page = page or safe(node.get_role_name) == "document web"
+        for place in sorted(range(len(children)), key=lambda place: bool(way) and place == way[0]):
+            walk(children[place], depth + 1, index, page, way[1:] if way and place == way[0] else None)
 
-    walk(frame_of(app), 0, None)
+    walk(frame, 0, None, way=way)
     return out
 
 
@@ -660,16 +707,59 @@ def send(*args):
     last_own_input = time.monotonic()
 
 
+# The window the person had in front before an act needed an app there, and the app it gave way to. Typing and keys leave nothing open
+# that closes with the focus, so after them the person's window goes back when the call is over; after the pointer the app stays,
+# because a menu may be open.
+gave_way = {"person": None, "app": None, "keys": False}
+# What was in front at a call's first act, and when: a browser also comes forward by itself, when one of its tabs is opened.
+in_front = {"window": None, "at": 0.0}
+
+
+def keeps_front(combo):
+    parts = {part.casefold() for part in (combo or "").split("+")}
+    return bool(parts & {"alt", "menu", "f10", "up", "down", "left", "right"})
+
+
+def touched_since(then):
+    """Whether the last input is the person's own, and later than that moment."""
+    idle = idle_seconds()
+    own = None if last_own_input is None else time.monotonic() - last_own_input
+    return idle is not None and idle < time.monotonic() - then and (own is None or idle < own - OWN_INPUT_MARGIN)
+
+
+def give_back():
+    window, front = gave_way["person"], gave_way["app"]
+    seen, at = in_front["window"], in_front["at"]
+    in_front["window"] = None
+    if not display() or wayland() or (window is None and seen is None):
+        return
+    now = active_window()
+    if window is None:
+        if now is None or now == seen or now not in gave_way.get("windows", ()):
+            return
+        window, front, gave_way["keys"] = seen, now, True
+    if now != front or touched_since(at):
+        gave_way["person"] = None
+    elif gave_way["keys"]:
+        gave_way["person"] = None
+        safe(lambda: run(["xdotool", "windowactivate", "--sync", window], check=False, timeout=5))
+
+
 def bring_forward(app, title=None):
     need_pointer()
     leave_to_person()
     window = window_of(app, title or title_of(app))
     if not window:
         fail("no_window", f"{app.get('displayName')} has no window on this screen")
-    if active_window() != window:
+    before = active_window()
+    if before != window:
         run(["xdotool", "windowactivate", "--sync", window], check=False)
     if active_window() != window:
         fail("not_in_front", f"{app.get('displayName')} did not come to the front. Nothing was done.")
+    person = before if before != window else in_front["window"]
+    if person and person != window:
+        gave_way.update(person=person, app=window)
+    gave_way["keys"] = False
 
 
 def release_keys():
@@ -870,6 +960,7 @@ def type_text(app, value):
         safe(node.grab_focus)
         time.sleep(0.05)
     type_real(value)
+    gave_way["keys"] = True
     return "foreground"
 
 
@@ -895,6 +986,7 @@ def press_key(app, combo, duration):
         safe(node.grab_focus)
         time.sleep(0.05)
     press_real(combo, duration)
+    gave_way["keys"] = not keeps_front(combo)
     return "foreground"
 
 
@@ -1149,6 +1241,8 @@ def handle(message):
         return identify(query)
     if cmd == "app_icon":
         return {"png": app_icon(query)}
+    if cmd == "person_idle":
+        return {"seconds": idle_seconds()}
     if cmd == "lookup_running":
         app = find_running(query)
         return {"app": public_app(app) if app else None}
@@ -1159,6 +1253,7 @@ def handle(message):
         return {"loading": bool(app) and is_loading(build_tree(app))}
     if cmd == "release_keys":
         release_keys()
+        give_back()
         return {"ok": True}
     if cmd == "clipboard_get":
         return clipboard_get()
@@ -1190,14 +1285,19 @@ def handle(message):
     if cmd == "ensure_app":
         return {"app": public_app(app)}
     if cmd == "tree":
+        open_up(app)
         tree = build_tree(app)
         if tree["windowId"]:
             keep_contents(tree["windowId"])
         return {"snapshot": tree}
     if cmd == "screenshot":
         return screenshot(app, message["path"])
-    if active_window() and active_window() == window_of(app, title_of(app)):
+    front = active_window()
+    if front and front == window_of(app, title_of(app)):
         leave_to_person()  # the person may be working in this very app
+    elif front and in_front["window"] is None:
+        in_front.update(window=front, at=time.monotonic())
+    gave_way["windows"] = windows_of(app.get("pid"))
     if cmd == "select_text":
         return select_text(app, message)
     if cmd == "click":

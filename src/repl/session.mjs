@@ -146,6 +146,7 @@ export async function createReplSession(sky, options = {}) {
       return ownedBuiltinBrowser;
     }
     ownedBrowserRuntime ??= (await import("../browser/runtime.mjs")).setupBrowserRuntime({
+      ...(options.extensionLink ? { extensionClient: options.extensionLink } : {}),
       extensionSocketPath: process.env.OPENSKY_BROWSER_SOCKET,
       extensionDev: process.env.OPENSKY_BROWSER_DEV === "1",
     });
@@ -169,6 +170,7 @@ export async function createReplSession(sky, options = {}) {
     noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
     ...(options.browserOnly === true ? { browserOnly: true } : {}),
     ...(options.extension === false ? { extension: false } : {}),
+    ...(options.extensionLink ? { extensionConnected: () => Boolean(options.extensionLink.hello) } : {}),
     hostTakes: (kind) => options.hostTakes?.(kind) === true,
     whenFree: (who) => options.whenFree?.(who),
     acted: (session) => options.acted?.(session),

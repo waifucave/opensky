@@ -73,10 +73,13 @@ export function hostAsksForAccess(capabilities) {
   return declared != null && typeof declared === "object" && declared.version === ACCESS_VERSION;
 }
 
-/** Which of the two further kinds this host takes. */
+/** The notification that the person's browser is connected through its extension, or no longer. */
+export const CONNECTED_NOTICE = "notifications/opensky/browser";
+
+/** Which of the two further kinds this host takes, and whether it hears of the connection to the person's browser. */
 export function hostTakes(capabilities) {
   const declared = hostAsksForAccess(capabilities) ? capabilities.experimental[ACCESS_META] : {};
-  return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true };
+  return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true, connect: declared.connect === true };
 }
 
 export function accessRequest({ kind, id, name, system, action, session, app, note, also, why }) {

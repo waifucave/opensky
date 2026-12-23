@@ -1,5 +1,5 @@
 import { register } from "node:module";
-import { ACCESS_META, ACCESS_VERSION, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess, hostTakes } from "../access.mjs";
+import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess, hostTakes } from "../access.mjs";
 import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
@@ -70,7 +70,7 @@ export function listedTools(host, browserOnly, access, modules, words, extension
   return JSON.parse(JSON.stringify(tools), (_, value) => (typeof value === "string" ? forSystem(value, words) : value));
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, extension, accessWaitMs, freeWatch } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, extension, extensionLink, accessWaitMs, freeWatch } = {}) {
   const moss = host === HOST_MOSS;
   let elicitSupported = false;
   // MOSS mode only: whether the host said it asks the person for access (../access.mjs). Off, nothing is asked.
@@ -99,6 +99,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     askAccess: moss ? async (request) => accessAnswer(await askHost(accessElicitation(request))) : undefined,
     accessOn: () => accessOn,
     extension: extension !== false,
+    extensionLink,
     hostTakes: (kind) => takes[kind] === true,
     whenFree: (who) => watch.start(who),
     acted: (session) => watch.stop(session),
@@ -111,6 +112,13 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     idle: () => sky.backend.personIdle(),
     tell: ({ id, name, session: who }) => send({ jsonrpc: "2.0", method: FREE_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, id, name, session: who } } } }),
   });
+  // The connection to the person's browser is open from the start, so that it is there when somebody needs it; the host hears of
+  // every change, and once at the beginning.
+  const noticeOf = (hello) => {
+    if (takes.connect) send({ jsonrpc: "2.0", method: CONNECTED_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, connected: Boolean(hello), extension: hello?.extensionVersion ?? null, browser: hello?.browser ?? null } } } });
+  };
+  extensionLink?.onHello(noticeOf);
+  extensionLink?.onRelease(() => noticeOf(null));
   sky.overlay = sky.overlay ?? { active: false };
   const send = (message) => output.write(encodeMessage(message, framing));
   function askHost(params) {
@@ -152,7 +160,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       resolve(message);
       return;
     }
-    if (message.method === "notifications/initialized" || message.method === "notifications/cancelled") return;
+    if (message.method === "notifications/initialized") {
+      if (extensionLink) noticeOf(extensionLink.hello);
+      return;
+    }
+    if (message.method === "notifications/cancelled") return;
     if (message.method === "initialize") {
       elicitSupported = !moss && Boolean(message.params?.capabilities?.elicitation);
       accessOn = moss && hostAsksForAccess(message.params?.capabilities);
@@ -326,13 +338,21 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
 }
 
 export async function serveStdio(sky, { host, browserOnly, modules, extension } = {}) {
-  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules, extension });
+  let extensionLink;
+  if (host === HOST_MOSS && extension === true) {
+    const { ExtensionClient } = await import("../browser/extension-client.mjs");
+    extensionLink = new ExtensionClient({ socketPath: process.env.OPENSKY_BROWSER_SOCKET });
+    // Without it apps and MOSS's own browser still work.
+    try { await extensionLink.listen(); } catch (error) { console.error(`the connection to the person's browser is not available: ${error.message}`); }
+  }
+  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules, extension, extensionLink });
   if (host === HOST_MOSS) {
     let stopping = false;
     const stop = async () => {
       if (stopping) return;
       stopping = true;
       await attached.shutdown();
+      await extensionLink?.close().catch(() => {});
       try {
         await sky.backend?.close?.();
       } catch {

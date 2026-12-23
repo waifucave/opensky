@@ -349,8 +349,9 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
 export async function serveStdio(sky, { host, browserOnly, modules } = {}) {
   let extensionLink;
   if (host === HOST_MOSS) {
-    const { ExtensionClient } = await import("../browser/extension-client.mjs");
-    extensionLink = new ExtensionClient({ socketPath: process.env.OPENSKY_BROWSER_SOCKET });
+    // A host may ship without these files: apps and its own browser still work.
+    const client = await import("../browser/extension-client.mjs").catch(() => null);
+    if (client) extensionLink = new client.ExtensionClient({ socketPath: process.env.OPENSKY_BROWSER_SOCKET });
   }
   const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules, extensionLink });
   if (host === HOST_MOSS) {

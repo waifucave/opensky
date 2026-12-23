@@ -514,17 +514,21 @@ test("a person using the app: the agent is told so in one line, and hears once w
   assert.equal((await mcp.js("await chrome.typeText('yes')")).error, false);
 }));
 
-test("an agent that got through by itself hears nothing, nor does one whose host won't pass it on", async () => {
+test("an agent that got through by itself: the host hears that it no longer waits, and nothing where it didn't take it up", async () => {
   for (const action of ["accept", "cancel"]) {
-    await withChrome({ capabilities: TAKES, freeWatch: { lookMs: 80 }, reply: (params) => ({ action: params._meta[ACCESS_META].kind === "busy" ? action : "accept" }) }, async (mcp) => {
+    await withChrome({ capabilities: TAKES, freeWatch: { lookMs: 2_000 }, reply: (params) => ({ action: params._meta[ACCESS_META].kind === "busy" ? action : "accept" }) }, async (mcp) => {
       await mcp.js("const chrome = await cua.getApp('Google Chrome')");
       mcp.backend.screen.front = "Google Chrome";
       mcp.backend.screen.personActive = 100;
       assert.match((await mcp.js("await chrome.typeText('no')")).text, action === "accept" ? /right now, and nothing was done/ : /look again and go on when they stop/);
       mcp.backend.screen.personActive = 0;
+      // Work elsewhere doesn't end the wait for this app.
+      const other = await mcp.js("await cua.screen.getState(); await cua.screen.move([5, 5])");
+      assert.equal(other.error, false, other.text);
+      assert.equal(mcp.notices.length, 0);
       assert.equal((await mcp.js("await chrome.typeText('yes')")).error, false);
       await pause(200);
-      assert.equal(mcp.notices.length, 0);
+      assert.deepEqual(mcp.notices.map((notice) => notice.params._meta[ACCESS_META].through), action === "accept" ? [true] : []);
     });
   }
 });

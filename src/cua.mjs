@@ -379,7 +379,7 @@ export function createDispatch(sky, hooks = {}) {
     sky.touchAppId = null;
     try {
       const value = await sky[method](args);
-      hooks.acted?.(callerKey());
+      if (args?.app) hooks.acted?.(callerKey(), met.get(String(args.app))?.id ?? args.app);
       if (args?.app) noteApp(sky.touchAppId || sky.lastResolvedAppId || args.app);
       return value;
     } catch (error) {
@@ -590,7 +590,7 @@ export function createDispatch(sky, hooks = {}) {
       for (const app of act.landsIn) refuseOffLimits(app);
       await askForeground(SCREEN_ACTS.get(method), act.app);
       await sky.screen_input(act);
-      hooks.acted?.(callerKey());
+      hooks.acted?.(callerKey(), FOREGROUND_ID);
       return { value: null };
     } catch (error) {
       throw plainError(error);

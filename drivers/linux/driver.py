@@ -567,9 +567,15 @@ def open_up(app):
 def walk_tree(app):
     """(element, depth, parent index) for every element of the app's window, in the order the numbers are given."""
     out = []
+    frame = frame_of(app)
+    # Chrome and what is built on it list every button their window could have; only what is there now is part of it. A page's own parts
+    # are all kept: they say so for what is scrolled away too.
+    chromium = "chromium" in str(safe(lambda: frame.get_toolkit_name()) or "").casefold()
 
-    def walk(node, depth, parent):
+    def walk(node, depth, parent, page=False):
         if node is None or len(out) >= MAX_NODES or depth > 120:
+            return
+        if chromium and depth and not page and safe(lambda: node.get_state_set().contains(Atspi.StateType.VISIBLE)) is False:
             return
         index = len(out)
         out.append((node, depth, parent))
@@ -580,10 +586,11 @@ def walk_tree(app):
         # A closed menu lists all it holds; only an open one is part of what is on the screen.
         if safe(node.get_role_name) == "menu" and not any(child is not None and safe(lambda: child.get_state_set().contains(Atspi.StateType.SHOWING)) for child in children):
             return
+        page = page or safe(node.get_role_name) == "document web"
         for child in children:
-            walk(child, depth + 1, index)
+            walk(child, depth + 1, index, page)
 
-    walk(frame_of(app), 0, None)
+    walk(frame, 0, None)
     return out
 
 

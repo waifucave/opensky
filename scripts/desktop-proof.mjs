@@ -152,7 +152,7 @@ async function row(app, what, expected, body) {
   if (how === "foreground" || !untouched) await personInFront();
 }
 const must = (condition, message) => { if (!condition) throw new Error(message); };
-const FIND = "const lineOf = (list, words) => { const line = list.split('\\n').find((text) => words.test(text)); const number = line && /^\\s*[~+]?\\s*(\\d+)\\s/.exec(line); if (!number) throw new Error('not in the list: ' + words + '\\n' + list.slice(0, 1500)); return Number(number[1]); };";
+const FIND = "const lineOf = (list, words) => { const line = list.split('\\n').find((text) => words.test(text)); const number = line && /^\\s*[~+]?\\s*(\\d+)\\s/.exec(line); if (!number) throw new Error('not in the list: ' + words + '\\n' + list.slice(0, 200) + ' ... ' + list.slice(-900)); return Number(number[1]); };";
 
 // ---- the apps
 
@@ -282,7 +282,7 @@ const ownTab = [
     return "the page changed";
   }],
   ["its tab closed, the person's tab is there as it was", "any", async () => {
-    const { text } = await js(`${FIND} const lines = (await list()).split('\\n'); const at = lines.findIndex((line) => /(tab|radio|button)[^\\n]*Own tab/.test(line)); await app.click(lineOf(lines.slice(Math.max(at, 0)).join('\\n'), /button Close/)); await new Promise((done) => setTimeout(done, 1200)); nodeRepl.write(await list());`);
+    const { text } = await js(`${FIND} const lines = (await list()).split('\\n'); const at = lines.findIndex((line) => /(tab|radio|button)[^\\n]*Own tab/.test(line)); if (at < 0) throw new Error('its tab is not in the list'); await app.click(lineOf(lines.slice(at).join('\\n'), /button Close/)); await new Promise((done) => setTimeout(done, 1200)); nodeRepl.write(await list());`);
     must(/^Window: "OpenSky page/m.test(text), text.slice(0, 200));
     must(!/Own tab/.test(text), "its tab is still open");
     must(/scrolled down/.test(text), "the person's page is not where it was");

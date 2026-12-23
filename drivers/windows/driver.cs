@@ -571,11 +571,32 @@ namespace OpenSky {
       for (int i = 0; i < 20 && Native.GetForegroundWindow() != hwnd; i++) Thread.Sleep(25);
     }
 
+    // The window the person had in front before an act needed an app there, and the app it gave way to. Typing and keys leave nothing
+    // open that closes with the focus, so after them the person's window goes back when the call is over (GiveBack); after the pointer
+    // the app stays, because a menu may be open.
+    static IntPtr personWindow, broughtForward;
+    static bool byKeys;
+
+    static bool KeepsFront(Dictionary<string, object> message) {
+      return Codes(message, "modifiers").Contains(0x12) || Codes(message, "keys").Any(key => key == 0x12 || key == 0x5d || key == 0x79 || (key >= 0x25 && key <= 0x28));
+    }
+
+    static void GiveBack() {
+      if (personWindow == IntPtr.Zero) return;
+      if (Native.GetForegroundWindow() != broughtForward || PersonActive()) { personWindow = IntPtr.Zero; return; }
+      if (!byKeys) return;
+      var window = personWindow; personWindow = IntPtr.Zero;
+      if (Native.IsWindow(window)) ToFront(window);
+    }
+
     // Brings an attached app forward for an act it can only take there.
     static void Foreground(AppInfo app) {
       LeaveToPerson();
+      var before = Native.GetForegroundWindow();
       ToFront(app.Window);
       if (Native.GetForegroundWindow() != app.Window) throw new DriverError("not_in_front", "Windows did not let " + app.Name + " come to the front. Nothing was done.");
+      if (before != app.Window) { personWindow = before; broughtForward = app.Window; }
+      byKeys = false;
     }
 
     static void ClickReal(Dictionary<string, object> message, double x, double y) {
@@ -726,6 +747,7 @@ namespace OpenSky {
       var focused = AutomationElement.FocusedElement;
       RefuseSecure(focused);
       TypeUnicode(value);
+      byKeys = true;
       return "foreground";
     }
 
@@ -767,6 +789,7 @@ namespace OpenSky {
       if (chosen.ContainsKey(app.Id) && target != null) { try { target.SetFocus(); } catch (InvalidOperationException) { } Thread.Sleep(50); }
       if (Writes(message)) RefuseSecure(AutomationElement.FocusedElement);
       PressKeys(message, () => Thread.Sleep((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
+      byKeys = !KeepsFront(message);
       return "foreground";
     }
 
@@ -1014,7 +1037,7 @@ namespace OpenSky {
         case "clipboard_get": return ClipboardGet();
         case "clipboard_set": return ClipboardSet(Text(message, "text"), Text(message, "html"));
         case "is_loading": { var app = Running(query); return Map("loading", app != null && Loading(app)); }
-        case "release_keys": ReleaseKeys(); return Map("ok", true);
+        case "release_keys": ReleaseKeys(); GiveBack(); return Map("ok", true);
         case "person_idle": {
           var info = new Native.LASTINPUTINFO { cbSize = 8 };
           return Map("seconds", Native.GetLastInputInfo(ref info) ? (object)(MsSince(unchecked((int)info.dwTime)) / 1000.0) : null);

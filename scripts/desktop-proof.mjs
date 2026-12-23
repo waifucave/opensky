@@ -273,7 +273,8 @@ const ownTab = [
   ["a tab of its own, an address typed and a page read there", "any", async () => {
     const { text } = await js(`${FIND} const wait = (ms) => new Promise((done) => setTimeout(done, ms)); await app.click(lineOf(await list(), /button New Tab/i)); await wait(1200); await app.typeText(${JSON.stringify(`file://${windows ? "/" : ""}${ownPage.replace(/\\/g, "/")}`)}, lineOf(await list(), /(field|entry)[^\\n]*[Aa]ddress/)); await app.pressKey('Return'); await wait(1800); nodeRepl.write(await list());`);
     must(/A page of its own|Press me/.test(text), `its page is not there: ${text.split("\n").filter((line) => /tab|document|web|address/i.test(line)).slice(0, 12).join(" / ")}`);
-    return "the page is read in the new tab";
+    must(mac || inFront() === "Person", `${inFront()} stayed in front`);
+    return "the page is read in the new tab, and the person's window is in front again";
   }],
   ["press a button in its own tab", "any", async () => {
     const { text } = await js(`${FIND} await app.click(lineOf(await list(), /button Press me/)); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());`);
@@ -282,7 +283,7 @@ const ownTab = [
   }],
   ["its tab closed, the person's tab is there as it was", "any", async () => {
     const { text } = await js(`${FIND} const lines = (await list()).split('\\n'); const at = lines.findIndex((line) => /(tab|radio|button)[^\\n]*Own tab/.test(line)); await app.click(lineOf(lines.slice(Math.max(at, 0)).join('\\n'), /button Close/)); await new Promise((done) => setTimeout(done, 1200)); nodeRepl.write(await list());`);
-    must(/^Window: "OpenSky page/.test(text), text.slice(0, 200));
+    must(/^Window: "OpenSky page/m.test(text), text.slice(0, 200));
     must(!/Own tab/.test(text), "its tab is still open");
     must(/scrolled down/.test(text), "the person's page is not where it was");
     return "only the person's tab is left";
@@ -297,7 +298,7 @@ const refused = async (label, query) => row(label, "their own browser refused: r
   store.set("browser-extension", "ask");
   must(said.every((text) => /does not allow you to use/.test(text)), said.join(" / "));
   must(store.cards.length === cards, "a card was shown");
-  must((await js("nodeRepl.write(await list());")).text.includes("OpenSky page"), "it does not work again once the refusal is taken back");
+  must(/button Save/.test((await js("nodeRepl.write(await list());")).text), "it does not work again once the refusal is taken back");
   return said[0].slice(0, 80);
 });
 

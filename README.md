@@ -89,7 +89,7 @@ Password fields are never read or typed into, in an attached app or in the foreg
 
 ## What works where
 
-"Background" leaves the person's pointer, keyboard and front window alone. The rows were run by `scripts/desktop-proof.mjs`, for Windows and Linux on GitHub's runners (workflow `Desktop`) and for macOS on a Mac with Stage Manager on, with another window in front whose text box had to stay empty; "brief" means the app came to the front by itself for a moment and the person's window was put back.
+"Background" leaves the person's pointer, keyboard and front window alone. The rows were run by `scripts/desktop-proof.mjs`, for Windows and Linux on GitHub's runners (workflow `Desktop`) and for macOS on a Mac with Stage Manager on, with another window in front whose text box had to stay empty; "brief" means the app came to the front by itself for a moment and the person's window was put back. After "foreground" typing and keys the person's window goes back too, once the call is over; after the pointer the app stays in front, because a menu may be open.
 
 | | macOS | Windows | Linux (X11) |
 |---|---|---|---|
@@ -104,6 +104,8 @@ Password fields are never read or typed into, in an attached app or in the foreg
 | Apps with no accessibility interface (games, canvases) | points in the picture (not run on macOS) | foreground | foreground |
 
 Run on macOS: TextEdit, Calculator, Finder, Preview, Chrome, Safari, Visual Studio Code, and a small program without a bundle id.
+
+On Linux Chrome is started the ordinary way there, with no flag for accessibility: the driver's first look makes it show its page.
 
 Run on Windows: Notepad, File Explorer, Chrome, Edge, and a small Electron app. Run on Linux: Mousepad, Thunar, Chrome, and the same Electron app. Nothing else was.
 

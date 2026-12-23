@@ -543,6 +543,26 @@ def state_names(node):
     return [name.lower() for name in names if getattr(Atspi.StateType, name, None) is not None and states.contains(getattr(Atspi.StateType, name))]
 
 
+opened_up = set()
+
+
+def open_up(app):
+    """A browser started the ordinary way shows only an empty window until something asks for more than a name. One question about the
+    window's attributes makes it build the rest; it is asked once per program, and waited for."""
+    frame = frame_of(app)
+    if frame is None or app.get("pid") in opened_up or safe(frame.get_child_count):
+        return
+    opened_up.add(app.get("pid"))
+    safe(frame.get_attributes)
+
+    def filled():
+        safe(frame.clear_cache)
+        return bool(safe(frame.get_child_count))
+
+    if until(filled, 5):
+        until(lambda: not is_loading(build_tree(app)), 2)
+
+
 def walk_tree(app):
     """(element, depth, parent index) for every element of the app's window, in the order the numbers are given."""
     out = []
@@ -660,16 +680,45 @@ def send(*args):
     last_own_input = time.monotonic()
 
 
+# The window the person had in front before an act needed an app there, and the app it gave way to. Typing and keys leave nothing open
+# that closes with the focus, so after them the person's window goes back when the call is over; after the pointer the app stays,
+# because a menu may be open.
+gave_way = {"person": None, "app": None, "keys": False}
+
+
+def keeps_front(combo):
+    parts = {part.casefold() for part in (combo or "").split("+")}
+    return bool(parts & {"alt", "menu", "f10", "up", "down", "left", "right"})
+
+
+def give_back():
+    window, gave_way_to = gave_way["person"], gave_way["app"]
+    if window is None or not display() or wayland():
+        return
+    idle = idle_seconds()
+    own = None if last_own_input is None else time.monotonic() - last_own_input
+    person = idle is not None and idle < PERSON_QUIET_SECONDS and (own is None or idle < own - OWN_INPUT_MARGIN)
+    if active_window() != gave_way_to or person:
+        gave_way["person"] = None
+    elif gave_way["keys"]:
+        gave_way["person"] = None
+        safe(lambda: run(["xdotool", "windowactivate", "--sync", window], check=False, timeout=5))
+
+
 def bring_forward(app, title=None):
     need_pointer()
     leave_to_person()
     window = window_of(app, title or title_of(app))
     if not window:
         fail("no_window", f"{app.get('displayName')} has no window on this screen")
-    if active_window() != window:
+    before = active_window()
+    if before != window:
         run(["xdotool", "windowactivate", "--sync", window], check=False)
     if active_window() != window:
         fail("not_in_front", f"{app.get('displayName')} did not come to the front. Nothing was done.")
+    if before and before != window:
+        gave_way.update(person=before, app=window)
+    gave_way["keys"] = False
 
 
 def release_keys():
@@ -870,6 +919,7 @@ def type_text(app, value):
         safe(node.grab_focus)
         time.sleep(0.05)
     type_real(value)
+    gave_way["keys"] = True
     return "foreground"
 
 
@@ -895,6 +945,7 @@ def press_key(app, combo, duration):
         safe(node.grab_focus)
         time.sleep(0.05)
     press_real(combo, duration)
+    gave_way["keys"] = not keeps_front(combo)
     return "foreground"
 
 
@@ -1161,6 +1212,7 @@ def handle(message):
         return {"loading": bool(app) and is_loading(build_tree(app))}
     if cmd == "release_keys":
         release_keys()
+        give_back()
         return {"ok": True}
     if cmd == "clipboard_get":
         return clipboard_get()
@@ -1192,6 +1244,7 @@ def handle(message):
     if cmd == "ensure_app":
         return {"app": public_app(app)}
     if cmd == "tree":
+        open_up(app)
         tree = build_tree(app)
         if tree["windowId"]:
             keep_contents(tree["windowId"])

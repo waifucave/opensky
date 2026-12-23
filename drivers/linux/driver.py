@@ -711,6 +711,8 @@ def send(*args):
 # that closes with the focus, so after them the person's window goes back when the call is over; after the pointer the app stays,
 # because a menu may be open.
 gave_way = {"person": None, "app": None, "keys": False}
+# What was in front at a call's first act, and when: a browser also comes forward by itself, when one of its tabs is opened.
+in_front = {"window": None, "at": 0.0}
 
 
 def keeps_front(combo):
@@ -718,14 +720,25 @@ def keeps_front(combo):
     return bool(parts & {"alt", "menu", "f10", "up", "down", "left", "right"})
 
 
-def give_back():
-    window, gave_way_to = gave_way["person"], gave_way["app"]
-    if window is None or not display() or wayland():
-        return
+def touched_since(then):
+    """Whether the last input is the person's own, and later than that moment."""
     idle = idle_seconds()
     own = None if last_own_input is None else time.monotonic() - last_own_input
-    person = idle is not None and idle < PERSON_QUIET_SECONDS and (own is None or idle < own - OWN_INPUT_MARGIN)
-    if active_window() != gave_way_to or person:
+    return idle is not None and idle < time.monotonic() - then and (own is None or idle < own - OWN_INPUT_MARGIN)
+
+
+def give_back():
+    window, front = gave_way["person"], gave_way["app"]
+    seen, at = in_front["window"], in_front["at"]
+    in_front["window"] = None
+    if not display() or wayland() or (window is None and seen is None):
+        return
+    now = active_window()
+    if window is None:
+        if now is None or now == seen or now not in gave_way.get("windows", ()):
+            return
+        window, front, gave_way["keys"] = seen, now, True
+    if now != front or touched_since(at):
         gave_way["person"] = None
     elif gave_way["keys"]:
         gave_way["person"] = None
@@ -743,8 +756,9 @@ def bring_forward(app, title=None):
         run(["xdotool", "windowactivate", "--sync", window], check=False)
     if active_window() != window:
         fail("not_in_front", f"{app.get('displayName')} did not come to the front. Nothing was done.")
-    if before and before != window:
-        gave_way.update(person=before, app=window)
+    person = before if before != window else in_front["window"]
+    if person and person != window:
+        gave_way.update(person=person, app=window)
     gave_way["keys"] = False
 
 
@@ -1278,8 +1292,12 @@ def handle(message):
         return {"snapshot": tree}
     if cmd == "screenshot":
         return screenshot(app, message["path"])
-    if active_window() and active_window() == window_of(app, title_of(app)):
+    front = active_window()
+    if front and front == window_of(app, title_of(app)):
         leave_to_person()  # the person may be working in this very app
+    elif front and in_front["window"] is None:
+        in_front.update(window=front, at=time.monotonic())
+    gave_way["windows"] = windows_of(app.get("pid"))
     if cmd == "select_text":
         return select_text(app, message)
     if cmd == "click":

@@ -101,7 +101,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     extension: extension !== false,
     hostTakes: (kind) => takes[kind] === true,
     whenFree: (who) => watch.start(who),
-    acted: (session) => watch.stop(session),
+    acted: (session, id) => watch.stop(session, id),
     accessWaitMs,
   });
   let framing = "content-length";
@@ -109,7 +109,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   const watch = createFreeWatch({
     ...freeWatch,
     idle: () => sky.backend.personIdle(),
-    tell: ({ id, name, session: who }) => send({ jsonrpc: "2.0", method: FREE_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, id, name, session: who } } } }),
+    tell: ({ id, name, session: who, through }) => send({ jsonrpc: "2.0", method: FREE_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, id, name, session: who, ...(through ? { through: true } : {}) } } } }),
   });
   sky.overlay = sky.overlay ?? { active: false };
   const send = (message) => output.write(encodeMessage(message, framing));

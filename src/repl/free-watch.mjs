@@ -36,8 +36,13 @@ export function createFreeWatch({ idle, tell, lookMs = LOOK_MS, longestMs = LONG
       waiting.set(who.session, { id: who.id, name: who.name, session: who.session, since: now() });
       next();
     },
-    /** The session got through by itself: nothing to tell. */
-    stop(session) { waiting.delete(session); },
+    /** The session got through to `id` by itself: the agent has nothing to hear, the host that it no longer waits. */
+    stop(session, id) {
+      const who = waiting.get(session);
+      if (!who || who.id !== id) return;
+      waiting.delete(session);
+      tell({ ...who, through: true });
+    },
     close() { waiting.clear(); clearTimeout(timer); timer = null; },
   };
 }

@@ -417,14 +417,22 @@ namespace OpenSky {
       return null;
     }
 
+    // Whether a web page is somewhere below an element. A browser's tabs, New Tab and address field are listed before the page, which can be
+    // longer than a list may be.
+    static bool HoldsPage(AutomationElement element) {
+      if (Cached(element, AutomationElement.AutomationIdProperty, "") == "RootWebArea") return true;
+      foreach (AutomationElement child in element.CachedChildren) if (HoldsPage(child)) return true;
+      return false;
+    }
+
     static object Tree(AppInfo app) {
       var frame = Frame(app.Window);
       var root = AutomationElement.FromHandle(app.Window).GetUpdatedCache(ReadRequest());
       var nodes = new List<object>();
       var elements = new List<Published>();
       int focused = -1;
-      Action<AutomationElement, int, int> walk = null;
-      walk = (element, depth, parent) => {
+      Action<AutomationElement, int, int, bool> walk = null;
+      walk = (element, depth, parent, page) => {
         if (nodes.Count >= MaxNodes || depth > 120) return;
         int index = nodes.Count;
         var bounds = Cached(element, AutomationElement.BoundingRectangleProperty, System.Windows.Rect.Empty);
@@ -453,9 +461,12 @@ namespace OpenSky {
           "bounds", Map("x", (int)(bounds.X - frame.X), "y", (int)(bounds.Y - frame.Y), "width", (int)bounds.Width, "height", (int)bounds.Height),
           "actions", actions, "states", states, "depth", depth, "parentIndex", parent < 0 ? (object)null : parent));
         elements.Add(new Published { Element = element, Role = role, Bounds = bounds, Secure = secure, Actions = actions });
-        foreach (AutomationElement child in element.CachedChildren) walk(child, depth + 1, index);
+        // Within the page the order is its own.
+        bool inPage = page || Cached(element, AutomationElement.AutomationIdProperty, "") == "RootWebArea";
+        var children = element.CachedChildren.Cast<AutomationElement>();
+        foreach (var child in inPage ? children : children.OrderBy(item => HoldsPage(item) ? 1 : 0).ToList()) walk(child, depth + 1, index, inPage);
       };
-      walk(root, 0, -1);
+      walk(root, 0, -1, false);
       published[app.Id] = elements;
       return Map("app", app.Id, "pid", (int)app.Pid, "windowTitle", app.Title, "focusedIndex", focused < 0 ? (object)null : focused,
         "window", Map("screenX", (int)frame.X, "screenY", (int)frame.Y, "width", (int)frame.Width, "height", (int)frame.Height, "title", app.Title),

@@ -564,6 +564,23 @@ def open_up(app):
         until(lambda: not is_loading(build_tree(app)), 2)
 
 
+def way_to_page(node, depth=0):
+    """The places of the children that lead from a window to its web page, or None. A browser's tabs, New Tab and address field are listed
+    before the page, which can be longer than a list may be."""
+    if node is None or depth > 40:
+        return None
+    if safe(node.get_role_name) == "document web":
+        return []
+    for index in range(min(safe(node.get_child_count) or 0, 200)):
+        child = safe(lambda: node.get_child_at_index(index))
+        if child is None or safe(lambda: child.get_state_set().contains(Atspi.StateType.VISIBLE)) is False:
+            continue
+        rest = way_to_page(child, depth + 1)
+        if rest is not None:
+            return [index, *rest]
+    return None
+
+
 def walk_tree(app):
     """(element, depth, parent index) for every element of the app's window, in the order the numbers are given."""
     out = []
@@ -572,7 +589,9 @@ def walk_tree(app):
     # are all kept: they say so for what is scrolled away too.
     chromium = "chromium" in str(safe(lambda: frame.get_toolkit_name()) or "").casefold()
 
-    def walk(node, depth, parent, page=False):
+    way = way_to_page(frame) if chromium else None
+
+    def walk(node, depth, parent, page=False, way=None):
         if node is None or len(out) >= MAX_NODES or depth > 120:
             return
         if chromium and depth and not page and safe(lambda: node.get_state_set().contains(Atspi.StateType.VISIBLE)) is False:
@@ -587,10 +606,10 @@ def walk_tree(app):
         if safe(node.get_role_name) == "menu" and not any(child is not None and safe(lambda: child.get_state_set().contains(Atspi.StateType.SHOWING)) for child in children):
             return
         page = page or safe(node.get_role_name) == "document web"
-        for child in children:
-            walk(child, depth + 1, index, page)
+        for place in sorted(range(len(children)), key=lambda place: bool(way) and place == way[0]):
+            walk(children[place], depth + 1, index, page, way[1:] if way and place == way[0] else None)
 
-    walk(frame, 0, None)
+    walk(frame, 0, None, way=way)
     return out
 
 

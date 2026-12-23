@@ -747,3 +747,25 @@ test("structural containers collapse and unnamed controls keep their labels", ()
   const unique = [...new Set(numbers)].sort((a, b) => a - b);
   assert.deepEqual(unique, unique.map((_, index) => unique[0] + index));
 });
+
+test("a page too long for the list gives up its own lines: the browser's tabs, address field and menus stay", () => {
+  const bounds = { x: 0, y: 0, width: 800, height: 600 };
+  const nodes = [
+    { index: 0, role: "AXWindow", name: "Page", parentIndex: null, depth: 0, bounds },
+    { index: 1, role: "AXGroup", name: "contents", parentIndex: 0, depth: 1, bounds },
+    { index: 2, role: "AXWebArea", name: "Page", parentIndex: 1, depth: 2, bounds },
+    { index: 3, role: "AXGroup", name: "top", parentIndex: 0, depth: 1, bounds },
+    { index: 4, role: "AXRadioButton", name: "Page", parentIndex: 3, depth: 2, bounds },
+    { index: 5, role: "AXButton", name: "New Tab", parentIndex: 3, depth: 2, bounds },
+    { index: 6, role: "AXTextField", name: "Address and search bar", parentIndex: 3, depth: 2, bounds },
+    { index: 7, role: "AXMenuBar", name: "", parentIndex: null, depth: 0, bounds },
+    { index: 8, role: "AXMenuBarItem", name: "File", parentIndex: 7, depth: 1, bounds },
+  ];
+  // The driver reads what the page holds last.
+  for (let n = 1; n <= 900; n += 1) nodes.push({ index: 8 + n, role: "AXStaticText", value: `line ${n} of a long page`, name: "", parentIndex: 2, depth: 3, bounds });
+  const text = formatTree({ appName: "Browser", windowTitle: "Page", window: { width: 800, height: 600 }, nodes });
+  assert.ok(text.length <= 15_100, `${text.length} characters`);
+  for (const part of ["line 1 of a long page", "New Tab", "Address and search bar", "File", "…"]) assert.ok(text.includes(part), part);
+  assert.ok(!text.includes("line 900 of a long page"));
+  assert.ok(text.indexOf("…") < text.indexOf("New Tab"), "the cut is marked where the page ends");
+});

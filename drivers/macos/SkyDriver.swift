@@ -1333,6 +1333,8 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         if axDumpEnabled() { dumpAccessibility(element, info, inToolbar || info.role == "AXToolbar") }
         return index
     }
+    // What a web page holds is read last: a long page must not take the room of the browser's own tabs, buttons and menus.
+    var pages: [(AxSnapshot, Int, Int, Bool)] = []
     func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool, _ inToolbar: Bool = false) {
         if nodes.count >= maxNodes || Date() >= deadline { return }
         let info = readSnapshot(element)
@@ -1342,6 +1344,10 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         if depth > 0 && listLike && !web && !onScreen(info.frame, frame) { return }
         let index = add(element, info, depth, parent, inToolbar || info.role == "AXToolbar")
         if info.role == "AXLink" && (!info.title.isEmpty || !info.detail.isEmpty) { return }
+        if info.role == "AXWebArea" && !inWeb { pages.append((info, depth, index, inToolbar)); return }
+        below(info, depth, index, web, inToolbar)
+    }
+    func below(_ info: AxSnapshot, _ depth: Int, _ index: Int, _ web: Bool, _ inToolbar: Bool) {
         let collapsed = info.disclosed == false || (info.role == "AXRow" && info.expanded == false)
         let kids = info.children
         let hugeList = kids.count > rowCap && (
@@ -1403,6 +1409,7 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
             }
         }
     }
+    for (info, depth, index, inToolbar) in pages { below(info, depth, index, true, inToolbar) }
     var focusedIndex: Any = NSNull()
     var selected = ""
     if let rawFocused = axCopy(root, AX.focusedUIElement), var focusedElement = axElementValue(rawFocused) {

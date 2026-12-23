@@ -11,7 +11,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { ACCESS_META, createMemoryAccessHost } from "../src/access.mjs";
+import { ACCESS_META, FREE_NOTICE, KIND_BUSY, createMemoryAccessHost } from "../src/access.mjs";
 import { isOffLimits } from "../src/app-rules.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { createSky } from "../src/sky.mjs";
@@ -57,9 +57,14 @@ const input = new PassThrough();
 const output = new PassThrough();
 const waiting = new Map();
 const send = (message) => input.write(encodeMessage(message));
+/** The host's part besides the cards: which app it was told the person is using, and which it heard is free again. */
+const told = { busy: [], free: [] };
 output.on("data", createFrameParser(async (message) => {
-  if (message.method === "elicitation/create") {
-    const answer = await store.ask(message.params._meta[ACCESS_META]);
+  if (message.method === FREE_NOTICE) told.free.push(message.params._meta[ACCESS_META].id);
+  else if (message.method === "elicitation/create") {
+    const question = message.params._meta[ACCESS_META];
+    if (question.kind === KIND_BUSY) told.busy.push(question.id);
+    const answer = question.kind === KIND_BUSY ? "allow" : await store.ask(question);
     send({ jsonrpc: "2.0", id: message.id, result: { action: { allow: "accept", refuse: "decline", later: "cancel" }[answer] } });
   } else waiting.get(message.id)?.(message);
 }));
@@ -67,7 +72,7 @@ output.on("data", createFrameParser(async (message) => {
 await attachMcp({ input, output, sky, host: "moss", modules: mac, extension: false });
 let seq = 1000;
 const request = (method, params) => new Promise((resolve) => { const id = ++seq; waiting.set(id, resolve); send({ jsonrpc: "2.0", id, method, params }); });
-await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1 } } }, clientInfo: { name: "desktop-proof", version: "0" } });
+await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1, busy: true } } }, clientInfo: { name: "desktop-proof", version: "0" } });
 // What an agent is told of the person's browser, in the tool's own description: the rows below use that call as it stands there.
 const { result: { tools } } = await request("tools/list");
 const [, GUIDE_BROWSER] = /const chrome = await cua\.getApp\("([^"]+)"\)/.exec(tools.find((tool) => tool.name === "js").description);
@@ -302,6 +307,30 @@ const refused = async (label, query) => row(label, "their own browser refused: r
   return said[0].slice(0, 80);
 });
 
+/** The word that the person has stopped, which comes once, a few seconds after their last key. */
+async function hearsFree() {
+  for (const until = Date.now() + 15000; Date.now() < until;) { if (told.free.length) return; await pause(200); }
+  throw new Error("no word that the person has stopped");
+}
+// The person works in the browser themselves: the act doesn't go through, the agent is told what to say, and hears when it can go on.
+const personAtIt = async (label) => row(label, "the person uses it: the agent is told, and hears when they have stopped", "read", async () => {
+  told.busy.length = told.free.length = 0;
+  const hands = windows
+    ? start("powershell.exe", ["-NoProfile", "-Command", "$s = New-Object -ComObject WScript.Shell; [void]$s.AppActivate('OpenSky page'); while ($true) { $s.SendKeys('{F15}'); Start-Sleep -Milliseconds 150 }"])
+    : start("sh", ["-c", "xdotool search --onlyvisible --name '^OpenSky page' windowactivate; while :; do xdotool key F15; sleep 0.15; done"]);
+  let said = "it went through";
+  try {
+    for (const until = Date.now() + 15000; Date.now() < until && !/OpenSky page/.test(inFront());) await pause(200);
+    try { await js("await app.typeText('no');"); } catch (error) { said = error.message; }
+    must(/is using/.test(said) && told.busy.length === 1, `${said}; the host heard of ${told.busy.length}`);
+    must(!told.free.length, "free, while they still use it");
+  } finally { hands.kill(); }
+  await hearsFree();
+  await personInFront();
+  must(told.free.length === 1, `heard ${told.free.length} times`);
+  return said.slice(0, 90);
+});
+
 const folder = [
   ["select a file", "background", async () => {
     const { text } = await js(`${FIND} await app.click(lineOf(await list(), /note(\\.txt)?/)); await new Promise((done) => setTimeout(done, 500)); nodeRepl.write(await list());`);
@@ -329,7 +358,7 @@ watchFronts();
 
 try {
   if (mac) {
-    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, GUIDE_BROWSER, refused, steps: { editor, folder, web, ownTab }, only: flag("--only")?.split(",") });
+    await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, GUIDE_BROWSER, refused, told, hearsFree, steps: { editor, folder, web, ownTab }, only: flag("--only")?.split(",") });
   } else if (windows) {
     start("notepad.exe", [note]);
     await app("Notepad", "notepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("taskkill", ["/F", "/IM", "notepad.exe"]), "notepad")] });
@@ -338,6 +367,7 @@ try {
     const profile = (name) => [`--user-data-dir=${path.join(out, name)}`, "--no-first-run", "--no-default-browser-check", `file:///${page.replace(/\\/g, "/")}`];
     start("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", profile("chrome-profile"));
     await app("Chrome", GUIDE_BROWSER, { ready: 9000, steps: [...web, ...ownTab] });
+    await personAtIt("Chrome");
     await refused("Chrome", GUIDE_BROWSER);
     start("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", profile("edge-profile"));
     await app("Edge", "Microsoft Edge", { ready: 9000, steps: [...web, ...ownTab] });
@@ -352,6 +382,7 @@ try {
     // The first start on a fresh machine can take longer than any fixed wait.
     for (const until = Date.now() + 60000; Date.now() < until && !windowsOf("google-chrome").length;) await pause(500);
     await app("Chrome", GUIDE_BROWSER, { ready: 3000, steps: [...web, ...ownTab], alone: browsers });
+    await personAtIt("Chrome");
     await refused("Chrome", GUIDE_BROWSER);
   }
   const electron = flag("--electron");

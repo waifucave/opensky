@@ -21,7 +21,7 @@ function pdf(lines) {
   return `${body}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${at.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n`;
 }
 
-export async function macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, steps, FIND, only, GUIDE_BROWSER, refused }) {
+export async function macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, steps, FIND, only, GUIDE_BROWSER, refused, told, hearsFree }) {
   const wanted = (name) => !only || only.includes(name);
   const open = (...args) => execFileSync("open", ["-g", ...args]);
   const running = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -251,7 +251,8 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
     });
     await forward();
     await rest();
-    await row("The app in front", "a person who keeps typing keeps the app", "background", async () => {
+    await row("The app in front", "a person who keeps typing keeps the app, and the agent hears when they have stopped", "background", async () => {
+      told.busy.length = told.free.length = 0;
       let going = true;
       const typing = (async () => { while (going) { await hands.screenInput({ kind: "typeText", text: "p" }); await pause(220); } })();
       let refused = "";
@@ -260,8 +261,9 @@ export async function macApps({ sky, store, js, row, app, must, pause, start, he
       going = false;
       await typing;
       await pause(400);
-      must(refused, "the act went through");
+      must(/is using/.test(refused) && told.busy.length === 1, refused || "the act went through");
       must(!/BOT2/.test(field()), `the field holds: ${field()}`);
+      await hearsFree();
       return refused;
     });
     await rest();

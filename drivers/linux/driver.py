@@ -547,17 +547,18 @@ opened_up = set()
 
 
 def open_up(app):
-    """A browser started the ordinary way shows only an empty window until something asks for more than a name. One question about the
-    window's attributes makes it build the rest; it is asked once per program, and waited for."""
+    """A browser started the ordinary way shows only an empty window until something asks for more than a name: the window says that it
+    has a child, and hands out none. One question about the window's attributes makes it build the rest; it is asked once per program,
+    and waited for."""
     frame = frame_of(app)
-    if frame is None or app.get("pid") in opened_up or safe(frame.get_child_count):
+    if frame is None or app.get("pid") in opened_up or not safe(frame.get_child_count) or len(walk_tree(app)) > 1:
         return
     opened_up.add(app.get("pid"))
     safe(frame.get_attributes)
 
     def filled():
         safe(frame.clear_cache)
-        return bool(safe(frame.get_child_count))
+        return len(walk_tree(app)) > 1
 
     if until(filled, 5):
         until(lambda: not is_loading(build_tree(app)), 2)

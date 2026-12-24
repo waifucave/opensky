@@ -96,7 +96,7 @@ test("where the host asks for its own app, macOS is never made to ask: each call
       assert.equal(error.code, "permission_missing");
       assert.deepEqual(error.details?.missing ?? error.missing, ["accessibility", "screenRecording"]);
       assert.match(error.message, /^MOSS Screen does not have Accessibility and Screen Recording yet\. MOSS asks the person for them in a window of its own/);
-      assert.match(error.message, /Run the code again once they have answered/);
+      assert.match(error.message, /Run the code again once they have answered; trying before that changes nothing.*end the turn/);
       assert.doesNotMatch(error.message, /OpenSky|System Settings/);
       return true;
     });
@@ -114,6 +114,7 @@ test("nothing listening where the host asks: the person may be being asked, so t
     assert.equal(error.code, "driver_unavailable");
     assert.match(error.message, /^MOSS Screen is not ready\. While MOSS's window asks the person for its permissions/);
     assert.match(error.message, /run the code again once they have answered/);
+    assert.match(error.message, /once more in a few seconds\. If it says this again, .*end the turn/);
     assert.doesNotMatch(error.message, /OpenSky|off and on/);
     return true;
   });

@@ -85,14 +85,14 @@ function grantWords(missing, asked) {
 function hostGrantWords(name, missing) {
   const names = missing.map((grant) => GRANT_PLACES[grant].name);
   return `${name} does not have ${names.join(" and ")} yet. MOSS asks the person for ${names.length === 2 ? "them" : "it"} in a window of its own; ` +
-    "if they closed it, they can open it again in MOSS's Settings, under Devices. Run the code again once they have answered. Nothing was done in the app.";
+    "if they closed it, they can open it again in MOSS's Settings, under Devices. Run the code again once they have answered; trying before that changes nothing, so tell them in one line and end the turn or do something else. Nothing was done in the app.";
 }
 
 // The host's app doesn't run while the person is being asked, so nothing listening is mostly that.
 const hostDownWords = (name) =>
   `${name} is not ready. While MOSS's window asks the person for its permissions, Accessibility and Screen Recording, it does not run: ` +
   "run the code again once they have answered; if they closed the window, they can open it again in MOSS's Settings, under Devices. " +
-  "If it has both, MOSS is starting it again: run the code again in a few seconds. Nothing was done in the app.";
+  "If it has both, MOSS is starting it again: run the code once more in a few seconds. If it says this again, trying further changes nothing: tell the person in one line and end the turn or do something else. Nothing was done in the app.";
 
 const HELPER_DOWN_WORDS =
   "OpenSky Helper is not running right now. MOSS starts it again on its own within a few seconds; run the code again then. If this keeps happening, turn OpenSky off and on in MOSS.";

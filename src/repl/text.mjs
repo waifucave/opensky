@@ -149,7 +149,7 @@ const OWN_BROWSER_SECTION = `### The person's own browser
 - Work in a tab of your own: click "New Tab", \`typeText(address, addressField)\`, \`pressKey("Return")\`, read again. Leave their tabs; close yours when done.
 
 `;
-const EXTENSION_LINE = ` \`get("extension")\` is their own browser, in background tabs of yours.`;
+const EXTENSION_LINE = ` When \`cua.browsers.list()\` has \`extension\`, their own browser is connected: use \`get("extension")\`, in background tabs of yours.`;
 
 const mossBrowserSection = (extension) => `### Web pages in tabs of your own
 - \`cua.browsers.get("builtin")\` is MOSS's browser: it works at once, in tabs the person can watch and take over (while they hold one, its calls are refused).${extension ? EXTENSION_LINE : ""} \`cua.listTabs()\` lists yours.

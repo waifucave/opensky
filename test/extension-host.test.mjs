@@ -329,7 +329,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     if (message.method === "tabs.list") {
       return reply({
         tabs: [
-          { tabKey: "41", url: "https://example.com/", title: "Example", active: false, agent: true, group: "opensky · work" },
+          { tabKey: "41", url: "https://example.com/", title: "Example", active: false, agent: true, group: "OpenSky · work" },
           { tabKey: "99", url: "https://user.example/", title: "Mine", active: true, agent: false, group: "Personal" },
         ],
       });

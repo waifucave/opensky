@@ -907,6 +907,7 @@ parentPort.on("message", async (msg) => {
   state.meta = msg.meta ?? {};
   installNodeRepl();
   try {
+    state.extension = msg.extension !== false;
     await runCell(msg.code);
     parentPort.postMessage({
       op: "result",

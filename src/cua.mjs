@@ -52,6 +52,8 @@ export function createDispatch(sky, hooks = {}) {
   const mossBrowser = moss && typeof hooks.openBrowser === "function";
   // The way through the browser's extension, where the host has it. Without it the person's browser is an app like any other.
   const extensionWay = hooks.extension !== false;
+  /** Whether it is connected now; a host that doesn't watch the connection finds out by using it. */
+  const connected = () => typeof hooks.extensionConnected !== "function" || hooks.extensionConnected();
   const browserSessions = new Map();
   /** What an app was called, by the name a caller used for it. */
   const met = new Map();
@@ -170,7 +172,7 @@ export function createDispatch(sky, hooks = {}) {
 
   async function listBrowsers() {
     if (moss && !mossBrowser) return [];
-    return [...browsers.values()].map(publicBrowser);
+    return [...browsers.values()].filter((browser) => browser.id !== "extension" || connected()).map((browser) => publicBrowser(browser));
   }
 
   function publicBrowser(browser, withTabs = false) {
@@ -203,7 +205,7 @@ export function createDispatch(sky, hooks = {}) {
       // "1" was the stub browser's id; in MOSS mode it names the default attach, MOSS's built-in browser.
       if (wanted === "1") wanted = "builtin";
       const browser = browsers.get(wanted);
-      if (!browser) throw new Error(`There is no browser "${id}" here. ${OWN_BROWSER_AS_APP}`);
+      if (!browser || (wanted === "extension" && !connected())) throw new Error(`There is no browser "${id}" here. ${OWN_BROWSER_AS_APP}`);
       noteBrowser(browser.id);
       return browser;
     }

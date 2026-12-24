@@ -146,6 +146,7 @@ export async function createReplSession(sky, options = {}) {
       return ownedBuiltinBrowser;
     }
     ownedBrowserRuntime ??= (await import("../browser/runtime.mjs")).setupBrowserRuntime({
+      ...(options.extensionLink ? { extensionClient: options.extensionLink } : {}),
       extensionSocketPath: process.env.OPENSKY_BROWSER_SOCKET,
       extensionDev: process.env.OPENSKY_BROWSER_DEV === "1",
     });
@@ -168,7 +169,8 @@ export async function createReplSession(sky, options = {}) {
     noteApp(id) { touched.sequence.push({ kind: "app", id: String(id) }); },
     noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
     ...(options.browserOnly === true ? { browserOnly: true } : {}),
-    ...(options.extension === false ? { extension: false } : {}),
+    ...(options.extension === false && !options.extensionLink ? { extension: false } : {}),
+    ...(options.extensionLink ? { extensionConnected: () => Boolean(options.extensionLink.hello) } : {}),
     hostTakes: (kind) => options.hostTakes?.(kind) === true,
     whenFree: (who) => options.whenFree?.(who),
     acted: (session, id) => options.acted?.(session, id),
@@ -306,7 +308,7 @@ export async function createReplSession(sky, options = {}) {
           reject(error);
         },
       });
-      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {} });
+      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {}, extension: options.extension !== false });
     });
     const durationMs = Date.now() - started;
     if (timeout.timeout) {

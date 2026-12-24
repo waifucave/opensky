@@ -12,7 +12,7 @@ import {
   OUTBOUND_MAX,
   rpcError,
 } from "./native-frame.mjs";
-import { credentialPaths, defaultSocketPath } from "./paths.mjs";
+import { credentialPaths, defaultSocketPath, meetingPath } from "./paths.mjs";
 import { processLooksLikeNode, readPeer } from "./peer.mjs";
 
 const dev = process.env.OPENSKY_BROWSER_DEV === "1";
@@ -144,7 +144,7 @@ async function verify(socket, hello) {
 
 function connect() {
   return new Promise((resolve, reject) => {
-    const socket = net.connect(socketPath);
+    const socket = net.connect(meetingPath(socketPath));
     const fail = (error) => {
       socket.destroy();
       reject(Object.assign(error instanceof Error ? error : new Error(String(error)), { status: "unavailable" }));

@@ -23,6 +23,17 @@ export function isPipePath(socketPath) {
   return socketPath.startsWith("\\\\.\\pipe\\") || socketPath.startsWith("//./pipe/");
 }
 
+/** Where the two ends meet: the socket itself, or on Windows a pipe named after its path, which is no pipe name. */
+export function meetingPath(socketPath, platform = process.platform) {
+  if (platform !== "win32" || isPipePath(socketPath)) return socketPath;
+  let hash = 0x811c9dc5;
+  for (const ch of String(socketPath).replaceAll("\\", "/")) {
+    hash ^= ch.codePointAt(0);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `\\\\.\\pipe\\moss-opensky-browser-${hash.toString(16).padStart(8, "0")}`;
+}
+
 /** Pid and token live beside the socket, or in the state directory for a Windows pipe. */
 export function credentialPaths(socketPath, options = {}) {
   const dir = isPipePath(socketPath)

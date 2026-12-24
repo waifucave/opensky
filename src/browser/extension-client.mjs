@@ -5,7 +5,7 @@ import { SkyError } from "../errors.mjs";
 import { OWN_BROWSER_AS_APP } from "../repl/text.mjs";
 import { assertOpenskyMethod, timeoutFor } from "./cdp-policy.mjs";
 import { createLineParser, OUTBOUND_MAX, rpcError, rpcRequest, rpcResult } from "./native-frame.mjs";
-import { credentialPaths, defaultSocketPath, isPipePath } from "./paths.mjs";
+import { credentialPaths, defaultSocketPath, isPipePath, meetingPath } from "./paths.mjs";
 
 export const EXTENSION_MISSING_MESSAGE = OWN_BROWSER_AS_APP;
 
@@ -21,6 +21,7 @@ export class ExtensionClient {
     this.pending = new Map();
     this.notifications = new Set();
     this.releaseHandlers = new Set();
+    this.helloHandlers = new Set();
     this.hello = null;
     this.helloWaiters = [];
     this.released = false;
@@ -41,8 +42,15 @@ export class ExtensionClient {
     return () => this.releaseHandlers.delete(handler);
   }
 
+  /** Called at each connection, with what the extension said of itself. */
+  onHello(handler) {
+    this.helloHandlers.add(handler);
+    return () => this.helloHandlers.delete(handler);
+  }
+
   async listen() {
     if (this.server?.listening) return;
+    this.closing = false;
     const creds = credentialPaths(this.socketPath, { dev: this.dev, home: this.home });
     await mkdir(creds.dir, { recursive: true });
     if (!isPipePath(this.socketPath)) await chmod(creds.dir, 0o700);
@@ -52,14 +60,15 @@ export class ExtensionClient {
     await chmod(creds.pidPath, 0o600);
     await writeFile(creds.tokenPath, this.token, { mode: 0o600 });
     await chmod(creds.tokenPath, 0o600);
-    if (!isPipePath(this.socketPath)) await rm(this.socketPath, { force: true });
+    const meeting = meetingPath(this.socketPath);
+    if (!isPipePath(meeting)) await rm(meeting, { force: true });
     this.server = net.createServer((socket) => this.#accept(socket));
     this.server.on("error", () => {});
     await new Promise((resolve, reject) => {
       this.server.once("error", reject);
-      this.server.listen(this.socketPath, () => resolve());
+      this.server.listen(meeting, () => resolve());
     });
-    if (!isPipePath(this.socketPath)) await chmod(this.socketPath, 0o600);
+    if (!isPipePath(meeting)) await chmod(meeting, 0o600);
   }
 
   async waitForHello(timeoutMs = 8000) {
@@ -107,7 +116,7 @@ export class ExtensionClient {
       await new Promise((resolve) => this.server.close(() => resolve()));
       this.server = null;
     }
-    if (!isPipePath(this.socketPath)) await rm(this.socketPath, { force: true }).catch(() => {});
+    if (!isPipePath(meetingPath(this.socketPath))) await rm(this.socketPath, { force: true }).catch(() => {});
   }
 
   async #refuseIfBusy(pidPath) {
@@ -126,6 +135,8 @@ export class ExtensionClient {
       if (error.code === "ESRCH") return;
       throw error;
     }
+    // The number may be another program's by now: only a listener that answers is one.
+    if (!(await answers(meetingPath(this.socketPath)))) return;
     throw new SkyError("browser_unavailable", `An opensky browser runtime is already listening (pid ${pid})`);
   }
 
@@ -210,12 +221,20 @@ export class ExtensionClient {
     this.hello = {
       ...result,
       extensionVersion: params.extensionVersion ?? null,
+      browser: typeof params.browser === "string" ? params.browser.slice(0, 64) : null,
       instanceId: this.instanceId,
       features: [...this.features],
     };
     this.#send(rpcResult(message.id, result));
     const waiters = this.helloWaiters.splice(0);
     for (const waiter of waiters) waiter(this.hello);
+    for (const handler of this.helloHandlers) {
+      try {
+        handler(this.hello);
+      } catch {
+        // Same rule as notification listeners.
+      }
+    }
   }
 
   #onResponse(message) {
@@ -252,6 +271,16 @@ export class ExtensionClient {
       }
     }
   }
+}
+
+function answers(address) {
+  return new Promise((resolve) => {
+    const socket = net.connect(address);
+    const done = (value) => { clearTimeout(timer); socket.destroy(); resolve(value); };
+    const timer = setTimeout(() => done(true), 1_000);
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
 }
 
 function mapRpcError(method, error) {

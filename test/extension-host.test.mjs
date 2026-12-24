@@ -228,10 +228,10 @@ test("shifted keys send the shifted character", () => {
   assert.equal(bang.code, "Digit1");
 });
 
-test("linux peer credentials name this process", async () => {
+test("the peer's credentials name this process, and the connection goes on", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "osky-peer-"));
   const sock = path.join(dir, "s.sock");
-  const server = net.createServer();
+  const server = net.createServer((other) => other.pipe(other));
   await new Promise((resolve) => server.listen(sock, resolve));
   try {
     const client = net.connect(sock);
@@ -240,6 +240,10 @@ test("linux peer credentials name this process", async () => {
       client.once("error", reject);
     });
     const peer = readPeer(client);
+    // The connection the child was shown is still this one's, and works both ways.
+    const said = new Promise((resolve) => client.once("data", (data) => resolve(String(data))));
+    client.write("still here");
+    assert.equal(await said, "still here");
     client.destroy();
     assert.equal(peer.available, true);
     assert.equal(peer.pid, process.pid);

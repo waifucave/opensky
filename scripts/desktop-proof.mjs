@@ -237,6 +237,14 @@ const quits = (end, name) => ["the app quits: the next act says so, and nothing 
   return said;
 }];
 
+/** The person's browser is found by the name the guide gives it before it was ever opened, and stays closed. */
+const closed = (id) => row("Chrome", "found by its name while it is closed", "read", async () => {
+  const found = await sky.identifyApp(GUIDE_BROWSER);
+  must(found?.id === id && !found.isRunning, `found: ${JSON.stringify(found)}`);
+  const listed = (await sky.list_apps()).some((app) => app.id === id);
+  return `${found.displayName}, ${found.id}; ${listed ? "in" : "not in"} the list of apps`;
+});
+
 const web = [
   ["type into a field", "any", async () => {
     const { text } = await js(`${FIND} const name = lineOf(await list(), /(field|entry|area)[^\\n]*Name/); await app.click(name); await app.typeText('Ada'); nodeRepl.write(await list());`);
@@ -360,6 +368,7 @@ try {
   if (mac) {
     await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, GUIDE_BROWSER, refused, told, hearsFree, steps: { editor, folder, web, ownTab }, only: flag("--only")?.split(",") });
   } else if (windows) {
+    await closed("chrome.exe");
     start("notepad.exe", [note]);
     await app("Notepad", "notepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("taskkill", ["/F", "/IM", "notepad.exe"]), "notepad")] });
     start("explorer.exe", [files]);
@@ -372,6 +381,7 @@ try {
     start("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", profile("edge-profile"));
     await app("Edge", "Microsoft Edge", { ready: 9000, steps: [...web, ...ownTab] });
   } else {
+    await closed("google-chrome");
     start("mousepad", [note]);
     await app("Mousepad", "mousepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("pkill", ["-x", "mousepad"]), "mousepad")] });
     start("thunar", [files]);

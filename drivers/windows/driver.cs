@@ -273,11 +273,28 @@ namespace OpenSky {
         var candidate = Path.Combine(folder, Path.GetFileName(file));
         if (File.Exists(candidate)) return Known(candidate);
       }
-      using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + Path.GetFileName(file))) {
-        var path = key == null ? null : key.GetValue(null) as string;
-        if (path != null && File.Exists(path.Trim('"'))) return Known(path.Trim('"'));
+      var registered = Registered();
+      string program;
+      if (registered.TryGetValue(Path.GetFileName(file), out program)) return Known(program);
+      // The Start menu can leave a program out that is there: then the name it has in its own file counts.
+      return registered.Values.Select(p => Known(p)).FirstOrDefault(a => a != null && Same(a.Name, query));
+    }
+
+    // The programs that Windows can start by their file's name, for this person and for everyone.
+    static Dictionary<string, string> Registered() {
+      var found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var root in new[] { Microsoft.Win32.Registry.CurrentUser, Microsoft.Win32.Registry.LocalMachine }) {
+        using (var all = root.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths")) {
+          foreach (var name in all == null ? new string[0] : all.GetSubKeyNames()) {
+            using (var key = all.OpenSubKey(name)) {
+              var path = key == null ? null : key.GetValue(null) as string;
+              path = path == null ? "" : path.Trim('"');
+              if (path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(path) && !found.ContainsKey(name)) found.Add(name, path);
+            }
+          }
+        }
       }
-      return null;
+      return found;
     }
 
     static bool IsRunning(string query) {

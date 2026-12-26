@@ -2601,8 +2601,13 @@ var undoDue: TimeInterval = 0
 struct StagedCapture {
     var window: SCWindow
     var element: AXUIElement
+    var pid: pid_t
     var wid: CGWindowID
     var at: Date
+}
+
+func matchesStage(_ stagedPid: pid_t, _ stagedId: CGWindowID, _ pid: pid_t, _ wid: CGWindowID?) -> Bool {
+    stagedPid == pid && stagedId != 0 && stagedId == wid
 }
 
 var stagedCapture: StagedCapture?
@@ -5310,6 +5315,8 @@ func runSelfTest() -> Bool {
         print("self-test \(condition ? "pass" : "FAIL") \(name)")
         if !condition { ok = false }
     }
+    check("only the same process and window can reuse a staged picture", matchesStage(88, 31, 88, 31)
+        && !matchesStage(88, 31, 89, 31) && !matchesStage(88, 31, 88, 32) && !matchesStage(88, 31, 88, nil))
     let observed: [String: Any] = ["pid": 88, "id": 31, "screenX": 100, "screenY": 80, "width": 320, "height": 200, "sheet": ""]
     var moved = observed
     moved["screenX"] = -410
@@ -7209,7 +7216,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 trace("windowList", "ready=\(listed != nil)")
                 let wid = axWindowID(window)
                 if let listed, let wid, let scWindow = shareableWindow(listed, wid) {
-                    stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
+                    stagedCapture = StagedCapture(window: scWindow, element: window, pid: app.processIdentifier, wid: wid, at: Date())
                     trace("scWindow", "hit=1")
                 } else {
                     trace("scWindow", "hit=0")
@@ -7286,11 +7293,17 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let restoreShot = message["restore"] as? Bool != false
         let requested = text(message["path"]) ?? defaultScreenshotPath()
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
-        if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let stagedCandidate = stagedCapture
+        stagedCapture = nil
+        if let staged = stagedCandidate, Date().timeIntervalSince(staged.at) < 2,
+           let current = attachedWindow(elementApp(app)), CFEqual(current, staged.element),
+           matchesStage(staged.pid, staged.wid, app.processIdentifier, axWindowID(current)),
+           staged.window.owningApplication?.processID == app.processIdentifier,
+           staged.window.windowID == staged.wid {
             let stagedWindow = staged.window
             let stagedElement = staged.element
             let stagedWid = staged.wid
-            stagedCapture = nil
             let axBox = axFrame(stagedElement)
             let reference = windowReference(stagedElement, axBox ?? .zero, stagedWid)
             let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
@@ -7304,7 +7317,6 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 }
             }
         }
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
         if let window = attachedWindow(elementApp(app)), let wid = axWindowID(window) {
             if restoreShot && windowIsParked(window) {
                 _ = restoreMinimizedWindow(window, false)

@@ -67,4 +67,21 @@ A pinned rectangle is cheap and predictable. Following a moving window would nee
 
 **Page ordering.** Computing each row's section once per fresh page walk instead of climbing ancestors in every sort comparison cut the same task from 35.23 to 22.27 ms on Node and 23.00 to 16.92 ms on Bun (15 trials). Calls, text and page bytes stayed the same. A changed section is picked up on the next read.
 
-**A fresh tree used twice.** The line map from rendering this read now serves its diff too. When the normalized lists agree we can report the current focus directly. Still three real tree reads in the 1,600-node task, 15,769 characters. Node 48.79 → 45.58 ms in total (changed read 23.79 → 20.22, unchanged 14.34 → 12.47). Bun 34.67 → 28.99 (16.05 → 12.96, 10.09 → 8.14). Each median is over 15 trials. A separate comparison against e216933 matched full text, diff and equality decision in 800 cases (50 mixed seeds × four formatting options × four pairs). No map survives the read.
+**A fresh tree used twice.** The line map from rendering this read now serves its diff too. When the normalized lists agree we can report the current focus directly. Still three fresh memory tree reads in the 1,600-node task, 15,769 characters. Node 48.79 → 45.58 ms in total (changed read 23.79 → 20.22, unchanged 14.34 → 12.47). Bun 34.67 → 28.99 (16.05 → 12.96, 10.09 → 8.14). Each median is over 15 trials. A separate comparison against e216933 matched full text, diff and equality decision in 800 cases (50 mixed seeds × four formatting options × four pairs). No map survives the read.
+
+## Chrome on a GitHub runner
+
+[Run 51877888171, browser job](https://github.com/waifucave/opensky/actions/runs/51877888171/job/160390079882) compared e216933 with 43c8661 in successive launches of Chrome 159 on the same Linux runner, Node 22. BuiltinBrowser used its normal page functions through a direct DevTools pipe. A local table had 16,006 elements. Medians of ten operations after an initial read.
+
+| Operation | Baseline ms (p90) | Changed ms (p90) | Reply bytes before → after |
+| --- | ---: | ---: | ---: |
+| Snapshot | 384.97 (397.14) | 167.46 (172.05) | 314,704 → 314,704 |
+| Numbered click | 823.67 (855.59) | 154.21 (159.73) | 629,615 → 481 |
+
+The page counted ten hits out of ten on each revision. Both snapshots had 92,218 characters. Two reads and a numbered click add up to about 1.59 → 0.49 seconds using these medians. That sum is an estimate. It excludes the MOSS broker, the model and navigation. Browser start was cold on the first revision and warm on the second, so it is excluded. On pages this large the browser work has much more leverage than the synthetic DOM suggests.
+
+## Native area checks
+
+On the [Windows runner](https://github.com/waifucave/opensky/actions/runs/51877888171/job/160390080469) the desktop proof passed 52/52. The 120×80 crop of the test window used 303 bytes vs 88,618 for the whole display. This was a mostly blank text box. The lock survived a second call, the pointer landed at the requested centre and the reset returned the whole display. The long-text and held-key Stop rows passed. The [Mac runner](https://github.com/waifucave/opensky/actions/runs/51877888171/job/160390080269) built the signed helper with the same bundle identifier and passed the configuration self-test. Real Retina capture and pointing still need a granted test Mac.
+
+The [X11 runner](https://github.com/waifucave/opensky/actions/runs/51877888171/job/160390080314) passed 41/41 desktop rows, including a hit at the centre of the 120×80 crop, reset and both Stop rows. The crop of the text box was 245 bytes vs 27,808 for the whole display. Each runner checked a single point on one display. The multi-display and higher-density checks above use simulated geometry.

@@ -155,6 +155,15 @@ try {
     await measure("builtin click by number", () => tab.click({ element_index: index }));
     assert.equal(await evaluate("window.hits"), N);
     run.note("builtin hits", N);
+    await evaluate("window.hits = 0; document.querySelector('button').onclick = () => { document.querySelector('h1').textContent = 'Result ' + ++window.hits; }; true");
+    let expected = 0;
+    await measure("builtin read, numbered click and verify", async () => {
+      const current = await tab.snapshot();
+      const button = Number(current.match(/\[(\d+)\] button "go 0"/)[1]);
+      await tab.click({ element_index: button });
+      assert.ok((await tab.snapshot()).includes(`h1 "Result ${++expected}"`));
+    });
+    run.note("builtin results verified", expected);
   }
   await send("Accessibility.enable", {}, sessionId);
   await measure("page read: Accessibility.getFullAXTree", () => send("Accessibility.getFullAXTree", {}, sessionId));

@@ -2081,20 +2081,23 @@ func windowLook(_ wid: CGWindowID) -> WindowLook? {
 func lookChange(_ before: WindowLook, _ after: WindowLook) -> (share: Double, box: CGRect)? {
     let whole = CGRect(x: 0, y: 0, width: after.width, height: after.height)
     guard before.width == after.width, before.height == after.height else { return (1, whole) }
-    let side = 8
-    var changed = 0, box = CGRect.null
-    for top in stride(from: 0, to: after.height, by: side) {
-        for left in stride(from: 0, to: after.width, by: side) {
-            let right = min(left + side, after.width), bottom = min(top + side, after.height)
-            var differs = false
-            search: for y in top..<bottom {
-                for i in (y * after.width + left)..<(y * after.width + right) where abs(Int(before.grey[i]) - Int(after.grey[i])) > 6 { differs = true; break search }
-            }
-            if differs {
-                changed += (right - left) * (bottom - top)
-                box = box.union(CGRect(x: left, y: top, width: right - left, height: bottom - top))
+    // In squares of eight points. Rows that are the same, which is nearly all of them, are passed over whole.
+    let side = 8, columns = (after.width + side - 1) / side, rows = (after.height + side - 1) / side
+    var differs = [Bool](repeating: false, count: columns * rows)
+    before.grey.withUnsafeBufferPointer { old in
+        after.grey.withUnsafeBufferPointer { new in
+            for y in 0..<after.height {
+                let row = y * after.width
+                if memcmp(old.baseAddress! + row, new.baseAddress! + row, after.width) == 0 { continue }
+                for x in 0..<after.width where abs(Int(old[row + x]) - Int(new[row + x])) > 6 { differs[y / side * columns + x / side] = true }
             }
         }
+    }
+    var changed = 0, box = CGRect.null
+    for index in differs.indices where differs[index] {
+        let square = CGRect(x: index % columns * side, y: index / columns * side, width: side, height: side).intersection(whole)
+        changed += Int(square.width * square.height)
+        box = box.union(square)
     }
     return changed == 0 ? nil : (Double(changed) / Double(after.width * after.height), box)
 }
@@ -2120,13 +2123,15 @@ func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoi
     var firstLook = acted, looks = 0
     func ms(_ from: Double, _ to: Double) -> Int { Int(((to - from) * 1000).rounded()) }
     let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+    // Most windows show an act in their next frame or two; after that the looks grow further apart.
+    pump(0.016)
     let answered = waitUntil(bound: clickAnswerWait, poll: 0.06, now: { ProcessInfo.processInfo.systemUptime }, done: {
         if stoppedActs.now { return true }
         guard let after = windowLook(wid) else { return true }
         looks += 1
         if looks == 1 { firstLook = ProcessInfo.processInfo.systemUptime }
         return lookChange(before, after).map { answersClick($0, at) } ?? false
-    }, idle: { pump($0) })
+    }, idle: { pump(min($0, looks < 4 ? 0.016 : 0.06)) })
     trace("lookedFor", "changed=\(answered) wid=\(wid) before=\(ms(began, sent)) afterFirst=\(ms(acted, firstLook)) looks=\(looks) all=\(ms(began, ProcessInfo.processInfo.systemUptime)) size=\(before.width)x\(before.height)")
     return answered
 }

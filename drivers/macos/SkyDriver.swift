@@ -1749,6 +1749,10 @@ func source() -> CGEventSource? {
     CGEventSource(stateID: .hidSystemState)
 }
 
+// Keep the background button-down, drag and button-up together in a
+// private event state table, independent of the person's hardware state.
+private let attachedMouse = CGEventSource(stateID: .privateState)
+
 func flags(from names: [String]) -> CGEventFlags {
     var flags = CGEventFlags()
     for name in names {
@@ -1891,7 +1895,8 @@ func postUnicode(_ text: String, _ app: NSRunningApplication) throws {
 
 /// `clicks`: which click of a row it is, 2 for the second of a double click.
 func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ address: WindowAddress, clicks: Int = 1) {
-    let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
+    let mouseSource = actBehind?.pid == address.pid ? attachedMouse : source()
+    let event = CGEvent(mouseEventSource: mouseSource, mouseType: kind, mouseCursorPosition: point, mouseButton: button)
     event?.location = point
     event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
     post(event, address)

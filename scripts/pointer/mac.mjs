@@ -100,6 +100,13 @@ try {
   check("neither pointer is in the model's picture", shot.path && !orange(pixel(shot.path, tip())) && !green(pixel(shot.path, otherTip)), shot.error);
   const appShot = await backend.screenshot({ app: { id: maple.program }, path: file("app.jpeg") });
   check("the app picture has no pointer", appShot.path && !orange(pixel(appShot.path, [x,y], appShot.width)), appShot.error);
+  const targets = [[108, 93], [270, 165], [x, y]];
+  const from = maple.events.length;
+  for (const [px, py] of targets) await first.click(px, py);
+  check("each background press arrived in order", await until(() => {
+    const presses = maple.events.slice(from).filter((e) => e.press).map((e) => e.press);
+    return JSON.stringify(presses) === JSON.stringify(targets);
+  }));
   check("the window in front kept the keys", fig.last().key && fig.events.slice(frontAt).every((e) => e.key !== false), fig.events);
   const still = await backend.cursor();
   check("the person's pointer did not move", still.X === mouse.X && still.Y === mouse.Y);

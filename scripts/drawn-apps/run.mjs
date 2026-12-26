@@ -28,6 +28,7 @@ if (!ready) { app.kill(); cover.kill(); throw new Error("the drawn window did no
 console.log(JSON.stringify(ready));
 
 const table = [];
+setTimeout(() => { console.log("not as expected: the run took over 15 minutes"); app.kill(); cover.kill(); process.exit(1); }, 15 * 60_000).unref();
 const print = (title, names, rows) => {
   const text = [`### ${title}`, "", `| ${names.join(" | ")} |`, `|${"---|".repeat(names.length)}`, ...rows.map((r) => `| ${names.map((n) => String(r[n] ?? "")).join(" | ")} |`), ""].join("\n");
   console.log(text);
@@ -37,7 +38,7 @@ const print = (title, names, rows) => {
 /** Puts the person's window, or that program, in front; then what the act did to the person's window: "nothing", or each change of it. */
 const place = async (where, pid) => {
   if (where === "behind") writeFileSync(`${person}.front`, "");
-  else spawnSync("osascript", ["-e", `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`]);
+  else spawnSync("osascript", ["-e", `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`], { timeout: 20000 });
   await pause(500);
   const from = lines(person).length;
   return () => lines(person).slice(from).map((l) => `${l.front}, active ${l.active}, keys ${l.key}, text ${l.text}, pointer ${l.pointer}`).join(" > ") || "nothing";
@@ -71,7 +72,8 @@ const wrong = [];
 const sky = await createSky({ captureRoot: path.join(out, "shots") });
 const cua = createDispatch(sky, { elicit: async () => true });
 const about = (await sky.list_apps()).find((one) => one.pid === ready.pid) ?? { id: "org.python.python" };
-const act = (appId, method, payload = {}) => cua.dispatch("app", { appId, method, payload });
+const within = (work, what) => Promise.race([work, pause(60_000).then(() => { throw new Error(`${what} took over a minute`); })]);
+const act = (appId, method, payload = {}) => within(cua.dispatch("app", { appId, method, payload }), `${method} in ${appId}`);
 const said = (result) => (result.emits ?? []).filter((item) => item.type === "text").map((item) => item.text).join(" ");
 const own = [];
 for (const where of ["behind", "front"]) {
@@ -114,7 +116,7 @@ const middle = (all) => Math.round(all.slice(2).sort((a, b) => a - b)[5]);
 print("A click that changes the window at once, ms from the driver's side (middle of ten)", ["with the look", "without"], [{ "with the look": middle(times.with), without: middle(times.without) }]);
 
 // An ordinary app that draws for itself: Chess, a pawn dragged two squares forward.
-spawnSync("open", ["-g", "-a", "Chess"]);
+spawnSync("open", ["-g", "-a", "Chess"], { timeout: 60000 });
 await pause(9000);
 const chess = [];
 for (const [where, file] of [["behind", "e"], ["front", "d"]]) {
@@ -168,12 +170,13 @@ writeFileSync(note, "alpha beta gamma delta epsilon zeta eta theta\n");
 const page = path.join(out, "canvas.html");
 writeFileSync(page, `<!doctype html><title>canvas 0</title><style>body{margin:0}</style><canvas id=c width=1600 height=1200></canvas><script>let n=0;const g=c.getContext("2d");const draw=()=>{g.fillStyle=n%2?"teal":"navy";g.fillRect(0,0,1600,1200)};draw();c.onclick=(e)=>{n++;document.title="canvas "+n+" trusted "+e.isTrusted;draw()}</script>`);
 for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrome", page]]) {
-  spawnSync("open", ["-g", "-a", name, file]);
+  console.log(`opening ${name}`);
+  spawnSync("open", ["-g", "-a", name, file], { timeout: 60000 });
   await pause(name === "TextEdit" ? 4000 : 12000);
   for (const where of ["behind", "front"]) {
     try {
       const pid = Number(execFileSync("pgrep", ["-x", name], { encoding: "utf8" }).split("\n")[0]);
-      const read = async () => (await sky.get_app_state({ app: name, showBounds: true, disableDiff: true, capture: false })).text;
+      const read = async () => (await within(sky.get_app_state({ app: name, showBounds: true, disableDiff: true, capture: false }), `reading ${name}`)).text;
       const person = await place(where, pid);
       const list = await read();
       const [, width, height] = /window[^\n]* bounds=[-\d.]+,[-\d.]+,([\d.]+),([\d.]+)/.exec(list).map(Number);
@@ -192,7 +195,8 @@ for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrom
       others.push({ App: name, Where: where, Result: got, "The agent is told": words.slice(0, 60) || "nothing", "The person's window": person() });
     } catch (error) { others.push({ App: name, Where: where, Result: `not tried: ${error.message.slice(0, 250)}` }); }
   }
-  spawnSync("pkill", ["-x", name]);
+  // An app that saves on its way out would ask; nothing of it is kept.
+  spawnSync("pkill", ["-9", "-x", name], { timeout: 10000 });
 }
 print("Ordinary apps: a drag over text, a click on a canvas", ["App", "Where", "Result", "The agent is told", "The person's window"], others);
 writeFileSync(path.join(out, "table.json"), JSON.stringify(table, null, 1));

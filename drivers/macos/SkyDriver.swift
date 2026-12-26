@@ -8079,5 +8079,6 @@ if let path = socketPath {
 traceBoot("ready")
 // AppKit stops this loop now and then while it handles an event of the pill's; the helper goes on.
 while true {
-    if CFRunLoopRunInMode(.defaultMode, 1e9, false) == .finished { usleep(10_000) }
+    CFRunLoopRun()
+    usleep(1_000)
 }

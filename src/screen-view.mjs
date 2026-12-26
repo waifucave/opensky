@@ -56,13 +56,22 @@ export class ScreenView {
   // back into a full-display point. Numbered elements use the tree, independently of this.
   state(displays, display) {
     this.checkLayout(displays);
+    if (!this.frame && this.changedDisplay(display)) this.numbered = true;
     if (!this.frame && !this.numbered) this.frame = { display: { ...display }, index: displays.indexOf(display), ...pictureSize(display) };
+  }
+
+  // A runtime reset clears the current frame but keeps the pictures still in use.
+  changedDisplay(display) {
+    return [...this.frames.values()].some((frame) => !sameDisplay(frame.display, display));
   }
 
   checkLayout(displays) {
     const present = (frame) => displays.some((display) => sameDisplay(display, frame.display));
     for (const [id, frame] of this.frames) {
-      if (!present(frame)) this.frames.delete(id);
+      if (!present(frame)) {
+        this.frames.delete(id);
+        this.numbered = true;
+      }
     }
     if (this.frame && !sameDisplay(this.frame.display, displays[this.frame.index])) this.clear("display changed");
   }
@@ -92,7 +101,7 @@ export class ScreenView {
         if (lock) this.lock = { area: crop, pinned: wanted };
         // Even when a crop falls out of the history, we cannot tell whether an
         // unlabelled pair was copied from it. Only a new use of the screen starts clean.
-        this.numbered = !legacy && (this.numbered || Boolean(crop));
+        this.numbered = !legacy && (this.numbered || Boolean(crop) || this.changedDisplay(display));
         const id = legacy ? undefined : ++serial;
         this.frame = { id, display: { ...display }, index, crop, ...size };
         const notice = this.notice;

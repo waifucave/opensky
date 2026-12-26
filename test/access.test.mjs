@@ -542,6 +542,16 @@ test("nothing an agent reads names a command, a host, or a product it doesn't kn
 
 
 // Points in two pictures can be numerically identical even though they are on different displays.
+test("a runtime reset keeps a whole picture distinct from the next display", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.screen.displays.push({ id: 2, x: -600, y: 0, width: 600, height: 500 });
+  const first = await screenPicture(mcp);
+  await mcp.request("tools/call", { name: "js_reset", arguments: {}, _meta: { "moss/session": "s1" } });
+  const second = await screenPicture(mcp, "{display:1}");
+  assert.equal((await mcp.js("await cua.screen.click([10,20])")).error, true);
+  for (const { id } of [first, second]) assert.equal((await mcp.js("await cua.screen.click([10,20," + id + "])")).error, false);
+  assert.deepEqual(mcp.events("screen").map((event) => event.x), [10, -590]);
+}));
+
 async function screenPicture(mcp, options = "{}", session = "s1") {
   const { result } = await mcp.request("tools/call", {
     name: "js", arguments: { code: "await cua.screen.getScreenshot(" + options + ")" }, _meta: { "moss/session": session },

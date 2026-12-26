@@ -123,14 +123,14 @@ An attached app never uses the person's mouse: the pointer isn't moved, hidden o
 | In an attached app | macOS | Windows | Linux (X11) |
 |---|---|---|---|
 | Read, and a picture while covered | background | background | background |
-| Press a button, a link or a menu entry | background | background | background |
+| Press a button, a link or a menu entry | background | background; Chrome and Edge at times brief | background |
 | Type, select, paste in a plain text editor | background | background | background |
 | Type into a web page's field | background; Safari: brief at times; an editor that draws its own text (Visual Studio Code): brief | brief | forward |
 | Select a file in the file manager | background | background | refused in Thunar, which lists no files |
 | Scroll | background; a page without a scroll bar (Chrome): brief, by its keys | background | background where there is a scroll bar or a web page, else refused |
 | Shortcuts | brief | forward | forward |
-| Right click | sent to the app from behind | background in Chrome, Edge, Electron, File Explorer and plain text fields, else refused | background where the element offers its menu (web pages), else refused |
-| Double click | sent to the app from behind | background in Chrome, Edge, Electron and File Explorer; selects the word in a text; else refused | opens a list's entry; selects the word in a text; else refused |
+| Right click | sent to the app from behind | in Chrome, Edge (at times brief), Electron, File Explorer and plain text fields, else refused | background where the element offers its menu (web pages), else refused |
+| Double click | sent to the app from behind | in Chrome, Edge (at times brief), Electron and File Explorer; selects the word in a text; else refused | opens a list's entry; selects the word in a text; else refused |
 | Drag | sent to the app from behind | selects in a text; else refused, since it can turn into Windows' own drag and drop, which goes by the real pointer | selects in a text; else refused |
 | A click on a point of a game or a canvas | sent to the app from behind | background in Chrome, Edge and Electron, else refused | refused |
 

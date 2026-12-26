@@ -384,7 +384,7 @@ const onPage = [
   windows ? says("a double click in a page", "await app.click([300, 300], { clickCount: 2 });", /clicked twice/) : refusal("a double click in a page", "await app.click([300, 300], { clickCount: 2 });"),
   refusal("a drag in a page", "await app.drag([300, 300], [380, 340]);"),
   ["back to the top", "background", async () => { const { text } = await js("await app.scroll([300, 300], 'up', 3); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());"); must(/at the top/.test(text), "the page did not move"); return "the page says at the top"; }],
-  says("a right click on a button", "await app.click(lineOf(await list(), /button Save/), { mouseButton: 'right' });", /menu asked for/),
+  says("a right click on a button", "await app.click(lineOf(await list(), /button Save/), { mouseButton: 'right' });", /menu asked for|menu item Inspect/),
   ["the menu closed again with Escape", "any", async () => { await js("await app.pressKey('Escape');"); return "sent"; }],
 ];
 

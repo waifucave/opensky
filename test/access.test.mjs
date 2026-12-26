@@ -694,3 +694,20 @@ test("a display replaced during approval invalidates even a formerly unnumbered 
     assert.equal((await mcp.js("await cua.screen.click([10,20," + fresh.id + "])")).error, false);
   });
 });
+
+test("rounded picture dimensions map each axis separately, and switching displays ends an implicit lock", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.screen.displays[0].scale = 2;
+  mcp.backend.screen.displays.push({ id: 2, x: 800, y: 0, width: 640, height: 480 });
+  const a = await screenPicture(mcp, "{area:[20,40,600,200],lock:true}");
+  assert.deepEqual(a.size, { width: 800, height: 267 });
+  await mcp.js("await cua.screen.move([400,133," + a.id + "])");
+  const [move] = mcp.events("screen");
+  assert.equal(move.x, 320);
+  assert.equal(move.y, 40 + 133 * 200 / 267);
+  const b = await screenPicture(mcp, "{display:1}");
+  assert.match(b.text, /unlocked \(display changed\).*Whole display 1/);
+  assert.deepEqual(b.size, { width: 640, height: 480 });
+  assert.equal((await mcp.js("await cua.screen.click([10,20," + a.id + "])")).error, true);
+  assert.equal((await mcp.js("await cua.screen.click([10,20," + b.id + "])")).error, false);
+  assert.equal(mcp.events("screen").at(-1).x, 810);
+}));

@@ -26,8 +26,8 @@ const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because th
 
 /** What the agent reads after a click or a drag that went to the app as mouse events and changed nothing in its window. */
 export function unansweredAct(what, screen) {
-  return `The ${what} was sent to the app, which stays behind, and nothing in its window changed within a second (a clock or the like aside). If that was to be expected, go on. `
-    + `If not, this app does not take a ${what} while it is attached: don't send more of them.${screen ? " `cua.screen` works on the whole screen with the person's own mouse, with its own card; use it knowingly, if the task needs this ${what}." : ""}`;
+  return `The ${what} was sent. Within a second, nothing in its window changed enough to confirm the result. Check before repeating it.`
+    + (screen ? " If the app needs foreground input, `cua.screen` works on the whole screen with the person's own mouse and its own card." : "");
 }
 
 function finitePair(value, label) {

@@ -53,6 +53,14 @@ test("where the whole screen can be asked for, it is named as the other way, wit
   assert.match(unansweredAct("click", true), /`cua\.screen` works on the whole screen with the person's own mouse/);
 });
 
+test("no visible response does not prove that the app missed the input", () => {
+  for (const what of ["click", "drag"]) {
+    const text = unansweredAct(what, true);
+    assert.doesNotMatch(text, /does not take|stays behind|\$\{what\}/);
+    assert.match(text, /check.*before.*repeat/i);
+  }
+});
+
 test("said once: the next clicks don't wait for it, until the app is read again", async () => {
   await using(false, {}, async ({ click, read, looks }) => {
     assert.equal(said(await click()).length, 1);

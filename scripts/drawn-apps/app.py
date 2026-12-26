@@ -1,8 +1,8 @@
 """A window drawn by Qt Quick, with one target of each kind that takes a click, for scripts/drawn-apps/run.mjs.
 Writes to argv[1], a line of JSON each: where its targets are, every mouse event the program is given, and every target that took one.
   area     a MouseArea            tap     a TapHandler           drawn   an item that draws and takes the mouse itself
-  child    a native child window  view    a plain view of macOS  over    a borderless window of the same program over the first one
-  poll     as drawn, but it goes by where the mouse is, not by the event"""
+  child    a native child window  view    a plain view of macOS, which takes no click while its app is behind
+  poll     as drawn, but it goes by where the mouse is, not by the event          dead    takes nothing; a clock runs in its corner"""
 import json
 import sys
 import time
@@ -15,7 +15,7 @@ from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuick import QQuickPaintedItem
 
 out = open(sys.argv[1], "a", buffering=1)
-W, ROW, H = 420, 90, 630
+W, ROW, H = 420, 80, 560
 
 
 def say(**what):
@@ -44,7 +44,7 @@ class Drawn(QQuickPaintedItem):
 
 
 class Raw(QWindow):
-    """A window of its own that paints itself: a child of the drawn one, or a borderless one over it."""
+    """A window of its own in the drawn one, which paints itself."""
     def __init__(self, name, parent=None):
         super().__init__(parent)
         self.name = name
@@ -109,13 +109,14 @@ import QtQuick
 import QtQuick.Window
 import Own
 Window {
-    width: 420; height: 630; x: 80; y: 90; visible: true; title: "Drawn"; color: "black"
+    width: 420; height: 560; x: 80; y: 90; visible: true; title: "Drawn"; color: "black"
     Column {
-        Rectangle { width: 420; height: 90; color: "darkred"; MouseArea { anchors.fill: parent; onPressed: tells.took("area", "press"); onClicked: tells.took("area", "click") } }
-        Rectangle { width: 420; height: 90; color: "purple"; TapHandler { onPressedChanged: if (pressed) tells.took("tap", "press"); onTapped: tells.took("tap", "click") } }
-        Drawn { objectName: "drawn"; width: 420; height: 90 }
-        Drawn { objectName: "poll"; width: 420; height: 90 }
+        Rectangle { width: 420; height: 80; color: "darkred"; MouseArea { anchors.fill: parent; onPressed: tells.took("area", "press"); onClicked: tells.took("area", "click") } }
+        Rectangle { width: 420; height: 80; color: "purple"; TapHandler { onPressedChanged: if (pressed) tells.took("tap", "press"); onTapped: tells.took("tap", "click") } }
+        Drawn { objectName: "drawn"; width: 420; height: 80 }
+        Drawn { objectName: "poll"; width: 420; height: 80 }
     }
+    Text { x: 372; y: 545; color: "white"; font.pixelSize: 10; property int n: 0; text: "12:0" + n; Timer { interval: 200; running: true; repeat: true; onTriggered: parent.n = (parent.n + 1) % 10 } }
 }
 """
 
@@ -131,11 +132,6 @@ top = engine.rootObjects()[0]
 child = Raw("child", top)
 child.setGeometry(0, ROW * 4, W, ROW)
 child.show()
-over = Raw("over")
-over.setFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
-over.setTransientParent(top)
-over.setGeometry(top.x(), top.y() + ROW * 6, W, ROW)
-over.show()
 
 
 def lay_out():
@@ -144,8 +140,8 @@ def lay_out():
     if not content.isFlipped():
         plain.setFrameOrigin_((0, H - ROW * 6))
     content.addSubview_(plain)
-    names = ["area", "tap", "drawn", "poll", "child", "view", "over"]
-    say(ready=True, pid=app.applicationPid(), window=int(content.window().windowNumber()), over=int(objc.objc_object(c_void_p=int(over.winId())).window().windowNumber()),
+    names = ["area", "tap", "drawn", "poll", "child", "view", "dead"]
+    say(ready=True, pid=app.applicationPid(), window=int(content.window().windowNumber()),
         targets={name: [top.x() + W / 2, top.y() + ROW * i + ROW / 2] for i, name in enumerate(names)}, screen=NSScreen.mainScreen().frame().size.height)
     lay_out.keep = plain
 

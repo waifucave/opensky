@@ -4,6 +4,8 @@ name: Drawn apps
 on:
   push:
     branches: ["lane/clicks-in-drawn-apps"]
+  pull_request:
+    paths: ["drivers/macos/**", "scripts/drawn-apps/**", ".github/workflows/drawn-apps.yml"]
 
 permissions:
   contents: read
@@ -23,6 +25,8 @@ jobs:
           python-version: "3.12"
       - name: Qt 6.7.2
         run: pip install --quiet PySide6-Essentials==6.7.2 pyobjc-framework-Cocoa
+      - name: The helper
+        run: node scripts/build-helper.mjs
       - name: Click it each way
         run: node scripts/drawn-apps/run.mjs "$RUNNER_TEMP/drawn" --python "$(which python)"
       - uses: actions/upload-artifact@v4

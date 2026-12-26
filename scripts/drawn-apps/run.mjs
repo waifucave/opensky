@@ -1,10 +1,13 @@
-// Which clicks reach a window that a program draws by itself, behind another window and in front (a Mac runner; it opens windows).
+// Which clicks reach a window that a program draws by itself, behind another window and in front (a Mac runner; it opens windows): first bare events, sent
+// two ways, then OpenSky's own clicks, and a pawn dragged in Chess. It ends red when a target that can take a click from behind did not get OpenSky's, when a click
+// that changed nothing is not said to, or when the person's window noticed anything.
 //   node scripts/drawn-apps/run.mjs <folder> --python <python with PySide6 and pyobjc>
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createDispatch } from "../../src/cua.mjs";
+import { createSky } from "../../src/sky.mjs";
 
 if (process.env.GITHUB_ACTIONS !== "true") throw new Error("this opens windows and clicks: a runner only");
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -43,13 +46,13 @@ const place = async (where, pid) => {
 const names = Object.keys(ready.targets);
 const clicks = [];
 for (const where of ["behind", "front"]) {
-  for (const way of ["as-now", "inside", "inside,move,held", "key,inside", "key,inside,move,held"]) {
+  for (const way of ["screen", "inside"]) {
     const row = { Where: where, "How it was sent": way };
     const touched = [];
     for (const [name, [x, y]] of Object.entries(ready.targets)) {
       const person = await place(where, ready.pid);
       const from = lines(log).length;
-      send("click", ready.pid, name === "over" ? ready.over : ready.window, x, y, way);
+      send(ready.pid, ready.window, x, y, way);
       await pause(250);
       const got = lines(log).slice(from);
       const took = got.filter((line) => line.took).map((line) => `${line.took}:${line.what}`);
@@ -63,47 +66,68 @@ for (const where of ["behind", "front"]) {
 }
 print("Clicks in a Qt Quick 6.7.2 window", ["Where", "How it was sent", ...names, "The person's window"], clicks);
 
+// The same through OpenSky, as an agent's code has it.
+const wrong = [];
+const sky = await createSky({ captureRoot: path.join(out, "shots") });
+const cua = createDispatch(sky, { elicit: async () => true });
+const about = (await sky.list_apps()).find((one) => one.pid === ready.pid) ?? { id: "org.python.python" };
+const act = (appId, method, payload = {}) => cua.dispatch("app", { appId, method, payload });
+const said = (result) => (result.emits ?? []).filter((item) => item.type === "text").map((item) => item.text).join(" ");
+const own = [];
+for (const where of ["behind", "front"]) {
+  const row = { Where: where };
+  const touched = [];
+  for (const [name, [x, y]] of Object.entries(ready.targets)) {
+    const person = await place(where, ready.pid);
+    await act(about.id, "getAXState", { emit: false });
+    // The first target begins under the title bar.
+    const left = ready.targets.area[0] - 210, top = ready.targets.area[1] - 40 - 28;
+    const from = lines(log).length, began = Date.now();
+    let words;
+    try { words = said(await act(about.id, "click", { x: x - left, y: y - top })); } catch (error) { words = `error: ${error.message}`; }
+    const took = lines(log).slice(from).filter((line) => line.took).map((line) => `${line.took}:${line.what}`), ms = Date.now() - began;
+    const got = took.includes(`${name}:click`);
+    row[name] = `${got ? "yes" : "no"}, ${ms} ms${words ? `, told: ${words.slice(0, 60)}…` : ""}`;
+    const told = /nothing in its window changed/.test(words);
+    // A press in the Qt targets shows nothing by itself, but for the one that changes its colour.
+    if (["area", "tap", "drawn", "child"].includes(name) && !got) wrong.push(`${where}: ${name} did not get the click`);
+    if (name === "drawn" && told) wrong.push(`${where}: the click that changed the colour is said to have changed nothing`);
+    if (name === "dead" && !told) wrong.push(`${where}: a click that changed nothing is not said to`);
+    const saw = person();
+    if (where === "behind" && saw !== "nothing") { touched.push(`${name}: ${saw}`); wrong.push(`the person's window noticed the click on ${name}: ${saw}`); }
+  }
+  row["The person's window"] = touched.join("; ") || "nothing";
+  own.push(row);
+}
+print("OpenSky's own clicks in that window", ["Where", ...names, "The person's window"], own);
+
 // An ordinary app that draws for itself: Chess, a pawn dragged two squares forward.
-const running = (name) => { try { return Number(execFileSync("pgrep", ["-x", name], { encoding: "utf8" }).split("\n")[0]); } catch { return 0; } };
-const picture = (window, name) => { const file = path.join(out, `${name}.png`); spawnSync("screencapture", ["-x", "-o", `-l${window}`, file], { timeout: 20000 }); try { return createHash("sha256").update(readFileSync(file)).digest("hex").slice(0, 12); } catch { return "no picture"; } };
 spawnSync("open", ["-g", "-a", "Chess"]);
 await pause(9000);
-const chess = running("Chess");
-const chessRows = [];
-if (chess) {
-  let n = 0;
-  for (const where of ["behind", "front"]) for (const way of ["as-now,held", "inside,held", "key,inside,held"]) {
-    const person = await place(where, chess);
-    const w = JSON.parse(send("window", chess) || "{}");
-    // The white pawns stand in the lower part of the board; a different one each time.
-    const from = [w.x + w.width * (0.24 + 0.075 * n), w.y + w.height * 0.74], to = [from[0], w.y + w.height * 0.56];
-    const under = send("at", chess, ...from);
-    const before = picture(w.window, `chess-${n}-before`), calm = (await pause(1200), picture(w.window, `chess-${n}-calm`));
-    send("drag", chess, w.window, ...from, ...to, way);
-    await pause(1500);
-    const after = picture(w.window, `chess-${n}-after`);
-    chessRows.push({ Where: where, "How it was sent": way, "Under the point": under, "Still before": before === calm ? "yes" : "no", "Changed after": calm === after ? "no" : "yes", "The person's window": person() });
-    n += 1;
-  }
+const chess = [];
+for (const [where, file] of [["behind", "e"], ["front", "d"]]) {
+  try {
+    const pid = Number(execFileSync("pgrep", ["-x", "Chess"], { encoding: "utf8" }).split("\n")[0]);
+    const person = await place(where, pid);
+    const board = async () => (await sky.get_app_state({ app: "Chess", showBounds: true, disableDiff: true, capture: false })).text;
+    const list = await board();
+    if (where === "behind") writeFileSync(path.join(out, "chess.txt"), list);
+    const spot = (square) => { const line = list.split("\n").find((one) => new RegExp(`[, ]${square}\\b`).test(one)); const n = /bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(line ?? ""); if (!n) throw new Error(`no place for ${square}: ${line}`); return [Number(n[1]) + Number(n[3]) / 2, Number(n[2]) + Number(n[4]) / 2]; };
+    const [a, b] = [spot(`${file}2`), spot(`${file}4`)];
+    await act("Chess", "drag", { from_x: a[0], from_y: a[1], to_x: b[0], to_y: b[1] });
+    await pause(2500);
+    const after = await board();
+    const moved = new RegExp(`white pawn, ${file}4`).test(after);
+    const saw = person();
+    if (where === "behind" && saw !== "nothing") wrong.push(`the person's window noticed the drag in Chess: ${saw}`);
+    chess.push({ Where: where, Move: `${file}2 to ${file}4`, "The pawn stands there": moved ? "yes" : "no", "The person's window": saw });
+  } catch (error) { chess.push({ Where: where, Move: file, "The pawn stands there": `not tried: ${error.message.slice(0, 300)}` }); }
 }
-print("Chess: a pawn dragged", ["Where", "How it was sent", "Under the point", "Still before", "Changed after", "The person's window"], chessRows);
-
-// A shortcut to an app that stays behind: Command+A in TextEdit.
-const note = path.join(out, "note.txt");
-writeFileSync(note, "alpha beta gamma\n");
-spawnSync("open", ["-g", "-a", "TextEdit", note]);
-await pause(5000);
-const edit = running("TextEdit"), keyRows = [];
-if (edit) for (const way of ["plain", "key"]) {
-  const person = await place("behind", edit);
-  const w = JSON.parse(send("window", edit) || "{}");
-  const before = send("selected", edit);
-  send("select-all", edit, w.window, way);
-  await pause(400);
-  keyRows.push({ "How it was sent": way, "Selected before": before, "Selected after": send("selected", edit), "The person's window": person() });
-}
-print("Command+A in TextEdit behind", ["How it was sent", "Selected before", "Selected after", "The person's window"], keyRows);
+print("Chess: a pawn dragged by OpenSky", ["Where", "Move", "The pawn stands there", "The person's window"], chess);
 writeFileSync(path.join(out, "table.json"), JSON.stringify(table, null, 1));
-for (const pid of [chess, edit]) if (pid) process.kill(pid);
+await sky.backend.close();
+spawnSync("pkill", ["-x", "Chess"]);
 app.kill();
 cover.kill();
+for (const line of wrong) console.log(`not as expected: ${line}`);
+process.exit(wrong.length ? 1 : 0);

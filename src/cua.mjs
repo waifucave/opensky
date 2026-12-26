@@ -24,6 +24,12 @@ const BLOCKED_WHY = new Map([
 
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
+/** What the agent reads after a click that went to the app as a mouse event and changed nothing in its window. */
+export function unansweredClick(screen) {
+  return "The click was sent to the app, which stays behind, and nothing in its window changed within a second (a clock or the like aside). If that was to be expected, go on. "
+    + `If not, this app does not take clicks while it is attached: don't send more of them.${screen ? " `cua.screen` works on the whole screen with the person's own mouse, with its own card; use it knowingly, if the task needs this click." : ""}`;
+}
+
 function finitePair(value, label) {
   if (!Array.isArray(value) || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) {
     throw new Error(`${label} must include finite x and y coordinates`);
@@ -514,8 +520,8 @@ export function createDispatch(sky, hooks = {}) {
       return { value: { state: state.text, screenshot: image }, emits };
     }
     if (method === "click") {
-      await callSky("click", { app, ...payload }, app, true);
-      return { value: null };
+      const seen = await callSky("click", { app, ...payload }, app, true);
+      return seen?.changed === false ? { value: null, emits: [{ type: "text", text: unansweredClick(accessNow() != null) }] } : { value: null };
     }
     if (method === "drag") {
       await callSky("drag", { app, ...payload }, app, true);

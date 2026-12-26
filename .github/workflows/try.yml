@@ -1,7 +1,7 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/moss-small-window", "lane/using-pill"]
+    branches: ["lane/a-runtime-per-session", "lane/moss-small-window"]
 
 permissions:
   contents: read

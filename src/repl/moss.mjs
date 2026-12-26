@@ -3,7 +3,7 @@ import { CONFIRMATION_CATEGORIES } from "../policy.mjs";
 import * as TEXT from "./text.mjs";
 
 /**
- * The two hosts share one kernel, one set of calls and one text module (text.mjs).
+ * The two hosts use the same kernel code, calls and text module (text.mjs).
  * MOSS mode: two tools, no approval prompts of its own, and the browser attaches (MOSS's
  * built-in browser, and the person's own through its extension) wired by the session. The host app decides who may call a tool; the
  * confirmation categories in policy.mjs stay as they are.
@@ -183,8 +183,8 @@ export function codexTools() {
 
 /**
  * MOSS mode's `js` description: the shared description followed by the whole guide, so every session that is given the tool
- * list has what it needs to use `js` well (one server process serves all of them, and only the first call of the day gets the
- * guide in its reply). `level` picks the short ask-first section ("automatic") or the full one.
+ * list has what it needs before its own first call. Each fresh runtime also returns the guide.
+ * `level` picks the short ask-first section ("automatic") or the full one.
  */
 export function mossJsDescription(level, browserOnly = false, access = false, modules = true, extension = true) {
   return `${browserOnly ? BROWSER_ONLY_JS_DESCRIPTION : MOSS_JS_DESCRIPTION}\n\n${mossGuide(level, browserOnly, access, modules, extension)}`;

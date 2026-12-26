@@ -87,6 +87,7 @@ export function createDispatch(sky, hooks = {}) {
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
     if (!found) throw new Error(`Invalid app: ${query}`);
     refuseOffLimits(found);
+    if (moss) met.set(String(query), found);
     // A MOSS host that does not ask for access decides before the call arrives; nothing is asked here.
     if (moss) return found;
     const params = appElicitation({
@@ -292,7 +293,7 @@ export function createDispatch(sky, hooks = {}) {
     // Whether it is connected is known before the person is asked: a card for a browser that can't be reached helps nobody.
     if (mossBrowser && browser.id === "extension") await openBrowserSession(browser.id);
     await askBrowser(browser.id, "open_tab");
-    const id = `tab-${++tabSeq}`;
+    const id = hooks.nextTabId?.() ?? `tab-${++tabSeq}`;
     let page = null;
     if (mossBrowser && (browser.id === "extension" || browser.id === "builtin")) {
       const session = await openBrowserSession(browser.id);
@@ -333,7 +334,7 @@ export function createDispatch(sky, hooks = {}) {
       if (!key) continue;
       const wrapper = sess.tabById(key);
       if (!wrapper || [...tabs.values()].some((tab) => tab.page === wrapper)) continue;
-      const id = `tab-${++tabSeq}`;
+      const id = hooks.nextTabId?.() ?? `tab-${++tabSeq}`;
       const tab = {
         id,
         browserId: "builtin",
@@ -360,7 +361,11 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function appState(app, options = {}) {
-    if (options.approve !== false) app = answered(await approve(app, options.action || "get_app_state"), app);
+    if (options.approve !== false) {
+      const found = await approve(app, options.action || "get_app_state");
+      await hooks.useApps?.([found.id], "read");
+      app = answered(found, app);
+    }
     sky.touchAppId = null;
     try {
       const state = await sky.get_app_state({
@@ -387,7 +392,11 @@ export function createDispatch(sky, hooks = {}) {
 
   async function callSky(method, args, query, approved = false) {
     // With a host that asks, every call asks: the host answers at once when it already knows.
-    if (args?.app && (!approved || accessNow())) args = { ...args, app: answered(await approve(args.app, method), args.app) };
+    if (args?.app) {
+      const found = !approved || accessNow() ? await approve(args.app, method) : met.get(String(args.app));
+      await hooks.useApps?.([found?.id ?? args.app], "act");
+      if (found) args = { ...args, app: answered(found, args.app) };
+    }
     sky.touchAppId = null;
     try {
       const value = await sky[method](args);
@@ -503,7 +512,9 @@ export function createDispatch(sky, hooks = {}) {
       return { value: state.text, emits };
     }
     if (method === "getScreenshot") {
-      app = answered(await approve(app, "get_app_state", { allowCache: true }), app);
+      const found = await approve(app, "get_app_state", { allowCache: true });
+      await hooks.useApps?.([found.id], "picture");
+      app = answered(found, app);
       const shot = await sky.captureFresh(app, { count: false });
       if (shot?.skip) return { value: null, emits: [] };
       noteApp(sky.lastResolvedAppId || app);
@@ -512,7 +523,9 @@ export function createDispatch(sky, hooks = {}) {
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
-      app = answered(await approve(app, "get_app_state"), app);
+      const found = await approve(app, "get_app_state");
+      await hooks.useApps?.([found.id], "read");
+      app = answered(found, app);
       const shot = await sky.captureFresh(app);
       if (shot?.skip) {
         const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
@@ -603,6 +616,7 @@ export function createDispatch(sky, hooks = {}) {
         const front = await sky.screenFront();
         if (front) refuseOffLimits(front);
         await askForeground("get_screen_state", front);
+        if (front) await hooks.useApps?.([front.id], "read");
         sky.refuseStopped();
         const state = await sky.screen_state(front, view);
         return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
@@ -632,6 +646,7 @@ export function createDispatch(sky, hooks = {}) {
       }
       for (const app of act.landsIn) refuseOffLimits(app);
       await askForeground(SCREEN_ACTS.get(method), act.app);
+      await hooks.useApps?.(act.landsIn.map((app) => app.id), "act");
       if (view.revision !== revision) throw new Error("The view changed. Look again.");
       await sky.screen_input(act);
       hooks.acted?.(callerKey(), FOREGROUND_ID);

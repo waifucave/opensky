@@ -30,7 +30,7 @@ jobs:
           cat > "$RUNNER_TEMP/session.sh" <<'S'
           openbox >/dev/null 2>&1 &
           sleep 2
-          node scripts/desktop-proof.mjs --out "$RUNNER_TEMP/proof" --electron "$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
+          node scripts/desktop-proof.mjs --measure-queue --out "$RUNNER_TEMP/proof" --electron "$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
           S
           xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/session.sh"
       - name: Asking, and the browser attach, on Linux
@@ -81,7 +81,7 @@ jobs:
         run: mkdir -p "$RUNNER_TEMP/electron" && cd "$RUNNER_TEMP/electron" && npm init -y >/dev/null && npm install --no-audit --no-fund electron >/dev/null && npx install-electron --no
       - name: Drive ordinary apps
         shell: pwsh
-        run: node scripts/desktop-proof.mjs --out "$env:RUNNER_TEMP\proof" --electron "$env:RUNNER_TEMP\electron\node_modules\electron\dist\electron.exe"
+        run: node scripts/desktop-proof.mjs --measure-queue --out "$env:RUNNER_TEMP\proof" --electron "$env:RUNNER_TEMP\electron\node_modules\electron\dist\electron.exe"
       # The extension attach's tests listen on Unix socket files, which Windows does not have.
       - name: Asking, and the built-in browser attach, on Windows
         if: always()

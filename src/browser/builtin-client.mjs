@@ -206,20 +206,22 @@ export class BuiltinBrowser {
 
   async #list() {
     this.assertConnected();
+    const session = this.client.sessionOf?.() ?? null;
     const { tabs } = await this.client.request("list", {});
     for (const row of tabs ?? []) {
-      if (!this.pages.some((tab) => tab.id === String(row.id) && !tab.closed)) {
+      if (!this.pages.some((tab) => tab.session === session && tab.id === String(row.id) && !tab.closed)) {
         this.pages.push(new BuiltinTab(this, { tab: row.id, url: row.url, title: row.title, viewport: this.viewport }));
       }
     }
-    return this.pages.filter((tab) => !tab.closed && (tabs ?? []).some((row) => String(row.id) === tab.id)).map((tab) => tab.info());
+    return this.pages.filter((tab) => tab.session === session && !tab.closed && (tabs ?? []).some((row) => String(row.id) === tab.id)).map((tab) => tab.info());
   }
 
   /** The wrapper for a broker tab this browser object did not open (after a reset or a restart
    *  of the attach process, the session's tabs are still there to come back to). */
   tabById(id) {
     const wanted = String(id);
-    const known = this.pages.find((tab) => tab.id === wanted && !tab.closed);
+    const session = this.client.sessionOf?.() ?? null;
+    const known = this.pages.find((tab) => tab.session === session && tab.id === wanted && !tab.closed);
     if (known) return known;
     const tab = new BuiltinTab(this, { tab: wanted, url: "about:blank", title: "", viewport: this.viewport });
     this.pages.push(tab);
@@ -231,6 +233,7 @@ class BuiltinTab {
   constructor(browser, made) {
     this.browser = browser;
     this.client = browser.client;
+    this.session = this.client.sessionOf?.() ?? null;
     this.id = String(made.tab);
     this.urlCache = made.url ?? "about:blank";
     this.titleCache = made.title ?? "";
@@ -421,7 +424,7 @@ class BuiltinTab {
   async close() {
     this.#alive();
     this.closed = true;
-    await this.client.request("close", { tab: this.id });
+    await this.client.request("close", { tab: this.id }, { session: this.session });
   }
 
   async #eval(expression) {

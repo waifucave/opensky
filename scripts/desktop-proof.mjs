@@ -358,6 +358,10 @@ await pause(5000);
 watchFronts();
 
 try {
+  if (process.argv.includes("--measure-queue")) {
+    const { measureDriverQueue } = await import("../bench/driver-queue.mjs");
+    await measureDriverQueue(sky.target + " cursor", () => sky.backend.listApps({ all: true }), () => sky.backend.cursor());
+  }
   if (mac) {
     await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, GUIDE_BROWSER, refused, told, hearsFree, steps: { editor, folder, web, ownTab }, only: flag("--only")?.split(",") });
   } else if (windows) {

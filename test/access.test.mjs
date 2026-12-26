@@ -2,11 +2,13 @@
 // and foreground mode. The host here is the memory one in src/access.mjs, behind a real MCP connection.
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
-import { PassThrough } from "node:stream";
+import { Duplex, PassThrough } from "node:stream";
 import test from "node:test";
 import { ACCESS_META, accessAnswer, accessRequest, createMemoryAccessHost } from "../src/access.mjs";
 import { isOffLimits, noteFor } from "../src/app-rules.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
+import { SocketClient } from "../src/backends/driver-client.mjs";
+import { createMacosBackend } from "../src/backends/macos.mjs";
 import { SkyError } from "../src/errors.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { startClock } from "../src/repl/session.mjs";
@@ -137,10 +139,70 @@ test("real input waits for a confirmed sign and the Mac must still be unlocked w
       const row = await pending;
       assert.equal(row.error, outcome !== "confirmed", row.text.slice(-240));
       if (outcome === "locked") assert.match(row.text, /lock state changed/);
-      if (outcome === "declined") assert.match(row.text, /no longer this session's/);
+      if (outcome === "declined") assert.match(row.text, /The sign that says who uses the screen couldn't be shown\. Nothing was done\./);
       assert.deepEqual(mcp.events("screen").map((e) => e.owner), outcome === "confirmed" ? [state.owner] : []);
     });
   }
+});
+
+test("after a lost sign a locked read and menu press wait only for nobody, never for a screen claim", { timeout: 5000 }, async () => {
+  // The actual Mac transport and MOSS worker, with a stream in place of each helper socket.
+  const app = { id: NOTES, pid: 400, displayName: "Notes", isRunning: true };
+  const item = { names: ["File", "New"], path: [2, 0, 0], enabled: true };
+  const connections = [];
+  let clear;
+  const clearing = new Promise((resolve) => { clear = resolve; });
+  const client = new SocketClient({ connect() {
+    const heard = [];
+    connections.push(heard);
+    const locked = connections.length > 1;
+    const socket = new Duplex({
+      read() {},
+      write(line, _, done) {
+        const m = JSON.parse(String(line));
+        heard.push(m);
+        done();
+        const reply = (result) => this.push(JSON.stringify({ id: m.id, ok: true, result }) + "\n");
+        if (m.cmd === "pill") {
+          if (m.owner) { this.destroy(); return; }
+          clear(() => reply({ applied: true }));
+          return;
+        }
+        if (m.cmd === "app_lock") reply({ locked, stamp: locked ? "closed" : "open" });
+        else if (m.cmd === "screen_info") reply({ displays: [{ id: 1, main: true, width: 800, height: 600 }] });
+        else if (m.cmd === "identify_app") reply({ app });
+        else if (m.cmd === "locked_app_state") reply({ app, stamp: "closed", menus: [item] });
+        else reply({});
+      },
+    });
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  } });
+  const backend = createMacosBackend({ client });
+  try {
+    await using({ backend, capabilities: SIGNED, person: () => "always" }, async (mcp) => {
+      const lost = await mcp.js("await cua.screen.getState()");
+      assert.equal(lost.error, true);
+      assert.ok(connections[0].at(-1).owner);
+      const pending = mcp.js("const a = await cua.getApp('Notes')");
+      const acknowledge = await clearing;
+      const heard = connections[1];
+      assert.deepEqual(heard.map((m) => m.cmd), ["pill"]);
+      assert.deepEqual(Object.keys(heard[0]).sort(), ["cmd", "id", "number"]);
+      assert.ok(heard[0].number > connections[0].at(-1).number);
+      acknowledge();
+      const n = menuNumber(await pending);
+      const pressed = await mcp.js("await a.click(" + n + ")");
+      assert.equal(pressed.error, false, pressed.text);
+      assert.equal(connections.length, 2);
+      assert.equal(heard[1].cmd, "app_lock");
+      assert.deepEqual(heard.filter((m) => !["app_lock", "identify_app"].includes(m.cmd)).map((m) => m.cmd),
+        ["pill", "locked_app_state", "locked_menu"]);
+      assert.deepEqual(heard.at(-1).item, item);
+      assert.equal(heard.at(-1).stamp, "closed");
+      assert.equal(client.signed, null);
+    });
+  } finally { await client.close(); }
 });
 
 test("a Mac that locks while an attached app asks for the keyboard never requests a sign", async () => {

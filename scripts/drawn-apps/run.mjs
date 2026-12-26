@@ -37,6 +37,10 @@ const print = (title, names, rows) => {
 };
 /** Puts the person's window, or that program, in front; then what the act did to the person's window: "nothing", or each change of it. */
 const place = async (where, pid) => {
+  // The helper restores the cover if a background act brings the target forward
+  // during the following second (keepBehind). Start a separate front trial only
+  // after that period, then verify the PID and the actual press as usual.
+  if (where === "front" && lines(person).at(-1)?.active) await pause(1000);
   if (where === "behind") writeFileSync(`${person}.front`, "");
   else if (pid === ready.pid) writeFileSync(`${log}.front`, "");
   else spawnSync("osascript", ["-e", `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`]);

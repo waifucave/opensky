@@ -152,8 +152,8 @@ function refuseUnsigned(client, cmd, params) {
   const owner = cmd === "screen_input" ? params.owner : typeof params.keys === "number" ? params.keys : null;
   if (owner != null && owner !== client.signed) throw signLost();
 }
-function signSent(client, id, { owner = null }) {
-  client.sign = { id, owner };
+function signSent(client, id, { owner = null, number = 0 }) {
+  client.sign = { id, owner, number };
   if (owner !== client.signed) client.signed = null;
 }
 /** The driver's answer to the newest word about the sign. */
@@ -299,13 +299,23 @@ export class SocketClient {
 
   get connected() { return this.socket !== null; }
 
+  /** The number of the last word about the sign on a connection that was lost: what stands on the screen isn't known until a new one says nobody. */
+  unsure = null;
+
   ensure() {
-    if (this.socket) return Promise.resolve(this.socket);
+    if (this.socket && this.unsure === null) return Promise.resolve(this.socket);
     if (!this.connecting) {
-      this.connecting = this.connectOrLaunch().then(
+      const found = this.socket ? Promise.resolve(this.socket) : this.connectOrLaunch().then((socket) => { this.attach(socket); return socket; });
+      this.connecting = found.then(async (socket) => {
+        if (this.unsure !== null) {
+          const said = await this.attempt("pill", { number: this.unsure + 1 }, 5000, Promise.resolve(socket));
+          if (said?.applied !== true) throw signLost("What stands on the screen isn't known.");
+          this.unsure = null;
+        }
+        return socket;
+      }).then(
         (socket) => {
           this.connecting = null;
-          this.attach(socket);
           return socket;
         },
         (error) => {
@@ -341,7 +351,12 @@ export class SocketClient {
     });
     socket.on("error", () => {});
     socket.on("close", () => {
-      if (this.socket === socket) { this.socket = null; noSign(this); this.onLost?.(); }
+      if (this.socket === socket) {
+        this.socket = null;
+        if (this.sign) this.unsure = this.sign.number;
+        noSign(this);
+        this.onLost?.();
+      }
       for (const pending of mine.values()) {
         pending.reject(new SkyError("driver_dropped", "The OpenSky helper connection dropped"));
       }
@@ -349,9 +364,9 @@ export class SocketClient {
     });
   }
 
-  attempt(cmd, params, timeoutMs) {
+  attempt(cmd, params, timeoutMs, on = this.ensure()) {
     const call = calls.getStore();
-    return this.ensure().then((socket) => {
+    return on.then((socket) => {
       // While connecting, the action has no request id for stop_act yet.
       if (ACTS.has(cmd)) refuseStopped();
       refuseUnsigned(this, cmd, params);
@@ -398,6 +413,8 @@ export class SocketClient {
       return await this.attempt(cmd, params, timeoutMs);
     } catch (error) {
       if (error?.code !== "driver_dropped") throw error;
+      // A sign is never shown again by itself: whose the screen is may have changed meanwhile, and nobody would take it away.
+      if (cmd === "pill" && params.owner) throw error;
       // The helper may have acted before its reply was lost.
       if (ACTS.has(cmd)) throw new SkyError("driver_dropped", "The helper disconnected. The action may have happened. Look again before retrying.");
       return this.attempt(cmd, params, timeoutMs);

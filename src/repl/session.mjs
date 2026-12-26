@@ -327,16 +327,17 @@ export async function createReplSession(sky, options = {}) {
       if (evalOptions.signal?.aborted && !own.ended) letGo();
       try { await afterCell(cell); } finally { evalOptions.signal?.removeEventListener("abort", letGo); }
     };
-    let result;
+    let result, left;
     try {
       result = await evaluateCell(code, evalOptions, cleanup);
     } finally {
       await cleanup();
       // Stopped after the script had come to its end: the same as while it ran.
       if (evalOptions.signal?.aborted && !cell.ended) await startOver(cell);
+      left = cell.left;
       cell = null;
     }
-    return evalOptions.signal?.aborted ? stoppedResult(result.durationMs, evalOptions.signal) : result;
+    return evalOptions.signal?.aborted ? stoppedResult(result.durationMs, evalOptions.signal, left) : result;
   }
 
   /** What a stopped call leaves: nothing of its runtime, of what it had read, or of the area of the screen it kept. */
@@ -355,9 +356,9 @@ export async function createReplSession(sky, options = {}) {
   }
 
   /** What a call that was stopped ends with. A host that stopped it no longer waits for it; one whose person pressed the pill's Stop does, and the
-   *  signal's reason is what its agent reads. */
-  function stoppedResult(durationMs, signal) {
-    const text = typeof signal?.reason === "string" ? signal.reason : "This call was stopped.";
+   *  signal's reason is what its agent reads, with what a text field was left with (`left`). */
+  function stoppedResult(durationMs, signal, left) {
+    const text = (typeof signal?.reason === "string" ? signal.reason : "This call was stopped.") + (left ? ` ${left}` : "");
     return { text, images: [], emits: [], output: [{ type: "text", text, kind: "write" }], isError: true, errorCode: "stopped", intro: null, durationMs, touched: { sequence: [], apps: [], browsers: [] } };
   }
 

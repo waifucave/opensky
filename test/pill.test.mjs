@@ -338,13 +338,55 @@ test("over a socket the same: input goes to the helper that has the sign", async
     last.destroy();
     await until(() => lost === 1, "the loss");
     await assert.rejects(client.request("screen_input", { owner }), noSign);
-    assert.deepEqual(heard, ["pill", "screen_input"]);
+    // The new connection begins with nobody, before anything else goes over it.
+    assert.deepEqual(heard, ["pill", "screen_input", "pill"]);
   } finally {
     await client.close();
     server.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a helper connection that goes while the sign is drawn: it is never shown again by itself, and the next connection says nobody first", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "os-")), socketPath = path.join(dir, "s");
+  const heard = [];
+  const server = net.createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", (d) => { for (const line of String(d).trim().split("\n")) {
+      const m = JSON.parse(line);
+      heard.push([m.cmd, m.owner ?? null, m.number]);
+      if (m.owner && heard.length === 1) { socket.destroy(); return; }
+      socket.write(`${JSON.stringify({ id: m.id, ok: true, result: { applied: true } })}\n`);
+    } });
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  const client = new SocketClient({ socketPath });
+  const backend = pillOf(client), pill = createPill(backend);
+  backend.onDriverLost(() => pill.lost());
+  const call = { session: "s1", meta: { "opensky/who": MAPLE } };
+  try {
+    await assert.rejects(pill.claim(call, 1), noSign);
+    await client.request("release_keys");
+    assert.deepEqual(heard.map(([cmd, owner]) => [cmd, owner !== null]), [["pill", true], ["pill", false], ["release_keys", false]]);
+    // The next claim is newer than that word.
+    await pill.claim(call, 1);
+    assert.ok(heard[3][2] > heard[1][2] && heard[1][2] > heard[0][2], JSON.stringify(heard));
+  } finally {
+    await client.close();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a Stop in the middle of an edit: the caller reads what the field was left with", () => using(async (mcp) => {
+  let halt;
+  mcp.backend.typeText = () => new Promise((_, reject) => { halt = () => reject(new SkyError("stopped", 'The call was stopped. The field holds "" now.', { holds: "" })); });
+  mcp.backend.stopActs = async () => halt();
+  const id = mcp.start("const app = await cua.getApp('Notes'); await cua.screen.getScreenshot(); await app.typeText('new');");
+  await until(() => halt, "the text");
+  mcp.backend.pressStop();
+  assert.match((await mcp.answer(id)).text, /pressed Stop.*The field holds "" now/s);
+}));
 
 test("two acts of one call at once: neither has the claim before the sign is there", async () => {
   let drawn;

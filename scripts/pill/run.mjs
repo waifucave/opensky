@@ -3,9 +3,9 @@
 //   node scripts/pill/run.mjs <folder>
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { DriverClient } from "../../src/backends/driver-client.mjs";
+import { DriverClient, SocketClient } from "../../src/backends/driver-client.mjs";
 
 if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
   console.error("pill: it opens windows on the screen: a GitHub-hosted runner only");
@@ -169,6 +169,29 @@ try {
     const there = where();
     check("over an app in full screen it stands lower", there.stop !== undefined && there.stop.y >= 60, there.stop);
   } else console.log("pill: this runner never gave the window full screen");
+
+  if (mac) {
+    // Over a socket, as the signed helper runs: its connection goes while the sign is drawn anew.
+    const at = path.join(tmpdir(), `pill-${process.pid}.sock`);
+    const served = spawn(driverCommand[0], ["--socket", at, "--idle-exit", "60"], { stdio: "inherit" }), client = new SocketClient({ socketPath: at });
+    try {
+      await until(() => existsSync(at));
+      const { windows: over } = await client.request("pill", { number: 1, owner: 9, ...MAPLE, seconds: 86400 });
+      const there = () => JSON.parse(person("windows", ...over)).length;
+      check("over a socket it stands too", await until(() => there() === over.length, 3000), over);
+      const again = client.request("pill", { number: 2, owner: 9, ...MAPLE, seconds: 86400 }).then(() => "answered", (error) => error.code);
+      await until(() => client.waiting().size > 0);
+      client.socket?.destroy();
+      check("the word that was lost is not said again", await again === "driver_dropped", await again);
+      check("it goes with its connection", await until(() => there() === 0, 3000));
+      await client.request("release_keys");
+      await sleep(1000);
+      check("and no later connection brings it back", there() === 0);
+    } finally {
+      await client.close();
+      served.kill();
+    }
+  }
 } catch (error) {
   problems.push(error.stack ?? String(error));
   console.error(error);

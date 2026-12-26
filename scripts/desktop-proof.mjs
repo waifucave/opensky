@@ -18,6 +18,7 @@ import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.
 import { createSky } from "../src/sky.mjs";
 import { macApps } from "./desktop-proof/mac.mjs";
 import { readyToRead } from "./desktop-proof/ready.mjs";
+import { chromePage } from "./desktop-proof/chrome-page.mjs";
 
 const here = path.join(path.dirname(fileURLToPath(import.meta.url)), "desktop-proof");
 const flag = (name) => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at + 1] : null; };
@@ -44,6 +45,13 @@ const start = (program, args, stdio = "ignore") => { const child = spawn(program
 // ---- the server, as a host uses it
 
 const sky = await createSky({ captureRoot: path.join(out, "shots") });
+// Use the very same two reads as the agent, including rows beyond the
+// first printed page. The MCP sessions share this native backend.
+let latestTree;
+if (!windows && !mac) {
+  const tree = sky.backend.tree;
+  sky.backend.tree = async (...args) => (latestTree = await tree(...args));
+}
 if (mac) {
   // Without both permissions macOS would ask for them; this run never makes it ask.
   const state = await sky.backend.doctor();
@@ -210,7 +218,7 @@ async function app(label, query, { ready = 0, steps, shows, alone }) {
     must(bytes.length > 2000, `an empty picture (${bytes.length} bytes)`);
     return `${bytes.length} bytes`;
   });
-  for (const [what, expected, body] of steps) await row(label, what, expected, body);
+  for (const [what, expected, body] of steps) await row(label, what, expected, () => body(label));
   await row(label, "one card for all of it", "any", async () => { must(store.cards.length === cards + 1, `${store.cards.length - cards} cards`); return store.cards.at(-1).id; });
 }
 
@@ -394,15 +402,20 @@ function windowChange(before, after) {
 }
 
 /** An act an attached app takes in no way without the person's mouse: refused before anything is done, and the other way is named. */
-const refusal = (what, code) => [`${what}: refused, and cua.screen is named`, "read", async () => {
+const refusal = (what, code) => [`${what}: refused, and cua.screen is named`, "read", async (label) => {
   // A page can still be settling from the row before.
   let had = "";
   for (let n = 0; n < 10; n += 1) { const now = (await js("nodeRepl.write(await list());")).text; if (now === had) break; had = now; await pause(500); }
+  const document = !windows && !mac && label === "Chrome" && what === "a drag in a page" ? chromePage(latestTree) : null;
   let said = "";
   try { await js(code); } catch (error) { said = error.message; }
   must(/doesn't take .* in the background\. Nothing was done\. `cua\.screen` is the other way/.test(said), `it said: ${said || "nothing"}`);
   const now = (await js("nodeRepl.write(await list());")).text;
-  if (now !== had) throw new Error(windowChange(had, now));
+  if (document) {
+    const after = chromePage(latestTree);
+    must(JSON.stringify(after) === JSON.stringify(document), "The Chrome window, tabs, focus or document changed during the refused drag.");
+    if (now !== had) console.log("Chrome presentation only:", windowChange(had, now));
+  } else if (now !== had) throw new Error(windowChange(had, now));
   return said;
 }];
 // This file manager leaves its files out of its accessibility tree, so a file is a point in the picture, which only the person's mouse reaches.

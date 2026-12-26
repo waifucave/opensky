@@ -133,12 +133,14 @@ async function typing(label, agent, maple, fig) {
   const final = await field(fig, "keys");
   const events = fig.events.slice(front), periods = gaps(events);
   const durations = periods.map(([a, b]) => Math.round((b-a)*1000*100)/100);
+  const msDuringTyping = periods.reduce((total, [a,b]) => total + Math.max(0, Math.min(b, times.at(-1)) - Math.max(a, times[0])), 0) * 1000;
   const during = times.filter((t) => periods.some(([a,b]) => a <= t && t < b)).length;
   const typed = events.filter((e) => e.typed != null);
   const elsewhere = maple.events.slice(from).filter((e) => e.typed != null);
   const matches = (e, n) => e.editing && e.value === "left " + seq.slice(0, n) + " right" && same(e.selection, [5+n, 0]);
   const summary = { label, clicks, busy, buttons, buttonsDuring, rawDuring, delivered, sent: times.length, during, received: typed.length, elsewhere: elsewhere.length,
-    keyChanges: periods.length, msNotKey: durations, final, firstMismatch: typed.findIndex((e, i) => !matches(e, i+1)) };
+    keyChanges: periods.length, msDuringTyping: Number(msDuringTyping.toFixed(2)), msNotKey: durations, final,
+    firstMismatch: typed.findIndex((e, i) => !matches(e, i+1)) };
   console.log("Typing through clicks", JSON.stringify(summary));
   writeFileSync(file(label + "-typing.json"), JSON.stringify({ ...summary, times, periods }));
   check(label + " actually clicked behind the editor during typing", delivered && buttonsDuring > 0 && clicks + busy > 0 &&

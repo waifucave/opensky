@@ -5,6 +5,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
+import { chromePage } from "../desktop-proof/chrome-page.mjs";
 
 if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted" || process.platform !== "linux") {
   throw new Error("A GitHub-hosted Linux desktop only");
@@ -25,6 +26,9 @@ async function actor(directory, label, pointer) {
   const { createDispatch } = await src("cua");
   const { createAccess, createMemoryAccessHost } = await src("access");
   const backend = createLinuxBackend();
+  const tree = backend.tree;
+  let latest;
+  backend.tree = async (...args) => (latest = await tree(...args));
   const sky = new Sky(backend);
   const host = createMemoryAccessHost(() => "session");
   const access = createAccess({ ask: (request) => host.ask(request) });
@@ -35,7 +39,7 @@ async function actor(directory, label, pointer) {
     const { value } = await call("getAXState", { disableDiffing: true, emit: false });
     const tree = sky.trees.get(sky.lastResolvedAppId);
     if (!/button Save/.test(value) || !/OpenSky page/.test(value)) throw new Error(label + " lost the fixture page");
-    return { text: value, window: tree.windowRef.id, tabs: tree.nodes.filter((n) => n.role === "page tab").map((n) =>
+    return { text: value, page: JSON.stringify(chromePage(latest)), window: tree.windowRef.id, tabs: tree.nodes.filter((n) => n.role === "page tab").map((n) =>
       ({ number: n.index, name: n.name, description: n.description, states: n.states })) };
   };
   const drag = () => call("drag", { from_x: 300, from_y: 300, to_x: 380, to_y: 340 });
@@ -99,7 +103,7 @@ try {
       if (!/doesn't take .* in the background\. Nothing was done\./.test(said) || !said.includes("cua.screen")) throw new Error(label + " unexpected reply " + said);
       if (tool("getactivewindow") !== person || after.window !== before.window) throw new Error("The app or window changed");
       const last = previous.get(label);
-      const row = { round, label, visible, quiet: delta(first, before), drag: delta(before, after),
+      const row = { round, label, visible, pageUnchanged: before.page === after.page, quiet: delta(first, before), drag: delta(before, after),
         betweenTabs: last ? delta(last, first) : null };
       previous.set(label, after);
       rows.push(row);
@@ -112,9 +116,11 @@ try {
   }
   for (const { label } of actors) {
     const trials = rows.filter((r) => r.label === label);
-    console.log("Summary", label, trials.length, "quiet differences", trials.filter((r) => !r.quiet.equal).length,
+    console.log("Summary", label, trials.length, "unchanged pages", trials.filter((r) => r.pageUnchanged).length,
+      "quiet differences", trials.filter((r) => !r.quiet.equal).length,
       "drag differences", trials.filter((r) => !r.drag.equal).length, "between tab cycles", trials.filter((r) => r.betweenTabs?.equal === false).length);
   }
+  if (rows.some((row) => !row.pageUnchanged)) throw new Error("The document changed during a refused drag.");
 } finally {
   for (const child of children) child.kill();
   for (const { backend } of actors) await backend.close();

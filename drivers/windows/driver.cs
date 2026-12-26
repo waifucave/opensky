@@ -14,6 +14,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
@@ -101,6 +102,10 @@ namespace OpenSky {
     [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+    public delegate void WindowEvent(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WindowEvent callback, uint process, uint thread, uint flags);
+    [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
     [DllImport("user32.dll")] public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT track);
     [DllImport("user32.dll")] public static extern IntPtr GetMessageExtraInfo();
     public delegate IntPtr MouseHook(int code, IntPtr message, IntPtr data);
@@ -122,14 +127,16 @@ namespace OpenSky {
     const int Height = 36, Around = 24, WidestName = 240, Inset = 4;
     const string Rest = " using your computer";
 
-    class Layer : Forms.NativeWindow {
-      readonly bool through;
+    internal class Layer : Forms.NativeWindow {
+      readonly bool through, pointer;
+      public readonly bool Excluded;
       bool down, over;
-      public Layer(bool through) {
+      public Layer(bool through, bool pointer = false) {
         this.through = through;
-        CreateHandle(new Forms.CreateParams { Caption = "OpenSky", Style = unchecked((int)0x80000000), ExStyle = 0x80000 | 0x80 | 0x08000000 | 0x8 | (through ? 0x20 : 0) });
+        this.pointer = pointer;
+        CreateHandle(new Forms.CreateParams { Caption = pointer ? "" : "OpenSky", Style = unchecked((int)0x80000000), ExStyle = 0x80000 | 0x80 | 0x08000000 | (pointer ? 0 : 0x8) | (through ? 0x20 : 0) });
         // Left out of pictures (Windows 10 2004 and later; an older one says no, and the pill is seen in them).
-        Native.SetWindowDisplayAffinity(Handle, 0x11);
+        Excluded = Native.SetWindowDisplayAffinity(Handle, 0x11);
       }
       public void Draw(Bitmap picture, int x, int y, byte alpha) {
         var screen = Native.GetDC(IntPtr.Zero); var dc = Native.CreateCompatibleDC(screen); var bits = picture.GetHbitmap(Color.FromArgb(0)); var before = Native.SelectObject(dc, bits);
@@ -143,6 +150,8 @@ namespace OpenSky {
       public void Show(bool on) { Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1u | 0x2u | 0x10u | (on ? 0x40u : 0x80u)); if (!on) { down = false; over = false; } }
       static bool ThePersons { get { return Native.GetMessageExtraInfo() != OwnMark; } }
       protected override void WndProc(ref Forms.Message m) {
+        if (pointer && m.Msg == 0x3D) { m.Result = IntPtr.Zero; return; } // no accessible object
+        if (pointer && m.Msg == 0x84) { m.Result = new IntPtr(-1); return; } // hit goes through
         if (!through) {
           if (m.Msg == 0x21) { m.Result = new IntPtr(3); return; } // pressed: no focus
           if (m.Msg == 0x20) { Forms.Cursor.Current = Forms.Cursors.Arrow; m.Result = new IntPtr(1); return; }
@@ -171,7 +180,7 @@ namespace OpenSky {
     static double[][] points = new double[0][];
     static Rectangle at;
 
-    static void OnThread(Action body) {
+    internal static void OnThread(Action body) {
       if (thread == null) {
         var ready = new ManualResetEvent(false);
         var own = new Thread(() => {
@@ -304,7 +313,7 @@ namespace OpenSky {
 
     static double Part(int value) { var c = value / 255.0; return c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4); }
     static double Light(Color c) { return 0.2126 * Part(c.R) + 0.7152 * Part(c.G) + 0.0722 * Part(c.B); }
-    static bool Dark() {
+    internal static bool Dark() {
       try { using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) return key != null && Convert.ToInt32(key.GetValue("AppsUseLightTheme", 1)) == 0; } catch (Exception) { return false; }
     }
     // White words, on the colour made as much darker as they need to be read, or dark words on a colour that is nearly white.
@@ -703,6 +712,177 @@ namespace OpenSky {
       foreach (var app in Windows()) if (seen.Add(app.Id)) apps.Add(Public(app));
       foreach (var item in InstalledApps()) if (seen.Add(item.Id)) apps.Add(Map("id", item.Id, "displayName", item.Name, "path", item.Target, "isRunning", false));
       return apps;
+    }
+
+    // One transparent, non-activating window immediately above each target.
+    // Its position changes on window events, with no idle tracking timer.
+    sealed class Attached : IDisposable {
+      static readonly Dictionary<string, Attached> live = new Dictionary<string, Attached>();
+      readonly string id;
+      readonly IntPtr target;
+      readonly uint pid;
+      readonly Pill.Layer layer = new Pill.Layer(true, true);
+      readonly Forms.Timer timer = new Forms.Timer();
+      readonly Native.WindowEvent changed;
+      readonly List<IntPtr> hooks = new List<IntPtr>();
+      Dictionary<string, object> art, state;
+      PointF? point;
+      Bitmap last;
+      int started;
+      bool disposed, animate;
+      string kind;
+
+      Attached(string id, IntPtr target) {
+        this.id = id; this.target = target; pid = PidOf(target);
+        timer.Tick += (s, e) => { timer.Stop(); Paint(); };
+        changed = (hook, what, hwnd, obj, child, thread, time) => {
+          if (disposed || (what != 3 && (hwnd != target || obj != 0 || child != 0))) return;
+          if (what == 0x8001) Dispose(); else Paint();
+        };
+        Watch(3, 3, 0); // foreground changed
+        Watch(0x16, 0x17, pid); // minimised or restored
+        Watch(0x8001, 0x8003, pid); // gone, shown or hidden
+        Watch(0x800B, 0x800B, pid); // position
+        Watch(0x8017, 0x8018, pid); // cloaked on another desktop
+      }
+      void Watch(uint first, uint lastEvent, uint owner) {
+        var handle = Native.SetWinEventHook(first, lastEvent, IntPtr.Zero, changed, owner, 0, 2);
+        if (handle != IntPtr.Zero) hooks.Add(handle);
+      }
+      public void Dispose() {
+        if (disposed) return;
+        disposed = true;
+        live.Remove(id);
+        foreach (var hook in hooks) Native.UnhookWinEvent(hook);
+        timer.Dispose();
+        layer.DestroyHandle();
+        if (last != null) last.Dispose();
+      }
+      public static void Show(Dictionary<string, object> message, AppInfo app = null, PointF? at = null) {
+        if (!Has(message, "pointer")) return;
+        var drawing = (Dictionary<string, object>)message["pointer"];
+        string id = Text(drawing, "id"), kind = Text(drawing, "kind");
+        if (id.Length == 0) return;
+        // A missing drawing capability must never change how an app is used.
+        try { Pill.OnThread(() => {
+          Attached one;
+          live.TryGetValue(id, out one);
+          if (app != null && one != null && one.target != app.Window) { one.Dispose(); one = null; }
+          if (kind == "hide") { if (one != null) one.Dispose(); return; }
+          if (one == null) {
+            if (app == null || app.Window == IntPtr.Zero || !Has(drawing, "outline")) return;
+            live[id] = one = new Attached(id, app.Window);
+            if (!one.layer.Excluded) { one.Dispose(); return; }
+          }
+          if (kind == "think" && one.art != null && MsSince(one.started) < 480 && one.kind != "wait") return;
+          if (Has(drawing, "outline")) one.art = drawing;
+          one.state = drawing;
+          int enabled;
+          one.animate = Native.SystemParametersInfo(0x1042, 0, out enabled, 0) && enabled != 0;
+          one.kind = kind;
+          one.started = Environment.TickCount;
+          if (at.HasValue) one.point = at;
+          else if (Has(drawing, "at")) {
+            var xy = (IList)drawing["at"];
+            one.point = new PointF(Convert.ToSingle(xy[0]), Convert.ToSingle(xy[1]));
+          }
+          one.Paint();
+        }); } catch (Exception) { }
+      }
+      public static object Picture(Dictionary<string, object> message) {
+        var result = Map();
+        Pill.OnThread(() => {
+          Attached one;
+          if (!live.TryGetValue(Text(message, "pointerId"), out one) || one.last == null) return;
+          result["number"] = one.layer.Handle.ToInt64();
+          result["visible"] = Native.IsWindowVisible(one.layer.Handle);
+          result["above"] = Native.GetWindow(one.target, 3) == one.layer.Handle;
+          if (Has(message, "path")) one.last.Save(Text(message, "path"), ImageFormat.Png);
+        });
+        return result;
+      }
+
+      static GraphicsPath Lines(Dictionary<string, object> data, string key, bool closed) {
+        var path = new GraphicsPath(FillMode.Alternate);
+        if (Has(data, key)) foreach (IList line in (IList)data[key]) {
+          var points = new PointF[line.Count / 2];
+          for (int i = 0; i < points.Length; i++) points[i] = new PointF(Convert.ToSingle(line[2*i]), Convert.ToSingle(line[2*i+1]));
+          if (points.Length < 2) continue;
+          path.StartFigure();
+          path.AddLines(points);
+          if (closed) path.CloseFigure();
+        }
+        return path;
+      }
+      static Pen Stroke(Color color, float width) {
+        return new Pen(color, width) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
+      }
+      void Paint() {
+        if (disposed || art == null) return;
+        try { Draw(); } catch (Exception) { Dispose(); }
+      }
+      void Draw() {
+        timer.Stop();
+        int age = MsSince(started);
+        if (PidOf(target) != pid || !Native.IsWindow(target) || age >= 30000 || (kind == "done" && (age >= 180 || !animate))) { Dispose(); return; }
+        var box = Frame(target);
+        var p = point ?? new PointF((float)box.Width / 2, (float)box.Height / 2);
+        point = p;
+        bool visible = Native.IsWindowVisible(target) && !Native.IsIconic(target) && !Cloaked(target) && p.X >= 0 && p.Y >= 0 && p.X < box.Width && p.Y < box.Height;
+        int hold = (kind == "think" || kind == "type") ? 1400 : (kind == "click" || kind == "double" || kind == "drop") ? 550 : 900;
+        bool active = age < hold, pressed = kind == "click" || kind == "double" || kind == "right" || kind == "drop";
+        bool changing = animate && visible && (kind == "done" || (active && (pressed || kind == "think")));
+        timer.Interval = changing ? 16 : Math.Max(1, (kind == "done" ? 180 : active ? hold : 30000) - age);
+        timer.Start();
+        if (!visible) { Native.SetWindowPos(layer.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x97); return; }
+        int x = (int)Math.Round(box.X + p.X), y = (int)Math.Round(box.Y + p.Y);
+        uint dpi, other;
+        if (Native.GetDpiForMonitor(Native.MonitorFromPoint(new Native.POINT { X = x, Y = y }, 2), 0, out dpi, out other) != 0) dpi = 96;
+        float s = dpi / 96f, sx = p.X + 42*s > box.Width && p.X >= 42*s ? -1 : 1, sy = p.Y + 42*s > box.Height && p.Y >= 42*s ? -1 : 1;
+        int half = (int)Math.Ceiling(52 * s);
+        if (last != null) last.Dispose();
+        last = new Bitmap(2 * half, 2 * half, PixelFormat.Format32bppPArgb);
+        string hex = Text(art, "color");
+        if (Has(art, "darkColor") && Pill.Dark()) hex = Text(art, "darkColor");
+        Color fill = ColorTranslator.FromHtml(hex), ink = Color.FromArgb(20, 20, 20);
+        float rim = (float)Number(art, "rim", 1.25) + (Forms.SystemInformation.HighContrast ? 0.5f : 0f);
+        using (var g = Graphics.FromImage(last))
+        using (var shape = Lines(art, "outline", true))
+        using (var detail = Lines(art, "accent", true))
+        using (var mark = Lines(state, "mark", false))
+        using (var edge = Stroke(ink, 2 * (rim + (float)Number(art, "edge", 0.65))))
+        using (var white = Stroke(Color.White, 2 * rim))
+        using (var tint = new SolidBrush(fill)) {
+          g.SmoothingMode = SmoothingMode.AntiAlias;
+          g.TranslateTransform(half, half);
+          g.ScaleTransform(s, s);
+          g.SetClip(new RectangleF(-p.X/s, -p.Y/s, (float)box.Width/s, (float)box.Height/s));
+          if (active && pressed) using (var line = Stroke(fill, 2)) {
+            if (kind == "right") line.DashStyle = DashStyle.Dash;
+            for (int i = 0; i < (kind == "double" ? 2 : 1); i++) {
+              if (animate && age < i*110) continue;
+              float r = (i == 0 ? 17 : 11) * (animate ? Math.Min(1, 0.2f + (age - i*110) / 400f) : 0.8f);
+              g.DrawEllipse(white, -r, -r, 2*r, 2*r);
+              g.DrawEllipse(line, -r, -r, 2*r, 2*r);
+            }
+          }
+          var saved = g.Save();
+          g.ScaleTransform(sx, sy);
+          if (animate && active && kind == "think") g.RotateTransform((float)(5 * Math.Sin(age * Math.PI / 700) * (1 - age / 1400.0)));
+          g.DrawPath(edge, shape); g.DrawPath(white, shape); g.FillPath(tint, shape);
+          if (detail.PointCount > 0) g.FillPath(Brushes.White, detail);
+          g.Restore(saved);
+          if (active && mark.PointCount > 0) using (var line = Stroke(Color.White, 1.9f)) {
+            g.TranslateTransform(sx * 30, sy * 26);
+            g.FillEllipse(kind == "refused" ? Brushes.Firebrick : Brushes.Black, -10, -10, 20, 20);
+            g.DrawEllipse(Pens.White, -10, -10, 20, 20);
+            g.DrawPath(line, mark);
+          }
+        }
+        layer.Draw(last, x - half, y - half, kind == "done" ? (byte)(255 - age * 255 / 180) : (byte)255);
+        var before = Native.GetWindow(target, 3); // GW_HWNDPREV
+        Native.SetWindowPos(layer.Handle, before, 0, 0, 0, 0, 0x53u | (before == layer.Handle ? 4u : 0u));
+      }
     }
 
     // ---- reading
@@ -1196,6 +1376,10 @@ namespace OpenSky {
         item = elements.Where(e => e.Bounds.Width > 0 && e.Bounds.Contains(x, y) && (IsTextTarget(e) || e.Actions.Any(a => a == "press" || a == "toggle" || a == "select" || a == "expand" || a == "collapse")))
           .OrderBy(e => e.Bounds.Width * e.Bounds.Height).FirstOrDefault();
       }
+      if (Has(message, "pointer")) {
+        var frame = Frame(app.Window);
+        Attached.Show(message, app, new PointF((float)(x - frame.X), (float)(y - frame.Y)));
+      }
       // A message has no key held down with it: the app would look at the person's keyboard.
       if (keyed) throw NoWay(app, "a click with a key held");
       var hwnd = WindowAt(app, x, y);
@@ -1248,7 +1432,11 @@ namespace OpenSky {
           bool ahead = from.CompareEndpoints(TextPatternRangeEndpoint.Start, to, TextPatternRangeEndpoint.Start) <= 0;
           var range = (ahead ? from : to).Clone();
           range.MoveEndpointByRange(TextPatternRangeEndpoint.End, ahead ? to : from, TextPatternRangeEndpoint.Start);
-          if (range.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End) != 0) { range.Select(); chosen[app.Id] = text.Element; return "background"; }
+          if (range.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End) != 0) {
+            var frame = Frame(app.Window);
+            Attached.Show(message, app, new PointF((float)(toX - frame.X), (float)(toY - frame.Y)));
+            range.Select(); chosen[app.Id] = text.Element; return "background";
+          }
         }
       }
       throw NoWay(app, "this drag");
@@ -1645,9 +1833,10 @@ namespace OpenSky {
 
     // Some apps come to the front by themselves when their accessibility interface is used. The person's window goes
     // straight back in front, and the reply says it happened.
-    static object Act(AppInfo app, Func<string> body) {
+    static object Act(Dictionary<string, object> message, AppInfo app, Func<string> body) {
       var before = Native.GetForegroundWindow();
       if (before == app.Window) LeaveToPerson(); // the person may be working in this very app
+      if (Text(message, "cmd") != "click") Attached.Show(message, app);
       answered = null; holds = null;
       var how = body();
       if (how != "background" || before == app.Window || before == IntPtr.Zero || PidOf(before) == app.Pid) return Done(how);
@@ -1676,21 +1865,23 @@ namespace OpenSky {
           }
           return Map("app", Public(Resolve(query, true)));
         }
-        case "tree": return Map("snapshot", Tree(Resolve(query, true)));
-        case "screenshot": return Screenshot(Resolve(query, true), Text(message, "path"));
-        case "click": { var app = PointerApp(message, query); return Act(app, () => Click(message, app)); }
-        case "drag": { var app = PointerApp(message, query); return Act(app, () => Drag(message, app)); }
-        case "scroll": { var app = PointerApp(message, query); return Act(app, () => Scroll(message, app)); }
-        case "type_text": { var app = Resolve(query, true); return Act(app, () => TypeText(message, app, Text(message, "text"))); }
-        case "press_key": { var app = Resolve(query, true); return Act(app, () => PressKey(message, app)); }
-        case "set_value": { var app = Resolve(query, true); return Act(app, () => SetValue(message, app, index, Text(message, "value"))); }
+        case "pointer": Attached.Show(message); return Map();
+        case "pointer_picture": return Attached.Picture(message);
+        case "tree": { var app = Resolve(query, true); var tree = Tree(app); Attached.Show(message, app); return Map("snapshot", tree); }
+        case "screenshot": { var app = Resolve(query, true); var shot = Screenshot(app, Text(message, "path")); Attached.Show(message, app); return shot; }
+        case "click": { var app = PointerApp(message, query); return Act(message, app, () => Click(message, app)); }
+        case "drag": { var app = PointerApp(message, query); return Act(message, app, () => Drag(message, app)); }
+        case "scroll": { var app = PointerApp(message, query); return Act(message, app, () => Scroll(message, app)); }
+        case "type_text": { var app = Resolve(query, true); return Act(message, app, () => TypeText(message, app, Text(message, "text"))); }
+        case "press_key": { var app = Resolve(query, true); return Act(message, app, () => PressKey(message, app)); }
+        case "set_value": { var app = Resolve(query, true); return Act(message, app, () => SetValue(message, app, index, Text(message, "value"))); }
         case "select_text": {
           var app = Resolve(query, true); Dictionary<string, object> selected = null;
-          var done = (Dictionary<string, object>)Act(app, () => { selected = (Dictionary<string, object>)SelectText(message, app); return "background"; });
+          var done = (Dictionary<string, object>)Act(message, app, () => { selected = (Dictionary<string, object>)SelectText(message, app); return "background"; });
           selected["how"] = done["how"];
           return selected;
         }
-        case "secondary": { var app = Resolve(query, true); return Act(app, () => Secondary(app, index, Text(message, "action"))); }
+        case "secondary": { var app = Resolve(query, true); return Act(message, app, () => Secondary(app, index, Text(message, "action"))); }
         case "clipboard_get": return ClipboardGet();
         case "clipboard_set": return ClipboardSet(Text(message, "text"), Text(message, "html"));
         case "is_loading": { var app = Running(query); return Map("loading", app != null && Loading(app)); }

@@ -98,6 +98,7 @@ try {
   await pause(300);
   const covered = photo("covered");
   check("another window covers it", pixel(covered, tip()).every((v) => v < 110), pixel(covered, tip()));
+  check("the front window took its own pointer along", green(pixel(covered, [otherTip[0] - 420, otherTip[1]])));
   fig.send("home");
   const old = tip();
   maple.send("move");

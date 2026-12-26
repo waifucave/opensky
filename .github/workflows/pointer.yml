@@ -47,3 +47,51 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+  windows:
+    name: Windows pointer
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/pointer/desktop.mjs pointer
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pointer-windows
+          path: |
+            pointer/*.png
+            pointer/*.jsonl
+  linux:
+    name: X11 ${{ matrix.compositor }} compositor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        compositor: [with, without]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb openbox picom xdotool xclip x11-utils libxss1 libxcomposite1 dbus-x11 at-spi2-core python3-gi python3-gi-cairo python3-xlib gir1.2-atspi-2.0 gir1.2-gtk-3.0 >/dev/null
+      - run: |
+          cat > "$RUNNER_TEMP/session.sh" <<'S'
+          openbox >/dev/null 2>&1 &
+          if [ "$COMPOSITOR" = with ]; then picom --backend xrender >/dev/null 2>&1 & fi
+          sleep 2
+          node scripts/pointer/desktop.mjs pointer
+          S
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/session.sh"
+        env:
+          COMPOSITOR: ${{ matrix.compositor }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pointer-linux-${{ matrix.compositor }}
+          path: |
+            pointer/*.png
+            pointer/*.jsonl

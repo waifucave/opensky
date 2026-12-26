@@ -7118,8 +7118,11 @@ private final class AppPointer {
             if name == "AXMenuClosed" { self?.menu = false }
             self?.place()
         }
-        watch.watch(element, ["AXMoved", "AXResized", "AXWindowMiniaturized", "AXWindowDeminiaturized", "AXUIElementDestroyed"])
-        watch.watch(AXUIElementCreateApplication(pid), ["AXMenuOpened", "AXMenuClosed", "AXMainWindowChanged"])
+        // AppKit announces a window move separately from an element move.
+        // Some toolkits only publish the notification on the application.
+        let geometry = ["AXWindowMoved", "AXWindowResized", "AXWindowMiniaturized", "AXWindowDeminiaturized"]
+        watch.watch(element, geometry + ["AXMoved", "AXResized", "AXUIElementDestroyed"])
+        watch.watch(AXUIElementCreateApplication(pid), geometry + ["AXMenuOpened", "AXMenuClosed", "AXMainWindowChanged"])
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
                      NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,

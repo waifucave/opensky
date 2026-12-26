@@ -18,6 +18,7 @@ import base64
 import ctypes
 import ctypes.util
 import glob
+import importlib.util
 import json
 import os
 import queue
@@ -1428,6 +1429,7 @@ class Pill:
         self.answers = queue.Queue()
         self.window = 0
         self.off = False
+        self.pointers = {}
 
     def start(self):
         if wayland():
@@ -1466,6 +1468,7 @@ class Pill:
             if child is not self.child:
                 return
             self.shown, self.window = False, 0
+            self.pointers = {}
             owner = self.owner
             if owner:
                 self.lost_owner = max(self.lost_owner, owner)
@@ -1520,6 +1523,23 @@ class Pill:
                         return answer
             self.end()
         return {"windows": []}
+
+    def pointer(self, event, ref=None):
+        if not event or wayland() or not display():
+            return
+        if ref:
+            event = {**event, "window": ref}
+        if not self.pointers and not event.get("window"):
+            return
+        try:
+            if self.child is None and (not importlib.util.find_spec("Xlib") or not importlib.util.find_spec("cairo")):
+                return
+            if self.start():
+                reply = self.tell(pointer=event)
+                if reply.startswith("{"):
+                    self.pointers = json.loads(reply)
+        except (OSError, ValueError):
+            pass
 
     def hide(self):
         self.owner = 0
@@ -1594,6 +1614,255 @@ def pill_colors(given):
         keep -= 0.02
         ground = [int(value * keep) for value in color]
     return ground, (255, 255, 255), light(ground)
+
+
+# X11 can put a popup immediately above the window manager's frame. Observe
+# that frame as well as the client inside it: either can move or disappear.
+# The same GTK process that owns the sign runs these short-lived drawings.
+def pointer_windows(Gdk, GLib, Gtk, dark):
+    import cairo
+    import math
+    from Xlib import X, display as xdisplay, error
+    gi.require_foreign("cairo")
+    link = xdisplay.Display()
+    root = link.screen().root
+    screen = Gdk.Screen.get_default()
+    scale = Gdk.get_default_root_window().get_scale_factor()
+    composited = screen.is_composited() and screen.get_rgba_visual() is not None
+    live = {}
+    paused = False
+
+    def path(c, lines, closed=True):
+        c.new_path()
+        for line in lines:
+            c.move_to(*line[:2])
+            for i in range(2, len(line), 2):
+                c.line_to(*line[i:i+2])
+            if closed:
+                c.close_path()
+
+    class Pointer:
+        def __init__(self, owner, ref):
+            self.owner, self.ref = owner, ref
+            self.target = link.create_resource_object("window", int(ref["id"]))
+            self.frame = self.target
+            while True:
+                parent = self.frame.query_tree().parent
+                if parent == root:
+                    break
+                self.frame = parent
+            for window in (self.target, self.frame):
+                window.change_attributes(event_mask=X.StructureNotifyMask)
+            start = root.translate_coords(self.target, 0, 0)
+            self.dx, self.dy = ref["screenX"] - start.x, ref["screenY"] - start.y
+            self.at = [ref["width"] / 2, ref["height"] / 2]
+            self.popup = Gtk.Window(type=Gtk.WindowType.POPUP)
+            self.popup.set_title("")
+            self.popup.set_accept_focus(False)
+            self.popup.set_focus_on_map(False)
+            self.popup.set_resizable(False)
+            self.popup.set_app_paintable(True)
+            self.popup.set_default_size(104, 104)
+            if composited:
+                self.popup.set_visual(screen.get_rgba_visual())
+            self.popup.realize()
+            self.popup.get_window().set_pass_through(True)
+            self.popup.connect("draw", self.draw)
+            self.layer = link.create_resource_object("window", self.popup.get_window().get_xid())
+            self.timer = self.expiry = 0
+            self.kind = "rest"
+            self.start = 0
+            self.art = {}
+            self.surface = None
+            self.place = None
+
+        def close(self):
+            live.pop(self.owner, None)
+            for timer in (self.timer, self.expiry):
+                if timer:
+                    GLib.source_remove(timer)
+            self.popup.destroy()
+            for item in (self.target, self.frame):
+                if not any(item in (p.target, p.frame) for p in live.values()):
+                    item.change_attributes(event_mask=0, onerror=lambda *_: True)
+            link.flush()
+
+        def expire(self):
+            self.expiry = 0
+            self.close()
+            return False
+
+        def update(self, event):
+            kind = event["kind"]
+            if kind == "think" and time.monotonic() - self.start < 0.48 and self.kind != "wait":
+                return
+            if self.timer:
+                GLib.source_remove(self.timer)
+                self.timer = 0
+            if self.expiry:
+                GLib.source_remove(self.expiry)
+            self.expiry = GLib.timeout_add_seconds(30, self.expire)
+            self.kind, self.start = kind, time.monotonic()
+            self.art.update(event)
+            self.at = event.get("at", self.at)
+            self.animate = Gtk.Settings.get_default().get_property("gtk-enable-animations")
+            self.position()
+            self.tick()
+
+        def position(self):
+            if paused:
+                return
+            try:
+                if self.target.get_attributes().map_state != X.IsViewable:
+                    self.popup.hide()
+                    self.place = None
+                    return
+                origin = root.translate_coords(self.target, 0, 0)
+                box = self.target.get_geometry()
+                x, y = self.at[0] + self.dx, self.at[1] + self.dy
+                if not (0 <= x < box.width and 0 <= y < box.height):
+                    self.popup.hide()
+                    self.place = None
+                    return
+                self.clip = (-x/scale, -y/scale, box.width/scale, box.height/scale)
+                self.sx = -1 if x + 42*scale > box.width and x >= 42*scale else 1
+                self.sy = -1 if y + 42*scale > box.height and y >= 42*scale else 1
+                left, top = round((origin.x + x) / scale) - 52, round((origin.y + y) / scale) - 52
+                # Only the part over the app can have ink. This is the area
+                # to reconstruct from the compositor in a display capture.
+                x1, y1 = max(left, origin.x // scale), max(top, origin.y // scale)
+                x2, y2 = min(left+104, (origin.x+box.width) // scale), min(top+104, (origin.y+box.height) // scale)
+                self.place = [x1, y1, x2-x1, y2-y1]
+                self.popup.move(left, top)
+                self.popup.show()
+                self.popup.get_window().input_shape_combine_region(cairo.Region(), 0, 0)
+                Gdk.Display.get_default().sync()
+                self.layer.configure(sibling=self.frame, stack_mode=X.Above)
+                link.flush()
+                self.render()
+            except error.XError:
+                self.close()
+
+        def draw(self, _, c):
+            c.set_operator(cairo.OPERATOR_SOURCE)
+            if self.surface:
+                c.set_source_surface(self.surface)
+                c.paint()
+            return True
+
+        def tick(self):
+            self.timer = 0
+            if self.owner not in live:
+                return False
+            t = time.monotonic() - self.start
+            duration = {"done": 0.18, "think": 1.4, "type": 1.4, "double": 0.55, "click": 0.42}.get(self.kind, 0.9)
+            if t >= duration:
+                if self.kind == "done":
+                    self.close()
+                    return False
+                self.kind = "rest"
+            else:
+                moving = self.animate and self.place and self.kind in ("click", "double", "right", "think", "done")
+                self.timer = GLib.timeout_add(16 if moving else max(1, math.ceil((duration - t)*1000)), self.tick)
+            if self.place:
+                self.render()
+            return False
+
+        def render(self):
+            self.surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 104*scale, 104*scale)
+            self.surface.set_device_scale(scale, scale)
+            c = cairo.Context(self.surface)
+            c.translate(52, 52)
+            c.rectangle(*self.clip)
+            c.clip()
+            c.set_line_join(cairo.LINE_JOIN_ROUND)
+            c.set_line_cap(cairo.LINE_CAP_ROUND)
+            c.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+            ink, white = (0.08,)*3, (1,)*3
+            hex_color = (dark() and self.art.get("darkColor")) or self.art["color"]
+            color = tuple(int(hex_color[i:i+2], 16)/255 for i in (1, 3, 5))
+            age = time.monotonic() - self.start
+
+            def stroke(rgb, width):
+                c.set_source_rgb(*rgb)
+                c.set_line_width(width)
+                c.stroke_preserve()
+
+            if self.kind in ("click", "double", "right", "drop"):
+                if self.kind == "right":
+                    c.set_dash([3, 4])
+                for i, size in enumerate([18, 12] if self.kind == "double" else [18]):
+                    t = (age - 0.11*i) / 0.42 if self.animate else 0.7
+                    if 0 <= t <= 1:
+                        c.new_path()
+                        c.arc(0, 0, 3 + (size-3)*t, 0, math.tau)
+                        stroke(white, 3.6)
+                        stroke(color, 2)
+                c.set_dash([])
+            c.save()
+            c.scale(self.sx, self.sy)
+            if self.animate and self.kind == "think":
+                c.rotate(0.095 * math.sin(age * math.tau / 1.4) * (1 - age / 1.4))
+            path(c, self.art["outline"])
+            stroke(ink, 2*(self.art["rim"] + self.art["edge"]))
+            stroke(white, 2*self.art["rim"])
+            c.set_source_rgb(*color)
+            c.fill()
+            path(c, self.art["accent"])
+            c.set_source_rgb(*white)
+            c.fill()
+            c.restore()
+            if self.kind != "rest" and self.art["mark"]:
+                c.translate(self.sx*30, self.sy*26)
+                c.arc(0, 0, 10, 0, math.tau)
+                c.set_source_rgb(*((0.74, 0.15, 0.22) if self.kind == "refused" else ink))
+                c.fill_preserve()
+                stroke(white, 1.25)
+                path(c, self.art["mark"], False)
+                stroke(white, 1.9)
+            if not composited:
+                self.popup.get_window().shape_combine_region(Gdk.cairo_region_create_from_surface(self.surface), 0, 0)
+            elif self.animate:
+                self.popup.set_opacity(max(0, 1 - age/0.18) if self.kind == "done" else 1)
+            self.popup.queue_draw()
+
+    def changed(*_):
+        dirty = set()
+        while link.pending_events():
+            event = link.next_event()
+            if event.type in (X.ConfigureNotify, X.MapNotify, X.UnmapNotify, X.DestroyNotify):
+                dirty.add(event.window.id)
+        for p in list(live.values()):
+            if p.target.id in dirty or p.frame.id in dirty:
+                p.position()
+        return True
+
+    GLib.io_add_watch(link.fileno(), GLib.IO_IN, changed)
+
+    def update(event):
+        nonlocal paused
+        kind = event["kind"]
+        if kind in ("pause", "resume"):
+            paused = kind == "pause"
+            for p in list(live.values()):
+                if not paused:
+                    p.position()
+                elif not composited:
+                    p.popup.hide()
+        else:
+            owner, ref = event["id"], event.get("window")
+            p = live.get(owner)
+            if p and (kind == "hide" or (ref and p.ref["id"] != ref["id"])):
+                p.close()
+                p = None
+            if not p and ref and str(ref["id"]).isdigit() and "outline" in event:
+                live[owner] = p = Pointer(owner, ref)
+            if p:
+                p.update(event)
+        Gdk.Display.get_default().sync()
+        return {p.owner: [p.layer.id, p.place if composited or not paused else None] for p in live.values()}
+
+    return update
 
 
 def pill_process():
@@ -1745,8 +2014,18 @@ def pill_process():
     stop.connect("enter-notify-event", lambda *_: stop.get_style_context().add_class("over"))
     stop.connect("leave-notify-event", lambda *_: stop.get_style_context().remove_class("over"))
 
+    pointers = None
+
     def told(line):
+        nonlocal pointers
         message = json.loads(line)
+        if "pointer" in message:
+            try:
+                if pointers is None:
+                    pointers = pointer_windows(Gdk, GLib, Gtk, dark)
+                return say(json.dumps(pointers(message["pointer"])))
+            except Exception:
+                return say("{}")
         if "show" in message:
             state["who"], state["card"] = message["show"], message["show"].get("card")
             look()
@@ -1862,11 +2141,10 @@ def screen_input(message):
     return {"ok": True, "how": "foreground"}
 
 
-def below_the_pill(image, left, top):
+def below_sign(image, left, top, seen):
     """The pill's place in a picture of the screen, filled with what lies under it: a compositor keeps every window whole, also where another covers it. Only what
     windows really show there is put in. Where that leaves anything open (no compositor, the desktop's bare ground, a window that is seen through), the picture
     stays as it is, and the pill's place is returned, in GDK's units on the screen."""
-    seen = pill.place()
     if seen is None:
         return None
     Gdk, GdkX11 = gdk()
@@ -1894,8 +2172,9 @@ def below_the_pill(image, left, top):
     x11.XCloseDisplay(link)
     under = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, wide * scale, high * scale)
     under.fill(0)
+    excluded = {pill.window, *(number for number, _ in pill.pointers.values())}
     for xid in stack:
-        if xid == pill.window:
+        if xid in excluded:
             continue
         window = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), xid)
         if window is None or not window.is_viewable():
@@ -1922,6 +2201,16 @@ def opaque(pixels, width, height, stride):
 
 
 def screen_picture(message):
+    # Freeze placement before reading the stack. Without a compositor the
+    # windows are unmapped and XSync'ed before getting the root pixels.
+    pill.pointer({"kind": "pause"})
+    try:
+        return display_picture(message)
+    finally:
+        pill.pointer({"kind": "resume"})
+
+
+def display_picture(message):
     Gdk, _ = gdk()
     place = message["display"]
     check_display(place)
@@ -1936,7 +2225,10 @@ def screen_picture(message):
     image = Gdk.pixbuf_get_from_window(root, left, top, wide, high)
     if image is None:
         fail("screenshot_failed", "The display could not be pictured")
-    shown = below_the_pill(image, left, top)
+    for _, rect in pill.pointers.values():
+        if rect and below_sign(image, left, top, rect):
+            fail("screenshot_failed", "The window under the attached pointer could not be pictured.")
+    shown = below_sign(image, left, top, pill.place())
     image.new_subpixbuf(x % scale, y % scale, width, height).savev(message["path"], "png", [], [])
     answer = {"path": message["path"], "width": width, "height": height, "fileWritten": True, "area": bool(area)}
     if shown:
@@ -2008,6 +2300,9 @@ def handle(message):
         return screen_info()
     if cmd == "pill":
         return sign_is(message)
+    if cmd == "pointer":
+        pill.pointer(message["pointer"])
+        return {"windows": pill.pointers}
     if cmd == "pill_card":
         pill.card(message.get("card"))
         return {}
@@ -2041,15 +2336,21 @@ def handle(message):
         tree = build_tree(app)
         if tree["windowId"]:
             keep_contents(tree["windowId"])
+            pill.pointer(message.get("pointer"), tree["windowRef"])
         return {"snapshot": tree}
     if cmd == "screenshot":
-        return screenshot(app, message["path"])
+        shot = screenshot(app, message["path"])
+        pill.pointer(message.get("pointer"), shot["windowRef"])
+        return shot
     front = active_window()
     if front and front == window_of(app, title_of(app)):
         leave_to_person()  # the person may be working in this very app
     elif front and in_front["window"] is None:
         in_front.update(window=front, at=time.monotonic())
     gave_way["windows"] = windows_of(app.get("pid"))
+    pointer = message.get("pointer")
+    if pointer and str((pointer.get("window") or {}).get("id")) in gave_way["windows"]:
+        pill.pointer(pointer, message.get("windowRef"))
     if cmd == "select_text":
         return select_text(app, message)
     made["holds"] = None
@@ -2057,6 +2358,8 @@ def handle(message):
         how = click(app, message)
     elif cmd == "drag":
         how = drag(app, message)
+        if pointer:
+            pill.pointer({**pointer, "at": pointer["to"]}, message.get("windowRef"))
     elif cmd == "scroll":
         how = scroll(app, message)
     elif cmd == "type_text":

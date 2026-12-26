@@ -36,6 +36,8 @@ static class Tools {
         bool front = GetForegroundWindow() == form.Handle;
         var now = "{\"active\":" + (front ? "true" : "false") + ",\"key\":" + (front && form.ContainsFocus ? "true" : "false") + ",\"presses\":" + form.Presses + ",\"held\":" + (held ? "true" : "false") + ",\"full\":" + (full ? "true" : "false") + "}";
         if (now != last) { last = now; File.AppendAllText(path, now + "\n"); }
+        if (File.Exists(path + ".move")) { File.Delete(path + ".move"); form.Top += 76; }
+        if (File.Exists(path + ".mini")) { File.Delete(path + ".mini"); form.WindowState = FormWindowState.Minimized; }
         if (File.Exists(path + ".full")) { File.Delete(path + ".full"); form.FormBorderStyle = FormBorderStyle.None; form.Bounds = Screen.PrimaryScreen.Bounds; full = true; }
       };
       form.Shown += (s, e) => { SetForegroundWindow(form.Handle); form.Activate(); timer.Start(); };

@@ -84,10 +84,13 @@ async function readExpected() {
 function readOneLine(socket, timeoutMs) {
   return new Promise((resolve, reject) => {
     let buffer = Buffer.alloc(0);
-    const timer = setTimeout(() => {
+    // The listener can disappear between connect and its first line. Once the socket
+    // closes no line can arrive. Give the same answer as the deadline, immediately.
+    const noLine = () => {
       cleanup();
       reject(Object.assign(new Error("no bridge.hello"), { status: "unverified" }));
-    }, timeoutMs);
+    };
+    const timer = setTimeout(noLine, timeoutMs);
     const onData = (chunk) => {
       buffer = Buffer.concat([buffer, chunk]);
       const index = buffer.indexOf(0x0a);
@@ -106,7 +109,10 @@ function readOneLine(socket, timeoutMs) {
     const cleanup = () => {
       clearTimeout(timer);
       socket.off("data", onData);
+      socket.off("close", noLine);
     };
+    if (socket.destroyed) return noLine();
+    socket.once("close", noLine);
     socket.on("data", onData);
   });
 }
@@ -157,13 +163,17 @@ function connect() {
 async function serveDaemon() {
   const socket = await connect();
   socket.on("error", () => {});
-  const hello = await readOneLine(socket, 10_000);
+  let hello;
   try {
+    hello = await readOneLine(socket, 10_000);
     await verify(socket, hello);
   } catch (error) {
     socket.destroy();
     throw error;
   }
+  // A close during the asynchronous checks has already fired. There is no
+  // connection to announce and no future close event to wait for.
+  if (socket.destroyed) return;
   daemon = socket;
   const relay = createLineParser((line) => {
     if (Buffer.byteLength(line) > OUTBOUND_MAX) {

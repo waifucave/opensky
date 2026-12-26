@@ -262,6 +262,26 @@ test("host rejects an origin that is not on its allowlist", async () => {
   assert.equal(code, 1);
 });
 
+test("a listener gone before its first line ends the wait without announcing a connection", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "osky-early-close-"));
+  const sock = path.join(dir, "browser.sock");
+  const server = net.createServer((socket) => socket.end());
+  await new Promise((resolve) => server.listen(sock, resolve));
+  const child = spawn(process.execPath, [hostScript, DEV_ORIGIN_ARG], {
+    env: hostEnv(sock),
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  const messages = [];
+  child.stdout.on("data", createFrameParser({ onMessage: (message) => messages.push(message) }));
+  try {
+    const status = await waitFor(messages, (message) => message.method === "host.status", 3000);
+    assert.equal(status.params.daemon, "unverified");
+  } finally {
+    child.kill();
+    server.close();
+  }
+});
+
 test("host refuses a runtime whose token does not match", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "osky-unverified-"));
   const sock = path.join(dir, "browser.sock");

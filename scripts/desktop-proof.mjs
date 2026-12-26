@@ -13,6 +13,7 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { ACCESS_META, FREE_NOTICE, KIND_BUSY, createMemoryAccessHost } from "../src/access.mjs";
 import { isOffLimits } from "../src/app-rules.mjs";
+import { pngSize } from "../src/png.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { createSky } from "../src/sky.mjs";
 import { macApps } from "./desktop-proof/mac.mjs";
@@ -421,6 +422,31 @@ try {
     must(readFileSync(personFile, "utf8") === "typed in front", `the box holds: ${readFileSync(personFile, "utf8")}`);
     must(store.cards.filter((card) => card.kind === "foreground").length === 1, "not one foreground card");
     return "the text arrived; one foreground card";
+  });
+  await row("Foreground mode", "locked area, picture point and reset", "foreground", async () => {
+    const { displays, front } = await sky.backend.screenInfo();
+    const x = Math.round(front.window.x + front.window.width / 2) + 10;
+    const y = Math.round(front.window.y + front.window.height / 2) + 5;
+    const index = displays.findIndex((d) => x >= d.x && y >= d.y && x < d.x + d.width && y < d.y + d.height);
+    const display = displays[index];
+    const area = [x - display.x - 60, y - display.y - 40, 120, 80];
+    const first = await js(`await cua.screen.getScreenshot({display:${index},area:[${area}],lock:true})`);
+    const next = await js("await cua.screen.getScreenshot()");
+    for (const result of [first, next]) {
+      must(result.pictures.length === 1 && result.text.includes(`Area [${area}] locked`), "missing locked picture");
+      if (!mac) {
+        const size = pngSize(Buffer.from(result.pictures[0].data, "base64"));
+        must(size.width === 120 && size.height === 80, "incorrect area size");
+      }
+    }
+    const [, w, h, view] = /picture (\d+)x(\d+)\. Points \[x,y,(\d+)\]/.exec(next.text);
+    const click = await js(`await cua.screen.click([${w / 2},${h / 2},${view}])`);
+    must(!click.pictures.length, "an action sent a picture");
+    const cursor = await sky.backend.cursor();
+    must(cursor.X === x && cursor.Y === y, "the pointer missed the area centre");
+    const reset = await js("await cua.screen.getScreenshot({area:null})");
+    must(reset.pictures.length === 1 && reset.text.includes("Area unlocked (reset)"), "lock did not end");
+    return `whole ${Buffer.byteLength(reset.pictures[0].data, "base64")} bytes, area ${w}x${h} ${Buffer.byteLength(next.pictures[0].data, "base64")} bytes, centre hit`;
   });
   for (const [what, code] of [["a long text", "await cua.screen.typeText('x'.repeat(4000));"], ["a key held for nine seconds", "await cua.screen.pressKey('x', { durationMs: 9000 }); await cua.screen.typeText('after');"]]) {
     await row("Foreground mode", `Stop in the middle of ${what}`, "foreground", async () => {

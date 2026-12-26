@@ -217,7 +217,7 @@ class Tab {
 
   async click(target) {
     this.#alive();
-    await this.#refusePicker(target);
+    const node = await this.#checkedClickNode(target);
     if (target?.selector) {
       await this.playwright.click(target.selector, {
         button: mapButton(target.button ?? "left"),
@@ -226,8 +226,6 @@ class Tab {
       return;
     }
     if (target?.element_index != null) {
-      const nodes = await this.#nodes();
-      const node = nodes.find((item) => item.index === target.element_index);
       if (!node) throw new SkyError("element_not_found", `No element_index ${target.element_index}`);
       target = {
         x: node.bounds.x + node.bounds.width / 2,
@@ -263,8 +261,7 @@ class Tab {
       verdict = await this.playwright.evaluate(setFieldBySelector, [target.selector, option, "select"]);
     } else if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
-      const nodes = await this.#nodes();
-      const node = nodes.find((item) => item.index === index);
+      const node = (await this.#nodes(index)).find((item) => item.index === index);
       if (!node) throw new SkyError("element_not_found", `No element_index ${index}`);
       verdict = await this.playwright.evaluate(setFieldAtPoint, [node.bounds.x + node.bounds.width / 2, node.bounds.y + node.bounds.height / 2, option, "select"]);
     } else {
@@ -277,7 +274,8 @@ class Tab {
     throw new SkyError("not_allowed", "That isn't a drop-down OpenSky can choose in; pass the drop-down's selector or snapshot element number.");
   }
 
-  async #refusePicker(target) {
+  // The checked node also supplies the point. Never resolve a number twice or reuse a previous snapshot.
+  async #checkedClickNode(target) {
     if (target?.selector) {
       const facts = await this.playwright.evaluate(fieldFactsBySelector, target.selector).catch(() => null);
       if (facts?.file) throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
@@ -286,9 +284,10 @@ class Tab {
     }
     if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
-      const node = (await this.#nodes()).find((item) => item.index === index);
+      const node = (await this.#nodes(index)).find((item) => item.index === index);
       if (node?.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
       if (node?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+      return node;
     }
   }
 
@@ -346,8 +345,9 @@ class Tab {
     await this.playwright.close();
   }
 
-  async #nodes() {
-    return this.playwright.evaluate(collectNodes);
+  async #nodes(index) {
+    if (index !== undefined && !Number.isInteger(index)) return [];
+    return this.playwright.evaluate(collectNodes, index);
   }
 }
 

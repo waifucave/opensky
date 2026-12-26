@@ -939,12 +939,40 @@ function idRanges(ids) {
   return ranges.join(", ");
 }
 
+function normalizeTree(text) {
+  return String(text ?? "")
+    .replace(/\n+The focused UI element is[\s\S]*$/, "")
+    .replace(/(^|\n)(\t*)\d+\s/g, "$1$2");
+}
+
+// Format the fresh snapshot once. Keep its complete line map (including lines past the
+// budget) only for the duration of this read. No lookup or rendered row survives it.
+export function renderTreeRead(previous, next, options = {}) {
+  return withLookups(() => {
+    const compare = previous?.read && !options.disableDiff;
+    const seen = compare ? new Map() : null;
+    const full = formatTreeAt(next, { ...options, seen });
+    const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
+    const rendered = compare
+      ? diffTreesAt(same ? next : previous.snapshot, next, options, { full, seen })
+      : { kind: "full", text: full };
+    return { full, same, rendered };
+  });
+}
+
 export function diffTrees(previous, next, options = {}) {
   return withLookups(() => diffTreesAt(previous, next, options));
 }
 
-function diffTreesAt(previous, next, options = {}) {
+function diffTreesAt(previous, next, options, current) {
   if (!previous) return { kind: "full", text: formatTree(next, options) };
+  const title = windowTitle(next);
+  const focus = options.omitFocus || !Number.isInteger(next.focusedIndex) ? "" : focusLine(next);
+  const unchanged = () => {
+    const lead = `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.`;
+    return { kind: "diff", text: focus ? `${lead}\n${focus}` : lead };
+  };
+  if (previous === next) return unchanged();
   const oldNodes = annotate(previous.nodes ?? []);
   const newNodes = annotate(next.nodes ?? []);
   const oldByKey = new Map(oldNodes.map((node) => [node.key, node]));
@@ -966,11 +994,8 @@ function diffTreesAt(previous, next, options = {}) {
   const removedVisible = removed.filter((node) => !isEmptyGroup(node));
   const addedVisible = added.filter((node) => !isEmptyGroup(node));
   const changedVisible = changed.filter((item) => !isEmptyGroup(item.node) || !isEmptyGroup(item.prior));
-  const title = windowTitle(next);
-  const focus = options.omitFocus || !Number.isInteger(next.focusedIndex) ? "" : focusLine(next);
   if (!removedVisible.length && !addedVisible.length && !changedVisible.length) {
-    const lead = `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.`;
-    return { kind: "diff", text: focus ? `${lead}\n${focus}` : lead };
+    return unchanged();
   }
   const presentationOnly = !removedVisible.length && !addedVisible.length && changedVisible.every(({ prior, node }) => {
     const fields = changedFields(prior, node);
@@ -988,17 +1013,17 @@ function diffTreesAt(previous, next, options = {}) {
     if (focus) lines.push(focus);
     return { kind: "diff", text: lines.join("\n") };
   }
-  return changesOnly(previous, next, title, focus, options);
+  return changesOnly(previous, next, title, focus, options, current);
 }
 
 // What changed between two lists of one window, line by line as they are printed; the whole list again when that is not
 // clearly shorter. An element keeps its number, so the numbers of what is not repeated still hold.
-function changesOnly(previous, next, title, focus, options) {
-  const was = new Map();
-  const now = new Map();
-  formatTree(previous, { ...options, seen: was });
-  const full = { kind: "full", text: formatTree(next, { ...options, seen: now }) };
+function changesOnly(previous, next, title, focus, options, current) {
+  const now = current?.seen ?? new Map();
+  const full = { kind: "full", text: current?.full ?? formatTree(next, { ...options, seen: now }) };
   if (windowTitle(previous) !== title) return full;
+  const was = new Map();
+  formatTree(previous, { ...options, seen: was });
   const lines = [
     `The following is a diff from the previous accessibility tree for Window: ${JSON.stringify(title)} with ~ and + representing changed and added elements, respectively. Removed elements are summarized by ID range.`,
   ];

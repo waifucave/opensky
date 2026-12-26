@@ -1,6 +1,7 @@
 name: Desktop
 
 on:
+  workflow_call:
   push:
     branches: [main, "lane/like-sky"]
   pull_request:

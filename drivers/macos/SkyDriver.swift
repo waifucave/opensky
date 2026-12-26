@@ -5091,6 +5091,12 @@ func runSelfTest() -> Bool {
         print("self-test \(condition ? "pass" : "FAIL") \(name)")
         if !condition { ok = false }
     }
+    let crop = SCStreamConfiguration()
+    let secondary: [String: Any] = ["x": -1440, "y": -100, "width": 1440, "height": 900,
+        "area": ["x": 51, "y": 17, "width": 300, "height": 200], "output": ["width": 600, "height": 400]]
+    configureScreenPicture(crop, secondary)
+    check("display-local source, sharp output", crop.sourceRect == CGRect(x: 51, y: 17, width: 300, height: 200)
+        && crop.width == 600 && crop.height == 400 && crop.showsCursor && !crop.capturesAudio)
     // A fake clock. `idle` sleeps its full slice unless an event (the window) comes first,
     // the way pump returns early on a notification.
     func windowWait(appearsAt: Double?) -> (ready: Bool, at: Double, checks: Int) {
@@ -6534,6 +6540,19 @@ func rectDictionary(_ rect: CGRect) -> [String: Any] {
     ["x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)]
 }
 
+func screenScale(_ id: CGDirectDisplayID) -> Double {
+    guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return 1 }
+    return Double(mode.pixelWidth) / Double(mode.width)
+}
+
+func screenStillThere(_ place: [String: Any]) -> Bool {
+    let id = CGDirectDisplayID(number(place["id"]) ?? 0)
+    let frame = CGDisplayBounds(id)
+    return CGDisplayIsActive(id) != 0 && number(place["x"]) == Double(frame.minX) && number(place["y"]) == Double(frame.minY)
+        && number(place["width"]) == Double(frame.width) && number(place["height"]) == Double(frame.height)
+        && (number(place["scale"]) ?? 1) == screenScale(id)
+}
+
 func screenInfo() -> [String: Any] {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var count: UInt32 = 0
@@ -6541,6 +6560,7 @@ func screenInfo() -> [String: Any] {
     let displays = ids.prefix(Int(count)).map { id -> [String: Any] in
         var entry = rectDictionary(CGDisplayBounds(id))
         entry["id"] = Int(id)
+        entry["scale"] = screenScale(id)
         entry["main"] = CGDisplayIsMain(id) != 0
         return entry
     }
@@ -6573,6 +6593,21 @@ func screenFilter(_ display: SCDisplay, _ content: SCShareableContent, leavingOu
     SCContentFilter(display: display, excludingWindows: content.windows.filter { numbers.contains(Int($0.windowID)) })
 }
 
+func configureScreenPicture(_ config: SCStreamConfiguration, _ place: [String: Any]) {
+    let output = place["output"] as? [String: Any] ?? place
+    config.width = Int(number(output["width"]) ?? 0)
+    config.height = Int(number(output["height"]) ?? 0)
+    config.showsCursor = true
+    config.capturesAudio = false
+    if let area = place["area"] as? [String: Any] {
+        // ScreenCaptureKit takes points relative to this display, even on a display left of the main one.
+        config.sourceRect = CGRect(x: number(area["x"]) ?? 0, y: number(area["y"]) ?? 0,
+            width: number(area["width"]) ?? 0, height: number(area["height"]) ?? 0)
+        config.scalesToFit = true
+        config.preservesAspectRatio = false
+    }
+}
+
 func screenPicture(_ message: [String: Any]) async -> [String: Any] {
     let place = message["display"] as? [String: Any] ?? [:]
     let path = text(message["path"]) ?? defaultScreenshotPath()
@@ -6585,16 +6620,13 @@ func screenPicture(_ message: [String: Any]) async -> [String: Any] {
             return ["error": "That display is no longer there."]
         }
         let config = SCStreamConfiguration()
-        // One pixel per point, so a place in the picture is the same place on the screen.
-        config.width = width
-        config.height = height
-        config.showsCursor = true
-        config.capturesAudio = false
+        guard screenStillThere(place) else { return ["error": "Display changed. Look at the screen again."] }
+        configureScreenPicture(config, place)
         let filter = screenFilter(display, content, leavingOut: (message["leaveOut"] as? [NSNumber] ?? []).map(\.intValue))
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         guard let data = jpegEncoded(image) else { return ["error": "Could not encode the picture of the screen."] }
         try data.write(to: URL(fileURLWithPath: path))
-        return ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg"]
+        return ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg", "area": place["area"] != nil]
     } catch {
         return ["error": captureFailure(error)]
     }
@@ -6680,6 +6712,9 @@ let helperName: String = {
 }()
 
 func screenInput(_ message: [String: Any]) throws {
+    if let display = message["display"] as? [String: Any], !screenStillThere(display) {
+        try fail("display_changed", "Display changed. Look at the screen again.")
+    }
     guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
     let kind = text(message["kind"]) ?? ""
     let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)

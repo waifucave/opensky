@@ -1,5 +1,6 @@
 import { SkyError } from "../errors.mjs";
 import { solidPng } from "../png.mjs";
+import { sameDisplay } from "../screen-view.mjs";
 import { canonicalAction } from "../tree.mjs";
 
 /** One pixel: what the in-memory apps have for an icon. */
@@ -148,9 +149,13 @@ export function createMemoryBackend() {
       return found ? publicApp(found) : null;
     },
     async screenPicture({ display }) {
-      return { bytes: solidPng(display.width, display.height), width: display.width, height: display.height };
+      const { width, height } = display.output ?? display;
+      return { bytes: solidPng(width, height), width, height, area: display.area };
     },
     async screenInput(act) {
+      if (act.display && !screen.displays.some((display) => sameDisplay(display, act.display))) {
+        throw new SkyError("display_changed", "Display changed. Look at the screen again.");
+      }
       if (screen.personActive > 0) {
         screen.personActive -= 1;
         throw new SkyError("person_active", "The person is using the mouse or keyboard");

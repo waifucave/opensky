@@ -225,14 +225,12 @@ class ExtensionTab {
 
   async click(target) {
     this.#alive();
-    await this.#refusePicker(target);
+    const node = await this.#checkedClickNode(target);
     let point = target;
     if (target?.selector) {
       point = await this.#selectorPoint(target.selector);
       point = { ...point, button: target.button, clickCount: target.clickCount };
     } else if (target?.element_index != null) {
-      const nodes = await this.#nodes();
-      const node = nodes.find((item) => item.index === target.element_index);
       if (!node) throw new SkyError("element_not_found", `No element_index ${target.element_index}`);
       point = {
         x: node.bounds.x + node.bounds.width / 2,
@@ -267,8 +265,7 @@ class ExtensionTab {
       verdict = await this.#eval(`(${setFieldBySelector.toString()})(${JSON.stringify(target.selector)},${JSON.stringify(option)},"select")`);
     } else if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
-      const nodes = await this.#nodes();
-      const node = nodes.find((item) => item.index === index);
+      const node = (await this.#nodes(index)).find((item) => item.index === index);
       if (!node) throw new SkyError("element_not_found", `No element_index ${index}`);
       verdict = await this.#eval(`(${setFieldAtPoint.toString()})(${node.bounds.x + node.bounds.width / 2},${node.bounds.y + node.bounds.height / 2},${JSON.stringify(option)},"select")`);
     } else {
@@ -281,7 +278,8 @@ class ExtensionTab {
     throw new SkyError("not_allowed", "That isn't a drop-down that can be chosen in here; pass the drop-down's selector or snapshot element number.");
   }
 
-  async #refusePicker(target) {
+  // The checked node also supplies the point. Never resolve a number twice or reuse a previous snapshot.
+  async #checkedClickNode(target) {
     if (target?.selector) {
       const facts = await this.#eval(`(${fieldFactsBySelector.toString()})(${JSON.stringify(target.selector)})`);
       if (facts?.file) throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
@@ -290,9 +288,10 @@ class ExtensionTab {
     }
     if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
-      const node = (await this.#nodes()).find((item) => item.index === index);
+      const node = (await this.#nodes(index)).find((item) => item.index === index);
       if (node?.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
       if (node?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+      return node;
     }
   }
 
@@ -532,8 +531,9 @@ class ExtensionTab {
     return point;
   }
 
-  async #nodes() {
-    return await this.#eval(`(${collectNodes.toString()})()`) ?? [];
+  async #nodes(index) {
+    if (index !== undefined && !Number.isInteger(index)) return [];
+    return await this.#eval(`(${collectNodes.toString()})(${index ?? ""})`) ?? [];
   }
 
   #expectLoad() {

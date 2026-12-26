@@ -1172,15 +1172,28 @@ def app_for_window(window):
     return app or {"id": identity(int(pid), ""), "displayName": run(["xdotool", "getwindowname", window], check=False).stdout.strip() or os.path.basename(command[0] if command else ""), "path": " ".join(command), "isRunning": True, "pid": int(pid)}
 
 
-def screen_info():
-    need_pointer()
-    Gdk, _ = gdk()
+def screen_displays():
+    Gdk, GdkX11 = gdk()
     shown = Gdk.Display.get_default()
+    # xdotool and the root pixbuf use device pixels. GDK geometry uses application pixels.
+    scale = Gdk.get_default_root_window().get_scale_factor()
     displays = []
     for index in range(shown.get_n_monitors()):
         monitor = shown.get_monitor(index)
         place = monitor.get_geometry()
-        displays.append({"x": place.x, "y": place.y, "width": place.width, "height": place.height, "main": monitor.is_primary() or shown.get_n_monitors() == 1})
+        displays.append({"id": GdkX11.X11Monitor.get_output(monitor), "x": place.x * scale, "y": place.y * scale,
+                         "width": place.width * scale, "height": place.height * scale, "main": monitor.is_primary() or shown.get_n_monitors() == 1})
+    return displays
+
+
+def check_display(place):
+    if not any(all(place[key] == d[key] for key in ("id", "x", "y", "width", "height")) for d in screen_displays()):
+        fail("display_changed", "Display changed. Look at the screen again.")
+
+
+def screen_info():
+    need_pointer()
+    displays = screen_displays()
     window = active_window()
     app = app_for_window(window)
     front = None
@@ -1195,6 +1208,8 @@ def screen_info():
 def app_at(x, y):
     need_pointer()
     Gdk, _ = gdk()
+    scale = Gdk.get_default_root_window().get_scale_factor()
+    x, y = x / scale, y / scale
     for window in reversed(Gdk.Screen.get_default().get_window_stack() or []):
         place = window.get_frame_extents()
         if place.x <= x < place.x + place.width and place.y <= y < place.y + place.height and window.is_viewable():
@@ -1207,6 +1222,8 @@ def screen_input(message):
     x, y = message.get("x") or 0, message.get("y") or 0
     need_pointer()
     leave_to_person()
+    if message.get("display"):
+        check_display(message["display"])
     there = app_for_window(active_window()) if kind in ("typeText", "pressKey") else app_at(x, y)
     if message.get("expect") and (there is None or there["id"] != message["expect"]):
         fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
@@ -1234,7 +1251,20 @@ def screen_input(message):
 def screen_picture(message):
     Gdk, _ = gdk()
     place = message["display"]
-    return save_picture(Gdk.get_default_root_window(), (int(place["x"]), int(place["y"]), int(place["width"]), int(place["height"])), message["path"])
+    check_display(place)
+    area = place.get("area", {})
+    x, y = place["x"] + area.get("x", 0), place["y"] + area.get("y", 0)
+    width, height = area.get("width", place["width"]), area.get("height", place["height"])
+    root = Gdk.get_default_root_window()
+    scale = root.get_scale_factor()
+    # Round out to GDK units first, then trim any partial unit at the edges.
+    left, top = x // scale, y // scale
+    wide, high = (x + width + scale - 1) // scale - left, (y + height + scale - 1) // scale - top
+    image = Gdk.pixbuf_get_from_window(root, left, top, wide, high)
+    if image is None:
+        fail("screenshot_failed", "The display could not be pictured")
+    image.new_subpixbuf(x % scale, y % scale, width, height).savev(message["path"], "png", [], [])
+    return {"path": message["path"], "width": width, "height": height, "fileWritten": True, "area": bool(area)}
 
 
 def public_app(app):

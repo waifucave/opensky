@@ -48,6 +48,8 @@ export function fieldFactsBySelector(selector) {
 }
 
 export function setFieldBySelector(selector, value, mode) {
+  // Playwright passes one argument to evaluate. The two browser attaches call this directly.
+  if (arguments.length === 1 && Array.isArray(selector)) [selector, value, mode] = selector;
   const isSecure = (element) => {
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
@@ -128,6 +130,7 @@ export function setFieldBySelector(selector, value, mode) {
 }
 
 export function setFieldAtPoint(x, y, value, mode) {
+  if (arguments.length === 1 && Array.isArray(x)) [x, y, value, mode] = x;
   const isSecure = (element) => {
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
@@ -221,7 +224,7 @@ export function focusedSecureField() {
   return isSecure(element) ? "secure" : "";
 }
 
-export function collectNodes() {
+export function collectNodes(onlyIndex) {
   const isSecure = (element) => {
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
@@ -309,6 +312,8 @@ export function collectNodes() {
         role: role || element.tagName.toLowerCase(),
         name: (isSecure(element) ? label : (label || raw)).trim().replace(/\s+/g, " ").slice(0, 160),
         interactive: isInteractive,
+        // The sort compares each row many times. Its ancestors are fixed for this synchronous walk.
+        section: zone(element),
         contentRank: contentRank(element),
       });
     }
@@ -323,7 +328,7 @@ export function collectNodes() {
     if (shown) return shown;
     const heading = (a.role === "h1" ? 0 : 1) - (b.role === "h1" ? 0 : 1);
     if (heading) return heading;
-    const zones = zone(a.element) - zone(b.element);
+    const zones = a.section - b.section;
     if (zones) return zones;
     const ranks = (a.contentRank ?? 3) - (b.contentRank ?? 3);
     if (ranks) return ranks;
@@ -335,7 +340,7 @@ export function collectNodes() {
     kept.pop();
     kept.unshift(missingHeading);
   }
-  return kept.map((item, index) => ({
+  const describe = (item, index) => ({
     index,
     role: item.role,
     name: item.name,
@@ -350,7 +355,12 @@ export function collectNodes() {
       width: Math.round(item.rect.width),
       height: Math.round(item.rect.height),
     },
-  }));
+  });
+  // Number after the same complete, fresh walk and ranking as snapshot(). Only the
+  // requested row needs to cross the browser connection for an indexed act.
+  if (onlyIndex === undefined) return kept.map(describe);
+  if (!Number.isInteger(onlyIndex) || onlyIndex < 0 || onlyIndex >= kept.length) return [];
+  return [describe(kept[onlyIndex], onlyIndex)];
 }
 
 export function paragraphMentions(nodes, subject) {

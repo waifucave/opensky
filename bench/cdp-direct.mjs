@@ -5,6 +5,7 @@
 // --use-mock-keychain and --password-store=basic so the shell never touches the Keychain.
 //   node bench/cdp-direct.mjs --shell <chrome-headless-shell> --page <big.html> [--n 20]
 import { spawn } from "node:child_process";
+import assert from "node:assert/strict";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { createRun, flag, now, refuseIfBusy } from "./lib.mjs";
@@ -14,6 +15,7 @@ const argv = process.argv.slice(2);
 const shell = String(flag(argv, "shell", ""));
 const page = path.resolve(String(flag(argv, "page", "")));
 const N = Number(flag(argv, "n", 20));
+const builtin = flag(argv, "builtin", false);
 if (!existsSync(shell) || !existsSync(page)) {
   console.error("--shell <chrome-headless-shell> and --page <file.html> are required");
   process.exit(2);
@@ -24,6 +26,7 @@ mkdirSync(profile, { recursive: true });
 const run = createRun("cdp-direct", { shell, page, N });
 
 const FLAGS = [
+  ...(builtin ? ["--headless"] : []),
   "--remote-debugging-pipe", `--user-data-dir=${profile}`,
   "--proxy-server=127.0.0.1:9", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
   "--no-first-run", "--no-default-browser-check", "--no-pings", "--disable-background-networking",
@@ -94,8 +97,9 @@ try {
   const version = await send("Browser.getVersion");
   run.row("start: spawn → first DevTools reply (the first run of a fresh binary is cold)", [now() - started], { note: version.product });
   let t = now();
-  const { targetId } = await send("Target.createTarget", { url: "about:blank", width: 1280, height: 800 });
+  const { targetId } = await send("Target.createTarget", { url: "about:blank", ...(builtin ? {} : { width: 1280, height: 800 }) });
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  if (builtin) await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false }, sessionId);
   await send("Page.enable", {}, sessionId);
   run.row("open a tab: createTarget + attach + Page.enable", [now() - t]);
 
@@ -126,6 +130,41 @@ try {
     run.row(label, samples, { bytes, note: `${bytes} reply bytes` });
   };
 
+  if (builtin) {
+    // The real page code and input path, with a direct pipe in place of the MOSS broker.
+    const { BuiltinBrowser } = await import("../src/browser/builtin-client.mjs");
+    const evaluate = async (expression) => {
+      const reply = await send("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+      assert.equal(reply.exceptionDetails, undefined);
+      return reply.result.value;
+    };
+    const browser = new BuiltinBrowser({
+      onRelease() {},
+      async request(method, args) {
+        if (method === "eval") return { value: await evaluate(args.expression) };
+        assert.equal(method, "cdp");
+        return send(args.cdpMethod, args.params, sessionId);
+      },
+    });
+    const tab = browser.tabById(targetId);
+    await evaluate("window.hits = 0; document.querySelector('button').onclick = () => window.hits++; true");
+    const first = await tab.snapshot();
+    const index = Number(first.match(/\[(\d+)\] button "go 0"/)[1]);
+    run.note("builtin snapshot characters", first.length);
+    await measure("builtin snapshot", () => tab.snapshot());
+    await measure("builtin click by number", () => tab.click({ element_index: index }));
+    assert.equal(await evaluate("window.hits"), N);
+    run.note("builtin hits", N);
+    await evaluate("window.hits = 0; document.querySelector('button').onclick = () => { document.querySelector('h1').textContent = 'Result ' + ++window.hits; }; true");
+    let expected = 0;
+    await measure("builtin read, numbered click and verify", async () => {
+      const current = await tab.snapshot();
+      const button = Number(current.match(/\[(\d+)\] button "go 0"/)[1]);
+      await tab.click({ element_index: button });
+      assert.ok((await tab.snapshot()).includes(`h1 "Result ${++expected}"`));
+    });
+    run.note("builtin results verified", expected);
+  }
   await send("Accessibility.enable", {}, sessionId);
   await measure("page read: Accessibility.getFullAXTree", () => send("Accessibility.getFullAXTree", {}, sessionId));
   await measure("page read: DOMSnapshot.captureSnapshot", () => send("DOMSnapshot.captureSnapshot", { computedStyles: [] }, sessionId));

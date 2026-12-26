@@ -384,12 +384,12 @@ export function createDispatch(sky, hooks = {}) {
     return { state, image };
   }
 
-  async function callSky(method, args, query, approved = false) {
+  async function callSky(method, args, query, approved = false, { look = false } = {}) {
     // With a host that asks, every call asks: the host answers at once when it already knows.
     if (args?.app && (!approved || accessNow())) args = { ...args, app: answered(await approve(args.app, method), args.app) };
     sky.touchAppId = null;
     try {
-      const value = await sky[method](args, { look: hooks.host !== HOST_CODEX });
+      const value = await sky[method](args, { look: look && hooks.host !== HOST_CODEX });
       if (args?.app) hooks.acted?.(callerKey(), met.get(String(args.app))?.id ?? args.app);
       if (args?.app) noteApp(sky.touchAppId || sky.lastResolvedAppId || args.app);
       return value;
@@ -525,11 +525,9 @@ export function createDispatch(sky, hooks = {}) {
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
       return { value: { state: state.text, screenshot: image }, emits };
     }
-    if (method === "click") {
-      return answeredAct("click", await callSky("click", { app, ...payload }, app, true));
-    }
-    if (method === "drag") {
-      return answeredAct("drag", await callSky("drag", { app, ...payload }, app, true));
+    if (method === "click" || method === "drag") {
+      // Only a call that reports the observation should wait for it.
+      return answeredAct(method, await callSky(method, { app, ...payload }, app, true, { look: true }));
     }
     if (method === "scroll") {
       await callSky("scroll", { app, ...payload }, app, true);

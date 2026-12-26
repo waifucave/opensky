@@ -13,9 +13,18 @@ async function using(changed, hooks, run) {
   const cua = createDispatch(new Sky(backend), { elicit: async () => true, ...hooks });
   const act = (method, payload = {}) => cua.dispatch("app", { appId: "Notes", method, payload });
   await act("getAXState", { emit: false });
-  await run({ click: () => act("click", { x: 200, y: 20 }), read: () => act("getAXState", { emit: false }), looks });
+  await run({ act, click: () => act("click", { x: 200, y: 20 }), read: () => act("getAXState", { emit: false }), looks });
 }
 const said = (result) => (result.emits ?? []).map((item) => item.text);
+
+test("the focus click before typing skips the window check and preserves the next explicit check", async () => {
+  await using(false, { host: "moss" }, async ({ act, click, looks }) => {
+    assert.deepEqual(said(await act("typeText", { element_index: 1, text: "draft" })), []);
+    assert.deepEqual(looks, [false]);
+    assert.equal(said(await click()).length, 1);
+    assert.deepEqual(looks, [false, true]);
+  });
+});
 
 test("Codex keeps clicks and drags silent without inspecting window changes", async () => {
   const backend = createMemoryBackend();

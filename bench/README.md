@@ -62,4 +62,7 @@ Each per-call number splits into:
 
 The split is exact while one request is in flight (sky sends one at a time). A reply that overlapped another is marked `overlapped`. Without the flag, replies are unchanged. `OPENSKY_TRACE` adds `req`, `treeWalk` and `boot` lines. On the Node side, `createMacosBackend({ onReply })` reports each reply's round trip, parse time and size.
 
-`WAITS.md` is the inventory of every fixed wait. `BROWSER.md` is the browser measurement plan.
+`WAITS.md` is the original inventory of fixed waits. `BROWSER.md` is the browser measurement plan.
+On a dedicated runner, `node bench/cdp-direct.mjs --builtin --shell <chrome> --page <big.html>`
+also measures BuiltinBrowser snapshots and numbered clicks on the phase B table (first button labelled
+`go 0`). This launches Chrome headless and verifies the page received every click.

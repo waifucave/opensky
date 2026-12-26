@@ -7115,7 +7115,7 @@ private final class AppPointer {
     private let watch: AxWatch
     private var observers: [NSObjectProtocol] = []
     private var menuObservers: [NSObjectProtocol] = []
-    private var menuPlacement: Timer?
+    private var frameCommit: Timer?
     private var tick: Timer?
     private var expiry: Timer?
     private var started = 0.0
@@ -7160,7 +7160,8 @@ private final class AppPointer {
                 self?.trackingMenu(name == "AXMenuOpened")
                 return
             }
-            self?.place()
+            self?.place(reorder: name == "AXMainWindowChanged")
+            self?.afterWindowChange()
         }
         // AppKit announces a window move separately from an element move.
         // Some toolkits only publish the notification on the application.
@@ -7180,7 +7181,23 @@ private final class AppPointer {
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
                      NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
                      NSWorkspace.didTerminateApplicationNotification, NSWorkspace.accessibilityDisplayOptionsDidChangeNotification] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.place(reorder: true) })
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.place(reorder: true)
+                self?.afterWindowChange()
+            })
+        }
+    }
+
+    // An AX notification describes the app's new geometry. WindowServer
+    // can still be composing the preceding frame, especially when a menu
+    // closes during a move. Coalesce each burst into one final placement.
+    // There is no repeating observer or window query while at rest.
+    private func afterWindowChange(menuClosing: Bool = false) {
+        guard !closed else { return }
+        frameCommit?.invalidate()
+        let settle = menuClosing ? 0.18 : 1.0 / 30
+        frameCommit = Timer.scheduledTimer(withTimeInterval: settle, repeats: false) { [weak self] _ in
+            self?.place(reorder: true)
         }
     }
 
@@ -7188,19 +7205,15 @@ private final class AppPointer {
         guard !closed, menu || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
         menu = opened
         trace("pointerMenu", "wid=\(wid) opened=\(opened)")
-        menuPlacement?.invalidate()
         place(reorder: true)
-        if opened && panel.level == .normal {
-            // AX can announce tracking before the first menu frame is on screen.
-            menuPlacement = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: false) { [weak self] _ in self?.place(reorder: true) }
-        }
+        afterWindowChange(menuClosing: !opened)
     }
 
     func close() {
         closed = true
         tick?.invalidate()
         expiry?.invalidate()
-        menuPlacement?.invalidate()
+        frameCommit?.invalidate()
         for observer in menuObservers { DistributedNotificationCenter.default().removeObserver(observer) }
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         watch.stop()

@@ -457,8 +457,9 @@ export function createDispatch(sky, hooks = {}) {
     },
     async dispatch(name, args = {}) {
       try {
-        if (moss && !hooks.browserOnly) return await desktopCall(sky, name, args, () => run(name, args));
-        return await run(name, args);
+        const invoke = () => sky.pointer.run(sky, name, args, () => run(name, args));
+        if (moss && !hooks.browserOnly) return await desktopCall(sky, name, args, invoke);
+        return await invoke();
       } catch (error) {
         const app = { getApp: args.target, app: args.appId, computer: args.payload?.app, screen: FOREGROUND_ID }[name];
         if (app == null) throw error;

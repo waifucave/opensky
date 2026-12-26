@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { calls } from "../call-context.mjs";
+import { WHO_META } from "../pill.mjs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
@@ -333,6 +334,7 @@ export async function createReplSession(sky, options = {}) {
   }
 
   async function evaluate(code, evalOptions = {}) {
+    if (evalOptions.meta?.[WHO_META]?.pointer === false) sky.pointer.end();
     if (evalOptions.signal?.aborted) return stoppedResult(0, evalOptions.signal);
     if (closed) throw new Error("OpenSky is closing.");
     if (!worker) {
@@ -518,6 +520,7 @@ export async function createReplSession(sky, options = {}) {
       return run;
     },
     async close() {
+      sky.pointer.end();
       closed = true;
       if (cell && !cell.stopped) cell.stop?.();
       await evalQueue;

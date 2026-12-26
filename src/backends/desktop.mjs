@@ -3,6 +3,7 @@
 // real pointer only in foreground mode). `lastHow` keeps the last one.
 import { SkyError } from "../errors.mjs";
 import { calls } from "../call-context.mjs";
+import { withPointer } from "../pointer.mjs";
 import { pillOf, stopActs } from "./driver-client.mjs";
 
 // Before the first request that needs apps, and again until it says yes, the driver is asked whether it can work here at all. When it
@@ -30,7 +31,7 @@ export function guardReady(client, why) {
 export function createDesktopBackend({ platform, client, combo }) {
   const act = async (cmd, params, timeoutMs) => {
     if (params.keys === "ask") params.editOwner = calls.getStore()?.editOwner;
-    const result = await client.request(cmd, params, timeoutMs);
+    const result = await client.request(cmd, withPointer(cmd, params), timeoutMs);
     if (result?.how) backend.lastHow = result.how;
     return result;
   };
@@ -49,14 +50,14 @@ export function createDesktopBackend({ platform, client, combo }) {
     async appTerminated(app) { return (await client.request("app_terminated", { query: app?.id ?? "" })).terminated === true; },
     async ensureApp(query, options = {}) { return (await client.request("ensure_app", { query, launch: options.launch !== false }, 60000)).app; },
     async tree(app) {
-      const { snapshot } = await client.request("tree", { query: app.id }, 30000);
+      const { snapshot } = await client.request("tree", withPointer("tree", { query: app.id }), 30000);
       // The list says which entry, tab or box is selected or ticked.
       for (const node of snapshot.nodes) if (node.states?.some((state) => state === "selected" || state === "checked")) node.showsSelected = true;
       return snapshot;
     },
     async screenshot({ app, path: file }) {
       try {
-        return await client.request("screenshot", { query: app.id, path: file }, 20000);
+        return await client.request("screenshot", withPointer("screenshot", { query: app.id, path: file }), 20000);
       } catch (error) {
         if (error instanceof SkyError) return { error: error.message };
         throw error;

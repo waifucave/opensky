@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { SkyError } from "../errors.mjs";
 import { desktopOperation } from "../locked-apps.mjs";
 import { toMacCombo } from "../keys.mjs";
+import { withPointer } from "../pointer.mjs";
 import { DriverClient, SocketClient, pillOf, stopActs } from "./driver-client.mjs";
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -143,6 +144,7 @@ export function createMacosBackend(options = {}) {
   // The host may have taken time to answer. Bind ordinary MOSS app work to
   // the unlocked login in which it was requested, including after connecting.
   const unlocked = (cmd, params, timeoutMs) => {
+    params = withPointer(cmd, params);
     const op = desktopOperation();
     return client.request(cmd, op ? { ...params, openStamp: op.stamp } : params, timeoutMs);
   };

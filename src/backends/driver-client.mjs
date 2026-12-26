@@ -193,6 +193,7 @@ export async function stopActs(client) {
 /** The pill that says who is using this computer (../pill.mjs), for a driver that draws one. */
 export function pillOf(client) {
   return {
+    async pointer(pointer) { return client.connected ? client.request("pointer", { pointer }) : {}; },
     // That nobody uses the screen is no reason to start a driver: one that isn't there shows nothing.
     async pill(state) { return state.owner || client.connected ? client.request("pill", state) : { applied: true }; },
     async pillCard(card) { return client.connected ? client.request("pill_card", card ? { card } : {}) : {}; },
@@ -433,7 +434,7 @@ export class SocketClient {
     } catch (error) {
       if (error?.code !== "driver_dropped") throw error;
       // A sign is never shown again by itself: whose the screen is may have changed meanwhile, and nobody would take it away.
-      if (cmd === "pill" && params.owner) throw error;
+      if (cmd === "pointer" || (cmd === "pill" && params.owner)) throw error;
       // The helper may have acted before its reply was lost.
       if (ACTS.has(cmd)) throw new SkyError("driver_dropped", "The helper disconnected. The action may have happened. Look again before retrying.");
       return this.attempt(cmd, params, timeoutMs);

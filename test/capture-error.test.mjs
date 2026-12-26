@@ -52,7 +52,8 @@ test("the mac capture keeps the first ScreenCaptureKit error and crops only that
   assert.match(source, /\(1 << 0\) \| \(1 << 3\)/);
   assert.equal(source.includes("CGWindowListCreateImage("), false);
   const filter = source.slice(source.indexOf("func captureDisplayCrop"), source.indexOf("func captureOne"));
-  assert.match(filter, /if windowOnly \{[\s\S]*including: \[window\][\s\S]*\} else \{[\s\S]*excludingWindows: await pillWindows\(\)/);
+  assert.match(filter, /if windowOnly \{[\s\S]*including: \[window\][\s\S]*\} else \{[\s\S]*excludingWindows: try await signWindows\(\)/);
+  assert.match(source, /func signWindows\(\)[\s\S]*let numbers = pill\.numbers \+ pointers\.numbers/);
   assert.match(source, /optionOnScreenAboveWindow/);
   assert.match(source, /kCGWindowLayer/);
   const body = source.slice(source.indexOf("let cropSource"));

@@ -1,0 +1,151 @@
+// Real clicks, captures and windows. This runs on GitHub's Mac alone.
+import { execFileSync, spawn } from "node:child_process";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { createRun, now } from "../../bench/lib.mjs";
+import { createMacosBackend } from "../../src/backends/macos.mjs";
+import { Sky } from "../../src/sky.mjs";
+import { calls } from "../../src/call-context.mjs";
+import { createDispatch } from "../../src/cua.mjs";
+import { gallery } from "./states.mjs";
+
+if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") throw new Error("A GitHub-hosted runner only");
+const out = path.resolve(process.argv[2]);
+const file = (name) => path.join(out, name);
+mkdirSync(out, { recursive: true });
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const problems = [];
+function check(label, ok, detail = "") {
+  console.log(ok ? "ok" : "NOT", label, detail);
+  if (!ok) problems.push(label);
+}
+async function until(test) {
+  const end = Date.now() + 5000;
+  while (!test() && Date.now() < end) await pause(20);
+  return Boolean(test());
+}
+const binary = process.env.OPENSKY_DRIVER;
+execFileSync(binary, [], { env: { ...process.env, OPENSKY_POINTER_PICTURES: out }, input: JSON.stringify(gallery) });
+execFileSync("swiftc", ["scripts/pointer/stage.swift", "-o", file("Maple")], { stdio: "inherit" });
+copyFileSync(file("Maple"), file("Fig"));
+execFileSync("swiftc", ["scripts/pill/person.swift", "-o", file("person")], { stdio: "inherit" });
+const children = [];
+async function stage(name) {
+  const program = file(name);
+  const child = spawn(program, [], { stdio: ["pipe", "pipe", "inherit"] });
+  children.push(child);
+  const events = [];
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    events.push(JSON.parse(line));
+    writeFileSync(file(name + ".jsonl"), line + "\n", { flag: "a" });
+  });
+  const last = () => events.findLast((event) => event.number);
+  if (!await until(() => last()?.key)) throw new Error(name + " did not open");
+  return { program, events, last, send: (cmd) => child.stdin.write(cmd + "\n") };
+}
+const backend = createMacosBackend({ binary });
+const times = createRun("pointer");
+const person = (...args) => execFileSync(file("person"), args.map(String), { encoding: "utf8" }).trim();
+const photo = (name) => {
+  const to = file(name + ".png");
+  execFileSync("screencapture", ["-x", "-t", "png", to]);
+  return to;
+};
+const orange = ([r,g,b]) => r > 165 && g < 145 && b < 105;
+const green = ([r,g,b]) => g > 120 && g > r + 60 && b < 150;
+const session = (sky, appId, color, dispatch = createDispatch, context = calls) => {
+  const cua = dispatch(sky, { host: "codex", elicit: async () => true });
+  const run = (name, args, pointer = true) => context.run({ meta: { "opensky/who": { color, darkColor: color, pointer } } }, () => cua.dispatch(name, args));
+  return {
+    read: (on) => run("getApp", { target: appId }, on),
+    click: (x, y, on) => run("app", { appId, method: "click", payload: { x, y } }, on),
+    end: () => sky.turnEnded(),
+  };
+};
+
+let earlier;
+try {
+  const maple = await stage("Maple"), fig = await stage("Fig");
+  const { displays: [display] } = await backend.screenInfo();
+  const mouse = await backend.cursor();
+  const pixel = (picture, [x, y], width = display.width) => JSON.parse(person("pixel", picture, x + 6, y + 10, width));
+  const mapSky = new Sky(backend), figSky = new Sky(backend);
+  const first = session(mapSky, maple.program, "#E96214");
+  const second = session(figSky, fig.program, "#16AA70");
+  const x = 132, y = 116;
+  const tip = () => [maple.last().left + x, maple.last().top + y];
+  const frontAt = fig.events.length;
+  await first.read();
+  await second.read();
+  await first.click(x, y);
+  check("the app got the requested click", await until(() => maple.events.some(({ press }) => press?.[0] === x && press[1] === y)), maple.events);
+  await pause(550);
+  const both = photo("two");
+  const other = figSky.trees.get(figSky.lastResolvedAppId).windowRef;
+  const otherTip = [other.screenX + other.width / 2, other.screenY + other.height / 2];
+  check("the pointer stands where the click went", orange(pixel(both, tip())), pixel(both, tip()));
+  check("a second app has its own pointer", green(pixel(both, otherTip)), pixel(both, otherTip));
+  const shot = await backend.screenPicture({ display, path: file("model.jpeg") });
+  check("neither pointer is in the model's picture", shot.path && !orange(pixel(shot.path, tip())) && !green(pixel(shot.path, otherTip)), shot.error);
+  const appShot = await backend.screenshot({ app: { id: maple.program }, path: file("app.jpeg") });
+  check("the app picture has no pointer", appShot.path && !orange(pixel(appShot.path, [x,y], appShot.width)), appShot.error);
+  check("the window in front kept the keys", fig.last().key && fig.events.slice(frontAt).every((e) => e.key !== false));
+  const still = await backend.cursor();
+  check("the person's pointer did not move", still.X === mouse.X && still.Y === mouse.Y);
+  fig.send("cover");
+  if (!await until(() => fig.last().left === maple.last().left)) throw new Error("the covering window did not move");
+  await pause(300);
+  const covered = photo("covered");
+  check("another window covers it", pixel(covered, tip()).every((v) => v < 110), pixel(covered, tip()));
+  fig.send("home");
+  const old = tip();
+  maple.send("move");
+  if (!await until(() => tip()[0] !== old[0] && fig.last().left > 400)) throw new Error("the apps did not move");
+  await pause(350);
+  const moved = photo("moved");
+  check("it goes with the window without another act", orange(pixel(moved, tip())) && !orange(pixel(moved, old)), pixel(moved, tip()));
+  await second.end();
+  await pause(400);
+  const alone = photo("one");
+  check("one agent ending leaves the other", !green(pixel(alone, otherTip)) && orange(pixel(alone, tip())));
+  const before = maple.events.length;
+  person("click", tip()[0] + 6, tip()[1] + 10);
+  check("a person's click goes through the arrow", await until(() => maple.events.slice(before).some((e) => e.press)));
+  person("move", 20, 40);
+  await pause(1100);
+  await first.click(x, y, false);
+  await pause(250);
+  check("the host can turn it off", !orange(pixel(photo("off"), tip())));
+
+  // The same attached app call through dispatch and both actual helpers.
+  // Interleave to keep changes in runner load from favouring one version.
+  const source = (module) => import(path.resolve("before/src/" + module + ".mjs"));
+  const oldSky = await source("sky"), oldBackend = await source("backends/macos");
+  earlier = oldBackend.createMacosBackend({ binary: process.env.BEFORE_DRIVER });
+  const base = session(new oldSky.Sky(earlier), maple.program, "#E96214", (await source("cua")).createDispatch, (await source("call-context")).calls);
+  await base.read();
+  await first.read();
+  const results = [[], []];
+  const clicks = maple.events.filter((e) => e.press).length;
+  for (let i = 0; i < 44; i++) {
+    for (const index of i % 2 ? [1, 0] : [0, 1]) {
+      const t = now();
+      await [base, first][index].click(i % 2 ? x : x + 130, y);
+      if (i >= 4) results[index].push(now() - t);
+    }
+  }
+  check("every measured press reached the app", await until(() => maple.events.filter((e) => e.press).length === clicks + 88));
+  times.row("Attached click before", results[0]);
+  times.row("Attached click with the pointer", results[1]);
+  writeFileSync(file("timings.json"), JSON.stringify(times.rows));
+  maple.send("mini");
+  check("the window minimised", await until(() => maple.last().mini));
+  await pause(700);
+  check("no arrow is left when minimised", !orange(pixel(photo("minimised"), tip())));
+  if (problems.length) throw new Error(problems.join(", "));
+} finally {
+  await earlier?.close();
+  await backend.close();
+  for (const child of children) child.kill();
+}

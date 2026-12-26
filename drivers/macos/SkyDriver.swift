@@ -1985,6 +1985,7 @@ func waitUntil(bound: Double, poll: Double, now: () -> Double, done: () -> Bool,
 }
 
 final class AxSignal {
+    var changed: ((String) -> Void)?
     var fired = 0
 }
 
@@ -2004,9 +2005,11 @@ final class AxWatch {
     func watch(_ element: AXUIElement, _ notifications: [String]) -> Bool {
         if observer == nil {
             var created: AXObserver?
-            let callback: AXObserverCallback = { _, _, _, refcon in
+            let callback: AXObserverCallback = { _, _, name, refcon in
                 guard let refcon else { return }
-                Unmanaged<AxSignal>.fromOpaque(refcon).takeUnretainedValue().fired += 1
+                let signal = Unmanaged<AxSignal>.fromOpaque(refcon).takeUnretainedValue()
+                signal.fired += 1
+                signal.changed?(name as String)
             }
             let error = spanned(.ax) { AXObserverCreate(pid, callback, &created) }
             guard error == .success, let created else { return false }
@@ -2399,8 +2402,11 @@ func dragSteps(_ from: CGPoint, _ to: CGPoint, steps: Int, edge: Double, interva
     hold(edge)
 }
 
-func dragInApp(_ from: CGPoint, _ to: CGPoint, _ address: WindowAddress) {
-    dragSteps(from, to, steps: 12, edge: 0.05, interval: 0.015) { mouse($0, $1, .left, address) }
+private func dragInApp(_ from: CGPoint, _ to: CGPoint, _ address: WindowAddress, _ pointer: AppPointer?) {
+    dragSteps(from, to, steps: 12, edge: 0.05, interval: 0.015) { kind, point in
+        pointer?.drag(point, up: kind == .leftMouseUp)
+        mouse(kind, point, .left, address)
+    }
 }
 
 /// The smallest element under a point that takes a click is clicked.
@@ -4750,6 +4756,7 @@ func cgWindowTitle(_ record: [String: Any]) -> String {
 }
 
 func isIgnoredCover(_ record: [String: Any], _ frame: CGRect) -> Bool {
+    if pointers.numbers.contains(Int(cgWindowID(record))) { return true }
     let owner = cgOwnerName(record).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let name = cgWindowTitle(record).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if owner == "dock" || name == "dock" { return true }
@@ -4875,11 +4882,13 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
 
 @MainActor
 func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ windowOnly: Bool) async throws -> CGImage {
+    if !windowOnly { pointers.beginPicture() }
+    defer { if !windowOnly { pointers.endPicture() } }
     let filter: SCContentFilter
     if windowOnly {
         filter = SCContentFilter(display: display, including: [window])
     } else {
-        filter = SCContentFilter(display: display, excludingWindows: await pillWindows())
+        filter = SCContentFilter(display: display, excludingWindows: try await signWindows())
     }
     let config = SCStreamConfiguration()
     config.preservesAspectRatio = true
@@ -6932,6 +6941,436 @@ func setOverlay(_ active: Bool) {
     overlayPanel?.orderFrontRegardless()
 }
 
+// MARK: - The attached pointer
+
+// AppKit needs launching once, whichever of the two signs is first.
+private let startSigns: Void = {
+    NSApplication.shared.setActivationPolicy(.accessory)
+    NSApplication.shared.finishLaunching()
+}()
+
+private func pointerPath(_ raw: Any?, closed: Bool) -> CGPath {
+    let path = CGMutablePath()
+    for line in raw as? [[NSNumber]] ?? [] where line.count >= 4 && line.count.isMultiple(of: 2) {
+        path.move(to: CGPoint(x: line[0].doubleValue, y: line[1].doubleValue))
+        for i in stride(from: 2, to: line.count, by: 2) {
+            path.addLine(to: CGPoint(x: line[i].doubleValue, y: line[i+1].doubleValue))
+        }
+        if closed { path.closeSubpath() }
+    }
+    return path
+}
+
+private func pointerPoint(_ raw: Any?) -> CGPoint? {
+    guard let pair = raw as? [NSNumber], pair.count == 2 else { return nil }
+    return CGPoint(x: pair[0].doubleValue, y: pair[1].doubleValue)
+}
+
+private final class PointerView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
+    var outline: CGPath = CGMutablePath(), accent: CGPath = CGMutablePath(), mark: CGPath = CGMutablePath()
+    var color = NSColor.black
+    var edge: CGFloat = 0, rim: CGFloat = 0
+    var kind = "rest"
+    var reduce = false, contrast = false
+    var age = 0.0
+    var trail = CGPoint.zero
+    var clip = CGRect(x: -52, y: -52, width: 104, height: 104)
+    var flipX: CGFloat = 1, flipY: CGFloat = 1
+    var tip = CGPoint(x: 52, y: 52)
+
+    func setArt(_ event: [String: Any], dark: Bool) {
+        outline = pointerPath(event["outline"], closed: true)
+        accent = pointerPath(event["accent"], closed: true)
+        edge = CGFloat(number(event["edge"]) ?? 0.65)
+        rim = CGFloat(number(event["rim"]) ?? 1.25)
+        let ink = (dark ? text(event["darkColor"]) : nil) ?? text(event["color"]) ?? PillWho().color
+        color = pillColor(ink) ?? pillColor(PillWho().color)!
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let c = NSGraphicsContext.current?.cgContext else { return }
+        c.clear(bounds)
+        c.saveGState()
+        defer { c.restoreGState() }
+        c.translateBy(x: tip.x, y: tip.y)
+        c.clip(to: clip)
+        c.setLineCap(.round)
+        c.setLineJoin(.round)
+        let black = NSColor(white: 0.075, alpha: 1).cgColor
+        let white = NSColor.white.cgColor
+        let ink = color.cgColor
+        let pressed = ["click", "double", "right", "drop"].contains(kind)
+        func stroke(_ path: CGPath, _ color: CGColor, _ width: CGFloat) {
+            c.addPath(path)
+            c.setStrokeColor(color)
+            c.setLineWidth(width)
+            c.strokePath()
+        }
+        if !reduce && age < 0.18 && trail != .zero {
+            // A short wake curls into the new point. The tip is already there.
+            let fraction = 1 - age / 0.18
+            let path = CGMutablePath()
+            path.move(to: .zero)
+            path.addQuadCurve(to: CGPoint(x: trail.x * fraction, y: trail.y * fraction),
+                              control: CGPoint(x: (trail.x * 0.5 - trail.y * 0.14) * fraction, y: (trail.y * 0.5 + trail.x * 0.14) * fraction))
+            c.setAlpha(0.7 * fraction)
+            stroke(path, white, 3.5)
+            stroke(path, ink, 2)
+            c.setAlpha(1)
+        }
+        if pressed {
+            func ripple(_ t: Double, _ end: CGFloat) {
+                guard t >= 0 && t < 0.42 else { return }
+                let p = reduce ? 0.6 : t / 0.42
+                let r = 3 + (end - 3) * (1 - pow(1 - p, 2))
+                let ring = CGPath(ellipseIn: CGRect(x: -r, y: -r, width: 2*r, height: 2*r), transform: nil)
+                c.setAlpha(reduce ? 1 : 1 - p * p)
+                if kind == "right" { c.setLineDash(phase: 0, lengths: [3, 4]) }
+                stroke(ring, white, contrast ? 5 : 3.6)
+                stroke(ring, ink, contrast ? 3 : 2)
+                c.setLineDash(phase: 0, lengths: [])
+                c.setAlpha(1)
+            }
+            ripple(age, 18)
+            if kind == "double" { ripple(reduce ? age : age - 0.11, 12) }
+        }
+        c.saveGState()
+        c.scaleBy(x: flipX, y: flipY)
+        if !reduce {
+            if kind == "think" { c.rotate(by: sin(age * .pi * 2 / 1.4) * 0.095 * (1 - age / 1.4)) }
+            let press = kind == "double" && age >= 0.11 ? age - 0.11 : age
+            let scale = kind == "drag" ? 0.91 : pressed && press < 0.18 ? 1 - 0.14 * sin(press * .pi / 0.18) : 1
+            if age < 0.18 { c.rotate(by: -trail.x * flipX * 0.003 * (1 - age / 0.18)) }
+            c.scaleBy(x: scale, y: scale)
+        }
+        let border = contrast ? rim + 0.5 : rim
+        stroke(outline, black, 2 * (edge + border))
+        stroke(outline, white, 2 * border)
+        c.addPath(outline)
+        c.setFillColor(ink)
+        c.fillPath(using: .evenOdd)
+        c.addPath(accent)
+        c.setFillColor(white)
+        c.fillPath(using: .evenOdd)
+        c.restoreGState()
+        if !mark.isEmpty {
+            c.translateBy(x: flipX * 30, y: flipY * 26)
+            let badge = CGRect(x: -10, y: -10, width: 20, height: 20)
+            c.setFillColor(kind == "refused" ? NSColor(srgbRed: 0.74, green: 0.15, blue: 0.22, alpha: 1).cgColor : black)
+            c.fillEllipse(in: badge)
+            c.setStrokeColor(white)
+            c.setLineWidth(contrast ? 2 : 1.25)
+            c.strokeEllipse(in: badge)
+            stroke(mark, white, contrast ? 2.4 : 1.9)
+        }
+    }
+}
+
+private final class PointerPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    override func isAccessibilityElement() -> Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+private final class AppPointer {
+    let id: String
+    let wid: CGWindowID
+    let pid: pid_t
+    let view = PointerView(frame: CGRect(x: 0, y: 0, width: 104, height: 104))
+    let panel: PointerPanel
+    private let watch: AxWatch
+    private var observers: [NSObjectProtocol] = []
+    private var tick: Timer?
+    private var expiry: Timer?
+    private var started = 0.0
+    private var point: CGPoint?
+    private var journey: (from: CGPoint, to: CGPoint, duration: Double)?
+    private var frame = CGRect.zero
+    private var closed = false
+    private var shown = false
+    private var menu = false
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    init(_ id: String, _ pid: pid_t, _ wid: CGWindowID, _ element: AXUIElement) {
+        self.id = id
+        self.pid = pid
+        self.wid = wid
+        watch = AxWatch(pid)
+        _ = startSigns
+        panel = PointerPanel(contentRect: view.bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.level = .normal
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.contentView = view
+        // Track the actual window, never the next key window of this app.
+        watch.signal.changed = { [weak self] name in
+            if name == "AXMenuOpened" { self?.menu = true }
+            if name == "AXMenuClosed" { self?.menu = false }
+            self?.place()
+        }
+        watch.watch(element, ["AXMoved", "AXResized", "AXWindowMiniaturized", "AXWindowDeminiaturized", "AXUIElementDestroyed"])
+        watch.watch(AXUIElementCreateApplication(pid), ["AXMenuOpened", "AXMenuClosed", "AXMainWindowChanged"])
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
+                     NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
+                     NSWorkspace.didTerminateApplicationNotification, NSWorkspace.accessibilityDisplayOptionsDidChangeNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.place() })
+        }
+    }
+
+    func close() {
+        closed = true
+        tick?.invalidate()
+        expiry?.invalidate()
+        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        watch.stop()
+        panel.orderOut(nil)
+        panel.close()
+    }
+
+    func place() {
+        guard !closed else { return }
+        if pointers.deferPlacement(id) { return }
+        guard let record = cgWindowRecord(wid), (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              cgOnScreen(record), let bounds = cgBounds(record[kCGWindowBounds as String]), !bounds.isEmpty,
+              !NSScreen.screens.isEmpty else {
+            panel.orderOut(nil)
+            shown = false
+            return
+        }
+        frame = bounds
+        view.reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        view.contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        if point == nil { point = CGPoint(x: bounds.width / 2, y: bounds.height / 2) }
+        position()
+    }
+
+    private func position() {
+        guard let point, let main = NSScreen.screens.first, !closed, !pointers.deferPlacement(id) else { return }
+        let at = CGPoint(x: frame.minX + point.x, y: frame.minY + point.y)
+        guard frame.contains(at) else { panel.orderOut(nil); shown = false; return }
+        let origin = CGPoint(x: floor(at.x) - 52, y: main.frame.maxY - floor(at.y) - 52)
+        view.tip = CGPoint(x: 52 + at.x - floor(at.x), y: 52 + at.y - floor(at.y))
+        view.clip = frame.offsetBy(dx: -at.x, dy: -at.y)
+        view.flipX = point.x + 42 > frame.width && point.x >= 42 ? -1 : 1
+        view.flipY = point.y + 42 > frame.height && point.y >= 42 ? -1 : 1
+        panel.setFrameOrigin(origin)
+        view.display()
+        // Normal level, immediately above the target. Windows in front cover
+        // even part of the drawing without any sampling of their contents.
+        var above = wid
+        if menu, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+           let list = CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow, wid) as? [[String: Any]],
+           let item = list.first(where: { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+               (cgLayer($0) ?? 0) >= NSWindow.Level.popUpMenu.rawValue && cgBounds($0[kCGWindowBounds as String])?.contains(at) == true }) {
+            above = cgWindowID(item)
+        }
+        panel.level = above == wid ? .normal : .popUpMenu
+        panel.order(.above, relativeTo: Int(above))
+        shown = true
+    }
+
+    func update(_ event: [String: Any]) {
+        guard !closed, let kind = text(event["kind"]) else { return }
+        if event["outline"] != nil {
+            view.setArt(event, dark: NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        }
+        expiry?.invalidate()
+        if kind != "done" {
+            expiry = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in self?.update(["kind": "done"]) }
+        }
+        if kind == "think" && shown && now - started < 0.48 && !["think", "wait", "rest", "done"].contains(view.kind) { return }
+        tick?.invalidate()
+        journey = nil
+        view.trail = .zero
+        if let next = pointerPoint(event["at"]) {
+            if let point, shown {
+                let dx = point.x - next.x, dy = point.y - next.y
+                let s = min(1, 38 / max(1, hypot(dx, dy)))
+                view.trail = CGPoint(x: dx * s, y: dy * s)
+                if kind == "move" && !view.reduce && hypot(dx, dy) > 2 {
+                    journey = (point, next, min(0.32, 0.10 + hypot(dx, dy) / 2600))
+                }
+            }
+            if journey == nil { point = next }
+        }
+        view.kind = kind
+        view.mark = pointerPath(event["mark"], closed: false)
+        started = now
+        view.age = 0
+        let appear = !shown
+        panel.alphaValue = kind == "done" ? 1 : appear ? 0.45 : 1
+        place()
+        draw(appear)
+    }
+
+    // Only the live drag advances the pointer. Neither a dropped frame nor a
+    // stopped act can leave a second, queued drag playing behind the real one.
+    func drag(_ at: CGPoint, up: Bool) {
+        guard !closed, view.kind == "drag" else { return }
+        let next = CGPoint(x: at.x - frame.minX, y: at.y - frame.minY)
+        point = next
+        if up { update(["kind": "drop"]); return }
+        if shown && !view.reduce { position() }
+    }
+
+    private func draw(_ appear: Bool) {
+        guard !closed else { return }
+        let t = now - started
+        view.age = t
+        if let trip = journey {
+            let p = view.reduce ? 1 : 1 - pow(max(0, 1 - t / trip.duration), 3)
+            let dx = trip.to.x - trip.from.x, dy = trip.to.y - trip.from.y
+            let length = hypot(dx, dy)
+            let arc = length < 120 ? 0 : min(0.3, 120 / length) * p * (1 - p)
+            point = CGPoint(x: min(frame.width - 1, max(0, trip.from.x + dx * p - dy * arc)),
+                            y: min(frame.height - 1, max(0, trip.from.y + dy * p + dx * arc)))
+            if shown { position() }
+            if p >= 1 { journey = nil }
+        }
+        let done = view.kind == "done"
+        let duration = done ? 0.2 : view.kind == "think" || view.kind == "type" ? 1.4 : view.kind == "double" ? 0.54 : view.mark.isEmpty ? 0.42 : 0.9
+        if t >= duration {
+            if done { pointers.remove(id); return }
+            if !view.reduce && !["think", "wait", "refused", "rest", "drag"].contains(view.kind) {
+                view.kind = "think"
+                view.mark = CGMutablePath()
+                view.trail = .zero
+                started = now
+                draw(false)
+                return
+            }
+            view.mark = CGMutablePath()
+            view.kind = "rest"
+            view.trail = .zero
+            panel.alphaValue = 1
+            if shown { view.display() }
+            tick = nil
+            return
+        }
+        panel.alphaValue = done ? 1 - t / duration : appear ? min(1, 0.45 + t * 4) : 1
+        if shown { view.display() }
+        let pulse = ["click", "right", "drop", "double"].contains(view.kind)
+        let changes = done || (appear && t < 0.15) || journey != nil || (!view.reduce && (view.kind == "think" || t < 0.18 && view.trail != .zero || pulse && t < (view.kind == "double" ? 0.54 : 0.42)))
+        let delay = shown && changes ? 1.0 / 60 : duration - t
+        tick = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in self?.draw(appear) }
+    }
+}
+
+private final class AppPointers {
+    private var items: [String: AppPointer] = [:]
+    // A display capture's exclusion list is a snapshot. Don't order a new
+    // pointer onto the display between taking that list and getting pixels.
+    private var pictures = 0
+    private var pending = Set<String>()
+    func beginPicture() { pictures += 1 }
+    func deferPlacement(_ id: String) -> Bool {
+        guard pictures > 0 else { return false }
+        pending.insert(id)
+        return true
+    }
+    func endPicture() {
+        pictures -= 1
+        if pictures == 0 {
+            for id in pending { items[id]?.place() }
+            pending.removeAll()
+        }
+    }
+    var numbers: [Int] { items.values.map { $0.panel.windowNumber } }
+    func remove(_ id: String) { items.removeValue(forKey: id)?.close() }
+    func clear() { for id in Array(items.keys) { remove(id) } }
+
+    @discardableResult
+    func show(_ message: [String: Any], _ element: AXUIElement, _ reference: Any?, at: CGPoint? = nil) -> AppPointer? {
+        guard var event = message["pointer"] as? [String: Any], let id = text(event["id"]),
+              let ref = reference as? [String: Any], let wid = (ref["id"] as? NSNumber)?.uint32Value, wid != 0,
+              let pid = (ref["pid"] as? NSNumber)?.int32Value, pid > 0 else { return nil }
+        if items[id]?.wid != wid || items[id]?.pid != pid {
+            remove(id)
+            items[id] = AppPointer(id, pid, wid, element)
+        }
+        if let at { event["at"] = [at.x - (number(ref["screenX"]) ?? 0), at.y - (number(ref["screenY"]) ?? 0)] }
+        items[id]?.update(event)
+        return items[id]
+    }
+
+    func signal(_ message: [String: Any]) {
+        guard let event = message["pointer"] as? [String: Any], let id = text(event["id"]) else { return }
+        if let ref = event["window"] as? [String: Any],
+           items[id]?.wid != (ref["id"] as? NSNumber)?.uint32Value || items[id]?.pid != (ref["pid"] as? NSNumber)?.int32Value { return }
+        if text(event["kind"]) == "hide" { remove(id) }
+        else { items[id]?.update(event) }
+    }
+}
+private let pointers = AppPointers()
+
+private func editingTree(_ message: [String: Any], _ app: NSRunningApplication) throws -> ActionTree {
+    let tree = try ActionTree.forAction(app)
+    if let event = message["pointer"] as? [String: Any], let ref = event["window"] as? [String: Any],
+       let window = try? tree.keyWindow(), let wid = axWindowID(window.element),
+       Int(wid) == whole(ref["id"]), Int(app.processIdentifier) == whole(ref["pid"]) {
+        pointers.show(message, window.element, ref)
+    }
+    return tree
+}
+
+// The same view and paths as the live pointer, at two pixels per point.
+// The fixture supplies the state names, ink and sample time, never an app.
+private func pointerPictures(_ folder: String) throws {
+    let events = try JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as! [[String: Any]]
+    let size = CGSize(width: 5 * 124, height: 128 * ((events.count + 4) / 5))
+    for variant in ["light", "dark", "reduced", "contrast"] {
+        let dark = variant == "dark"
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2, bitsPerSample: 8,
+                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        bitmap.size = size
+        NSGraphicsContext.saveGraphicsState()
+        let context = NSGraphicsContext(bitmapImageRep: bitmap)!
+        NSGraphicsContext.current = context
+        let c = context.cgContext
+        let ground = NSColor(white: dark ? 0.13 : 0.96, alpha: 1)
+        ground.setFill()
+        CGRect(origin: .zero, size: size).fill()
+        for (i, event) in events.enumerated() {
+            let view = PointerView(frame: CGRect(x: 0, y: 0, width: 104, height: 104))
+            view.setArt(event, dark: dark)
+            view.kind = text(event["kind"])!
+            view.reduce = variant == "reduced"
+            view.contrast = variant == "contrast"
+            view.mark = pointerPath(event["mark"], closed: false)
+            view.age = number(event["age"]) ?? 0.17
+            if view.kind == "move" { view.trail = CGPoint(x: -38, y: 20) }
+            let x = CGFloat(i % 5) * 124, y = size.height - CGFloat(i / 5 + 1) * 128
+            c.saveGState()
+            c.translateBy(x: x + 4, y: y + 122)
+            c.scaleBy(x: 1, y: -1)
+            c.setAlpha(view.kind == "appear" ? 0.60 : view.kind == "done" ? 0.32 : 1)
+            view.draw(view.bounds)
+            c.restoreGState()
+            let label = (text(event["label"]) ?? view.kind) as NSString
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                                                        .foregroundColor: NSColor(white: dark ? 0.92 : 0.21, alpha: 1)]
+            label.draw(at: CGPoint(x: x + 62 - label.size(withAttributes: attrs).width / 2, y: y + 9), withAttributes: attrs)
+        }
+        // Composite the transparent cells over the chosen ground.
+        c.setBlendMode(.destinationOver)
+        ground.setFill()
+        CGRect(origin: .zero, size: size).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent(variant + ".png"))
+    }
+}
+
 // MARK: - The pill: who is using this computer
 
 /// Who the pill names, and in what colour. The host hands over both; without them it is OpenSky, in blue.
@@ -7198,8 +7637,7 @@ final class Pill {
 
     private func show(_ who: PillWho, seconds: Double, on display: CGDirectDisplayID?, card: CGRect?) {
         if words == nil {
-            NSApplication.shared.setActivationPolicy(.accessory)
-            NSApplication.shared.finishLaunching()
+            _ = startSigns
             words = panel(view, letsThrough: true)
             stop = panel(stopView, letsThrough: false)
             stopView.pressed = { [weak self] in self?.press() }
@@ -7312,10 +7750,13 @@ func pillCard(_ value: Any?) -> CGRect? {
     return CGRect(x: x, y: y, width: width, height: height)
 }
 
-/// The windows of the pill, for a filter that wants them as ScreenCaptureKit's own.
-func pillWindows() async -> [SCWindow] {
-    let numbers = pill.numbers
-    guard !numbers.isEmpty, let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return [] }
+/// All our signs including the attached pointers. The caller only needs
+/// this list for the display fallback, never for a single-window capture.
+@MainActor
+func signWindows() async throws -> [SCWindow] {
+    let numbers = pill.numbers + pointers.numbers
+    guard !numbers.isEmpty else { return [] }
+    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     return content.windows.filter { numbers.contains(Int($0.windowID)) }
 }
 
@@ -7439,9 +7880,10 @@ func appAt(_ point: CGPoint) -> NSRunningApplication? {
     var hit: AXUIElement?
     let wide = AXUIElementCreateSystemWide()
     if AXUIElementCopyElementAtPosition(wide, Float(point.x), Float(point.y), &hit) == .success, let hit {
-        if let app = NSRunningApplication(processIdentifier: elementPid(hit)) { return app }
+        if elementPid(hit) != getpid(), let app = NSRunningApplication(processIdentifier: elementPid(hit)) { return app }
     }
     for record in cgWindowList() where cgOnScreen(record) && cgLayer(record) == 0 {
+        if pointers.numbers.contains(Int(cgWindowID(record))) { continue }
         guard let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.contains(point) else { continue }
         if let pid = record[kCGWindowOwnerPID as String] as? pid_t { return NSRunningApplication(processIdentifier: pid) }
     }
@@ -7451,7 +7893,7 @@ func appAt(_ point: CGPoint) -> NSRunningApplication? {
 /// What a picture of a whole display shows: everything on it but the windows with these numbers, which the host named as its own small window over
 /// the person's screen, and the pill's. A number no window has now is no window.
 func screenFilter(_ display: SCDisplay, _ content: SCShareableContent, leavingOut numbers: [Int]) -> SCContentFilter {
-    let out = Set(numbers + pill.numbers)
+    let out = Set(numbers + pill.numbers + pointers.numbers)
     return SCContentFilter(display: display, excludingWindows: content.windows.filter { out.contains(Int($0.windowID)) })
 }
 
@@ -7470,7 +7912,10 @@ func configureScreenPicture(_ config: SCStreamConfiguration, _ place: [String: A
     }
 }
 
+@MainActor
 func screenPicture(_ message: [String: Any]) async -> [String: Any] {
+    pointers.beginPicture()
+    defer { pointers.endPicture() }
     let place = message["display"] as? [String: Any] ?? [:]
     let path = text(message["path"]) ?? defaultScreenshotPath()
     let width = Int(number(place["width"]) ?? 0)
@@ -7684,7 +8129,7 @@ private func currentLogin() throws -> (locked: Bool, stamp: String) {
     let stamp = loginChanges.observe(locked)
     if lastLoginStamp != stamp {
         // A previous foreground claim (including its 30-second tail) has ended.
-        if locked || lastLoginStamp != nil { pill.hide(atOnce: true) }
+        if locked || lastLoginStamp != nil { pill.hide(atOnce: true); pointers.clear() }
         lastLoginStamp = stamp
         publishedByPid.removeAll()
         publishedWindowByPid.removeAll()
@@ -7858,6 +8303,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     if let stamp = text(message["openStamp"]) { try requireLogin(false, stamp) }
     if message["query"] != nil { keepStagedWindow() }
     switch cmd {
+    case "pointer":
+        pointers.signal(message)
+        return [:]
     case "pill":
         return pill.isNow(message)
     case "pill_card":
@@ -7909,6 +8357,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             try fail("app_not_running", "\(applicationURL(query)?.deletingPathExtension().lastPathComponent ?? query) is not running, so nothing was done. Reading it again opens it.")
         }
         let app = try resolve(query, launch: true)
+        pointers.signal(message)
         return ["app": publicApp(app)]
     case "identify_app":
         return ["app": identifyApp(text(message["query"]) ?? "") ?? NSNull()]
@@ -7995,6 +8444,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         }
         let built = try buildTree(app)
         publishTree(built)
+        pointers.show(message, built.windowElement, built.snapshot["windowRef"])
         if requested && captureWarm == nil, let window = focusedWindow(elementApp(app)),
            let wid = axWindowID(window) {
             let listed: SCShareableContent?
@@ -8108,6 +8558,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             let stagedWid = staged.wid
             let axBox = axFrame(stagedElement)
             let reference = windowReference(stagedElement, axBox ?? .zero, stagedWid)
+            pointers.show(message, stagedElement, reference)
             let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
             trace("handoff", "staged=1" + msSinceAddToStage())
             if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid, fixed) {
@@ -8125,6 +8576,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
             let axBox = axFrame(window)
             let reference = windowReference(window, axBox ?? .zero, wid)
+            pointers.show(message, window, reference)
             let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
             trace("handoff", "fresh=1" + msSinceAddToStage())
             let listed = await takeStageWindows()
@@ -8147,6 +8599,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "click":
         let (app, tree, aimed) = try pointerTarget(message)
+        pointers.show(aimed, try tree.pointerAddress().element, aimed["windowRef"])
         let changed = try click(aimed, app, tree)
         return changed ?? ["ok": true]
     case "drag":
@@ -8154,9 +8607,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let address = try tree.pointerAddress()
         let from = CGPoint(x: number(aimed["fromX"]) ?? 0, y: number(aimed["fromY"]) ?? 0)
         let to = CGPoint(x: number(aimed["toX"]) ?? 0, y: number(aimed["toY"]) ?? 0)
+        let pointer = pointers.show(aimed, address.element, aimed["windowRef"])
         let changed = try lookingFor(aimed, address.element, to, page: tree.observedPage()) {
             try address.checkBeforePress()
-            dragInApp(from, to, address)
+            dragInApp(from, to, address, pointer)
         }
         return changed ?? ["ok": true]
     case "scroll":
@@ -8165,6 +8619,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         var point = CGPoint(x: number(input["x"]) ?? Double(window.midX), y: number(input["y"]) ?? Double(window.midY))
         let direction = text(input["direction"]) ?? "down"
         let pages = number(input["pages"]) ?? 1
+        let elementWindow = try tree.pointerAddress().element
+        if input["elementIndex"] == nil { pointers.show(input, elementWindow, input["windowRef"], at: point) }
         if let rawIndex = number(input["elementIndex"]) {
             let index = Int(rawIndex)
             // The index names the last read's element, resolved (and refused) like every
@@ -8172,6 +8628,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             do {
                 let element = try elementAt(tree, index)
                 point = visiblePoint(element, window, point)
+                pointers.show(input, elementWindow, input["windowRef"], at: point)
                 if let area = enclosingScrollArea(element) ?? (roleName(element) == "AXScrollArea" ? element : nil) {
                     if try scrollByAccessibility(tree, CGPoint(x: point.x, y: point.y), direction, pages) {
                         return ["ok": true]
@@ -8196,26 +8653,27 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        try typeText(message, app, try ActionTree.forAction(app))
+        try typeText(message, app, try editingTree(message, app))
         return ["ok": true]
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
+        if message["pointer"] != nil { _ = try? editingTree(message, app) }
         try pressKey(message, app)
         return ["ok": true, "targeted": true]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        try setValue(message, try ActionTree.forAction(app))
+        try setValue(message, try editingTree(message, app))
         return ["ok": true]
     case "select_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        return try selectText(message, try ActionTree.forAction(app))
+        return try selectText(message, try editingTree(message, app))
     case "secondary":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        try secondary(message, try ActionTree.forAction(app))
+        try secondary(message, try editingTree(message, app))
         return ["ok": true]
     case "clipboard_get":
         return clipboardGet()
@@ -8386,6 +8844,10 @@ if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
 
 if let folder = ProcessInfo.processInfo.environment["OPENSKY_PILL_PICTURES"] {
     exit(drawPillPictures(into: folder) ? 0 : 1)
+}
+if let folder = ProcessInfo.processInfo.environment["OPENSKY_POINTER_PICTURES"] {
+    try pointerPictures(folder)
+    exit(0)
 }
 
 let mainLoop = CFRunLoopGetMain()
@@ -8604,6 +9066,7 @@ if let path = socketPath {
                 clientGeneration += 1
                 outputFd = -1
                 pill.clear()
+                pointers.clear()
                 close(client)
                 releaseTask = Task { @MainActor in
                     _ = try? await handle(["cmd": "release_keys"])

@@ -1,0 +1,49 @@
+name: Attached pointer
+on:
+  push:
+    branches: ["lane/own-pointer"]
+  pull_request:
+    paths: ["drivers/**", "src/pointer*.mjs", "scripts/pointer/**", ".github/workflows/pointer.yml"]
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: macOS pointer
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/checkout@v5
+        with:
+          ref: 117bb3c0f80e801e5b8ed43389f0280776102cfc
+          path: before
+      - name: Build both helpers
+        run: |
+          node scripts/build-helper.mjs --out "$RUNNER_TEMP/after"
+          node before/scripts/build-helper.mjs --out "$RUNNER_TEMP/before"
+      - name: Gallery, windows and timing on the runner
+        run: |
+          export OPENSKY_DRIVER="$RUNNER_TEMP/after/OpenSky Helper.app/Contents/MacOS/opensky-helper"
+          export BEFORE_DRIVER="$RUNNER_TEMP/before/OpenSky Helper.app/Contents/MacOS/opensky-helper"
+          node scripts/pointer/mac.mjs "$RUNNER_TEMP/pointer"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pointer-mac
+          path: |
+            ${{ runner.temp }}/pointer/*.png
+            ${{ runner.temp }}/pointer/*.jpeg
+            ${{ runner.temp }}/pointer/*.json*
+  tests:
+    name: Node
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm test

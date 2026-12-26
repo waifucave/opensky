@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
+import { AttachedPointer } from "./pointer.mjs";
 import { calls, refuseStopped } from "./call-context.mjs";
 import { ScreenView, sameDisplay } from "./screen-view.mjs";
 import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
@@ -82,6 +83,7 @@ const madeOf = (done) => (typeof done?.holds === "string" ? { holds: done.holds 
 export class Sky {
   constructor(backend, options = {}) {
     this.backend = backend;
+    this.pointer = new AttachedPointer(backend);
     this.target = backend.platform === "macos" ? "mac" : backend.platform;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -143,6 +145,7 @@ export class Sky {
   }
 
   resetSession(session = this.currentCallMeta?.["moss/session"]) {
+    this.pointer.end();
     this.lockedMenus.clear();
     this.needsFreshRead.clear();
     this.trees.clear();
@@ -657,6 +660,7 @@ export class Sky {
   }
 
   endScreen(session, reason = "screen use ended") {
+    this.pointer.end(reason === "screen use ended" ? "done" : "hide");
     const view = this.screenViews.get(session);
     if (!view) return;
     view.end(reason);
@@ -924,6 +928,7 @@ export class Sky {
   }
 
   async turnEnded(payload = {}, { releaseKeys = true } = {}) {
+    if (payload.hook_event_name !== "js_call_end") this.pointer.end("done");
     this.turnEvents.push({ ...payload, at: this.now() });
     if (releaseKeys) await this.backend.releaseKeys?.();
     if (this.clipboardDirty) {
@@ -1068,6 +1073,7 @@ export class Sky {
       }
     };
     if (!(await loadingNow())) return;
+    this.pointer.signal("wait");
     const start = this.now();
     while (this.now() - start < SETTLE_CAP_MS) {
       await this.sleep(SETTLE_POLL_MS);

@@ -139,6 +139,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     const whose = pill.pressed(owner);
     if (!whose) return;
     stoppedThere.add(whose.session);
+    if (moss) session.endScreen(whose.session);
     for (const [, call] of running) if (call.session === whose.session) call.stop.abort(PRESSED_STOP);
     send({ jsonrpc: "2.0", method: STOPPED_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, kind: "stopped", session: whose.session } } } });
   });

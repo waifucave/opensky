@@ -33,13 +33,16 @@ try {
   console.log(`pill: the display ${JSON.stringify(display)}`);
   let numbers = (await helper.request("pill", { ...MAPLE, seconds: 60 })).windows;
   await sleep(600);
+  console.log(`pill: its windows ${JSON.stringify(numbers)}`);
   const where = () => { const all = JSON.parse(person("windows", ...numbers)); return { words: all.find((one) => one.number === numbers[0]), stop: all.find((one) => one.number === numbers[1]) }; };
   const middle = (one) => [Math.round(one.x + one.width / 2), Math.round(one.y + one.height / 2)];
   const home = where();
+  if (!home.words || !home.stop) console.log(`pill: every window\n${person("all")}\nthe helper said: ${helper.stderr}`);
+  photo("shown");
   check("it is on the screen, its Stop inside it", Boolean(home.words && home.stop) && home.stop.x > home.words.x && home.stop.x + home.stop.width < home.words.x + home.words.width, home);
   check("it is at the top centre", Math.abs(middle(home.words)[0] - display.width / 2) <= 1 && home.stop.y > 24 && home.stop.y < 70);
   check("the window in front keeps the keys", now().active && now().key && lines().slice(-3).every((one) => one.key));
-  const seen = photo("shown");
+  const seen = path.join(out, "shown.png");
   const onWords = [Math.round(home.words.x + 24 + 8), middle(home.stop)[1]], onStop = middle(home.stop);
   const orange = (rgb) => rgb[0] > 150 && rgb[1] < 120 && rgb[2] < 60;
   check("a photograph of the screen shows it", orange(JSON.parse(person("pixel", seen, ...onWords, display.width))), person("pixel", seen, ...onWords, display.width));

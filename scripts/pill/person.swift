@@ -1,5 +1,5 @@
 // The person at the mouse, for scripts/pill/run.mjs, and what the screen shows.
-//   person click <x> <y> | move <x> <y> | windows <number>... | pixel <file> <x> <y> <points wide>
+//   person click <x> <y> | move <x> <y> | windows <number>... | all | pixel <file> <x> <y> <points wide>
 import AppKit
 
 let a = CommandLine.arguments
@@ -20,6 +20,10 @@ case "windows":
         return ["number": one[kCGWindowNumber as String]!, "layer": one[kCGWindowLayer as String]!, "alpha": one[kCGWindowAlpha as String]!, "x": box.minX, "y": box.minY, "width": box.width, "height": box.height]
     }
     print(String(data: try! JSONSerialization.data(withJSONObject: mine), encoding: .utf8)!)
+case "all":
+    for one in CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [] {
+        print(one[kCGWindowNumber as String]!, one[kCGWindowOwnerName as String] ?? "", "layer", one[kCGWindowLayer as String]!, "alpha", one[kCGWindowAlpha as String]!, "shown", one[kCGWindowIsOnscreen as String] ?? false, one[kCGWindowBounds as String] as! NSDictionary)
+    }
 case "pixel":
     let picture = NSBitmapImageRep(data: try! Data(contentsOf: URL(fileURLWithPath: a[2])))!
     let scale = Double(picture.pixelsWide) / Double(a[5])!

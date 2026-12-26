@@ -97,8 +97,8 @@ export class Sky {
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
     this.clickedFocus = new Map();
-    // The apps where a click changed nothing, until they are read again.
-    this.unanswered = new Set();
+    // Per-target observations contain only driver tokens, never window pixels.
+    this.unanswered = new Map();
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
@@ -358,6 +358,8 @@ export class Sky {
         return rendered.text;
       },
     });
+    const last = this.previousTextRead.get(app.id);
+    if (last && last.fullText !== fullText) this.unanswered.delete(app.id);
     this.previousTextRead.set(app.id, {
       snapshot,
       fullText: fullText ?? rendered.text,
@@ -366,7 +368,6 @@ export class Sky {
       },
     });
     this.#noteUse(app.id);
-    this.unanswered.delete(app.id);
     return state;
   }
 
@@ -383,6 +384,8 @@ export class Sky {
     const node = args.element_index == null ? null : this.#node(app, args.element_index);
     const accessibilityOnly = node != null && (menuRole(node.role) || !this.#insideWindow(app, node));
     const point = accessibilityOnly ? { screenX: 0, screenY: 0, windowRef: app.windowRef } : this.#point(app, args, true);
+    const target = this.#observation(app, point.windowRef, look,
+      ["click", point.x, point.y, args.element_index, button, count, args.key, args.duration]);
     const seen = await this.#unlessPerson(() => this.backend.click({
       app,
       windowRef: point.windowRef,
@@ -394,11 +397,12 @@ export class Sky {
       accessibilityOnly,
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
-      look: look && !this.unanswered.has(app.id),
+      look: target.look,
+      quiet: target.quiet,
     }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
-    if (look) return this.#answered(app, seen);
+    if (look) return this.#answered(app, target.key, seen);
   }
 
   async drag(args, { look = true } = {}) {
@@ -406,6 +410,7 @@ export class Sky {
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
+    const target = this.#observation(app, from.windowRef, look, ["drag", from.x, from.y, to.x, to.y]);
     const seen = await this.#unlessPerson(() => this.backend.drag({
       app,
       windowRef: from.windowRef,
@@ -413,16 +418,27 @@ export class Sky {
       fromY: from.screenY,
       toX: to.screenX,
       toY: to.screenY,
-      look: look && !this.unanswered.has(app.id),
+      look: target.look,
+      quiet: target.quiet,
     }));
     this.#markAction(app.id);
-    if (look) return this.#answered(app, seen);
+    if (look) return this.#answered(app, target.key, seen);
   }
 
-  // Looking costs up to a second when nothing happens: once that was said, the app is read before it is looked at again.
-  #answered(app, seen) {
+  #observation(app, ref, look, action) {
+    if (!look) return { look: false };
+    const key = JSON.stringify([ref?.pid, ref?.id, ref?.sheet, ref?.width, ref?.height, ...action]);
+    const known = this.unanswered.get(app.id);
+    return { key, look: !known?.has(key), quiet: known?.get(key) };
+  }
+
+  #answered(app, key, seen) {
+    if (seen?.changed === true || seen?.repainted) this.unanswered.delete(app.id);
     if (seen?.changed !== false) return undefined;
-    this.unanswered.add(app.id);
+    const known = this.unanswered.get(app.id) ?? new Map();
+    known.set(key, seen.quiet);
+    if (known.size > 64) known.delete(known.keys().next().value);
+    this.unanswered.set(app.id, known);
     return { changed: false };
   }
 
@@ -963,7 +979,6 @@ export class Sky {
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
-    this.unanswered.delete(app.id);
     if (this.backend.platform !== "macos") {
       const state = await this.get_app_state({ app: app.id, capture: true });
       return state.screenshot;

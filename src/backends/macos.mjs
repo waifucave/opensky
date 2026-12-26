@@ -226,7 +226,7 @@ export function createMacosBackend(options = {}) {
         restore,
       }, 20000);
     },
-    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, accessibilityOnly, look }) {
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, accessibilityOnly, look, quiet }) {
       return act("click", {
         query: app.id, windowRef,
         x,
@@ -238,10 +238,11 @@ export function createMacosBackend(options = {}) {
         combo: key ? toMacCombo(key) : undefined,
         duration,
         look: look === true,
+        quiet,
       });
     },
-    async drag({ app, windowRef, fromX, fromY, toX, toY, look }) {
-      return act("drag", { query: app.id, windowRef, fromX, fromY, toX, toY, look: look === true });
+    async drag({ app, windowRef, fromX, fromY, toX, toY, look, quiet }) {
+      return act("drag", { query: app.id, windowRef, fromX, fromY, toX, toY, look: look === true, quiet });
     },
     async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
       return act("scroll", { query: app.id, windowRef, x, y, direction, clicks, pages, elementIndex });

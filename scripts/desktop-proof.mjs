@@ -17,6 +17,7 @@ import { pngSize } from "../src/png.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { createSky } from "../src/sky.mjs";
 import { macApps } from "./desktop-proof/mac.mjs";
+import { readyToRead } from "./desktop-proof/ready.mjs";
 
 const here = path.join(path.dirname(fileURLToPath(import.meta.url)), "desktop-proof");
 const flag = (name) => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at + 1] : null; };
@@ -179,11 +180,12 @@ async function app(label, query, { ready = 0, steps, shows, alone }) {
     // An app on a slow machine can be running well before its window is there.
     for (const until = Date.now() + 15000; ; await pause(500)) {
       text = (await js("nodeRepl.write(await list());")).text;
-      if (text.split("\n").length > 3 && (!shows || shows.test(text)) || Date.now() > until) break;
+      if (readyToRead(text, label, windows, shows) || Date.now() > until) break;
     }
     must(text.split("\n").length > 3, `almost nothing to read: ${text.slice(0, 200)}`);
     // Only a window of this run is worked in, and only its text is kept.
     if (shows) must(shows.test(text), "another window of that app is in front; nothing was done in it");
+    must(readyToRead(text, label, windows, shows), "the test document did not appear in the expected window");
     writeFileSync(path.join(out, `${label.replace(/\W+/g, "-")}.txt`), text);
     attached = true;
     return `${text.split("\n").length} lines`;

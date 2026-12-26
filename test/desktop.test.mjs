@@ -1,6 +1,7 @@
 // MOSS mode on Windows and Linux: the words fit the system, and a computer where apps can't be used says why in one line while browser
 // tabs go on. The drivers themselves are proved on real windows (scripts/desktop-proof.mjs).
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,6 +15,11 @@ import { SkyError } from "../src/errors.mjs";
 import { HOST_MOSS, MOSS_SERVER_INSTRUCTIONS, guideFor } from "../src/repl/moss.mjs";
 import { listedTools } from "../src/repl/server.mjs";
 import { forSystem } from "../src/repl/text.mjs";
+import { readyToRead } from "../scripts/desktop-proof/ready.mjs";
+
+test("Stop releases a drag where it is and cuts off a long wheel turn", { skip: process.platform === "win32" }, () => {
+  execFileSync("python3", ["test/fixtures/stop-gestures.py"]);
+});
 
 test("on Windows and Linux nothing a bot reads names a Mac or its Command key; on a Mac the words are as they were", () => {
   for (const target of ["windows", "linux"]) {
@@ -99,4 +105,13 @@ test("Linux: a program's name means the app itself, not its settings; each entry
 test("Windows: a driver that can't start says so with PowerShell's own words", () => {
   assert.equal(windowsNotReady({ platform: "windows" }), null);
   assert.match(windowsNotReady(undefined, new SkyError("driver_exited", "Driver exited (1): running scripts\n is disabled")), /^Apps can't be used on this computer: OpenSky's driver did not start in Windows PowerShell \(Driver exited \(1\): running scripts is disabled\)\.$/);
+});
+
+test("the Windows Chrome proof waits for its own form even when startup has a nonempty list", () => {
+  const opening = 'Window: "Google Chrome", App: chrome.exe.\n0 window Google Chrome\n  1 pane Sign in to Chrome\n  2 pane\n  3 pane';
+  const page = 'Window: "OpenSky page - Google Chrome", App: chrome.exe.\n0 window OpenSky page\n  1 text field Name\n  2 button Save';
+  assert.equal(readyToRead(opening, "Chrome", true), false);
+  assert.equal(readyToRead(page.replace("button Save", "pane"), "Chrome", true), false);
+  assert.equal(readyToRead(page, "Chrome", true), true);
+  assert.equal(readyToRead(page, "Chrome", true, /wrong window/), false);
 });

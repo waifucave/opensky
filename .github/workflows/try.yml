@@ -1,12 +1,14 @@
 name: Try
 on:
   push:
-    branches: ["lane/a-runtime-per-session", "lane/moss-small-window", "lane/using-pill"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two"]
 
 permissions:
   contents: read
 
 jobs:
+  drawn:
+    uses: ./.github/workflows/drawn-apps.yml
   driver:
     uses: ./.github/workflows/macos-driver.yml
   desktop:
@@ -46,7 +48,12 @@ jobs:
           export TMPDIR="$RUNNER_TEMP"
           before="$RUNNER_TEMP/before"
           mkdir -p "$before/bench"
-          git archive e216933351b199988f468012f679ac162cea6ef5 src package.json | tar -x -C "$before"
+          baseline=e216933351b199988f468012f679ac162cea6ef5
+          case "$GITHUB_REF_NAME" in
+            lane/step-one-mends|lane/step-one-whole) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
+          esac
+          echo "Baseline $baseline"
+          git archive "$baseline" src package.json | tar -x -C "$before"
           cp bench/cdp-direct.mjs bench/lib.mjs "$before/bench/"
           node <<'JS'
           const rows = Array.from({length: 2000}, (_, i) =>

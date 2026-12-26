@@ -181,8 +181,8 @@ const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without 
 /** Shown only to a host that asks the person for access (../access.mjs): what is asked, and foreground mode. */
 export const ACCESS_SECTION = `### Foreground
 - First use shows a card. If refused, go on without it. If unanswered, try later.
-- \`cua.screen\` uses their mouse and keyboard with its own card. Only when an attached app cannot do it. Use \`getState()\`, \`getScreenshot()\`, then \`click(target, opts)\`, \`move\`, \`drag(from, to)\`, \`scroll(target, direction, pages)\`, \`typeText\`, \`paste\`, \`pressKey\`. Use picture pixels. It waits while the person is using them. Passwords are theirs.
-- \`getScreenshot({area:[x,y,w,h]})\` crops once in whole-display pixels. Add \`lock:true\` to keep it. \`getScreenshot({area:null})\` clears it to check outside. After a crop or display change use \`[x,y,view]\` from any of the last 50 pictures. Look again if things may have changed there.
+- Only if attaching falls short, \`cua.screen\` uses their mouse and keyboard with its own card and waits while they're active. Passwords are theirs. Use \`getState()\`, \`getScreenshot()\`, \`click(target,opts)\`, \`move\`, \`drag(from,to)\`, \`scroll(target,direction,pages)\`, \`typeText\`, \`paste\`, \`pressKey\`.
+- \`getScreenshot({display:0,area:[x,y,w,h]})\` crops once in whole-display pixels. Add \`lock:true\` to keep it, use \`area:null\` to see outside. Use picture pixels \`[x,y,view]\` (caption or buffer.view), required after crops or display changes. Last 50 this turn. Look again after changes.
 `;
 
 /** The same for a system where only the person's own browser is asked about. */

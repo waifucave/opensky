@@ -641,6 +641,58 @@ func children(_ element: AXUIElement) -> [AXUIElement] {
     cfChildren(axCopy(element, AX.children))
 }
 
+// A modal sheet can be an AX child even while its parent remains AXFocusedWindow.
+// Prefer its own window when available. A sheet drawn in the parent's backing
+// still needs a distinct identity to invalidate points on the document beneath it.
+func activeSheet(_ window: AXUIElement) -> AXUIElement? {
+    if roleName(window) == "AXSheet" { return window }
+    if let sheet = cfChildren(axCopy(window, "AXSheets")).first { return sheet }
+    return children(window).first { roleName($0) == "AXSheet" }
+}
+
+func attachedWindow(_ root: AXUIElement) -> AXUIElement? {
+    guard let window = focusedWindow(root) else { return nil }
+    if let sheet = activeSheet(window), let id = axWindowID(sheet), id != axWindowID(window), axFrame(sheet) != nil { return sheet }
+    return window
+}
+
+var lastSheet: [pid_t: (element: AXUIElement, token: String)] = [:]
+func sheetToken(_ window: AXUIElement, _ pid: pid_t) -> String {
+    guard let sheet = activeSheet(window) else {
+        lastSheet.removeValue(forKey: pid)
+        return ""
+    }
+    if let old = lastSheet[pid], CFEqual(old.element, sheet) { return old.token }
+    let token = UUID().uuidString
+    lastSheet[pid] = (sheet, token)
+    return token
+}
+
+func windowReference(_ element: AXUIElement, _ frame: CGRect, _ wid: CGWindowID) -> [String: Any] {
+    let pid = elementPid(element)
+    return ["id": Int(wid), "pid": Int(pid), "sheet": sheetToken(element, pid),
+            "screenX": Int(frame.minX), "screenY": Int(frame.minY), "width": Int(frame.width), "height": Int(frame.height)]
+}
+
+let changedWindowMessage = "The window changed or closed. Look again before acting."
+
+func aimedInput(_ message: [String: Any], _ live: [String: Any]) throws -> [String: Any] {
+    guard let observed = message["windowRef"] as? [String: Any] else { return message }
+    guard (number(live["id"]) ?? 0) > 0, text(observed["sheet"]) == text(live["sheet"]),
+          ["pid", "id", "width", "height"].allSatisfy({ number(observed[$0]) == number(live[$0]) }) else {
+        try fail("window_changed", changedWindowMessage)
+    }
+    var aimed = message
+    for (axis, keys) in [("screenX", ["x", "fromX", "toX"]), ("screenY", ["y", "fromY", "toY"])] {
+        guard let old = number(observed[axis]), let current = number(live[axis]) else { try fail("window_changed", changedWindowMessage) }
+        for key in keys {
+            if let value = number(message[key]) { aimed[key] = current + (value - old) }
+        }
+    }
+    aimed["windowRef"] = live
+    return aimed
+}
+
 func roleName(_ element: AXUIElement) -> String {
     axString(element, AX.role)
 }
@@ -1278,9 +1330,10 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
 func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws -> BuiltTree {
     let root = elementApp(app)
     enableWebAccessibility(root)
-    guard let window = focusedWindow(root), let frame = axFrame(window) else {
+    guard let window = attachedWindow(root), let frame = axFrame(window) else {
         try fail("no_window", "No key window for \(app.localizedName ?? queryName(app))")
     }
+    let reference = windowReference(window, frame, axWindowID(window) ?? 0)
     var nodes: [[String: Any]] = []
     var elements: [AXUIElement] = []
     let deadline = Date().addingTimeInterval(treeBudgetSeconds)
@@ -1442,6 +1495,7 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         "app": appIdentifier(app),
         "appName": app.localizedName ?? "",
         "windowTitle": axString(window, AX.title),
+        "windowRef": reference,
         "pid": Int(app.processIdentifier),
         "focusedIndex": focusedIndex,
         "selectedText": selected,
@@ -1575,6 +1629,7 @@ final class ActionTree {
     var pid: pid_t { app.processIdentifier }
     private var built: BuiltTree?
     private var key: (element: AXUIElement, frame: CGRect)?
+    private var bound: WindowAddress?
 
     init(_ app: NSRunningApplication) { self.app = app }
 
@@ -1590,6 +1645,9 @@ final class ActionTree {
     func full() throws -> BuiltTree {
         if let built { return built }
         let tree = try buildTree(app)
+        if let bound, !CFEqual(bound.element, tree.windowElement) || bound.frame != tree.window {
+            try fail("window_changed", changedWindowMessage)
+        }
         built = tree
         key = (tree.windowElement, tree.window)
         return tree
@@ -1599,7 +1657,7 @@ final class ActionTree {
     /// without a window still fails the same way.
     func keyWindow() throws -> (element: AXUIElement, frame: CGRect) {
         if let key { return key }
-        guard let window = focusedWindow(elementApp(app)), let frame = axFrame(window) else {
+        guard let window = attachedWindow(elementApp(app)), let frame = axFrame(window) else {
             try fail("no_window", "No key window for \(app.localizedName ?? queryName(app))")
         }
         key = (window, frame)
@@ -1607,6 +1665,42 @@ final class ActionTree {
     }
 
     var window: CGRect { get throws { try keyWindow().frame } }
+
+    func bindPointer(_ message: [String: Any]) throws -> [String: Any] {
+        guard let window = attachedWindow(elementApp(app)), let address = WindowAddress(pid, window),
+              !minimizedFlag(window), !app.isTerminated else { try fail("window_changed", changedWindowMessage) }
+        if message["elementIndex"] != nil, let read = publishedWindowByPid[pid], !CFEqual(read, window) {
+            try fail("window_changed", changedWindowMessage)
+        }
+        let aimed = try aimedInput(message, windowReference(window, address.frame, address.wid))
+        if let sheet = activeSheet(window), !CFEqual(window, sheet) {
+            guard let bounds = axFrame(sheet) else { try fail("window_changed", changedWindowMessage) }
+            for (x, y) in [("x", "y"), ("fromX", "fromY"), ("toX", "toY")] {
+                if let px = number(aimed[x]), let py = number(aimed[y]), !bounds.contains(CGPoint(x: px, y: py)) {
+                    try fail("window_changed", changedWindowMessage)
+                }
+            }
+        }
+        key = (window, address.frame)
+        bound = address
+        return aimed
+    }
+
+    func pointerAddress() throws -> WindowAddress {
+        guard let bound else { try fail("window_changed", changedWindowMessage) }
+        return bound
+    }
+
+    // Reuse the page already found during hit testing. An observation never walks
+    // the whole tree just to find a page title.
+    func observedPage() -> AXUIElement? {
+        if let built, let nodes = built.snapshot["nodes"] as? [[String: Any]],
+           let index = nodes.firstIndex(where: { text($0["role"]) == "AXWebArea" }), index < built.elements.count {
+            return built.elements[index]
+        }
+        guard let read = publishedWindowByPid[pid], let bound, CFEqual(read, bound.element) else { return nil }
+        return publishedByPid[pid]?.first { $0.role == "AXWebArea" }?.element
+    }
 
     /// The last read's elements, only when that read walked the window that is key now.
     /// A search over the whole window (a keypad, the scroll area under a point) may use them
@@ -1683,26 +1777,61 @@ func noteOwnInput() { lastOwnInput = ProcessInfo.processInfo.systemUptime }
 typealias SetWindowLocationFn = @convention(c) (CGEvent, CGPoint) -> Void
 let setWindowLocation = dlsym(dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW), "CGEventSetWindowLocation").map { unsafeBitCast($0, to: SetWindowLocationFn.self) }
 
-/// Mouse and wheel events carry the window they are for and the place in it: apps leave one without them unanswered. The place on the
-/// screen alone is not enough. An event that is sent to an app passes by the window server, which works out the place in the window; the
-/// app then reads one just outside the corner, whatever was clicked.
-func addressToWindow(_ event: CGEvent, _ pid: pid_t) {
-    guard let app = NSRunningApplication(processIdentifier: pid),
-          let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return }
+/// Resolve once before the press. Even if the press opens a sheet or focuses a
+/// different window, every drag step and the corresponding up keep this address.
+struct WindowAddress {
+    let pid: pid_t
+    let element: AXUIElement
+    let wid: CGWindowID
+    let frame: CGRect
+    let eventFrame: CGRect
+    let sheet: String
+
+    init?(_ pid: pid_t, _ element: AXUIElement) {
+        guard elementPid(element) == pid, let wid = axWindowID(element), let frame = axFrame(element),
+              let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]),
+              (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else { return nil }
+        self.pid = pid
+        self.element = element
+        self.wid = wid
+        self.frame = frame
+        self.eventFrame = bounds
+        self.sheet = sheetToken(element, pid)
+    }
+
+    func checkBeforePress() throws {
+        guard let current = attachedWindow(AXUIElementCreateApplication(pid)), CFEqual(current, element),
+              axWindowID(current) == wid, axFrame(current) == frame, sheetToken(current, pid) == sheet, !minimizedFlag(current) else {
+            try fail("window_changed", changedWindowMessage)
+        }
+    }
+}
+
+func pointerTarget(_ message: [String: Any]) throws -> (NSRunningApplication, ActionTree, [String: Any]) {
+    guard let app = try? resolve(text(message["query"]) ?? "", launch: message["windowRef"] == nil) else {
+        try fail("window_changed", changedWindowMessage)
+    }
+    try leaveAppToPerson(app)
+    let tree = ActionTree(app)
+    return (app, tree, try tree.bindPointer(message))
+}
+
+func addressToWindow(_ event: CGEvent, _ address: WindowAddress) {
+    let wid = address.wid, frame = address.eventFrame
     // Where NSEvent takes its windowNumber from; it has no name in the headers.
     if let number = CGEventField(rawValue: 51) { event.setIntegerValueField(number, value: Int64(wid)) }
     event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(wid))
     event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(wid))
-    if let setWindowLocation, let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) {
+    if let setWindowLocation {
         setWindowLocation(event, CGPoint(x: event.location.x - frame.minX, y: event.location.y - frame.minY))
     }
     trace("address", "type=\(event.type.rawValue) wid=\(wid) at=\(event.location) nsWindow=\(NSEvent(cgEvent: event)?.windowNumber ?? -1)")
 }
 
-func post(_ event: CGEvent?, _ pid: pid_t) {
+func post(_ event: CGEvent?, _ address: WindowAddress) {
     guard let event else { return }
-    addressToWindow(event, pid)
-    event.postToPid(pid)
+    addressToWindow(event, address)
+    event.postToPid(address.pid)
     noteOwnInput()
 }
 
@@ -1757,11 +1886,11 @@ func postUnicode(_ text: String, _ app: NSRunningApplication) throws {
 }
 
 /// `clicks`: which click of a row it is, 2 for the second of a double click.
-func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ pid: pid_t, clicks: Int = 1) {
+func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ address: WindowAddress, clicks: Int = 1) {
     let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
     event?.location = point
-    if clicks > 1 { event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks)) }
-    post(event, pid)
+    event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+    post(event, address)
 }
 
 func pump(_ seconds: Double) {
@@ -2048,6 +2177,7 @@ func clickAction(_ names: [String], _ button: String, _ count: Int) -> String? {
 /// Clicks an element through accessibility. false when it does not take one that way.
 func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ count: Int) throws -> Bool {
     let names = rawActions(element)
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
     let left = button == "left" || button == "l"
     let opens = count > 1 && names.contains("AXOpen")
     // The field that was clicked is where typing goes, also when the app gives up its focus as it goes behind again.
@@ -2068,6 +2198,7 @@ func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ coun
         return behind && left && count == 1 && selectRowAround(element)
     }
     for _ in 0..<(action == "AXOpen" ? 1 : count) {
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         let error = AXUIElementPerformAction(element, action as CFString)
         if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
     }
@@ -2095,67 +2226,165 @@ func windowLook(_ wid: CGWindowID) -> WindowLook? {
     return drawn ? WindowLook(width: image.width, height: image.height, grey: grey) : nil
 }
 
-/// What differs between two looks: how much of the window, and the box around it. nil when nothing does.
-func lookChange(_ before: WindowLook, _ after: WindowLook) -> (share: Double, box: CGRect)? {
+// A bounding box around two distant changes may include the target even when
+// nothing near it moved. Check the actual tiles. Large unrelated motion is inconclusive.
+enum LookChange: Equatable { case still, local, uncertain }
+
+func lookChange(_ before: WindowLook, _ after: WindowLook, at point: CGPoint, ignoring moving: inout Set<Int>) -> LookChange {
     let whole = CGRect(x: 0, y: 0, width: after.width, height: after.height)
-    guard before.width == after.width, before.height == after.height else { return (1, whole) }
-    let side = 8
-    var changed = 0, box = CGRect.null
-    for top in stride(from: 0, to: after.height, by: side) {
-        for left in stride(from: 0, to: after.width, by: side) {
-            let right = min(left + side, after.width), bottom = min(top + side, after.height)
-            var differs = false
-            search: for y in top..<bottom {
-                for i in (y * after.width + left)..<(y * after.width + right) where abs(Int(before.grey[i]) - Int(after.grey[i])) > 6 { differs = true; break search }
-            }
-            if differs {
-                changed += (right - left) * (bottom - top)
-                box = box.union(CGRect(x: left, y: top, width: right - left, height: bottom - top))
+    guard before.width == after.width, before.height == after.height else { return .uncertain }
+    // In squares of eight points. Rows that are the same, which is nearly all of them, are passed over whole.
+    let side = 8, columns = (after.width + side - 1) / side, rows = (after.height + side - 1) / side
+    var differs = [Bool](repeating: false, count: columns * rows)
+    before.grey.withUnsafeBufferPointer { old in
+        after.grey.withUnsafeBufferPointer { new in
+            for y in 0..<after.height {
+                let row = y * after.width
+                if memcmp(old.baseAddress! + row, new.baseAddress! + row, after.width) == 0 { continue }
+                for x in 0..<after.width where abs(Int(old[row + x]) - Int(new[row + x])) > 6 { differs[y / side * columns + x / side] = true }
             }
         }
     }
-    return changed == 0 ? nil : (Double(changed) / Double(after.width * after.height), box)
+    var changed = 0, local = false
+    var distant = Set<Int>()
+    for index in differs.indices where differs[index] {
+        let square = CGRect(x: index % columns * side, y: index / columns * side, width: side, height: side).intersection(whole)
+        changed += Int(square.width * square.height)
+        if square.insetBy(dx: -40, dy: -40).contains(point) { local = true }
+        else { distant.insert(index) }
+        if changed * 100 >= after.width * after.height { return .uncertain }
+    }
+    if local { return .local }
+    moving.formUnion(distant)
+    return .still
 }
 
-/// Whether a change can come from the click: it reaches the place that was clicked, or it is more than a corner of the window, such as a
-/// clock that goes on by itself.
-func answersClick(_ change: (share: Double, box: CGRect), _ at: CGPoint) -> Bool {
-    change.share >= 0.01 || change.box.insetBy(dx: -40, dy: -40).contains(at)
+// Keep a small opaque comparison token per unanswered target. Exclude only the
+// distant tiles already seen moving (a clock, for example). No images survive the act.
+struct QuietWindow {
+    let wid: CGWindowID
+    let moving: Set<Int>
+    let digest: Int
+    func matches(_ id: CGWindowID, _ look: WindowLook) -> Bool {
+        wid == id && digest == quietDigest(look, moving)
+    }
 }
 
-/// How long a window has to show that it took a mouse event.
+func quietDigest(_ look: WindowLook, _ moving: Set<Int>) -> Int {
+    var hash = Hasher()
+    hash.combine(look.width)
+    hash.combine(look.height)
+    let columns = (look.width + 7) / 8
+    look.grey.withUnsafeBytes { bytes in
+        if moving.isEmpty { hash.combine(bytes: bytes); return }
+        // Hash each stable run in bulk rather than comparing the pixels one at a time.
+        let skip = Dictionary(grouping: moving.sorted(), by: { $0 / columns })
+        var start = 0
+        for row in skip.keys.sorted() {
+            let tiles = skip[row]!
+            for y in row * 8..<min(look.height, row * 8 + 8) {
+                for tile in tiles {
+                    let x = tile % columns * 8
+                    let end = y * look.width + x
+                    if start < end { hash.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[start..<end])) }
+                    start = y * look.width + min(x + 8, look.width)
+                }
+            }
+        }
+        if start < bytes.count { hash.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[start...])) }
+    }
+    return hash.finalize()
+}
+
+var quietWindows: [String: QuietWindow] = [:]
+var quietOrder: [String] = []
 let clickAnswerWait = 1.0
 
-/// Sends an act that goes out as bare mouse events, which nothing confirms, and looks whether the window changed. The answer goes back to the
-/// caller, who tells the agent: `false` when it did not. nil when the window can't be looked at, or was not to be.
-func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, _ act: () throws -> Void) rethrows -> Bool? {
-    guard message["look"] as? Bool == true, let window, let wid = axWindowID(window), let before = windowLook(wid),
-          let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) else { try act(); return nil }
-    try act()
-    let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
-    let answered = waitUntil(bound: clickAnswerWait, poll: 0.06, now: { ProcessInfo.processInfo.systemUptime }, done: {
-        if stoppedActs.now { return true }
-        guard let after = windowLook(wid) else { return true }
-        return lookChange(before, after).map { answersClick($0, at) } ?? false
-    }, idle: { pump($0) })
-    trace("lookedFor", "changed=\(answered) wid=\(wid)")
-    return answered
+// A composited page may change without a change in its window backing. A changed
+// title rules out a "nothing changed" report. It does not prove which act did it.
+struct WindowTitles: Equatable {
+    let window: String
+    let page: String
+
+    init(_ window: AXUIElement, _ page: AXUIElement?) {
+        self.window = axString(window, AX.title)
+        self.page = page.map { axString($0, AX.title) + "\n" + axString($0, AX.description) } ?? ""
+    }
 }
 
-/// A drag inside an app's window, in steps and with a little time in it, as a hand's: an app that follows the mouse sees none in one jump. A
-/// stopped call lets go where it is.
-func dragInApp(_ from: CGPoint, _ to: CGPoint, _ pid: pid_t) {
-    mouse(.leftMouseDown, from, .left, pid)
-    pump(0.05)
-    var at = from
-    for step in 1...12 where !stoppedActs.now {
-        let part = CGFloat(step) / 12
-        at = CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part)
-        mouse(.leftMouseDragged, at, .left, pid)
-        pump(0.015)
+func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, page: AXUIElement?, _ act: () throws -> Void) rethrows -> [String: Any]? {
+    let began = ProcessInfo.processInfo.systemUptime
+    let prior = text(message["quiet"])
+    guard message["look"] as? Bool == true || prior != nil, let window, let wid = axWindowID(window), let before = windowLook(wid),
+          let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) else { try act(); return nil }
+    if let prior, quietWindows[prior]?.matches(wid, before) == true {
+        try act()
+        trace("lookedFor", "unchanged target wid=\(wid) looks=0")
+        return nil
     }
-    pump(0.05)
-    mouse(.leftMouseUp, at, .left, pid)
+    let titles = WindowTitles(window, page)
+    let sent = ProcessInfo.processInfo.systemUptime
+    try act()
+    let acted = ProcessInfo.processInfo.systemUptime
+    var firstLook = acted, looks = 0
+    var moving = Set<Int>()
+    var change = LookChange.still
+    var windowTitleChanged = false, pageTitleChanged = false
+    func ms(_ from: Double, _ to: Double) -> Int { Int(((to - from) * 1000).rounded()) }
+    let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+    pump(0.016)
+    _ = waitUntil(bound: clickAnswerWait, poll: 0.06, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        guard !stoppedActs.now, let after = windowLook(wid) else { change = .uncertain; return true }
+        looks += 1
+        if looks == 1 { firstLook = ProcessInfo.processInfo.systemUptime }
+        change = lookChange(before, after, at: at, ignoring: &moving)
+        if change == .still && (looks == 1 || page != nil) {
+            let current = WindowTitles(window, page)
+            windowTitleChanged = current.window != titles.window
+            pageTitleChanged = current.page != titles.page
+            if windowTitleChanged || pageTitleChanged { change = .uncertain }
+        }
+        return change != .still
+    }, idle: { pump(min($0, looks < 4 ? 0.016 : 0.06)) })
+    if change == .still {
+        let current = WindowTitles(window, page)
+        windowTitleChanged = current.window != titles.window
+        pageTitleChanged = current.page != titles.page
+        if windowTitleChanged || pageTitleChanged || axWindowID(window) != wid { change = .uncertain }
+    }
+    trace("lookedFor", "wid=\(wid) titleChanged=\(windowTitleChanged) webTitleChanged=\(pageTitleChanged) farTiles=\(moving.count)")
+    trace("lookedFor", "result=\(change) wid=\(wid) before=\(ms(began, sent)) afterFirst=\(ms(acted, firstLook)) looks=\(looks) all=\(ms(began, ProcessInfo.processInfo.systemUptime)) size=\(before.width)x\(before.height)")
+    switch change {
+    case .uncertain: return ["ok": true, "repainted": true]
+    case .local: return ["ok": true, "changed": true]
+    case .still:
+        let token = UUID().uuidString
+        quietWindows[token] = QuietWindow(wid: wid, moving: moving, digest: quietDigest(before, moving))
+        quietOrder.append(token)
+        if quietOrder.count > 128 { quietWindows.removeValue(forKey: quietOrder.removeFirst()) }
+        return ["ok": true, "changed": false, "quiet": token, "repainted": prior != nil]
+    }
+}
+
+/// Each route uses its own event sender. A stopped drag releases at its last step.
+func dragSteps(_ from: CGPoint, _ to: CGPoint, steps: Int, edge: Double, interval: Double, send: (CGEventType, CGPoint) -> Void) {
+    if stoppedActs.now { return }
+    var at = from
+    send(.leftMouseDown, at)
+    defer { send(.leftMouseUp, at) }
+    hold(edge)
+    for step in 1...steps {
+        if stoppedActs.now { return }
+        let part = CGFloat(step) / CGFloat(steps)
+        at = CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part)
+        send(.leftMouseDragged, at)
+        hold(interval)
+    }
+    hold(edge)
+}
+
+func dragInApp(_ from: CGPoint, _ to: CGPoint, _ address: WindowAddress) {
+    dragSteps(from, to, steps: 12, edge: 0.05, interval: 0.015) { mouse($0, $1, .left, address) }
 }
 
 /// The smallest element under a point that takes a click is clicked.
@@ -2494,8 +2723,13 @@ var undoDue: TimeInterval = 0
 struct StagedCapture {
     var window: SCWindow
     var element: AXUIElement
+    var pid: pid_t
     var wid: CGWindowID
     var at: Date
+}
+
+func matchesStage(_ stagedPid: pid_t, _ stagedId: CGWindowID, _ pid: pid_t, _ wid: CGWindowID?) -> Bool {
+    stagedPid == pid && stagedId != 0 && stagedId == wid
 }
 
 var stagedCapture: StagedCapture?
@@ -2890,10 +3124,10 @@ func raiseMinimized(_ window: AXUIElement) {
     }
 }
 
-/// false when the click went out as mouse events and nothing in the window changed after it.
-func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws -> Bool? {
+/// Raw mouse events can also return an observation of the window.
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws -> [String: Any]? {
     let window = try tree.keyWindow().element
-    raiseMinimized(window)
+    let address = try tree.pointerAddress()
     clearRecentCaret()
     if try performedAccessibilityClick(message, tree) { return nil }
     if message["accessibilityOnly"] as? Bool == true {
@@ -2909,33 +3143,29 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
     let pid = app.processIdentifier
     if eventFlags.isEmpty && codes.isEmpty {
         // A point names no element, so the window is walked to find what is under it.
-        if try clickAtPoint(try tree.full(), point, name, count) { return nil }
+        let current = try tree.full()
+        try address.checkBeforePress()
+        if try clickAtPoint(current, point, name, count) { return nil }
     }
     if !codes.isEmpty || !eventFlags.isEmpty {
         guard mayPostKeyEvents(app) else {
             try fail("no_focused_element", "Refusing to send keys to a background app")
         }
     }
-    return lookingFor(message, window, point) {
+    return try lookingFor(message, window, point, page: tree.observedPage()) {
+        try address.checkBeforePress()
+        if stoppedActs.now { return }
         for code in codes {
             let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
             event?.flags = eventFlags
             postKeyEvent(event, pid)
         }
         let mapped = buttonKind(name)
-        if duration > 0 {
-            mouse(mapped.1, point, mapped.0, pid)
-            hold(duration)
-            mouse(mapped.2, point, mapped.0, pid)
-            for click in 1..<count {
-                mouse(mapped.1, point, mapped.0, pid, clicks: click + 1)
-                mouse(mapped.2, point, mapped.0, pid, clicks: click + 1)
-            }
-        } else {
-            for click in 1...count {
-                mouse(mapped.1, point, mapped.0, pid, clicks: click)
-                mouse(mapped.2, point, mapped.0, pid, clicks: click)
-            }
+        for click in 1...count {
+            if stoppedActs.now { break }
+            mouse(mapped.1, point, mapped.0, address, clicks: click)
+            if click == 1 && duration > 0 { hold(duration) }
+            mouse(mapped.2, point, mapped.0, address, clicks: click)
         }
         for code in codes.reversed() {
             let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
@@ -3174,6 +3404,7 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
     let watch = pressWatch(tree.pid)
     defer { watch?.stop() }
     for element in presses {
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         // A notification from the previous press that arrived after its settle ended is
         // handled here, before the count is taken, so it cannot end this press's wait.
         if watch != nil { drainRunLoop() }
@@ -3264,8 +3495,10 @@ func focusWebText(_ element: AXUIElement, _ app: NSRunningApplication) {
     if elementIsFocused(element, app) { return }
     if let frame = axFrame(element), frame.width > 2, frame.height > 2 {
         let point = CGPoint(x: frame.midX, y: frame.midY)
-        mouse(.leftMouseDown, point, .left, app.processIdentifier)
-        mouse(.leftMouseUp, point, .left, app.processIdentifier)
+        guard let window = attachedWindow(elementApp(app)), let address = WindowAddress(app.processIdentifier, window),
+              address.frame.contains(point), !stoppedActs.now else { return }
+        mouse(.leftMouseDown, point, .left, address)
+        mouse(.leftMouseUp, point, .left, address)
         pump(0.05)
     }
 }
@@ -4047,6 +4280,7 @@ func postChord(_ app: NSRunningApplication, _ resolvedFlags: CGEventFlags, _ cod
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused element in the target app")
     }
+    if stoppedActs.now { return }
     let pid = app.processIdentifier
     for code in codes {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
@@ -5203,6 +5437,23 @@ func runSelfTest() -> Bool {
         print("self-test \(condition ? "pass" : "FAIL") \(name)")
         if !condition { ok = false }
     }
+    check("only the same process and window can reuse a staged picture", matchesStage(88, 31, 88, 31)
+        && !matchesStage(88, 31, 89, 31) && !matchesStage(88, 31, 88, 32) && !matchesStage(88, 31, 88, nil))
+    let observed: [String: Any] = ["pid": 88, "id": 31, "screenX": 100, "screenY": 80, "width": 320, "height": 200, "sheet": ""]
+    var moved = observed
+    moved["screenX"] = -410
+    moved["screenY"] = -10
+    let requested: [String: Any] = ["windowRef": observed, "x": 160, "y": 262, "fromX": 160, "fromY": 262, "toX": 200, "toY": 272]
+    let translated = try? aimedInput(requested, moved)
+    check("both drag ends and a click follow the same moved window",
+          number(translated?["x"]) == -350 && number(translated?["y"]) == 172 &&
+          number(translated?["fromX"]) == -350 && number(translated?["fromY"]) == 172 &&
+          number(translated?["toX"]) == -310 && number(translated?["toY"]) == 182)
+    for field in ["pid", "id", "width", "height", "sheet"] {
+        var changed = moved
+        changed[field] = field == "sheet" ? "another" as Any : 42 as Any
+        check("a changed window refuses input: " + field, (try? aimedInput(requested, changed)) == nil)
+    }
     let crop = SCStreamConfiguration()
     let secondary: [String: Any] = ["x": -1440, "y": -100, "width": 1440, "height": 900,
         "area": ["x": 51, "y": 17, "width": 300, "height": 200], "output": ["width": 600, "height": 400]]
@@ -5228,10 +5479,19 @@ func runSelfTest() -> Bool {
         for row in y..<(y + h) { for column in x..<(x + w) { look.grey[row * 400 + column] = 200 } }
         return look
     }
-    check("the same picture twice is no change", lookChange(blank, blank) == nil)
-    check("a clock far from the click is no answer to it", !answersClick(lookChange(blank, painted(360, 4, 24, 10))!, CGPoint(x: 60, y: 200)))
-    check("a small change where it was clicked is one", answersClick(lookChange(blank, painted(56, 196, 8, 8))!, CGPoint(x: 60, y: 200)))
-    check("a large change anywhere is one", answersClick(lookChange(blank, painted(200, 0, 200, 60))!, CGPoint(x: 20, y: 280)))
+    var movingTiles = Set<Int>()
+    let hit = CGPoint(x: 60, y: 200)
+    let clock = painted(360, 4, 24, 10)
+    check("the same picture twice is no change", lookChange(blank, blank, at: hit, ignoring: &movingTiles) == .still)
+    check("a clock far from the click is no answer to it", lookChange(blank, clock, at: hit, ignoring: &movingTiles) == .still)
+    let quiet = QuietWindow(wid: 11, moving: movingTiles, digest: quietDigest(blank, movingTiles))
+    check("an unchanged target skips the wait through clock ticks", quiet.matches(11, clock) && !quiet.matches(12, blank))
+    let small = painted(56, 196, 8, 8)
+    check("a change near the click ends the quiet period", !quiet.matches(11, small) && lookChange(blank, small, at: hit, ignoring: &movingTiles) == .local)
+    check("a video far from the click is inconclusive", lookChange(blank, painted(200, 0, 200, 60), at: hit, ignoring: &movingTiles) == .uncertain)
+    var sides = painted(0, 0, 40, 80)
+    for i in 119_200..<120_000 { sides.grey[i] = 200 }
+    check("two far changes around a still target are inconclusive", lookChange(blank, sides, at: hit, ignoring: &movingTiles) == .uncertain)
     check("the place in a window can be given to an event", setWindowLocation != nil)
     check("a person typing now is active", personIsActive(sinceAny: 0.2, sinceOwn: .infinity))
     check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
@@ -5262,6 +5522,14 @@ func runSelfTest() -> Bool {
     check("another call's act goes on", !stoppedActs.now)
     stoppedActs.note("{\"id\":10,\"cmd\":\"type_text\",\"text\":\"stop_act\",\"acts\":[9]}")
     check("a text about stopping stops nothing", !stoppedActs.now)
+    var dragEvents: [CGEventType] = [], dragPoints: [CGPoint] = []
+    dragSteps(.zero, CGPoint(x: 160, y: 80), steps: 16, edge: 0, interval: 0) { kind, point in
+        dragEvents.append(kind)
+        dragPoints.append(point)
+        if kind == .leftMouseDragged { stoppedActs.note("{\"cmd\":\"stop_act\",\"acts\":[9]}") }
+    }
+    check("Stop releases a drag at the last point", dragEvents == [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        && dragPoints == [.zero, CGPoint(x: 10, y: 5), CGPoint(x: 10, y: 5)])
     stoppedActs.current = nil
     check("command-v writes text, command-c does not", writesText(.maskCommand, [("v", 9)]) && !writesText(.maskCommand, [("c", 8)]))
     check("a letter writes text, Return does not", writesText([], [("a", 0)]) && !writesText([], [("return", 36)]))
@@ -5973,6 +6241,15 @@ func captureLiveWindowBody(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
     }
 }
 
+// A successful picture owns its own geometry. A restored or animating window can
+// have a different size from the AX list. Such a picture cannot target a larger frame.
+func pictureReply(_ path: String, _ width: Int, _ height: Int, _ reference: [String: Any]) -> [String: Any] {
+    var ref = reference
+    ref["width"] = width
+    ref["height"] = height
+    return ["path": path, "width": width, "height": height, "fileWritten": true, "mimeType": "image/jpeg", "windowRef": ref]
+}
+
 @MainActor
 func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
     await spannedMain(.capture) { await screenshotBody(message, app, tree) }
@@ -5996,6 +6273,7 @@ func screenshotBody(_ message: [String: Any], _: NSRunningApplication, _ tree: B
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
     let frame = tree.window
+    let reference = windowReference(tree.windowElement, frame, wid)
     let restoreShot = message["restore"] as? Bool != false
     if restoreShot && windowIsParked(tree.windowElement) {
         // Un-park first. The size is the CG frame once the request is in, and the capture scales into it.
@@ -6012,7 +6290,7 @@ func screenshotBody(_ message: [String: Any], _: NSRunningApplication, _ tree: B
             } catch {
                 return screenshotError("Could not write the screenshot.", shot.1, shot.2)
             }
-            return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+            return pictureReply(path, shot.1, shot.2, reference)
         }
     }
     let (data, captureMessage, shotW, shotH) = await captureIndependentWindow(wid, frame)
@@ -6024,7 +6302,7 @@ func screenshotBody(_ message: [String: Any], _: NSRunningApplication, _ tree: B
     } catch {
         return screenshotError("Could not write the screenshot.", width, height)
     }
-    return ["path": path, "width": shotW, "height": shotH, "fileWritten": true, "mimeType": "image/jpeg"]
+    return pictureReply(path, shotW, shotH, reference)
 }
 
 func framesDiffer(_ before: CGRect?, _ after: CGRect?) -> Bool {
@@ -6283,7 +6561,11 @@ func scrollWebBriefly(_ app: NSRunningApplication, _ tree: ActionTree, _ point: 
         if let focused = focusedBelongsToApp(app), webAncestor(focused) == nil, roleName(focused) != "AXWebArea" {
             _ = AXUIElementSetAttributeValue(view.page, "AXFocused" as CFString, kCFBooleanTrue)
         }
-        for _ in 0..<times { try postChord(app, [], [code], 0); pump(0.03) }
+        for _ in 0..<times {
+            if stoppedActs.now { return }
+            try postChord(app, [], [code], 0)
+            pump(0.03)
+        }
         pump(0.15)
     }
     return true
@@ -6357,17 +6639,19 @@ func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: 
     let x = number(message["x"]) ?? Double(window.midX)
     let y = number(message["y"]) ?? Double(window.midY)
     event?.location = CGPoint(x: x, y: y)
+    let address = try tree.pointerAddress()
+    try address.checkBeforePress()
     guard let bar, let before else {
         // Nothing accessible shows a wheel scroll here (no scroll area under the point, as
         // over Calculator's keypad, or a bar without a value), so the fixed 80 ms stays.
-        post(event, app.processIdentifier)
+        post(event, address)
         pump(0.08)
         return
     }
     let watch = AxWatch(app.processIdentifier)
     watch.watch(bar, ["AXValueChanged"])
     defer { watch.stop() }
-    post(event, app.processIdentifier)
+    post(event, address)
     // At most the old 80 ms; ends once the bar's value has moved and then held still for
     // scrollQuietSeconds, so a smooth scroll is not read half-way. At the end of the content
     // it never moves, and the wait is the 80 ms as before.
@@ -7159,6 +7443,7 @@ func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws 
     var down = CGEventFlags()
     defer { releaseForegroundKeys() }
     for (code, flag) in modifierCodes(flags) {
+        if stoppedActs.now { return }
         down.insert(flag)
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
         event?.flags = down
@@ -7166,6 +7451,7 @@ func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws 
         postForeground(event)
     }
     for code in codes {
+        if stoppedActs.now { return }
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
         event?.flags = flags
         foregroundHeld.append((code, false))
@@ -7265,17 +7551,10 @@ func screenInput(_ message: [String: Any]) throws {
     case "drag":
         let end = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
         foregroundMouse(.mouseMoved, point, .left)
-        pump(0.05)
-        foregroundMouse(.leftMouseDown, point, .left)
-        pump(0.1)
-        let steps = 16
-        for step in 1...steps {
-            let part = CGFloat(step) / CGFloat(steps)
-            foregroundMouse(.leftMouseDragged, CGPoint(x: point.x + (end.x - point.x) * part, y: point.y + (end.y - point.y) * part), .left)
-            pump(0.012)
+        hold(0.05)
+        dragSteps(point, end, steps: 16, edge: 0.1, interval: 0.012) { kind, at in
+            foregroundMouse(kind, at, .left)
         }
-        pump(0.1)
-        foregroundMouse(.leftMouseUp, end, .left)
     case "scroll":
         let direction = text(message["direction"]) ?? "down"
         let vertical = direction == "up" || direction == "down"
@@ -7285,6 +7564,7 @@ func screenInput(_ message: [String: Any]) throws {
         let signed = direction == "up" || direction == "left" ? pixels : -pixels
         foregroundMouse(.mouseMoved, point, .left)
         pump(0.03)
+        if stoppedActs.now { return }
         let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: vertical ? signed : 0, wheel2: vertical ? 0 : signed, wheel3: 0)
         event?.location = point
         postForeground(event)
@@ -7305,6 +7585,7 @@ func screenInput(_ message: [String: Any]) throws {
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
     if message["query"] != nil { keepStagedWindow() }
     switch cmd {
     case "pill":
@@ -7476,7 +7757,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 trace("windowList", "ready=\(listed != nil)")
                 let wid = axWindowID(window)
                 if let listed, let wid, let scWindow = shareableWindow(listed, wid) {
-                    stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
+                    stagedCapture = StagedCapture(window: scWindow, element: window, pid: app.processIdentifier, wid: wid, at: Date())
                     trace("scWindow", "hit=1")
                 } else {
                     trace("scWindow", "hit=0")
@@ -7553,29 +7834,36 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let restoreShot = message["restore"] as? Bool != false
         let requested = text(message["path"]) ?? defaultScreenshotPath()
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
-        if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let stagedCandidate = stagedCapture
+        stagedCapture = nil
+        if let staged = stagedCandidate, Date().timeIntervalSince(staged.at) < 2,
+           let current = attachedWindow(elementApp(app)), CFEqual(current, staged.element),
+           matchesStage(staged.pid, staged.wid, app.processIdentifier, axWindowID(current)),
+           staged.window.owningApplication?.processID == app.processIdentifier,
+           staged.window.windowID == staged.wid {
             let stagedWindow = staged.window
             let stagedElement = staged.element
             let stagedWid = staged.wid
-            stagedCapture = nil
             let axBox = axFrame(stagedElement)
+            let reference = windowReference(stagedElement, axBox ?? .zero, stagedWid)
             let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
             trace("handoff", "staged=1" + msSinceAddToStage())
             if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid, fixed) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
-                    return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+                    return pictureReply(path, shot.1, shot.2, reference)
                 } catch {
                     return screenshotError("Could not write the screenshot.", shot.1, shot.2)
                 }
             }
         }
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
+        if let window = attachedWindow(elementApp(app)), let wid = axWindowID(window) {
             if restoreShot && windowIsParked(window) {
                 _ = restoreMinimizedWindow(window, false)
             }
             let axBox = axFrame(window)
+            let reference = windowReference(window, axBox ?? .zero, wid)
             let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
             trace("handoff", "fresh=1" + msSinceAddToStage())
             let listed = await takeStageWindows()
@@ -7583,7 +7871,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                let shot = await captureLiveWindow(scWindow, window, wid, fixed) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
-                    return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+                    return pictureReply(path, shot.1, shot.2, reference)
                 } catch {
                     return screenshotError("Could not write the screenshot.", shot.1, shot.2)
                 }
@@ -7597,27 +7885,26 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         }
         return ["ok": true]
     case "click":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try leaveAppToPerson(app)
-        let changed = try click(message, app, try ActionTree.forAction(app))
-        return changed == nil ? ["ok": true] : ["ok": true, "changed": changed!]
+        let (app, tree, aimed) = try pointerTarget(message)
+        let changed = try click(aimed, app, tree)
+        return changed ?? ["ok": true]
     case "drag":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try leaveAppToPerson(app)
-        let pid = app.processIdentifier
-        let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
-        let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
-        let changed = lookingFor(message, focusedWindow(elementApp(app)), to) { dragInApp(from, to, pid) }
-        return changed == nil ? ["ok": true] : ["ok": true, "changed": changed!]
+        let (_, tree, aimed) = try pointerTarget(message)
+        let address = try tree.pointerAddress()
+        let from = CGPoint(x: number(aimed["fromX"]) ?? 0, y: number(aimed["fromY"]) ?? 0)
+        let to = CGPoint(x: number(aimed["toX"]) ?? 0, y: number(aimed["toY"]) ?? 0)
+        let changed = try lookingFor(aimed, address.element, to, page: tree.observedPage()) {
+            try address.checkBeforePress()
+            dragInApp(from, to, address)
+        }
+        return changed ?? ["ok": true]
     case "scroll":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try leaveAppToPerson(app)
-        let tree = try ActionTree.forAction(app)
+        let (app, tree, input) = try pointerTarget(message)
         let window = try tree.window
-        var point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
-        let direction = text(message["direction"]) ?? "down"
-        let pages = number(message["pages"]) ?? 1
-        if let rawIndex = number(message["elementIndex"]) {
+        var point = CGPoint(x: number(input["x"]) ?? Double(window.midX), y: number(input["y"]) ?? Double(window.midY))
+        let direction = text(input["direction"]) ?? "down"
+        let pages = number(input["pages"]) ?? 1
+        if let rawIndex = number(input["elementIndex"]) {
             let index = Int(rawIndex)
             // The index names the last read's element, resolved (and refused) like every
             // other action's index.
@@ -7629,7 +7916,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                         return ["ok": true]
                     }
                     if roleName(element) == "AXWebArea" || roleName(area) == "AXScrollArea" {
-                        var aimed = message
+                        var aimed = input
                         aimed["x"] = point.x
                         aimed["y"] = point.y
                         if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
@@ -7642,7 +7929,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         }
         if try scrollByAccessibility(tree, point, direction, pages) { return ["ok": true] }
         if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
-            try scrollWheel(message, app, tree)
+            try scrollWheel(input, app, tree)
         }
         return ["ok": true]
     case "type_text":

@@ -2030,6 +2030,7 @@ func clickAction(_ names: [String], _ button: String, _ count: Int) -> String? {
 /// Clicks an element through accessibility. false when it does not take one that way.
 func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ count: Int) throws -> Bool {
     let names = rawActions(element)
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
     let left = button == "left" || button == "l"
     let opens = count > 1 && names.contains("AXOpen")
     // The field that was clicked is where typing goes, also when the app gives up its focus as it goes behind again.
@@ -2050,6 +2051,7 @@ func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ coun
         return behind && left && count == 1 && selectRowAround(element)
     }
     for _ in 0..<(action == "AXOpen" ? 1 : count) {
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         let error = AXUIElementPerformAction(element, action as CFString)
         if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
     }
@@ -2904,25 +2906,18 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
         }
     }
     return lookingFor(message, window, point) {
+        if stoppedActs.now { return }
         for code in codes {
             let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
             event?.flags = eventFlags
             postKeyEvent(event, pid)
         }
         let mapped = buttonKind(name)
-        if duration > 0 {
-            mouse(mapped.1, point, mapped.0, pid)
-            hold(duration)
-            mouse(mapped.2, point, mapped.0, pid)
-            for click in 1..<count {
-                mouse(mapped.1, point, mapped.0, pid, clicks: click + 1)
-                mouse(mapped.2, point, mapped.0, pid, clicks: click + 1)
-            }
-        } else {
-            for click in 1...count {
-                mouse(mapped.1, point, mapped.0, pid, clicks: click)
-                mouse(mapped.2, point, mapped.0, pid, clicks: click)
-            }
+        for click in 1...count {
+            if stoppedActs.now { break }
+            mouse(mapped.1, point, mapped.0, pid, clicks: click)
+            if click == 1 && duration > 0 { hold(duration) }
+            mouse(mapped.2, point, mapped.0, pid, clicks: click)
         }
         for code in codes.reversed() {
             let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
@@ -3161,6 +3156,7 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
     let watch = pressWatch(tree.pid)
     defer { watch?.stop() }
     for element in presses {
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         // A notification from the previous press that arrived after its settle ended is
         // handled here, before the count is taken, so it cannot end this press's wait.
         if watch != nil { drainRunLoop() }
@@ -4034,6 +4030,7 @@ func postChord(_ app: NSRunningApplication, _ resolvedFlags: CGEventFlags, _ cod
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused element in the target app")
     }
+    if stoppedActs.now { return }
     let pid = app.processIdentifier
     for code in codes {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
@@ -6764,6 +6761,7 @@ func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws 
     var down = CGEventFlags()
     defer { releaseForegroundKeys() }
     for (code, flag) in modifierCodes(flags) {
+        if stoppedActs.now { return }
         down.insert(flag)
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
         event?.flags = down
@@ -6771,6 +6769,7 @@ func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws 
         postForeground(event)
     }
     for code in codes {
+        if stoppedActs.now { return }
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
         event?.flags = flags
         foregroundHeld.append((code, false))
@@ -6903,6 +6902,7 @@ func screenInput(_ message: [String: Any]) throws {
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
     if message["query"] != nil { keepStagedWindow() }
     switch cmd {
     case "overlay":

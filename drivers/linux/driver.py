@@ -792,6 +792,8 @@ def release_keys():
 def holding(combo, body):
     try:
         for part in [part for part in (combo or "").split("+") if part]:
+            if stopped():
+                return
             held_keys.append(part)
             send("keydown", part)
         body()
@@ -800,6 +802,8 @@ def holding(combo, body):
 
 
 def click_real(x, y, button, count, combo, duration):
+    if stopped():
+        return
     number = BUTTONS.get(button)
     if number is None:
         fail("invalid_argument", f"Unsupported button {button}")
@@ -1308,6 +1312,8 @@ def handle(message):
     if cmd == "stop_act":
         stopped_acts.difference_update(message.get("acts") or [])
         return {"ok": True}
+    if stopped():
+        fail("stopped", "The call was stopped.")
     if cmd == "ping":
         ready()
         return {"platform": "linux", "display": display(), "wayland": wayland(), "atspi": Atspi is not None}

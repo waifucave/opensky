@@ -30,3 +30,9 @@ assert not sent, sent
 state["current_act"]["id"] = 2
 state["drag_real"](0, 0, 120, 60)
 assert sent[-2:] == [("mousemove", 120, 60), ("mouseup", 1)], sent
+
+sent.clear()
+state["current_act"]["id"] = 1
+state["click_real"](60, 30, "left", 3, "shift", 1)
+state["press_real"]("ctrl+a", 1)
+assert not sent, sent

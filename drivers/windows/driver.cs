@@ -588,8 +588,8 @@ namespace OpenSky {
 
     static void PressKeys(Dictionary<string, object> message, Action during) {
       try {
-        foreach (var vk in Codes(message, "modifiers")) KeyDown(vk);
-        foreach (var vk in Codes(message, "keys")) KeyDown(vk);
+        foreach (var vk in Codes(message, "modifiers")) { if (Stopped()) return; KeyDown(vk); }
+        foreach (var vk in Codes(message, "keys")) { if (Stopped()) return; KeyDown(vk); }
         during();
       } finally { ReleaseKeys(); }
     }
@@ -648,6 +648,7 @@ namespace OpenSky {
       uint down = 0x0002, up = 0x0004;
       if (button == "right" || button == "r") { down = 0x0008; up = 0x0010; } else if (button == "middle" || button == "m") { down = 0x0020; up = 0x0040; }
       int count = (int)Math.Max(1, Number(message, "count", 1)), hold = (int)(Math.Min(10, Number(message, "duration", 0)) * 1000);
+      if (Stopped()) return;
       MoveTo(x, y); Thread.Sleep(30);
       PressKeys(message, () => {
         for (int i = 0; i < count && !Stopped(); i++) { Send(Mouse(down, 0)); Hold(Math.Max(15, hold)); Send(Mouse(up, 0)); if (i + 1 < count) Thread.Sleep(40); }
@@ -783,7 +784,10 @@ namespace OpenSky {
         var hwnd = new IntPtr(target.Current.NativeWindowHandle);
         var before = TextOf(target);
         if (TakesCharacters(hwnd)) {
-          foreach (char ch in value.Replace("\r\n", "\n")) { Native.PostMessage(hwnd, 0x0102, new IntPtr(ch == '\n' ? '\r' : ch), new IntPtr(1)); }
+          foreach (char ch in value.Replace("\r\n", "\n")) {
+            if (Stopped()) return "background";
+            Native.PostMessage(hwnd, 0x0102, new IntPtr(ch == '\n' ? '\r' : ch), new IntPtr(1));
+          }
           if (before == null || Until(() => TextOf(target) != before, 1500)) return "background";
         }
         object pattern;
@@ -1067,6 +1071,7 @@ namespace OpenSky {
     }
 
     static object Handle(Dictionary<string, object> message) {
+      if (Stopped()) throw new DriverError("stopped", "The call was stopped.");
       var cmd = Text(message, "cmd"); var query = Text(message, "query");
       int index = (int)Number(message, "elementIndex", -1);
       switch (cmd) {

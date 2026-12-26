@@ -1,10 +1,10 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { calls } from "../call-context.mjs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { createAccess } from "../access.mjs";
 import { createDispatch } from "../cua.mjs";
-import { HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
+import { HOST_CODEX, HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
 import { forSystem } from "./text.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -136,7 +136,7 @@ export async function createReplSession(sky, options = {}) {
         const client = new BuiltinClient({
           socketPath: process.env.OPENSKY_BUILTIN_SOCKET,
           sessionOf: () => {
-            const meta = sky.currentCallMeta;
+            const meta = calls.getStore()?.meta;
             const value = meta && typeof meta === "object" ? meta["moss/session"] : undefined;
             return typeof value === "string" && value ? value : null;
           },
@@ -154,19 +154,22 @@ export async function createReplSession(sky, options = {}) {
     const { agent } = await ownedBrowserRuntime;
     return agent.browsers.get(name);
   }
-  // The running cell's clock. It stands still while the person reads a card, so an answer that takes a minute
-  // does not end the cell and reset the runtime.
-  let cellClock = null;
   // Each of the kernel's requests belongs to the cell that made it, also one that goes on for a while after its cell has ended:
   // a stopped cell's acts are refused (Sky.refuseStopped).
-  const cells = new AsyncLocalStorage();
   let cell = null;
-  sky.stopped = () => cells.getStore()?.stopped === true;
   const access = typeof options.askAccess === "function"
-    ? createAccess({ ask: options.askAccess, waitMs: options.accessWaitMs, onWait: () => cellClock?.hold() })
+    ? createAccess({
+      ask: options.askAccess,
+      waitMs: options.accessWaitMs,
+      onWait() {
+        // A slow lookup from a stopped call must not open a card or hold the next call's clock.
+        sky.refuseStopped();
+        return calls.getStore()?.clock?.hold();
+      },
+    })
     : null;
   const dispatch = createDispatch(sky, {
-    host: options.host,
+    host: options.host ?? HOST_CODEX,
     async elicit(query) {
       if (typeof options.elicit === "function") return options.elicit(query);
       throw new Error(ELICIT_UNAVAILABLE);
@@ -200,7 +203,7 @@ export async function createReplSession(sky, options = {}) {
       // An answer goes to the kernel that asked: a new one counts its questions from the beginning.
       const asked = worker;
       const answer = (reply) => { if (asked === worker) worker?.postMessage(reply); };
-      cells.run(cell, () => dispatch.dispatch(msg.name, msg.args)).then(
+      calls.run(cell, () => dispatch.dispatch(msg.name, msg.args)).then(
         (value) => {
           try {
             answer({ op: "host-result", id: msg.id, ok: true, value });
@@ -259,8 +262,10 @@ export async function createReplSession(sky, options = {}) {
     }
   }
 
-  async function resetKernel(session) {
+  async function resetKernel(session, signal) {
+    if (signal?.aborted) return;
     await afterCell();
+    if (signal?.aborted) return;
     const id = ++seq;
     const done = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
     worker.postMessage({ op: "reset", id });
@@ -271,8 +276,7 @@ export async function createReplSession(sky, options = {}) {
 
   async function evaluate(code, evalOptions = {}) {
     if (evalOptions.signal?.aborted) return stoppedResult(0);
-    cell = { stopped: false };
-    if (evalOptions.meta) sky.currentCallMeta = evalOptions.meta;
+    cell = { stopped: false, meta: evalOptions.meta ?? {} };
     let cleaned = false;
     const cleanup = async () => {
       if (cleaned) return;
@@ -283,7 +287,6 @@ export async function createReplSession(sky, options = {}) {
       return await evaluateCell(code, evalOptions, cleanup);
     } finally {
       await cleanup();
-      sky.currentCallMeta = null;
     }
   }
 
@@ -315,7 +318,7 @@ export async function createReplSession(sky, options = {}) {
         await cleanup();
         ready = spawn();
         await ready;
-        sky.resetSession();
+        sky.resetSession(own.meta["moss/session"]);
         needsDocs = true;
       };
       const stop = () => { void end().then(() => resolve({ stopped: true }), reject); };
@@ -327,7 +330,7 @@ export async function createReplSession(sky, options = {}) {
         console.error(`${timestampMicros()} ERROR opensky: js call timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
         resolve({ timeout: true });
       });
-      cellClock = clock;
+      own.clock = clock;
       pending.set(id, {
         resolve: (msg) => {
           clock.stop();
@@ -341,7 +344,7 @@ export async function createReplSession(sky, options = {}) {
         },
       });
       evalOptions.signal?.addEventListener("abort", stop, { once: true });
-      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {}, extension: options.extension !== false });
+      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {}, extension: options.extension !== false, access: options.accessOn?.() === true });
     });
     const durationMs = Date.now() - started;
     if (timeout.stopped) return stoppedResult(durationMs);
@@ -410,8 +413,8 @@ export async function createReplSession(sky, options = {}) {
       worker.postMessage({ op: "dirs", dirs: [...moduleDirs] });
       return [...moduleDirs];
     },
-    reset(session) {
-      const run = evalQueue.then(() => resetKernel(session));
+    reset(session, signal) {
+      const run = evalQueue.then(() => resetKernel(session, signal));
       evalQueue = run.then(() => undefined, () => undefined);
       return run;
     },

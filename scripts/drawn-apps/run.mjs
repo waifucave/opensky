@@ -40,6 +40,8 @@ const place = async (where, pid) => {
   if (where === "behind") writeFileSync(`${person}.front`, "");
   else spawnSync("osascript", ["-e", `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`], { timeout: 20000 });
   await pause(500);
+  const front = Number(spawnSync("osascript", ["-e", 'tell application "System Events" to get unix id of first process whose frontmost is true'], { encoding: "utf8", timeout: 20000 }).stdout);
+  if (front !== (where === "behind" ? cover.pid : pid)) throw new Error(`${where}: process ${front} is in front, not ${where === "behind" ? cover.pid : pid}`);
   const from = lines(person).length;
   return () => lines(person).slice(from).map((l) => `${l.front}, active ${l.active}, keys ${l.key}, text ${l.text}, pointer ${l.pointer}`).join(" > ") || "nothing";
 };
@@ -115,6 +117,26 @@ for (let n = 0; n < 24; n += 1) {
 const middle = (all) => Math.round(all.slice(2).sort((a, b) => a - b)[5]);
 print("A click that changes the window at once, ms from the driver's side (middle of ten)", ["with the look", "without"], [{ "with the look": middle(times.with), without: middle(times.without) }]);
 
+// Stop while the first button is held. The native event log distinguishes another
+// press from a release, even when the widget treats fast clicks as one gesture.
+{
+  const person = await place("behind", ready.pid);
+  const [x, y] = ready.targets.drawn;
+  const from = lines(log).length;
+  const events = () => lines(log).slice(from).filter((line) => [1, 2].includes(line.event));
+  const click = sky.backend.click({ app: about, x, y, button: "left", count: 3, duration: 5, look: false });
+  const deadline = Date.now() + 3000;
+  while (!events().length && Date.now() < deadline) await pause(20);
+  const held = events().map((line) => line.event);
+  const began = Date.now();
+  await Promise.all([sky.backend.stopActs(), click]);
+  await pause(200);
+  const got = events().map((line) => line.event);
+  console.log("Stop during triple click", { held, got, ms: Date.now() - began });
+  if (held.join() !== "1" || got.join() !== "1,2" || Date.now() - began >= 2000) wrong.push("Stop did not end the held triple click after its first release");
+  if (person() !== "nothing") wrong.push("the person's window noticed the interrupted click");
+}
+
 // An ordinary app that draws for itself: Chess, a pawn dragged two squares forward.
 spawnSync("open", ["-g", "-a", "Chess"], { timeout: 60000 });
 await pause(9000);
@@ -129,18 +151,20 @@ for (const [where, file] of [["behind", "e"], ["front", "d"]]) {
     // Chess says where its squares are counted from the window's lower edge.
     const tall = Number(/window[^\n]* bounds=[-\d.]+,[-\d.]+,[\d.]+,([\d.]+)/.exec(list)?.[1] ?? 0);
     const spot = (square) => { const line = list.split("\n").find((one) => new RegExp(`[, ]${square}\\b`).test(one)); const n = /bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(line ?? ""); if (!n) throw new Error(`no place for ${square}: ${line}`); return [Number(n[1]) + Number(n[3]) / 2, tall - Number(n[2]) - Number(n[4]) / 2]; };
+    if (!new RegExp(`white pawn, ${file}2`).test(list)) throw new Error(`no white pawn on ${file}2 to begin with`);
     const [a, b] = [spot(`${file}2`), spot(`${file}4`)];
-    await act("Chess", "drag", { from_x: a[0], from_y: a[1], to_x: b[0], to_y: b[1] });
+    const words = said(await act("Chess", "drag", { from_x: a[0], from_y: a[1], to_x: b[0], to_y: b[1] }));
     await pause(2500);
     const after = await board();
     try { const shot = await sky.captureFresh("Chess"); writeFileSync(path.join(out, `chess-${where}.png`), readFileSync(fileURLToPath(shot.url))); } catch (error) { console.log(`no picture of Chess: ${error.message}`); }
     const moved = new RegExp(`white pawn, ${file}4`).test(after);
     const saw = person();
     if (where === "behind" && saw !== "nothing") wrong.push(`the person's window noticed the drag in Chess: ${saw}`);
-    chess.push({ Where: where, Move: `${file}2 to ${file}4`, "The pawn stands there": moved ? "yes" : "no", "The person's window": saw });
-  } catch (error) { chess.push({ Where: where, Move: file, "The pawn stands there": `not tried: ${error.message.slice(0, 300)}` }); }
+    if (!moved && !words) wrong.push(`the pawn dragged in Chess (${where}) did not move, and the agent was not told`);
+    chess.push({ Where: where, Move: `${file}2 to ${file}4`, "The pawn stands there": moved ? "yes" : "no", "The agent is told": words.slice(0, 60) || "nothing", "The person's window": saw });
+  } catch (error) { wrong.push(`Chess (${where}) was not tried: ${error.message.slice(0, 200)}`); chess.push({ Where: where, Move: file, "The pawn stands there": `not tried: ${error.message.slice(0, 300)}` }); }
 }
-print("Chess: a pawn dragged by OpenSky", ["Where", "Move", "The pawn stands there", "The person's window"], chess);
+print("Chess: a pawn dragged by OpenSky", ["Where", "Move", "The pawn stands there", "The agent is told", "The person's window"], chess);
 // The same drag with the runner's own mouse, to know whether Chess takes one at all; then the two presses through its list.
 for (const how of ["the runner's own mouse", "two presses in its list"]) {
   try {

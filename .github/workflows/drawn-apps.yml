@@ -3,7 +3,7 @@ name: Drawn apps
 # Which clicks reach a window that its program draws by itself (Qt Quick), behind another window and in front.
 on:
   push:
-    branches: ["lane/clicks-in-drawn-apps", "lane/click-proofs"]
+    branches: ["lane/clicks-in-drawn-apps", "lane/click-proofs", "lane/step-one-mends"]
   pull_request:
     paths: ["drivers/macos/**", "scripts/drawn-apps/**", ".github/workflows/drawn-apps.yml"]
 

@@ -1,6 +1,7 @@
 // MOSS mode on Windows and Linux: the words fit the system, and a computer where apps can't be used says why in one line while browser
 // tabs go on. The drivers themselves are proved on real windows (scripts/desktop-proof.mjs).
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,6 +15,10 @@ import { SkyError } from "../src/errors.mjs";
 import { HOST_MOSS, MOSS_SERVER_INSTRUCTIONS, guideFor } from "../src/repl/moss.mjs";
 import { listedTools } from "../src/repl/server.mjs";
 import { forSystem } from "../src/repl/text.mjs";
+
+test("Stop releases a drag where it is and cuts off a long wheel turn", { skip: process.platform === "win32" }, () => {
+  execFileSync("python3", ["test/fixtures/stop-gestures.py"]);
+});
 
 test("on Windows and Linux nothing a bot reads names a Mac or its Command key; on a Mac the words are as they were", () => {
   for (const target of ["windows", "linux"]) {

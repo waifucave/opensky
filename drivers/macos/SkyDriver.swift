@@ -2030,6 +2030,7 @@ func clickAction(_ names: [String], _ button: String, _ count: Int) -> String? {
 /// Clicks an element through accessibility. false when it does not take one that way.
 func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ count: Int) throws -> Bool {
     let names = rawActions(element)
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
     let left = button == "left" || button == "l"
     let opens = count > 1 && names.contains("AXOpen")
     // The field that was clicked is where typing goes, also when the app gives up its focus as it goes behind again.
@@ -2050,6 +2051,7 @@ func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ coun
         return behind && left && count == 1 && selectRowAround(element)
     }
     for _ in 0..<(action == "AXOpen" ? 1 : count) {
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         let error = AXUIElementPerformAction(element, action as CFString)
         if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
     }
@@ -2136,20 +2138,25 @@ func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoi
     return answered
 }
 
-/// A drag inside an app's window, in steps and with a little time in it, as a hand's: an app that follows the mouse sees none in one jump. A
-/// stopped call lets go where it is.
-func dragInApp(_ from: CGPoint, _ to: CGPoint, _ pid: pid_t) {
-    mouse(.leftMouseDown, from, .left, pid)
-    pump(0.05)
+/// Each route uses its own event sender. A stopped drag releases at its last step.
+func dragSteps(_ from: CGPoint, _ to: CGPoint, steps: Int, edge: Double, interval: Double, send: (CGEventType, CGPoint) -> Void) {
+    if stoppedActs.now { return }
     var at = from
-    for step in 1...12 where !stoppedActs.now {
-        let part = CGFloat(step) / 12
+    send(.leftMouseDown, at)
+    defer { send(.leftMouseUp, at) }
+    hold(edge)
+    for step in 1...steps {
+        if stoppedActs.now { return }
+        let part = CGFloat(step) / CGFloat(steps)
         at = CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part)
-        mouse(.leftMouseDragged, at, .left, pid)
-        pump(0.015)
+        send(.leftMouseDragged, at)
+        hold(interval)
     }
-    pump(0.05)
-    mouse(.leftMouseUp, at, .left, pid)
+    hold(edge)
+}
+
+func dragInApp(_ from: CGPoint, _ to: CGPoint, _ pid: pid_t) {
+    dragSteps(from, to, steps: 12, edge: 0.05, interval: 0.015) { mouse($0, $1, .left, pid) }
 }
 
 /// The smallest element under a point that takes a click is clicked.
@@ -2911,25 +2918,18 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
         }
     }
     return lookingFor(message, window, point) {
+        if stoppedActs.now { return }
         for code in codes {
             let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
             event?.flags = eventFlags
             postKeyEvent(event, pid)
         }
         let mapped = buttonKind(name)
-        if duration > 0 {
-            mouse(mapped.1, point, mapped.0, pid)
-            hold(duration)
-            mouse(mapped.2, point, mapped.0, pid)
-            for click in 1..<count {
-                mouse(mapped.1, point, mapped.0, pid, clicks: click + 1)
-                mouse(mapped.2, point, mapped.0, pid, clicks: click + 1)
-            }
-        } else {
-            for click in 1...count {
-                mouse(mapped.1, point, mapped.0, pid, clicks: click)
-                mouse(mapped.2, point, mapped.0, pid, clicks: click)
-            }
+        for click in 1...count {
+            if stoppedActs.now { break }
+            mouse(mapped.1, point, mapped.0, pid, clicks: click)
+            if click == 1 && duration > 0 { hold(duration) }
+            mouse(mapped.2, point, mapped.0, pid, clicks: click)
         }
         for code in codes.reversed() {
             let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
@@ -3168,6 +3168,7 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
     let watch = pressWatch(tree.pid)
     defer { watch?.stop() }
     for element in presses {
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         // A notification from the previous press that arrived after its settle ended is
         // handled here, before the count is taken, so it cannot end this press's wait.
         if watch != nil { drainRunLoop() }
@@ -4041,6 +4042,7 @@ func postChord(_ app: NSRunningApplication, _ resolvedFlags: CGEventFlags, _ cod
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused element in the target app")
     }
+    if stoppedActs.now { return }
     let pid = app.processIdentifier
     for code in codes {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
@@ -5243,6 +5245,14 @@ func runSelfTest() -> Bool {
     check("another call's act goes on", !stoppedActs.now)
     stoppedActs.note("{\"id\":10,\"cmd\":\"type_text\",\"text\":\"stop_act\",\"acts\":[9]}")
     check("a text about stopping stops nothing", !stoppedActs.now)
+    var dragEvents: [CGEventType] = [], dragPoints: [CGPoint] = []
+    dragSteps(.zero, CGPoint(x: 160, y: 80), steps: 16, edge: 0, interval: 0) { kind, point in
+        dragEvents.append(kind)
+        dragPoints.append(point)
+        if kind == .leftMouseDragged { stoppedActs.note("{\"cmd\":\"stop_act\",\"acts\":[9]}") }
+    }
+    check("Stop releases a drag at the last point", dragEvents == [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        && dragPoints == [.zero, CGPoint(x: 10, y: 5), CGPoint(x: 10, y: 5)])
     stoppedActs.current = nil
     check("command-v writes text, command-c does not", writesText(.maskCommand, [("v", 9)]) && !writesText(.maskCommand, [("c", 8)]))
     check("a letter writes text, Return does not", writesText([], [("a", 0)]) && !writesText([], [("return", 36)]))
@@ -6264,7 +6274,11 @@ func scrollWebBriefly(_ app: NSRunningApplication, _ tree: ActionTree, _ point: 
         if let focused = focusedBelongsToApp(app), webAncestor(focused) == nil, roleName(focused) != "AXWebArea" {
             _ = AXUIElementSetAttributeValue(view.page, "AXFocused" as CFString, kCFBooleanTrue)
         }
-        for _ in 0..<times { try postChord(app, [], [code], 0); pump(0.03) }
+        for _ in 0..<times {
+            if stoppedActs.now { return }
+            try postChord(app, [], [code], 0)
+            pump(0.03)
+        }
         pump(0.15)
     }
     return true
@@ -6759,6 +6773,7 @@ func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws 
     var down = CGEventFlags()
     defer { releaseForegroundKeys() }
     for (code, flag) in modifierCodes(flags) {
+        if stoppedActs.now { return }
         down.insert(flag)
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
         event?.flags = down
@@ -6766,6 +6781,7 @@ func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws 
         postForeground(event)
     }
     for code in codes {
+        if stoppedActs.now { return }
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
         event?.flags = flags
         foregroundHeld.append((code, false))
@@ -6864,17 +6880,10 @@ func screenInput(_ message: [String: Any]) throws {
     case "drag":
         let end = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
         foregroundMouse(.mouseMoved, point, .left)
-        pump(0.05)
-        foregroundMouse(.leftMouseDown, point, .left)
-        pump(0.1)
-        let steps = 16
-        for step in 1...steps {
-            let part = CGFloat(step) / CGFloat(steps)
-            foregroundMouse(.leftMouseDragged, CGPoint(x: point.x + (end.x - point.x) * part, y: point.y + (end.y - point.y) * part), .left)
-            pump(0.012)
+        hold(0.05)
+        dragSteps(point, end, steps: 16, edge: 0.1, interval: 0.012) { kind, at in
+            foregroundMouse(kind, at, .left)
         }
-        pump(0.1)
-        foregroundMouse(.leftMouseUp, end, .left)
     case "scroll":
         let direction = text(message["direction"]) ?? "down"
         let vertical = direction == "up" || direction == "down"
@@ -6884,6 +6893,7 @@ func screenInput(_ message: [String: Any]) throws {
         let signed = direction == "up" || direction == "left" ? pixels : -pixels
         foregroundMouse(.mouseMoved, point, .left)
         pump(0.03)
+        if stoppedActs.now { return }
         let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: vertical ? signed : 0, wheel2: vertical ? 0 : signed, wheel3: 0)
         event?.location = point
         postForeground(event)
@@ -6904,6 +6914,7 @@ func screenInput(_ message: [String: Any]) throws {
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
     if message["query"] != nil { keepStagedWindow() }
     switch cmd {
     case "overlay":

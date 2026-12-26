@@ -5,6 +5,7 @@ import test from "node:test";
 import { ACCESS_META } from "../src/access.mjs";
 import { stopActs } from "../src/backends/driver-client.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
+import { BuiltinBrowser } from "../src/browser/builtin-client.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
 
@@ -14,7 +15,7 @@ const until = async (done, what) => {
   assert.fail(`never came: ${what}`);
 };
 
-async function using({ asks = false, answer } = {}, run) {
+async function using({ asks = false, answer, openBrowser } = {}, run) {
   const backend = createMemoryBackend();
   const sky = new Sky(backend);
   const input = new PassThrough();
@@ -29,7 +30,7 @@ async function using({ asks = false, answer } = {}, run) {
     } else if (message.id != null) replies.set(message.id, message);
   });
   output.on("data", (chunk) => parser(chunk));
-  const attached = await attachMcp({ input, output, sky, host: "moss" });
+  const attached = await attachMcp({ input, output, sky, host: "moss", openBrowser });
   let seq = 0;
   const call = (method, params) => { const id = ++seq; send({ jsonrpc: "2.0", id, method, params }); return id; };
   const answerTo = async (id) => { await until(() => replies.has(id), `the answer to ${id}`); return replies.get(id); };
@@ -41,7 +42,7 @@ async function using({ asks = false, answer } = {}, run) {
   const stop = (id) => send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "cancelled" } });
   const acts = () => backend.events.filter((event) => ["click", "type", "key", "screen", "scroll", "drag"].includes(event.type));
   await answerTo(call("initialize", { protocolVersion: "2025-06-18", capabilities: asks ? { experimental: { [ACCESS_META]: { version: 1 } } } : {}, clientInfo: { name: "test", version: "0" } }));
-  try { await run({ backend, sky, cards, replies, start, js, stop, acts }); } finally { attached.close(); }
+  try { await run({ backend, sky, cards, replies, start, call, js, stop, acts }); } finally { attached.close(); }
 }
 
 /** Stopped, nothing more comes, no answer is sent, and the next call works. */
@@ -117,6 +118,81 @@ test("a paste that is cut off puts the clipboard back", () => using({}, async (m
   assert.equal((await mcp.backend.clipboardGet()).text, "original-clipboard");
 }));
 
+for (const target of ["cua.screen", "app"]) {
+  test("Stop during " + target + ".paste preparation sends no shortcut and restores once", () => using({ asks: true, answer: async () => "accept" }, async (mcp) => {
+    const set = mcp.backend.clipboardSet;
+    let finish;
+    mcp.backend.clipboardSet = async (data) => {
+      await set(data);
+      if (data.text === "draft") await new Promise((resolve) => { finish = resolve; });
+    };
+    let stopping = false;
+    mcp.backend.stopActs = async () => { stopping = true; };
+    const id = mcp.start("const app = await cua.getApp('Notes'); await " + target + ".paste('draft', {format:'text'})");
+    await until(() => finish, "paste preparation");
+    mcp.stop(id);
+    await until(() => stopping, "Stop");
+    const tracked = mcp.sky.acting.size;
+    finish();
+    await endsHere(mcp, id);
+    assert.ok(tracked > 0, "the paste is tracked until the clipboard is back");
+    assert.deepEqual(mcp.acts(), []);
+    assert.deepEqual(mcp.backend.events.filter((e) => e.type === "clipboard").map((e) => e.text), ["draft", "original-clipboard"]);
+  }));
+}
+
+for (const [action, block, expected] of [
+  ["click(1)", "lookup", []],
+  ["click(1)", "mouseMoved", ["mouseMoved"]],
+  ["click(1)", "mousePressed", ["mouseMoved", "mousePressed", "mouseReleased"]],
+  ["press('shift+a')", "keyDown", ["keyDown Shift", "keyUp Shift"]],
+]) {
+  test("Stop in a browser " + action + " during " + block + " allows only releases", async () => {
+    let resume;
+    const sent = [];
+    const browser = new BuiltinBrowser({
+      onRelease() {},
+      async request(method, args) {
+        if (method === "create") return { tab: 1 };
+        const type = method === "eval" ? "lookup" : args.params.type;
+        if (method === "cdp") sent.push(type + (args.params.key ? " " + args.params.key : ""));
+        if (type === block && !resume) await new Promise((resolve) => { resume = resolve; });
+        if (method === "eval") return { value: [{ index: 1, name: "Run", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }] };
+        return {};
+      },
+    });
+    await using({ openBrowser: async () => browser }, async (mcp) => {
+      // Only stall the action's lookup, after the automatic snapshot on open.
+      resume = () => {};
+      assert.equal((await mcp.js("const tab = await (await cua.browsers.get('builtin')).tabs.new()")).error, false);
+      resume = null;
+      const id = mcp.start("await tab." + action);
+      await until(() => resume, block);
+      await endsHere(mcp, id);
+      resume();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(sent, expected);
+    });
+  });
+}
+
+test("a stopped app lookup never asks for a card after the next call begins", () => using({ asks: true, answer: async () => "accept" }, async (mcp) => {
+  const identify = mcp.backend.identifyApp;
+  let finish;
+  mcp.backend.identifyApp = async (name) => {
+    const app = await identify(name);
+    await new Promise((resolve) => { finish = resolve; });
+    return app;
+  };
+  const id = mcp.start("await cua.getApp('Notes')");
+  await until(() => finish, "identifying the app");
+  mcp.stop(id);
+  assert.equal((await mcp.js("nodeRepl.write(7)", "s2")).error, false);
+  finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(mcp.cards.map((card) => card._meta[ACCESS_META].session), []);
+}));
+
 test("a card answered after Stop does nothing", () => {
   let allow;
   return using({ asks: true, answer: () => new Promise((resolve) => { allow = () => resolve("accept"); }) }, async (mcp) => {
@@ -149,6 +225,16 @@ test("a call keeps its own session while another session's call comes in", () =>
   const second = mcp.start("nodeRepl.write('hi')", "s2");
   await until(() => mcp.replies.has(first) && mcp.replies.has(second), "both");
   assert.deepEqual(mcp.cards.map((card) => card._meta[ACCESS_META].session), ["s1"]);
+}));
+
+test("a cancelled reset waiting behind work does not erase the running session's names", () => using({}, async (mcp) => {
+  const first = mcp.start("const draft = 17; await new Promise((r) => setTimeout(r, 100))");
+  const reset = mcp.call("tools/call", { name: "js_reset", arguments: {}, _meta: { "moss/session": "s2" } });
+  mcp.stop(reset);
+  const next = await mcp.js("nodeRepl.write(draft)");
+  assert.equal(mcp.replies.get(first).result.isError, false);
+  assert.equal(mcp.replies.has(reset), false);
+  assert.equal(next.text, "17");
 }));
 
 test("Stop for a call that is over, or that there never was, changes nothing", () => using({}, async (mcp) => {

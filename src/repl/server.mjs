@@ -315,7 +315,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return { content, isError: evaluated.isError };
     }
     if (name === "js_reset") {
-      await session.reset(message.params?._meta?.["moss/session"]);
+      await session.reset(message.params?._meta?.["moss/session"], signal);
       return { content: [{ type: "text", text: "js kernel reset" }], isError: false };
     }
     if (name === "turn_ended") {

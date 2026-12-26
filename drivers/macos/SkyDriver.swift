@@ -6538,12 +6538,18 @@ final class PillView: NSView {
     }
 
     private static func width(_ text: String) -> CGFloat { ceil(words(text, .white).size().width) }
-    private var nameWidth: CGFloat { min(Self.width(who.name), Self.widestName) }
+    /// The name, cut where a very long one would make the pill too wide.
+    private var name: String {
+        guard Self.width(who.name) > Self.widestName else { return who.name }
+        var kept = who.name
+        while !kept.isEmpty, Self.width(kept + "…") > Self.widestName { kept.removeLast() }
+        return kept.trimmingCharacters(in: .whitespaces) + "…"
+    }
     private static let restWidth = width(" using your computer")
     private static let stopWidth = 12 + 10 + 7 + width("Stop") + 12
 
     /// The whole pill's size, without its shadow.
-    var pillSize: NSSize { NSSize(width: 16 + nameWidth + Self.restWidth + 14 + Self.stopWidth + Self.stopInset, height: Self.height) }
+    var pillSize: NSSize { NSSize(width: 16 + Self.width(name) + Self.restWidth + 14 + Self.stopWidth + Self.stopInset, height: Self.height) }
     var sizeWithShadow: NSSize { NSSize(width: pillSize.width + 2 * Self.around, height: pillSize.height + 2 * Self.around) }
     /// Where Stop is, in this view.
     var stopFrame: NSRect {
@@ -6575,11 +6581,12 @@ final class PillView: NSView {
             let lineHeight = ceil(Self.font.ascender - Self.font.descender + Self.font.leading)
             Self.words(text, colors.words).draw(with: NSRect(x: x, y: baseline + Self.font.descender, width: width, height: lineHeight), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         }
-        put(who.name, x: body.minX + 16, width: nameWidth)
-        put(" using your computer", x: body.minX + 16 + nameWidth, width: Self.restWidth + 1)
+        put(name, x: body.minX + 16, width: Self.width(name) + 1)
+        put(" using your computer", x: body.minX + 16 + Self.width(name), width: Self.restWidth + 1)
 
         let stop = stopFrame
-        colors.words.withAlphaComponent(pointerOnStop ? 0.34 : 0.18).setFill()
+        // Always towards black, so that white words on it are read even better than on the pill.
+        NSColor(white: 0, alpha: pointerOnStop ? 0.34 : 0.18).setFill()
         NSBezierPath(roundedRect: stop, xRadius: stop.height / 2, yRadius: stop.height / 2).fill()
         colors.words.setFill()
         NSBezierPath(roundedRect: NSRect(x: stop.minX + 12, y: stop.midY - 5, width: 10, height: 10), xRadius: 2.5, yRadius: 2.5).fill()

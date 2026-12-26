@@ -1,0 +1,47 @@
+name: First start on Windows
+
+on:
+  push:
+    branches: ["lane/windows-first-start"]
+
+permissions:
+  contents: read
+
+# Each job is a machine on which OpenSky never ran: only its first start is a first start.
+jobs:
+  before:
+    name: Before, machine ${{ matrix.machine }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: The first call that needs an app
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/before"
+          git archive 50df3c005e7bae7f60559851f9376f0d9f2776bd src package.json drivers/windows | tar -x -C "$RUNNER_TEMP/before"
+          node scripts/windows-start/first-call.mjs --root "$RUNNER_TEMP/before" --measure-only
+  split:
+    name: Where it goes, machine ${{ matrix.machine }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    steps:
+      - uses: actions/checkout@v5
+      - name: The driver's start in its parts, first and again
+        shell: cmd
+        run: |
+          echo {"id":1,"cmd":"ping"}| powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows-start\split.ps1 -Drivers drivers\windows
+          echo {"id":1,"cmd":"ping"}| powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows-start\split.ps1 -Drivers drivers\windows

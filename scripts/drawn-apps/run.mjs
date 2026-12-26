@@ -6,7 +6,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { matchedPress, pawnResult, selectedAfterDrag } from "./proof.mjs";
+import { matchedPress, selectedAfterDrag } from "./proof.mjs";
 import { createDispatch } from "../../src/cua.mjs";
 import { createSky } from "../../src/sky.mjs";
 
@@ -191,56 +191,49 @@ for (let n = 0; n < 24; n += 1) {
 const middle = (all) => Math.round(all.slice(2).sort((a, b) => a - b)[5]);
 print("A click that changes the window at once, ms from the driver's side (middle of ten)", ["with the look", "without"], [{ "with the look": middle(times.with), without: middle(times.without) }]);
 
-// An ordinary app that draws for itself: Chess, a pawn dragged two squares forward.
-spawnSync("open", ["-g", "-a", "Chess"]);
+// An ordinary app that draws for itself: Chess. A pawn dragged two squares forward from behind and in front, the same by the foreground mode's mouse, and by
+// two presses in Chess's own list. Each trial has a pawn of its own that is seen on its square first, with White to move.
+spawnSync("open", ["-g", "-a", "Chess"], { timeout: 60000 });
 await pause(9000);
 const chess = [];
-for (const [where, file] of [["behind", "e"], ["front", "d"]]) {
+const board = async () => (await sky.get_app_state({ app: "Chess", showBounds: true, disableDiff: true, capture: false })).text;
+const lineOf = (list, square) => list.split("\n").find((one) => new RegExp(`[, ]${square}\\b`).test(one)) ?? "";
+const boundsOf = (line) => { const n = /bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(line); if (!n) throw new Error(`no place: ${line}`); return n.slice(1).map(Number); };
+for (const [where, file, how] of [["behind", "e", "attached"], ["front", "d", "attached"], ["front", "c", "the foreground mode's mouse"], ["front", "b", "two presses in its list"]]) {
+  const row = { Where: where, Move: `${file}2 to ${file}4`, How: how };
+  chess.push(row);
   try {
     const pid = Number(execFileSync("pgrep", ["-x", "Chess"], { encoding: "utf8" }).split("\n")[0]);
-    const person = await place(where, pid);
-    const board = async () => (await sky.get_app_state({ app: "Chess", showBounds: true, disableDiff: true, capture: false })).text;
-    const list = await board();
-    if (where === "behind") console.log(list.split("\n").slice(0, 80).join("\n"));
-    // Chess says where its squares are counted from the window's lower edge.
-    const tall = Number(/window[^\n]* bounds=[-\d.]+,[-\d.]+,[\d.]+,([\d.]+)/.exec(list)?.[1] ?? 0);
-    const spot = (square) => { const line = list.split("\n").find((one) => new RegExp(`[, ]${square}\\b`).test(one)); const n = /bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(line ?? ""); if (!n) throw new Error(`no place for ${square}: ${line}`); return [Number(n[1]) + Number(n[3]) / 2, tall - Number(n[2]) - Number(n[4]) / 2]; };
+    let list = await board();
+    for (let n = 0; n < 20 && !/White to Move/.test(list); n += 1) { await pause(1500); list = await board(); }
+    if (!/White to Move/.test(list) || !new RegExp(`white pawn, ${file}2\\b`).test(list) || /pawn|knight|bishop|queen/.test(lineOf(list, `${file}3`) + lineOf(list, `${file}4`))) throw new Error(`the board is not as it should be to begin with: ${list.split("\n")[1] ?? ""} ${lineOf(list, `${file}2`)}`);
+    // Chess counts its squares from the lower edge and then adds the title bar, whose middle is where its buttons are.
+    const [, , , tall] = boundsOf(list.split("\n").find((line) => /window .*bounds/.test(line)) ?? "");
+    const button = boundsOf(list.split("\n").find((line) => /full screen button/.test(line)) ?? ""), bar = 2 * button[1] + button[3];
+    const spot = (square) => { const [x, y, w, h] = boundsOf(lineOf(list, square)); return [x + w / 2, tall - (y - bar) - h / 2]; };
     const [a, b] = [spot(`${file}2`), spot(`${file}4`)];
-    await act("Chess", "drag", { from_x: a[0], from_y: a[1], to_x: b[0], to_y: b[1] });
-    await pause(2500);
-    const after = await board();
-    try { const shot = await sky.captureFresh("Chess"); writeFileSync(path.join(out, `chess-${where}.png`), readFileSync(fileURLToPath(shot.url))); } catch (error) { console.log(`no picture of Chess: ${error.message}`); }
-    const moved = pawnResult(list, after, file);
-    const saw = person();
-    if (where === "behind" && saw !== "nothing") wrong.push(`the person's window noticed the drag in Chess: ${saw}`);
-    chess.push({ Where: where, Move: `${file}2 to ${file}4`, "The pawn stands there": moved, "The person's window": saw });
-  } catch (error) { chess.push({ Where: where, Move: file, "The pawn stands there": `not proven, not tried: ${error.message.slice(0, 300)}` }); }
-}
-print("Chess: a pawn dragged by OpenSky", ["Where", "Move", "The pawn stands there", "The person's window"], chess);
-// The same drag with the runner's own mouse, to know whether Chess takes one at all; then the two presses through its list.
-for (const how of ["the runner's own mouse", "two presses in its list"]) {
-  try {
-    const pid = Number(execFileSync("pgrep", ["-x", "Chess"], { encoding: "utf8" }).split("\n")[0]);
-    await place("front", pid);
-    const list = (await sky.get_app_state({ app: "Chess", showBounds: true, disableDiff: true, capture: false })).text;
-    const tall = Number(/window[^\n]* bounds=[-\d.]+,[-\d.]+,[\d.]+,([\d.]+)/.exec(list)?.[1] ?? 0);
-    const line = (square) => list.split("\n").find((one) => new RegExp(`[, ]${square}\\b`).test(one));
-    if (how.startsWith("two")) for (const square of ["c2", "c4"]) { await act("Chess", "click", { element_index: Number(/\d+/.exec(line(square))[0]) }); await pause(500); }
+    const saw = await place(where, pid);
+    let words = "";
+    if (how === "attached") words = said(await act("Chess", "drag", { from_x: a[0], from_y: a[1], to_x: b[0], to_y: b[1] }));
+    else if (how.startsWith("two")) for (const square of [`${file}2`, `${file}4`]) { await act("Chess", "click", { element_index: Number(/\d+/.exec(lineOf(list, square))[0]) }); await pause(500); }
     else {
       const current = (await sky.backend.screenInfo()).front;
       if (current?.pid !== pid) throw new Error("Chess lost the front");
-      const front = current.window;
-      const spot = (square) => { const n = /bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(line(square)); return { x: front.x + Number(n[1]) + Number(n[3]) / 2, y: front.y + tall - Number(n[2]) - Number(n[4]) / 2 }; };
-      const [a, b] = [spot("c2"), spot("c4")];
-      await sky.backend.screenInput({ kind: "drag", app: current, x: a.x, y: a.y, toX: b.x, toY: b.y });
+      const { x, y } = current.window;
+      await sky.backend.screenInput({ kind: "drag", app: current, x: x + a[0], y: y + a[1], toX: x + b[0], toY: y + b[1] });
     }
+    const person = saw();
     await pause(2500);
-    const after = (await sky.get_app_state({ app: "Chess", disableDiff: true, capture: false })).text;
-    chess.push({ Where: "front", Move: `c2 to c4 by ${how}`, "The pawn stands there": pawnResult(list, after, "c") });
-  } catch (error) { chess.push({ Where: "front", Move: how, "The pawn stands there": `not proven, not tried: ${error.message.slice(0, 200)}` }); }
+    // Black may have taken it since: what counts is that it left its square.
+    const later = await board(), moved = /standard window/.test(later) && !new RegExp(`white pawn, ${file}2\\b`).test(later);
+    try { const shot = await sky.captureFresh("Chess"); writeFileSync(path.join(out, `chess-${file}.png`), readFileSync(fileURLToPath(shot.url))); } catch (error) { console.log(`no picture of Chess: ${error.message}`); }
+    Object.assign(row, { From: a.map(Math.round).join(), To: b.map(Math.round).join(), "The pawn moved": moved ? "yes" : "no", "The agent is told": words.slice(0, 60) || "nothing", "The person's window": person });
+    if (where === "behind" && person !== "nothing") wrong.push(`the person's window noticed the drag in Chess: ${person}`);
+    if (how === "attached" ? !moved && !words : !moved) wrong.push(`Chess, ${where}, ${how}: the pawn did not move${how === "attached" ? ", and the agent was not told" : ""}`);
+  } catch (error) { row["The pawn moved"] = `not tried: ${error.message.slice(0, 300)}`; wrong.push(`Chess, ${where}, ${how}: not tried`); }
 }
-print("Chess, for comparison", ["Where", "Move", "The pawn stands there"], chess.slice(-2));
-spawnSync("pkill", ["-x", "Chess"]);
+print("Chess: a pawn two squares forward", ["Where", "Move", "How", "From", "To", "The pawn moved", "The agent is told", "The person's window"], chess);
+spawnSync("pkill", ["-9", "-x", "Chess"], { timeout: 10000 });
 
 // Ordinary apps with something they draw themselves: text selected by a drag in TextEdit, and a page that is one canvas, in two browsers.
 const others = [];
@@ -250,7 +243,9 @@ const page = path.join(out, "canvas.html");
 writeFileSync(page, `<!doctype html><title>canvas 0</title><style>body{margin:0}</style><canvas id=c width=1600 height=1200></canvas><script>let n=0;const g=c.getContext("2d");const draw=()=>{g.fillStyle=n%2?"teal":"navy";g.fillRect(0,0,1600,1200)};draw();c.onclick=(e)=>{n++;document.title="canvas "+n+" at "+Date.now()+" trusted "+e.isTrusted;draw()}</script>`);
 for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrome", page]]) {
   console.log("Starting trials for", name);
-  spawnSync("open", ["-g", "-a", name, file], { timeout: 30000 });
+  // Chrome by its own program: through `open` macOS first asks about it on a fresh machine.
+  if (name === "Google Chrome") spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [`--user-data-dir=${path.join(out, "chrome")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`], { stdio: "ignore" }).on("error", (error) => console.log(error.message));
+  else spawnSync("open", ["-g", "-a", name, file], { timeout: 30000 });
   await pause(name === "TextEdit" ? 4000 : 12000);
   for (const where of ["behind", "front"]) {
     try {
@@ -296,7 +291,7 @@ for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrom
       others.push({ App: name, Where: where, Result: `not tried: ${error.message.slice(0, 250)}` });
     }
   }
-  spawnSync("pkill", ["-x", name]);
+  spawnSync("pkill", ["-9", "-x", name], { timeout: 10000 });
 }
 print("Ordinary apps: a drag over text, a click on a canvas", ["App", "Where", "Result", "The agent is told", "The person's window"], others);
 writeFileSync(path.join(out, "table.json"), JSON.stringify(table, null, 1));

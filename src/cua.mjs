@@ -534,6 +534,7 @@ export function createDispatch(sky, hooks = {}) {
       }
       const image = await readShot(shot);
       const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
+      sky.checkPicture(state, shot);
       noteApp(sky.lastResolvedAppId || app);
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
       return { value: { state: state.text, screenshot: image }, emits };

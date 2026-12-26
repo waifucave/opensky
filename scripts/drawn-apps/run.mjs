@@ -3,7 +3,7 @@
 // that changed nothing is not said to, or when the person's window noticed anything.
 //   node scripts/drawn-apps/run.mjs <folder> --python <python with PySide6 and pyobjc>
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDispatch } from "../../src/cua.mjs";
@@ -119,6 +119,38 @@ print("OpenSky's own clicks in that window", ["Where", ...names, "The person's w
   console.log("Stop during triple click", { held, got, ms: Date.now() - began });
   if (held.join() !== "1" || got.join() !== "1,2" || Date.now() - began >= 2000) wrong.push("Stop did not end the held triple click after its first release");
   if (person() !== "nothing") wrong.push("the person's window noticed the interrupted click");
+}
+
+// The same window moves and then resizes, with no intervening list read.
+{
+  const change = async (how) => {
+    const from = lines(log).length;
+    writeFileSync(log + ".tmp", how);
+    renameSync(log + ".tmp", log + ".geometry");
+    const until = Date.now() + 3000;
+    while (!lines(log).slice(from).some((line) => line.geometry === how)) {
+      if (Date.now() > until) throw new Error("no reply to " + how);
+      await pause(20);
+    }
+    await pause(200);
+  };
+  const person = await place("behind", ready.pid);
+  await act(about.id, "getScreenshot", { emit: false });
+  await change("move");
+  const start = lines(log).length;
+  const hit = () => act(about.id, "click", { x: 210, y: 228 });
+  await hit();
+  await pause(150);
+  const press = lines(log).slice(start).find((row) => row.took === "drawn" && row.what === "press");
+  if (!press || Math.abs(press.x - 210) > 1 || Math.abs(press.y - 40) > 1) wrong.push("missed the pictured target after a move");
+  await change("resize");
+  const before = lines(log).length;
+  const refused = await hit().then(() => false, (error) => /look again/i.test(error.message));
+  await pause(100);
+  if (!refused || lines(log).slice(before).some((row) => row.event === 1)) wrong.push("stale click after a resize");
+  if (person() !== "nothing") wrong.push("the person's window noticed the move test");
+  console.log("Picture point after move", press, "resized window refused", refused);
+  await change("restore");
 }
 
 // An ordinary app that draws for itself: Chess, a pawn dragged two squares forward.

@@ -10,6 +10,19 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function windowOf(app) {
+  return { ...app.window, id: app.windowId, pid: app.pid, sheet: app.sheetId ?? null };
+}
+
+function translation(app, ref) {
+  if (!ref) return { dx: 0, dy: 0 };
+  const live = windowOf(app);
+  if (app.minimized || live.id == null || ["id", "pid", "sheet", "width", "height"].some((key) => live[key] !== ref[key])) {
+    throw new SkyError("window_changed", "The window changed or closed. Look again before acting.");
+  }
+  return { dx: live.screenX - ref.screenX, dy: live.screenY - ref.screenY };
+}
+
 function buildSnapshot(app) {
   const nodes = app.nodes.map((node, index) => ({ ...node, index }));
   const selected = app.selection && app.nodes[app.focusedIndex]
@@ -19,6 +32,7 @@ function buildSnapshot(app) {
     app: app.id,
     appName: app.displayName,
     pid: app.pid,
+    windowRef: windowOf(app),
     window: { ...app.window },
     windowTitle: app.nodes[0]?.name ?? app.displayName,
     focusedIndex: app.focusedIndex,
@@ -45,6 +59,7 @@ export function createMemoryBackend() {
       path: "/Applications/Notes.app",
       isRunning: false,
       pid: 400,
+      windowId: 1,
       focused: false,
       focusedIndex: 1,
       window: { screenX: 100, screenY: 80, width: 320, height: 200 },
@@ -186,9 +201,10 @@ export function createMemoryBackend() {
       const app = requireApp(appRef);
       return buildSnapshot(app);
     },
-    async screenshot({ snapshot }) {
-      const { width, height } = snapshot.window;
-      return { bytes: solidPng(width, height), width, height, fileWritten: false };
+    async screenshot({ app, snapshot }) {
+      const windowRef = app ? windowOf(requireApp(app)) : snapshot.windowRef;
+      const { width, height } = windowRef ?? snapshot.window;
+      return { bytes: solidPng(width, height), width, height, windowRef, fileWritten: false };
     },
     async unminimize(app) {
       const found = requireApp(app);
@@ -210,9 +226,12 @@ export function createMemoryBackend() {
       return { omitFocus, main: wasMain, front: wasFront, restored, minimized, parked };
     },
     async settleRestored() {},
-    async click({ app, x, y, button, count, key, duration, elementIndex }) {
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex }) {
       const found = requireApp(app);
       leaveToPerson(found);
+      const { dx, dy } = translation(found, windowRef);
+      x += dx;
+      y += dy;
       found.focused = true;
       record("click", { app: found.id, x, y, button, count, key, duration, elementIndex, targeted: true });
       const localX = x - found.window.screenX;
@@ -223,12 +242,18 @@ export function createMemoryBackend() {
       });
       if (hit) found.focusedIndex = found.nodes.indexOf(hit);
     },
-    async drag({ app, fromX, fromY, toX, toY }) {
+    async drag({ app, windowRef, fromX, fromY, toX, toY }) {
       const found = requireApp(app);
-      record("drag", { app: found.id, fromX, fromY, toX, toY, targeted: true });
+      leaveToPerson(found);
+      const { dx, dy } = translation(found, windowRef);
+      record("drag", { app: found.id, fromX: fromX + dx, fromY: fromY + dy, toX: toX + dx, toY: toY + dy, targeted: true });
     },
-    async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
+    async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
       const found = requireApp(app);
+      leaveToPerson(found);
+      const { dx, dy } = translation(found, windowRef);
+      x += dx;
+      y += dy;
       const delta = direction === "up" || direction === "left" ? -clicks : clicks;
       if (direction === "left" || direction === "right") found.scroll.x += delta;
       else found.scroll.y += delta;

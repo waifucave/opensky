@@ -4,6 +4,7 @@ Writes to argv[1], a line of JSON each: where its targets are, every mouse event
   child    a native child window  view    a plain view of macOS, which takes no click while its app is behind
   poll     as drawn, but it goes by where the mouse is, not by the event          dead    takes nothing; a clock runs in its corner"""
 import json
+from pathlib import Path
 import sys
 import time
 
@@ -147,4 +148,25 @@ def lay_out():
 
 
 QTimer.singleShot(1500, lay_out)
+
+
+def geometry_request():
+    request = Path(sys.argv[1] + ".geometry")
+    if not request.exists():
+        return
+    change = request.read_text().strip()
+    request.unlink()
+    if change == "move":
+        top.setPosition(top.x() + 40, top.y() + 30)
+    elif change == "resize":
+        top.resize(W + 50, H)
+    elif change == "restore":
+        top.resize(W, H)
+        top.setPosition(80, 90)
+    say(geometry=change, x=top.x(), y=top.y(), width=top.width())
+
+
+geometry_timer = QTimer()
+geometry_timer.timeout.connect(geometry_request)
+geometry_timer.start(30)
 app.exec()

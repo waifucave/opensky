@@ -2110,8 +2110,8 @@ let clickAnswerWait = 1.0
 
 /// Sends an act that goes out as bare mouse events, which nothing confirms, and looks whether the window changed. The answer goes back to the
 /// caller, who tells the agent: `false` when it did not. nil when the window can't be looked at, or was not to be.
-func lookingFor(_ message: [String: Any], _ window: AXUIElement, _ point: CGPoint, _ act: () throws -> Void) rethrows -> Bool? {
-    guard message["look"] as? Bool == true, let wid = axWindowID(window), let before = windowLook(wid),
+func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, _ act: () throws -> Void) rethrows -> Bool? {
+    guard message["look"] as? Bool == true, let window, let wid = axWindowID(window), let before = windowLook(wid),
           let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) else { try act(); return nil }
     try act()
     let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
@@ -2122,6 +2122,22 @@ func lookingFor(_ message: [String: Any], _ window: AXUIElement, _ point: CGPoin
     }, idle: { pump($0) })
     trace("lookedFor", "changed=\(answered) wid=\(wid)")
     return answered
+}
+
+/// A drag inside an app's window, in steps and with a little time in it, as a hand's: an app that follows the mouse sees none in one jump. A
+/// stopped call lets go where it is.
+func dragInApp(_ from: CGPoint, _ to: CGPoint, _ pid: pid_t) {
+    mouse(.leftMouseDown, from, .left, pid)
+    pump(0.05)
+    var at = from
+    for step in 1...12 where !stoppedActs.now {
+        let part = CGFloat(step) / 12
+        at = CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part)
+        mouse(.leftMouseDragged, at, .left, pid)
+        pump(0.015)
+    }
+    pump(0.05)
+    mouse(.leftMouseUp, at, .left, pid)
 }
 
 /// The smallest element under a point that takes a click is clicked.
@@ -7128,10 +7144,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let pid = app.processIdentifier
         let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
         let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
-        mouse(.leftMouseDown, from, .left, pid)
-        mouse(.leftMouseDragged, to, .left, pid)
-        mouse(.leftMouseUp, to, .left, pid)
-        return ["ok": true]
+        let changed = lookingFor(message, focusedWindow(elementApp(app)), to) { dragInApp(from, to, pid) }
+        return changed == nil ? ["ok": true] : ["ok": true, "changed": changed!]
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)

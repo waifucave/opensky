@@ -391,14 +391,11 @@ export class Sky {
       accessibilityOnly,
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
-      // Looking costs up to a second when nothing happens: once that was said, the app is read before it is looked at again.
       look: !this.unanswered.has(app.id),
     }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
-    if (seen?.changed !== false) return undefined;
-    this.unanswered.add(app.id);
-    return { changed: false };
+    return this.#answered(app, seen);
   }
 
   async drag(args) {
@@ -406,14 +403,23 @@ export class Sky {
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
-    await this.#unlessPerson(() => this.backend.drag({
+    const seen = await this.#unlessPerson(() => this.backend.drag({
       app,
       fromX: from.screenX,
       fromY: from.screenY,
       toX: to.screenX,
       toY: to.screenY,
+      look: !this.unanswered.has(app.id),
     }));
     this.#markAction(app.id);
+    return this.#answered(app, seen);
+  }
+
+  // Looking costs up to a second when nothing happens: once that was said, the app is read before it is looked at again.
+  #answered(app, seen) {
+    if (seen?.changed !== false) return undefined;
+    this.unanswered.add(app.id);
+    return { changed: false };
   }
 
   async paste(args) {

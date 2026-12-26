@@ -240,8 +240,8 @@ export function createMacosBackend(options = {}) {
         look: look === true,
       });
     },
-    async drag({ app, fromX, fromY, toX, toY }) {
-      return act("drag", { query: app.id, fromX, fromY, toX, toY });
+    async drag({ app, fromX, fromY, toX, toY, look }) {
+      return act("drag", { query: app.id, fromX, fromY, toX, toY, look: look === true });
     },
     async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
       return act("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });

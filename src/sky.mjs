@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
+import { ScreenView } from "./screen-view.mjs";
 import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
@@ -98,6 +99,7 @@ export class Sky {
     /** Whether the call that asks was stopped (session.mjs knows). */
     this.stopped = () => false;
     this.acting = new Set();
+    this.screenViews = new Map();
   }
 
   setPolicyHook(hook) {
@@ -122,7 +124,7 @@ export class Sky {
     return path.join(this.captureRoot, String(this.captureOrdinal));
   }
 
-  resetSession() {
+  resetSession(session = this.currentCallMeta?.["moss/session"]) {
     this.trees.clear();
     this.idTables.clear();
     this.previousTextRead.clear();
@@ -130,7 +132,8 @@ export class Sky {
     this.clickedFocus?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
-    this.screenPlace = null;
+    if (session) this.endScreen(session, "runtime reset");
+    else for (const view of this.screenViews.values()) view.clear("runtime reset");
     this.screenTree = null;
   }
 
@@ -527,7 +530,21 @@ export class Sky {
     this.#markAction(app.id);
   }
 
-  // Foreground mode. Points are pixels of the last screen picture or read, whose place on the desktop is kept here.
+  // Foreground mode. Keep only the geometry of the last picture, never its pixels.
+  screenView(session = this.currentCallMeta?.["moss/session"]) {
+    const key = typeof session === "string" && session ? session : null;
+    if (!this.screenViews.has(key)) this.screenViews.set(key, new ScreenView());
+    return this.screenViews.get(key);
+  }
+
+  endScreen(session, reason = "screen use ended") {
+    const view = this.screenViews.get(session);
+    if (!view) return;
+    view.clear(reason);
+    if (!view.numbered) this.screenViews.delete(session);
+    if (view === this.screenTree?.view) this.screenTree = null;
+  }
+
   async screenFront() {
     return (await this.backend.screenInfo()).front ?? null;
   }
@@ -545,12 +562,12 @@ export class Sky {
     return displays.find(holds) ?? displays.find((display) => display.main) ?? displays[0];
   }
 
-  async screen_state(front) {
+  async screen_state(front, view = this.screenView()) {
     const info = await this.backend.screenInfo();
     if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
     const display = this.#display(info);
     if (!display) throw new SkyError("no_display", "There is no display to work on.");
-    this.screenPlace = display;
+    view.state(info.displays, display);
     this.screenTree = null;
     const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.`];
     if (!info.front) return { text: `${lines[0]} No app is in front.` };
@@ -563,16 +580,22 @@ export class Sky {
     }
     if (raw) {
       const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
-      this.screenTree = { appId: info.front.id, snapshot };
+      this.screenTree = { appId: info.front.id, snapshot, view };
       lines.push(formatTree(snapshot, {}));
     }
     return { text: lines.join("\n") };
   }
 
-  async screen_picture({ display: wanted } = {}) {
+  async screen_picture(options = {}, view = this.screenView()) {
+    const revision = view.revision;
     const info = await this.backend.screenInfo();
-    const display = this.#display(info, wanted);
-    if (!display) throw new SkyError("no_display", "There is no display to work on.");
+    this.refuseStopped();
+    if (revision !== view.revision) throw new SkyError("screen_changed", "The view changed. Look again.");
+    view.checkLayout(info.displays);
+    const fallback = this.#display(info, options.display);
+    if (!fallback) throw new SkyError("no_display", "There is no display to work on.");
+    const plan = view.plan(info.displays, fallback, options);
+    const display = plan.source;
     const shotDir = this.#captureDir();
     await mkdir(shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpeg" : "png";
@@ -581,13 +604,16 @@ export class Sky {
     if (image?.error) return { url: null, error: image.error };
     if (image?.bytes) await writeFile(file, image.bytes);
     this.screenPlace = display;
-    return { url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height };
+    return {
+      url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height,
+      publish: () => { this.refuseStopped(); return plan.publish(image); },
+    };
   }
 
-  #screenPoint(target) {
+  #screenPoint(target, view) {
     if (Number.isInteger(target)) {
       const tree = this.screenTree;
-      if (!tree) throw new SkyError("missing_argument", "Read the screen with cua.screen.getState() before using element numbers");
+      if (!tree || tree.view !== view) throw new SkyError("missing_argument", "Read the screen with cua.screen.getState() before using element numbers");
       const node = findNode(tree.snapshot, target);
       if (!node) throw new SkyError("element_not_found", `No element_index ${target} in the latest tree for the screen`);
       const window = tree.snapshot.window;
@@ -600,19 +626,16 @@ export class Sky {
     if (!Array.isArray(target) || !Number.isFinite(target[0]) || !Number.isFinite(target[1])) {
       throw new SkyError("invalid_argument", "A target on the screen is an element number or a point [x, y]");
     }
-    const place = this.screenPlace;
-    if (!place) throw new SkyError("missing_argument", "Look at the screen first, with cua.screen.getScreenshot() or getState()");
-    if (target[0] < 0 || target[1] < 0 || target[0] >= place.width || target[1] >= place.height) {
-      throw new SkyError("out_of_bounds", `Coordinate ${target[0]},${target[1]} is outside ${place.width}x${place.height}`);
-    }
-    return { x: place.x + target[0], y: place.y + target[1] };
+    return view.point(target);
   }
 
   // Works out an act and the app it lands in, before anything is asked or sent.
   async screenAct(method, payload) {
     const act = { kind: method };
+    const view = this.screenView();
+    const frame = view.frame;
     if (method === "click" || method === "move" || method === "scroll") {
-      const at = this.#screenPoint(payload.target);
+      const at = this.#screenPoint(payload.target, view);
       act.x = at.x;
       act.y = at.y;
       if (at.appId) act.elementApp = at.appId;
@@ -625,8 +648,8 @@ export class Sky {
       act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
       if (payload.key) act.modifiers = payload.key;
     } else if (method === "drag") {
-      const from = this.#screenPoint(payload.from);
-      const to = this.#screenPoint(payload.to);
+      const from = this.#screenPoint(payload.from, view);
+      const to = this.#screenPoint(payload.to, view);
       Object.assign(act, { x: from.x, y: from.y, toX: to.x, toY: to.y });
     } else if (method === "scroll") {
       act.direction = DIRECTIONS.get(payload.direction);
@@ -646,6 +669,11 @@ export class Sky {
       act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
     }
     const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
+    const usesPicture = method === "drag" ? Array.isArray(payload.from) || Array.isArray(payload.to) : Array.isArray(payload.target);
+    if (!onKeys && usesPicture) {
+      act.display = frame.display;
+      Object.defineProperty(act, "checkView", { value: () => view.check(frame) });
+    }
     act.app = onKeys ? await this.screenFront() : await this.backend.screenAppAt({ x: act.x, y: act.y });
     if (act.elementApp && act.app?.id !== act.elementApp) {
       throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.");
@@ -667,6 +695,7 @@ export class Sky {
   // act waits a little and then gives up, with nothing done.
   async screen_input(act) {
     const send = async () => {
+      act.checkView?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
       const saved = await this.backend.clipboardGet();
       this.clipboardDirty = saved;

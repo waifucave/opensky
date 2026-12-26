@@ -9,6 +9,7 @@ import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { startClock } from "../src/repl/session.mjs";
 import { Sky } from "../src/sky.mjs";
+import { pngSize } from "../src/png.mjs";
 
 const DECLARED = { experimental: { [ACCESS_META]: { version: 1 } } };
 const NOTES = "com.opensky.Notes";
@@ -51,7 +52,7 @@ async function connect({ person = () => "later", readOnly, capabilities = DECLAR
     return { error: response.result.isError, text: content.filter((item) => item.type === "text").map((item) => item.text).join("\n"), images: content.filter((item) => item.type === "image").length };
   };
   const events = (type) => backend.events.filter((event) => event.type === type);
-  return { backend, sky, store, asked, notices, hello, js, request, events, close: () => attached.close() };
+  return { backend, sky, store, asked, notices, hello, js, request, send, events, close: () => attached.close() };
 }
 
 async function using(options, run) {
@@ -537,4 +538,141 @@ test("nothing an agent reads names a command, a host, or a product it doesn't kn
   const said = [mcp.hello.result.instructions, JSON.stringify((await mcp.request("tools/list")).result.tools)];
   for (const code of ["await cua.getApp('Google Chrome')", "await cua.browsers.get('extension')", "await cua.browsers.get('chrome')", "await cua.screen.getState()"]) said.push((await mcp.js(code)).text);
   assert.doesNotMatch(said.join("\n"), /opensky|winter|browser-host|native messaging|terminal|npm |popup/i);
+}));
+
+
+// Points in two pictures can be numerically identical even though they are on different displays.
+async function screenPicture(mcp, options = "{}", session = "s1") {
+  const { result } = await mcp.request("tools/call", {
+    name: "js", arguments: { code: "await cua.screen.getScreenshot(" + options + ")" }, _meta: { "moss/session": session },
+  });
+  const text = result.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+  assert.equal(result.isError, false, text);
+  const pictures = result.content.filter((part) => part.type === "image");
+  assert.equal(pictures.length, 1);
+  const size = pngSize(Buffer.from(pictures[0].data, "base64"));
+  const id = Number(text.match(/Points \[x,y,(\d+)\]/)?.[1]);
+  return { text, size, id };
+}
+
+test("a sharp area uses picture pixels on a secondary display, including both ends of a drag", () => using({ person: () => "session" }, async (mcp) => {
+  mcp.backend.screen.displays.push({ id: 2, x: -600, y: -100, width: 600, height: 500, scale: 2 });
+  const shot = await screenPicture(mcp, "{ display: 1, area: [20,10,200,100], lock: true }");
+  assert.deepEqual(shot.size, { width: 400, height: 200 });
+  assert.match(shot.text, /Area \[20,10,200,100\] locked on display 1/);
+  const p = shot.id;
+  const acted = await mcp.js("await cua.screen.getState(); await cua.screen.click([100,20," + p + "]); await cua.screen.drag([0,0," + p + "],[398,198," + p + "]); await cua.screen.move([8,2," + p + "]); await cua.screen.scroll([100,20," + p + "],'down')");
+  assert.equal(acted.error, false, acted.text);
+  assert.equal(acted.images, 0);
+  assert.deepEqual(mcp.events("screen").map((e) => [e.x, e.y]), [[-530,-80], [-580,-90], [-576,-89], [-530,-80]]);
+  assert.deepEqual([mcp.events("screen")[1].toX, mcp.events("screen")[1].toY], [-381,9]);
+  const next = await screenPicture(mcp);
+  assert.match(next.text, /locked on display 1/);
+  assert.notEqual(next.id, p);
+  for (const point of ["[100,20]", "[100,20," + p + "]", "[400,0," + next.id + "]"]) {
+    assert.equal((await mcp.js("await cua.screen.click(" + point + ")")).error, true);
+  }
+  assert.equal(mcp.events("screen").length, 4);
+  assert.equal(mcp.store.cards.length, 1);
+  assert.equal(mcp.store.cards[0].app, null);
+}));
+
+test("one shot, a lock, an override and reset keep their coordinates separate across sessions", () => using({ person: () => "session" }, async (mcp) => {
+  const first = await screenPicture(mcp, "{area:[50,60,90,80]}");
+  assert.match(first.text, /once on display 0/);
+  assert.equal((await mcp.js("await cua.screen.click([1,1," + first.id + "])")).error, false);
+  assert.deepEqual((await screenPicture(mcp)).size, { width: 800, height: 600 });
+  const locked = await screenPicture(mcp, "{area:[10,20,60,40],lock:true}");
+  const other = await screenPicture(mcp, "{}", "s2");
+  assert.deepEqual(other.size, { width: 800, height: 600 });
+  assert.equal((await mcp.js("await cua.screen.click([1,1," + locked.id + "])", { session: "s2" })).error, true);
+  const once = await screenPicture(mcp, "{area:[30,30,40,70]}");
+  assert.deepEqual(once.size, { width: 40, height: 70 });
+  assert.deepEqual((await screenPicture(mcp)).size, { width: 60, height: 40 });
+  const replacement = await screenPicture(mcp, "{area:[100,110,45,55],lock:true}");
+  const reset = await screenPicture(mcp, "{area:null}");
+  assert.match(reset.text, /Area unlocked \(reset\).*Whole display/);
+  assert.equal((await mcp.js("await cua.screen.click([1,1," + replacement.id + "])")).error, true);
+  assert.equal((await mcp.js("await cua.screen.click([1,1," + reset.id + "])")).error, false);
+  assert.deepEqual(mcp.events("screen").map((e) => [e.x,e.y]), [[51,61], [1,1]]);
+  assert.deepEqual((await screenPicture(mcp)).size, other.size);
+}));
+
+test("a changed display or the end of screen use drops the lock and tells the next read", () => using({ person: () => "session" }, async (mcp) => {
+  const lock = "{area:[0,0,50,40],lock:true}";
+  const a = await screenPicture(mcp, lock);
+  mcp.backend.screen.displays[0].width = 550;
+  assert.match((await mcp.js("await cua.screen.click([3,5," + a.id + "])")).text, /Display changed/);
+  const resized = await screenPicture(mcp);
+  assert.match(resized.text, /unlocked \(display changed\)/);
+  assert.equal(resized.size.width, 550);
+  await screenPicture(mcp, lock);
+  mcp.backend.screen.displays[0].id = 10;
+  assert.match((await screenPicture(mcp)).text, /unlocked \(display changed\)/);
+  await screenPicture(mcp, lock);
+  await screenPicture(mcp, lock, "s2");
+  mcp.send({ jsonrpc: "2.0", method: "notifications/opensky/screen-ended", params: { _meta: { "moss/session": "s1" } } });
+  assert.match((await screenPicture(mcp)).text, /unlocked \(screen use ended\)/);
+  assert.equal((await screenPicture(mcp, "{}", "s2")).size.width, 50);
+  await mcp.request("tools/call", { name: "js_reset", arguments: {}, _meta: { "moss/session": "s2" } });
+  assert.match((await screenPicture(mcp, "{}", "s2")).text, /unlocked \(runtime reset\)/);
+  assert.equal(mcp.events("screen").length, 0);
+}));
+
+test("a picture the script keeps stays silent, and an invalid area never replaces a good one", () => using({ person: () => "always" }, async (mcp) => {
+  await mcp.js("1");
+  const kept = await mcp.js("const pic = await cua.screen.getScreenshot({area:[4,8,90,60], lock:true, emit:false})");
+  assert.equal(kept.text, "");
+  assert.equal(kept.images, 0);
+  const shown = await mcp.js("nodeRepl.emitImage({ bytes:pic, mimeType:'image/png' }); await cua.screen.click([1,2,pic.view])");
+  assert.match(shown.text, /Area \[4,8,90,60\] locked/);
+  assert.equal(shown.images, 1);
+  assert.deepEqual(mcp.events("screen").map((event) => [event.x, event.y]), [[5,10]]);
+  for (const area of ["[]", "[0,1.5,50,40]", "[-1,0,5,5]", "[790,10,11,30]", "[4,2,0,1]", "[4,8,90,NaN]"]) {
+    const bad = await mcp.js("await cua.screen.getScreenshot({area:" + area + "})");
+    assert.equal(bad.error, true);
+    assert.equal(bad.images, 0);
+  }
+  assert.equal((await screenPicture(mcp)).size.width, 90);
+  assert.equal((await mcp.js("await cua.screen.getScreenshot({area:[4,8,90,60],lock:true})", { session: null })).error, true);
+}));
+
+test("a crop still needs the screen card and checks the actual app at the translated point", async () => {
+  await using({ person: () => "refuse" }, async (mcp) => {
+    const refused = await mcp.js("await cua.screen.getScreenshot({area:[20,20,60,60],lock:true})");
+    assert.equal(refused.images, 0);
+    assert.match(refused.text, /does not allow/);
+    assert.equal(mcp.store.cards[0].app, null);
+  });
+  await using({ person: () => "always" }, async (mcp) => {
+    mcp.backend.configure("Notes", { id: "com.waifucave.moss", isRunning: true });
+    const shot = await screenPicture(mcp, "{area:[100,80,100,100]}");
+    assert.match((await mcp.js("await cua.screen.click([10,10," + shot.id + "])")).text, /off limits/);
+    assert.equal(mcp.events("screen").length, 0);
+  });
+});
+
+test("Stop releases the current lock, even with the next picture still in flight", () => using({ person: () => "always" }, async (mcp) => {
+  await screenPicture(mcp, "{area:[0,0,50,40],lock:true}");
+  const capture = mcp.backend.screenPicture;
+  let entered, finish;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const held = new Promise((resolve) => { finish = resolve; });
+  mcp.backend.screenPicture = async (args) => {
+    entered();
+    await held;
+    return capture(args);
+  };
+  mcp.send({ jsonrpc: "2.0", id: 42000, method: "tools/call", params: {
+    name: "js", _meta: { "moss/session": "s1" }, arguments: { code: "const late = await cua.screen.getScreenshot({area:[4,8,90,60], lock:true}); await cua.screen.click([2,4,late.view])" },
+  } });
+  await started;
+  mcp.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 42000 } });
+  mcp.backend.screenPicture = capture;
+  const next = await screenPicture(mcp);
+  assert.match(next.text, /unlocked \(runtime reset\)/);
+  assert.equal(next.size.width, 800);
+  finish();
+  assert.equal((await screenPicture(mcp)).size.width, 800);
+  assert.equal(mcp.events("screen").length, 0);
 }));

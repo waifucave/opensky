@@ -174,6 +174,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       running.get(message.params?.requestId)?.abort();
       return;
     }
+    if (moss && message.method === "notifications/opensky/screen-ended") {
+      const owner = message.params?._meta?.["moss/session"];
+      if (typeof owner === "string" && owner) sky.endScreen(owner);
+      return;
+    }
     if (message.method === "initialize") {
       elicitSupported = !moss && Boolean(message.params?.capabilities?.elicitation);
       accessOn = moss && hostAsksForAccess(message.params?.capabilities);
@@ -310,7 +315,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return { content, isError: evaluated.isError };
     }
     if (name === "js_reset") {
-      await session.reset();
+      await session.reset(message.params?._meta?.["moss/session"]);
       return { content: [{ type: "text", text: "js kernel reset" }], isError: false };
     }
     if (name === "turn_ended") {

@@ -1,0 +1,119 @@
+import { SkyError } from "./errors.mjs";
+
+// A picture is the unit of pointing. Once two different coordinate systems are possible,
+// bare pairs are ambiguous, including after returning to the whole display. Each new picture
+// then names its own points. The counter is shared, the maps and locks are per session.
+let serial = 0;
+const stale = () => new SkyError("screen_changed", "That point belongs to another view. Look again with cua.screen.getScreenshot() and use the points it shows.");
+
+export function sameDisplay(a, b) {
+  return Boolean(a && b && ["id", "x", "y", "width", "height", "scale"].every((key) => a[key] === b[key]));
+}
+
+function rectangle(area, display) {
+  if (!Array.isArray(area) || area.length !== 4 || !Array.from(area).every(Number.isSafeInteger)) {
+    throw new SkyError("invalid_argument", "area needs [x,y,width,height] in whole-display pixels");
+  }
+  const [x, y, width, height] = area;
+  if (x < 0 || y < 0 || width < 2 || height < 2 || x + width > display.width || y + height > display.height) {
+    throw new SkyError("out_of_bounds", "Keep the area inside the display and at least 2 by 2 pixels.");
+  }
+  return { x, y, width, height };
+}
+
+// A whole picture keeps its historical dimensions. Spend up to a megapixel on extra
+// detail in a crop, never enlarge past backing pixels or shrink below one pixel per point.
+export function pictureSize(display, area) {
+  if (!area) return { width: display.width, height: display.height };
+  const scale = Math.max(1, Math.min(display.scale ?? 1, Math.sqrt(1_000_000 / (area.width * area.height)),
+    display.width / area.width, display.height / area.height));
+  return { width: Math.round(area.width * scale), height: Math.round(area.height * scale) };
+}
+
+export class ScreenView {
+  frame = null;
+  lock = null;
+  notice = "";
+  numbered = false;
+  revision = 0;
+
+  clear(reason) {
+    if (this.lock) this.notice = "Area unlocked (" + reason + "). ";
+    this.lock = null;
+    this.frame = null;
+    this.revision++;
+  }
+
+  // A state read can supply the initial display. It must never silently turn a crop point
+  // back into a full-display point. Numbered elements use the tree, independently of this.
+  state(displays, display) {
+    this.checkLayout(displays);
+    if (!this.frame && !this.numbered) this.frame = { display: { ...display }, index: displays.indexOf(display), ...pictureSize(display) };
+  }
+
+  checkLayout(displays) {
+    if (this.frame && !sameDisplay(this.frame.display, displays[this.frame.index])) {
+      this.numbered = true;
+      this.clear("display changed");
+    }
+  }
+
+  plan(displays, fallback, { display: wanted, area, lock, legacy } = {}) {
+    this.checkLayout(displays);
+    if (lock != null && typeof lock !== "boolean") throw new SkyError("invalid_argument", "lock must be true or false");
+    if (lock && area == null) throw new SkyError("missing_argument", "lock needs an area");
+    const index = wanted ?? this.lock?.pinned ?? displays.indexOf(fallback);
+    const display = displays[index];
+    if (!Number.isInteger(index) || !display) throw new SkyError("no_display", "There is no display " + index + ", counted from 0");
+    if (this.frame && this.frame.index !== index) {
+      this.numbered = true;
+      this.clear("display changed");
+    }
+    const crop = area === undefined ? this.lock?.area : area === null ? null : rectangle(area, display);
+    const size = pictureSize(display, crop);
+    const source = crop ? { ...display, area: crop, output: size } : display;
+    const revision = ++this.revision;
+    return {
+      source,
+      publish: (image) => {
+        if (revision !== this.revision) throw stale();
+        if (image.width !== size.width || image.height !== size.height || (crop && !image.area)) {
+          throw new SkyError("screenshot_failed", "The display did not return the requested picture. Look at the whole display again.");
+        }
+        if (area === null) this.clear("reset");
+        if (lock) this.lock = { area: crop, pinned: wanted };
+        this.numbered = !legacy && (this.numbered || Boolean(crop));
+        const id = this.numbered ? ++serial : undefined;
+        this.frame = { id, display: { ...display }, index, crop, ...size };
+        const notice = this.notice;
+        this.notice = "";
+        if (!id) return {};
+        const region = crop ? "Area [" + [crop.x, crop.y, crop.width, crop.height] + "] " +
+          (this.lock?.area === crop ? "locked" : "once") + " on " : "Whole ";
+        const outside = crop ? " For dialogs outside, getScreenshot({area:null})." : "";
+        const caption = notice + region + "display " + index + " (" + display.width + "x" + display.height +
+          "), picture " + size.width + "x" + size.height + ". Points [x,y," + id + "]." + outside + "\n";
+        return { id, caption };
+      },
+    };
+  }
+
+  point(target) {
+    const frame = this.frame;
+    if (!frame) throw new SkyError("missing_argument", "Look at the screen first, with cua.screen.getScreenshot() or getState()");
+    if (frame.id !== target[2] || target.length !== (frame.id ? 3 : 2)) throw stale();
+    const [x, y] = target;
+    if (x < 0 || y < 0 || x >= frame.width || y >= frame.height) {
+      throw new SkyError("out_of_bounds", "Coordinate " + x + "," + y + " is outside " + frame.width + "x" + frame.height);
+    }
+    const { display, crop } = frame;
+    return {
+      x: display.x + (crop ? crop.x + x * crop.width / frame.width : x),
+      y: display.y + (crop ? crop.y + y * crop.height / frame.height : y),
+    };
+  }
+
+  check(frame) {
+    if (!frame || this.frame !== frame) throw stale();
+  }
+}

@@ -990,21 +990,35 @@ namespace OpenSky {
 
     static object ScreenInfo() {
       var displays = new List<object>();
-      foreach (var screen in Forms.Screen.AllScreens) displays.Add(Map("x", screen.Bounds.X, "y", screen.Bounds.Y, "width", screen.Bounds.Width, "height", screen.Bounds.Height, "main", screen.Primary));
+      foreach (var screen in Forms.Screen.AllScreens) displays.Add(Map("id", screen.DeviceName, "x", screen.Bounds.X, "y", screen.Bounds.Y, "width", screen.Bounds.Width, "height", screen.Bounds.Height, "main", screen.Primary));
       var front = Front();
       Dictionary<string, object> shown = null;
       if (front != null) { shown = Public(front); shown["window"] = Rect(Frame(front.Window)); }
       return Map("displays", displays, "front", shown);
     }
 
+    static void CheckDisplay(Dictionary<string, object> place) {
+      foreach (var screen in Forms.Screen.AllScreens) {
+        var b = screen.Bounds;
+        if (Same(screen.DeviceName, Text(place, "id")) && b.X == Number(place, "x", 0) && b.Y == Number(place, "y", 0)
+            && b.Width == Number(place, "width", 0) && b.Height == Number(place, "height", 0)) return;
+      }
+      throw new DriverError("display_changed", "Display changed. Look at the screen again.");
+    }
+
     static object ScreenPicture(Dictionary<string, object> message) {
       var place = (Dictionary<string, object>)message["display"]; var path = Text(message, "path");
-      int width = (int)Number(place, "width", 0), height = (int)Number(place, "height", 0);
+      CheckDisplay(place);
+      var cropped = Has(place, "area");
+      var area = cropped ? (Dictionary<string, object>)place["area"] : place;
+      int width = (int)Number(area, "width", 0), height = (int)Number(area, "height", 0);
+      int x = (int)Number(place, "x", 0) + (cropped ? (int)Number(area, "x", 0) : 0);
+      int y = (int)Number(place, "y", 0) + (cropped ? (int)Number(area, "y", 0) : 0);
       using (var picture = new Bitmap(width, height, PixelFormat.Format24bppRgb)) {
-        using (var graphics = Graphics.FromImage(picture)) graphics.CopyFromScreen((int)Number(place, "x", 0), (int)Number(place, "y", 0), 0, 0, new Size(width, height));
+        using (var graphics = Graphics.FromImage(picture)) graphics.CopyFromScreen(x, y, 0, 0, new Size(width, height));
         picture.Save(path, ImageFormat.Png);
       }
-      return Map("path", path, "width", width, "height", height, "fileWritten", true);
+      return Map("path", path, "width", width, "height", height, "fileWritten", true, "area", cropped);
     }
 
     static object ScreenInput(Dictionary<string, object> message) {
@@ -1012,6 +1026,7 @@ namespace OpenSky {
       double x = Number(message, "x", 0), y = Number(message, "y", 0);
       bool onKeys = kind == "typeText" || kind == "pressKey";
       LeaveToPerson();
+      if (Has(message, "display")) CheckDisplay((Dictionary<string, object>)message["display"]);
       var there = onKeys ? Front() : AppAt(x, y);
       if (Has(message, "expect") && (there == null || !Same(there.Id, Text(message, "expect")))) throw new DriverError("front_changed", "Another app is there now. Nothing was done; look at the screen again.");
       if (kind == "typeText" || (kind == "pressKey" && Writes(message))) RefuseSecure(AutomationElement.FocusedElement);

@@ -50,3 +50,15 @@ A language rewrite, worker startup tuning, base64 tweaks and transport changes h
 ## Changes measured separately
 
 **Guide.** Full MOSS description with access and extension on and modules off, 8,242 → 7,854 characters. Its guide alone fell from 7,304 to 6,916. Codex stayed at 5,289. The advice describes the two replays above (3 → 2 and 4 → 2 calls with the same checks). Those are script comparisons, not evidence that a particular model will adopt the pattern.
+
+**Screen area.** `node bench/area.mjs --jpeg` and `node bench/area.mjs --1x` project a generated tile pattern through the actual coordinate map. JPEG uses sips at quality 80 on synthetic pixels. PNG uses the repository encoder. These compare payloads, excluding base64. Neither the live game nor a native screen was sampled.
+
+| Requested area | 2× display output | JPEG bytes | Addressable backing pixels out of 10,000 | 1× display output | PNG bytes |
+| --- | --- | ---: | ---: | --- | ---: |
+| Whole | 1512×982 | 592,543 | 2,500 | 1512×982 | 212,589 |
+| 1000×650 (44%) | 1240×806 | 402,795 | 3,844 | 1000×650 | 133,446 |
+| 300×180 | 600×360 | 43,243 | 10,000 | 300×180 | 31,898 |
+
+The middle crop was 32% smaller as JPEG and 37% smaller as 1× PNG. Results depend on content and codec. In fact, encoding the sharper middle crop as PNG took 290,045 bytes, more than the original. The crop spends up to a million pixels on extra detail, within the full image dimensions, no more than the display supplies. Larger crops keep at least the original density. Mac capture selects a display-local source rectangle before encoding. Windows and X11 use device pixels. The coverage column counts which points in a central 100×100 backing-pixel patch an integer picture coordinate can reach after rounding. It measures precision only. No human or model hit rate was measured. The new guide line brings the maximum description to 8,076 characters.
+
+A pinned rectangle is cheap and predictable. Following a moving window would need a stable window identity on every system, plus checks for disappearance, coverage, a move after the picture, display changes and approval delays. Use an attached app's window picture when possible. Keep window tracking as a separate proposal for games that move often.

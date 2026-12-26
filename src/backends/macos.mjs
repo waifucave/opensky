@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SkyError } from "../errors.mjs";
 import { toMacCombo } from "../keys.mjs";
-import { DriverClient, SocketClient, stopActs } from "./driver-client.mjs";
+import { DriverClient, SocketClient, pillOf, stopActs } from "./driver-client.mjs";
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const binaryPath = path.join(repoRoot, "drivers/macos/opensky-sky-driver");

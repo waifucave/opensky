@@ -542,6 +542,34 @@ test("nothing an agent reads names a command, a host, or a product it doesn't kn
 
 
 // Points in two pictures can be numerically identical even though they are on different displays.
+test("a drag rejects a numbered start or end that the app no longer covers", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.configure("Notes", { isRunning: true });
+  mcp.backend.screen.front = "Notes";
+  const { window } = mcp.backend.snapshot("Notes");
+  for (const pair of ["2,[700,500]", "[700,500],2"]) {
+    mcp.backend.configure("Notes", { window });
+    assert.equal((await mcp.js("await cua.screen.getState()")).error, false);
+    mcp.backend.configure("Notes", { window: { ...window, screenX: 400 } });
+    const result = await mcp.js("await cua.screen.drag(" + pair + ")");
+    assert.match(result.text, /covers that element/);
+  }
+  assert.equal(mcp.events("screen").length, 0);
+}));
+
+test("if a drag destination moves to another app while waiting, neither endpoint is touched", async () => {
+  let moved = false;
+  await using({ reply: (params) => {
+    if (params._meta[ACCESS_META].action === "drag") moved = true;
+    return { action: "accept" };
+  } }, async (mcp) => {
+    await screenPicture(mcp);
+    mcp.backend.screenAppAt = async ({ x }) => ({ id: moved && x === 120 ? "other" : "notes", displayName: "Editor" });
+    const result = await mcp.js("await cua.screen.drag([100,100],[120,120])");
+    assert.equal(result.error, true);
+    assert.equal(mcp.events("screen").length, 0);
+  });
+});
+
 test("the guide inside a call includes the same screen instructions as its first answer", () => using({}, async (mcp) => {
   const first = await mcp.js("1");
   const again = await mcp.js("nodeRepl.write(agent.documentation.get('api'))");

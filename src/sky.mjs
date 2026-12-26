@@ -643,6 +643,7 @@ export class Sky {
   // Works out an act and the app it lands in, before anything is asked or sent.
   async screenAct(method, payload) {
     const act = { kind: method };
+    let endElementApp;
     const view = this.screenView();
     const frames = [];
     const point = (target) => {
@@ -666,6 +667,8 @@ export class Sky {
     } else if (method === "drag") {
       const from = point(payload.from);
       const to = point(payload.to);
+      if (from.appId) act.elementApp = from.appId;
+      endElementApp = to.appId;
       Object.assign(act, { x: from.x, y: from.y, toX: to.x, toY: to.y });
     } else if (method === "scroll") {
       act.direction = DIRECTIONS.get(payload.direction);
@@ -700,7 +703,20 @@ export class Sky {
     const landsIn = [act.app];
     if (method === "drag") {
       const end = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
+      if (endElementApp && end?.id !== endElementApp) {
+        throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.");
+      }
       landsIn.push(end);
+      // The driver normally checks the start only. A drag can cross apps, and
+      // either endpoint can change while waiting for the person.
+      const startId = act.app?.id, endId = end?.id;
+      Object.defineProperty(act, "checkDrag", { value: async () => {
+        const startNow = await this.backend.screenAppAt({ x: act.x, y: act.y });
+        const endNow = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
+        if (startNow?.id !== startId || endNow?.id !== endId) {
+          throw new SkyError("front_changed", "The app at one end of the drag changed. Nothing was done. Look at the screen again.");
+        }
+      } });
       // A drag into another app touches both, so neither app's own answer is enough.
       if (end?.id !== act.app?.id) act.app = null;
     }
@@ -713,6 +729,10 @@ export class Sky {
   // act waits a little and then gives up, with nothing done.
   async screen_input(act) {
     const send = async () => {
+      if (act.checkDrag) {
+        await act.checkDrag();
+        this.refuseStopped();
+      }
       if (act.spansDisplays) {
         const info = await this.backend.screenInfo();
         this.refuseStopped();

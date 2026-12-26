@@ -1662,7 +1662,8 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             self.popup.set_focus_on_map(False)
             self.popup.set_resizable(False)
             self.popup.set_app_paintable(True)
-            self.popup.set_default_size(104, 104)
+            # An empty non-resizable GTK toplevel otherwise takes 200 × 200.
+            self.popup.set_size_request(104, 104)
             if composited:
                 self.popup.set_visual(screen.get_rgba_visual())
             self.popup.realize()
@@ -1694,7 +1695,7 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
 
         def update(self, event):
             kind = event["kind"]
-            if kind == "think" and time.monotonic() - self.start < 0.48 and self.kind != "wait":
+            if kind == "think" and time.monotonic() - self.start < 0.48 and self.kind not in ("think", "wait", "rest"):
                 return
             if self.timer:
                 GLib.source_remove(self.timer)
@@ -1704,8 +1705,13 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             self.expiry = GLib.timeout_add_seconds(30, self.expire)
             self.kind, self.start = kind, time.monotonic()
             self.art.update(event)
-            self.at = event.get("at", self.at)
             self.animate = Gtk.Settings.get_default().get_property("gtk-enable-animations")
+            self.trip = None
+            if kind == "move" and self.animate and self.place and self.at != event.get("at"):
+                x, y = self.at
+                self.trip = (x, y, event["at"][0] - x, event["at"][1] - y)
+            else:
+                self.at = event.get("at", self.at)
             self.position()
             self.tick()
 
@@ -1755,6 +1761,16 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             if self.owner not in live:
                 return False
             t = time.monotonic() - self.start
+            if self.trip:
+                x, y, dx, dy = self.trip
+                length = math.hypot(dx, dy)
+                u = 1 - max(0, 1 - t / min(0.32, 0.1 + length/2600))**3
+                bow = 0 if length < 120 else min(0.3, 120/length)*u*(1-u)
+                self.at = [max(0, min(self.ref["width"]-1, x + dx*u - dy*bow)),
+                           max(0, min(self.ref["height"]-1, y + dy*u + dx*bow))]
+                self.position()
+                if u >= 1:
+                    self.trip = None
             duration = {"done": 0.18, "think": 1.4, "type": 1.4, "double": 0.55, "click": 0.42}.get(self.kind, 0.9)
             if t >= duration:
                 if self.kind == "done":
@@ -1762,7 +1778,7 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
                     return False
                 self.kind = "rest"
             else:
-                moving = self.animate and self.place and self.kind in ("click", "double", "right", "think", "done")
+                moving = self.animate and self.place and (self.trip or self.kind in ("click", "double", "right", "think", "done"))
                 self.timer = GLib.timeout_add(16 if moving else max(1, math.ceil((duration - t)*1000)), self.tick)
             if self.place:
                 self.render()
@@ -1779,8 +1795,11 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             c.set_line_cap(cairo.LINE_CAP_ROUND)
             c.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
             ink, white = (0.08,)*3, (1,)*3
-            hex_color = (dark() and self.art.get("darkColor")) or self.art["color"]
-            color = tuple(int(hex_color[i:i+2], 16)/255 for i in (1, 3, 5))
+            night = dark() and self.art.get("darkColor")
+            def rgb(hex_color):
+                return tuple(int(hex_color[i:i+2], 16)/255 for i in (1, 3, 5))
+            color = rgb(night or self.art["color"])
+            edge = rgb(self.art["darkEdgeColor" if night else "edgeColor"])
             age = time.monotonic() - self.start
 
             def stroke(rgb, width):
@@ -1804,7 +1823,7 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             if self.animate and self.kind == "think":
                 c.rotate(0.095 * math.sin(age * math.tau / 1.4) * (1 - age / 1.4))
             path(c, self.art["outline"])
-            stroke(ink, 2*(self.art["rim"] + self.art["edge"]))
+            stroke(edge, 2*(self.art["rim"] + self.art["edge"]))
             stroke(white, 2*self.art["rim"])
             c.set_source_rgb(*color)
             c.fill()
@@ -1852,6 +1871,8 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
         else:
             owner, ref = event["id"], event.get("window")
             p = live.get(owner)
+            if kind == "move" and p and p.ref["id"] != ref["id"]:
+                return {item.owner: [item.layer.id, item.place] for item in live.values()}
             if p and (kind == "hide" or (ref and p.ref["id"] != ref["id"])):
                 p.close()
                 p = None
@@ -2330,6 +2351,8 @@ def handle(message):
     if attached:
         message = aim_at_window(app, message)
     if cmd == "ensure_app":
+        if pill.pointers:
+            pill.pointer(message.get("pointer"))
         return {"app": public_app(app)}
     if cmd == "tree":
         open_up(app)

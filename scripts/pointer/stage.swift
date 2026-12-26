@@ -7,7 +7,10 @@ let name = ProcessInfo.processInfo.processName
 let left = name == "Maple" ? 70.0 : 490.0
 let top = NSScreen.screens.first!.frame.maxY
 func report(_ fields: [String: Any]) {
-    let line = try! JSONSerialization.data(withJSONObject: fields)
+    var entry = fields
+    entry["time"] = Date().timeIntervalSince1970
+    entry["front"] = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    let line = try! JSONSerialization.data(withJSONObject: entry)
     FileHandle.standardOutput.write(line + Data([10]))
 }
 final class Stage: NSWindow {
@@ -31,7 +34,7 @@ Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { _ in
     let current = "\(app.isActive) \(window.isKeyWindow) \(window.frame) \(window.isMiniaturized)"
     if current == previous { return }
     previous = current
-    report(["key": window.isKeyWindow && app.isActive, "left": window.frame.minX, "top": top - window.frame.maxY,
+    report(["key": window.isKeyWindow && app.isActive, "active": app.isActive, "left": window.frame.minX, "top": top - window.frame.maxY,
             "mini": window.isMiniaturized, "number": window.windowNumber])
 }
 DispatchQueue.global().async {

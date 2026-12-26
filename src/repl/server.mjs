@@ -324,7 +324,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
         meta: callMeta,
         signal,
       });
-      if (!moss && (evaluated.touched.apps.length || evaluated.touched.browsers.length)) {
+      if (!moss && ((evaluated.touched.apps.length && !sky.backend.pointer) || evaluated.touched.browsers.length)) {
         await sky.setOverlay?.(true);
       }
       const content = [];

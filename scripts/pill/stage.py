@@ -15,6 +15,19 @@ area = Gdk.Display.get_default().get_monitor(0).get_geometry()
 window.set_default_size(area.width, area.height // 2)
 window.move(0, 0)
 window.set_decorated(False)
+if "button" in sys.argv:
+    buttons = Gtk.Fixed()
+    save = Gtk.Button(label="Save")
+    save.set_size_request(140, 50)
+
+    def saved(*_):
+        with open(path + ".saved", "a") as out:
+            out.write("s")
+
+    save.connect("clicked", saved)
+    buttons.put(save, 400, 100)
+    window.add(buttons)
+    buttons.show_all()
 window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK)
 
 

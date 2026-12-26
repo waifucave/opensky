@@ -727,6 +727,8 @@ namespace OpenSky {
       readonly List<IntPtr> hooks = new List<IntPtr>();
       Dictionary<string, object> art, state;
       PointF? point;
+      PointF from, to;
+      double travel;
       Bitmap last;
       int started;
       bool disposed, animate;
@@ -767,6 +769,8 @@ namespace OpenSky {
         try { Pill.OnThread(() => {
           Attached one;
           live.TryGetValue(id, out one);
+          if (kind == "move" && (one == null || !Has(drawing, "window") ||
+              Text((Dictionary<string, object>)drawing["window"], "id") != one.target.ToInt64().ToString())) return;
           if (app != null && one != null && one.target != app.Window) { one.Dispose(); one = null; }
           if (kind == "hide") { if (one != null) one.Dispose(); return; }
           if (one == null) {
@@ -774,17 +778,22 @@ namespace OpenSky {
             live[id] = one = new Attached(id, app.Window);
             if (!one.layer.Excluded) { one.Dispose(); return; }
           }
-          if (kind == "think" && one.art != null && MsSince(one.started) < 480 && one.kind != "wait") return;
+          if (kind == "think" && one.art != null && MsSince(one.started) < 480 && one.kind != "wait" && one.kind != "rest") return;
           if (Has(drawing, "outline")) one.art = drawing;
           one.state = drawing;
           int enabled;
           one.animate = Native.SystemParametersInfo(0x1042, 0, out enabled, 0) && enabled != 0;
           one.kind = kind;
           one.started = Environment.TickCount;
+          one.travel = 0;
           if (at.HasValue) one.point = at;
           else if (Has(drawing, "at")) {
             var xy = (IList)drawing["at"];
-            one.point = new PointF(Convert.ToSingle(xy[0]), Convert.ToSingle(xy[1]));
+            var next = new PointF(Convert.ToSingle(xy[0]), Convert.ToSingle(xy[1]));
+            if (kind == "move" && one.animate && one.point.HasValue && one.point.Value != next) {
+              one.from = one.point.Value; one.to = next;
+              one.travel = Math.Min(320, 100 + Math.Sqrt(Math.Pow(next.X - one.from.X, 2) + Math.Pow(next.Y - one.from.Y, 2)) / 2.6);
+            } else one.point = next;
           }
           one.Paint();
         }); } catch (Exception) { }
@@ -827,11 +836,19 @@ namespace OpenSky {
         if (PidOf(target) != pid || !Native.IsWindow(target) || age >= 30000 || (kind == "done" && (age >= 180 || !animate))) { Dispose(); return; }
         var box = Frame(target);
         var p = point ?? new PointF((float)box.Width / 2, (float)box.Height / 2);
+        if (travel > 0) {
+          double dx = to.X - from.X, dy = to.Y - from.Y, distance = Math.Sqrt(dx * dx + dy * dy);
+          double t = 1 - Math.Pow(Math.Max(0, 1 - age / travel), 3);
+          double bow = distance < 120 ? 0 : Math.Min(0.3, 120 / distance) * t * (1 - t);
+          p = new PointF((float)Math.Max(0, Math.Min(box.Width - 1, from.X + dx * t - dy * bow)),
+                         (float)Math.Max(0, Math.Min(box.Height - 1, from.Y + dy * t + dx * bow)));
+          if (t >= 1) travel = 0;
+        }
         point = p;
         bool visible = Native.IsWindowVisible(target) && !Native.IsIconic(target) && !Cloaked(target) && p.X >= 0 && p.Y >= 0 && p.X < box.Width && p.Y < box.Height;
         int hold = (kind == "think" || kind == "type") ? 1400 : (kind == "click" || kind == "double" || kind == "drop") ? 550 : 900;
         bool active = age < hold, pressed = kind == "click" || kind == "double" || kind == "right" || kind == "drop";
-        bool changing = animate && visible && (kind == "done" || (active && (pressed || kind == "think")));
+        bool changing = animate && visible && (travel > 0 || kind == "done" || (active && (pressed || kind == "think")));
         timer.Interval = changing ? 16 : Math.Max(1, (kind == "done" ? 180 : active ? hold : 30000) - age);
         timer.Start();
         if (!visible) { Native.SetWindowPos(layer.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x97); return; }
@@ -843,8 +860,10 @@ namespace OpenSky {
         if (last != null) last.Dispose();
         last = new Bitmap(2 * half, 2 * half, PixelFormat.Format32bppPArgb);
         string hex = Text(art, "color");
-        if (Has(art, "darkColor") && Pill.Dark()) hex = Text(art, "darkColor");
-        Color fill = ColorTranslator.FromHtml(hex), ink = Color.FromArgb(20, 20, 20);
+        bool dark = Has(art, "darkColor") && Pill.Dark();
+        if (dark) hex = Text(art, "darkColor");
+        Color fill = ColorTranslator.FromHtml(hex);
+        Color ink = Forms.SystemInformation.HighContrast ? Color.Black : ColorTranslator.FromHtml(Text(art, dark ? "darkEdgeColor" : "edgeColor"));
         float rim = (float)Number(art, "rim", 1.25) + (Forms.SystemInformation.HighContrast ? 0.5f : 0f);
         using (var g = Graphics.FromImage(last))
         using (var shape = Lines(art, "outline", true))
@@ -1863,6 +1882,7 @@ namespace OpenSky {
             var known = Known(query);
             throw new DriverError("app_not_running", (known == null ? query : known.Name) + " is not running, so nothing was done. Reading it again opens it.");
           }
+          Attached.Show(message);
           return Map("app", Public(Resolve(query, true)));
         }
         case "pointer": Attached.Show(message); return Map();

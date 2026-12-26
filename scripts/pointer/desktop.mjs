@@ -6,6 +6,7 @@ import path from "node:path";
 import { DriverClient } from "../../src/backends/driver-client.mjs";
 import { pointerArt } from "../../src/pointer.mjs";
 import { gallery } from "./states.mjs";
+import { createRun, now } from "../../bench/lib.mjs";
 
 if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") throw new Error("A GitHub-hosted runner only");
 const windows = process.platform === "win32", out = path.resolve(process.argv[2]);
@@ -16,7 +17,7 @@ mkdirSync(out, { recursive: true });
 if (windows) execFileSync(path.join(process.env.WINDIR, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"),
   ["/nologo", "/target:winexe", "/out:" + file("tools.exe"), "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", tool("tools.cs")], { stdio: "inherit" });
 const log = file("stage.jsonl");
-const stage = windows ? spawn(file("tools.exe"), ["stage", log]) : spawn("python3", [tool("stage.py"), log], { stdio: "inherit" });
+const stage = windows ? spawn(file("tools.exe"), ["stage", log, "button"]) : spawn("python3", [tool("stage.py"), log, "button"], { stdio: "inherit" });
 const person = (...args) => execFileSync(windows ? file("tools.exe") : "python3", [...(windows ? [] : [tool("person.py")]), ...args.map(String)], { encoding: "utf8" }).trim();
 const last = () => existsSync(log) && JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1));
 const client = windows ? new DriverClient("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.resolve("drivers/windows/driver.ps1")])
@@ -39,7 +40,7 @@ try {
   const { displays: [display] } = await client.request("screen_info");
   const query = windows ? "tools" : tool("stage.py");
   const id = "first", color = "#E96214";
-  const pointer = { id, color, ...pointerArt("think"), at: [202,153] };
+  const pointer = { id, ...pointerArt("think", undefined, color), at: [202,153] };
   const mouse = await client.request("cursor");
   const { snapshot } = await client.request("tree", { query, pointer });
   const window = snapshot.windowRef;
@@ -69,11 +70,34 @@ try {
   }
   const app = await client.request("screenshot", { query, path: file("app.png") });
   check("no arrow in the app picture", !orange(pixel(app.path, 202, 153)));
+  const save = snapshot.nodes.find((node) => node.name === "Save");
+  if (!save) throw new Error("No Save button in the list");
+  const to = [save.bounds.x + save.bounds.width / 2, save.bounds.y + save.bounds.height / 2];
+  const input = { query, windowRef: window, x: window.screenX + to[0], y: window.screenY + to[1], button: "left", count: 1, elementIndex: save.index };
+  const times = createRun("attached-pointer");
+  const samples = [[], []];
+  const saved = () => existsSync(log + ".saved") ? readFileSync(log + ".saved", "utf8").length : 0;
+  for (let n = 0; n < 22; n++) {
+    for (const index of n % 2 ? [1, 0] : [0, 1]) {
+      const start = now();
+      await client.request("click", index ? { ...input, pointer: { id, ...pointerArt("click", undefined, color), window, at: to } } : input);
+      if (n >= 2) samples[index].push(now() - start);
+    }
+  }
+  check("all measured clicks reached Save", await until(() => saved() === 44), saved());
+  times.row("Driver click without a drawing", samples[0]);
+  times.row("Driver click with the pointer", samples[1]);
+  writeFileSync(file("timings.jsonl"), times.rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const clicked = where(drawn.number);
+  check("the pointer landed at Save", clicked && clicked.x + clicked.width / 2 === Math.round(input.x) &&
+    clicked.y + clicked.height / 2 === Math.round(input.y), { clicked, to });
+  await signal({ ...pointerArt("rest", undefined, color), at: [202,153], window });
+  await sleep(100);
   person("click", x + 6, y + 10);
   check("the person can click through it", await until(() => last().presses > 0));
   for (const event of gallery) {
     if (event.kind === "done") continue;
-    await signal({ ...event, color, at: [202,153], window });
+    await signal({ ...pointerArt(event.kind, "down", color), at: [202,153], window });
     await sleep(140);
     if (windows) await state(event.kind);
     else person("photo", file(event.kind + ".png"));

@@ -30,6 +30,11 @@ static class Tools {
     if (a[0] == "stage") {
       var area = Screen.PrimaryScreen.WorkingArea; bool full = false, held = false; string last = "", path = a[1];
       var form = new Stage { Text = "Stage", StartPosition = FormStartPosition.Manual, Location = area.Location, Size = new Size(area.Width, area.Height / 2), BackColor = Color.FromArgb(237, 237, 237) };
+      if (a.Length > 2 && a[2] == "button") {
+        var save = new Button { Text = "Save", Location = new Point(400, 100), Size = new Size(140, 50) };
+        save.Click += (s, e) => File.AppendAllText(path + ".saved", "s");
+        form.Controls.Add(save);
+      }
       form.KeyPreview = true; form.KeyDown += (s, e) => held = true; form.KeyUp += (s, e) => held = false;
       var timer = new System.Windows.Forms.Timer { Interval = 15 };
       timer.Tick += (s, e) => {

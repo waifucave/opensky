@@ -118,6 +118,14 @@ A host that starts OpenSky with `--host moss` can say more:
 - `notifications/opensky/screen-card` with `params: { "card": { "x": 0, "y": 0, "width": 0, "height": 0 } }` where the host shows something of its own at the top of the screen, and `{ "card": null }` once it is gone: the sign goes below it.
 - `stopped: true` beside its other words in `opensky/access`: then the sign is shown, and it hears `notifications/opensky/screen-stopped` when the person pressed Stop. Any other host gets no sign.
 
+### The pointer in an attached app
+
+Each session has a coloured arrow in the window it is using. It appears near the middle on the first read, follows clicks, scrolling and drags, and marks typing and shortcuts without showing what was typed. A short animation settles to a still arrow. It lets clicks through. A window in front covers it. Switching to foreground mode, resetting the session or stopping ends that session's pointer. Send the same `notifications/opensky/screen-ended` at turn end for attached work too. There is also a 30-second idle limit.
+
+The arrow is on by default and takes `color` and optional `darkColor` from the sign. To turn it off, include `pointer: false` in `_meta["opensky/who"]` on each call. This leaves the foreground sign and Stop alone.
+
+On macOS this uses the existing helper and permissions. Windows requires display capture exclusion. On X11 the optional drawing uses GTK 3, Cairo and Python Xlib (`python3-gi-cairo` and `python3-xlib` on Debian). Without those libraries or on Wayland attached work continues without an arrow. The drawing is in `src/pointer-art.mjs`, shared by all three drivers. The Attached pointer workflow checks it on GitHub desktops and saves the state pictures and click timings.
+
 In an attached app too, an act waits and then gives up while the person is using the mouse or keyboard in that same app. Reading goes on.
 
 Password fields are never read or typed into, in an attached app or in the foreground, on any system.

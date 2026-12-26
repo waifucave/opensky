@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { calls } from "./call-context.mjs";
 import { WHO_META, whoOf } from "./pill.mjs";
-import { arrow, mark } from "./pointer-art.mjs";
+import { arrow, edgeColor, mark } from "./pointer-art.mjs";
 
 // Each runtime owns a pointer. The driver connection, like the desktop, is shared.
 // A screen tree goes through the very same backend as an attached tree, so only
@@ -20,8 +20,9 @@ export function pointerKind(cmd, input) {
   }
 }
 
-export function pointerArt(kind, direction) {
-  return { kind, ...arrow, mark: mark(kind, direction) };
+export function pointerArt(kind, direction, color = "#1767D2", darkColor) {
+  return { kind, ...arrow, mark: mark(kind, direction), color, darkColor, edgeColor: edgeColor(color),
+    darkEdgeColor: darkColor && edgeColor(darkColor) };
 }
 
 // No extra request on an act. Send window-local points so following a window
@@ -31,21 +32,22 @@ export function withPointer(cmd, params) {
   if (!op || !op.live() || calls.getStore()?.stopped) return params;
   // Start travelling while the app is being resolved. This is only a hint
   // for an existing pointer. Actual input always lands on the verified point.
-  if (cmd === "ensure_app" && op.sky.target === "mac" && ["click", "drag", "scroll"].includes(op.method)) {
+  if (cmd === "ensure_app" && ["click", "drag", "scroll"].includes(op.method)) {
     const app = op.sky.remembersApp(params.query);
     const tree = op.sky.trees.get(app?.id);
     const { x, y, from_x, from_y, element_index } = op.input;
     const box = element_index == null ? null : tree?.nodes.find((item) => item.index === element_index)?.bounds;
     const at = box ? [box.x + Math.floor(box.width / 2), box.y + Math.floor(box.height / 2)] : [x ?? from_x, y ?? from_y];
-    if (tree?.windowRef && at.every(Number.isFinite)) {
-      return { ...params, pointer: { id: op.id, kind: "move", at, window: tree.windowRef } };
+    const ref = tree?.windowRef;
+    if (ref && at.every(Number.isFinite) && at[0] >= 0 && at[1] >= 0 && at[0] < ref.width && at[1] < ref.height) {
+      return { ...params, pointer: { id: op.id, kind: "move", mark: [], at, window: ref } };
     }
     return params;
   }
   const kind = pointerKind(cmd, params);
   if (!kind) return params;
   const { id, color, darkColor, sky } = op;
-  const pointer = { id, color, darkColor, ...pointerArt(kind, params.direction) };
+  const pointer = { id, ...pointerArt(kind, params.direction, color, darkColor) };
   if (kind !== "think") {
     const tree = sky.trees.get(params.query);
     const ref = params.windowRef ?? tree?.windowRef;

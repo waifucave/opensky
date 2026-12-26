@@ -2,6 +2,7 @@ name: The pill
 
 # The sign that says who uses the computer: its pictures as the helper draws them, and the thing itself on a runner's own screen.
 on:
+  workflow_call:
   push:
     branches: ["lane/using-pill", "lane/step-two", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers"]
   pull_request:

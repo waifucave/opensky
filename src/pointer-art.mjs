@@ -45,11 +45,18 @@ const marks = {
   wait: [[-4,-5, 4,-5], [-4,5, 4,5], [-3,-5, -3,-3, 3,3, 3,5], [3,-5, 3,-3, -3,3, -3,5]],
   right: [[-4,-4, 4,-4], [-4,0, 4,0], [-4,4, 4,4]],
   type: [[-3,-5, 0,-4, 3,-5], [0,-4, 0,4], [-3,5, 0,4, 3,5]],
-  key: [[-5,-3, 5,-3, 5,3, -5,3, -5,-3], [-2,0, 2,0]],
+  key: [[-5,-4, 5,-4, 6,-3, 6,3, 5,4, -5,4, -6,3, -6,-3, -5,-4], ...dots([-3,0,3], [-1.4]), [-2,1.5, 2,1.5]],
   drag: dots([-2, 2], [-4, 0, 4]),
   refused: [[-3.5,-3.5, 3.5,3.5], [3.5,-3.5, -3.5,3.5]],
   scroll: [[-4,-4, 0,0, 4,-4], [-4,1, 0,5, 4,1]],
 };
+
+// Tint the outside edge towards deep navy, keeping the white rim distinct
+// even on a light surface. Interpolate the three sRGB channels separately.
+export function edgeColor(hex) {
+  const mix = (dark, i) => Math.round(dark * 0.67 + Number.parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16) * 0.33);
+  return "#" + [6, 33, 61].map(mix).map((v) => v.toString(16).padStart(2, "0")).join("");
+}
 
 export function mark(kind, direction) {
   const lines = marks[kind] ?? [];

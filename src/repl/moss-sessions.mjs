@@ -81,7 +81,10 @@ export function createMossSessions(root, options) {
       return use(key, (session) => session.reset(key, signal));
     },
     endScreen(id) {
-      (sessions.get(id)?.sky ?? root).endScreen(id);
+      // An already-retired named session owns no pointer. Falling back to
+      // the root here would also hide the unnamed caller's pointer.
+      const owner = sessions.get(id)?.sky ?? (id === null ? root : null);
+      owner?.endScreen(id);
     },
     async close() {
       closing = true;

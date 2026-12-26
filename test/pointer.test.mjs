@@ -7,6 +7,7 @@ import { createMacosBackend } from "../src/backends/macos.mjs";
 import { createDesktopBackend } from "../src/backends/desktop.mjs";
 import { contours, mark } from "../src/pointer-art.mjs";
 import { withPointer } from "../src/pointer.mjs";
+import { createMossSessions } from "../src/repl/moss-sessions.mjs";
 
 function setup(platform = "macos") {
   const events = [];
@@ -101,6 +102,30 @@ test("a read that finishes after the session ends can't put the arrow back", asy
     sky.endScreen(null);
     assert.equal(withPointer("tree", {}).pointer, undefined);
   });
+});
+
+test("the host ends one of two attached sessions and switches off the other on its next call", async () => {
+  const { events, backend } = setup("linux");
+  const sessions = createMossSessions(new Sky(backend), { host: "moss" });
+  const call = (session, who, code) => sessions.eval(code, { meta: { "moss/session": session, "opensky/who": who } });
+  try {
+    const read = "await cua.getApp('Fixture')";
+    for (const [name, color] of [["Maple", "#D15F0C"], ["Fig", "#2E906A"]]) {
+      const result = await call(name, { name, color }, read);
+      assert.equal(result.isError, false, result.text);
+    }
+    const [one, two] = events.filter((e) => e.cmd === "tree").map((e) => e.pointer);
+    assert.notEqual(one.id, two.id);
+    assert.equal(one.color, "#D15F0C");
+    assert.equal(two.color, "#2E906A");
+    assert.equal(events.filter((e) => e.cmd === "pointer").length, 0, "between cells both pointers stay");
+    sessions.endScreen("Maple");
+    assert.equal(events.at(-1).pointer.id, one.id);
+    assert.equal(events.at(-1).pointer.kind, "done");
+    await call("Fig", { pointer: false }, "1 + 1");
+    assert.equal(events.at(-1).pointer.id, two.id);
+    assert.equal(events.at(-1).pointer.kind, "hide");
+  } finally { await sessions.close(); }
 });
 
 test("one drawing accepts curves and cutouts, and arrows follow all four scroll directions", () => {

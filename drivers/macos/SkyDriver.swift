@@ -6943,12 +6943,6 @@ func setOverlay(_ active: Bool) {
 
 // MARK: - The attached pointer
 
-// AppKit needs launching once, whichever of the two signs is first.
-private let startSigns: Void = {
-    NSApplication.shared.setActivationPolicy(.accessory)
-    NSApplication.shared.finishLaunching()
-}()
-
 private func pointerPath(_ raw: Any?, closed: Bool) -> CGPath {
     let path = CGMutablePath()
     for line in raw as? [[NSNumber]] ?? [] where line.count >= 4 && line.count.isMultiple(of: 2) {
@@ -6972,6 +6966,7 @@ private final class PointerView: NSView {
     override func isAccessibilityElement() -> Bool { false }
     var outline: CGPath = CGMutablePath(), accent: CGPath = CGMutablePath(), mark: CGPath = CGMutablePath()
     var color = NSColor.black
+    var outlineColor = NSColor.black
     var edge: CGFloat = 0, rim: CGFloat = 0
     var kind = "rest"
     var reduce = false, contrast = false
@@ -6988,6 +6983,8 @@ private final class PointerView: NSView {
         rim = CGFloat(number(event["rim"]) ?? 1.25)
         let ink = (dark ? text(event["darkColor"]) : nil) ?? text(event["color"]) ?? PillWho().color
         color = pillColor(ink) ?? pillColor(PillWho().color)!
+        let outside = (dark ? text(event["darkEdgeColor"]) : nil) ?? text(event["edgeColor"]) ?? ""
+        outlineColor = pillColor(outside) ?? .black
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -7047,7 +7044,7 @@ private final class PointerView: NSView {
             c.scaleBy(x: scale, y: scale)
         }
         let border = contrast ? rim + 0.5 : rim
-        stroke(outline, black, 2 * (edge + border))
+        stroke(outline, contrast ? black : outlineColor.cgColor, 2 * (edge + border))
         stroke(outline, white, 2 * border)
         c.addPath(outline)
         c.setFillColor(ink)
@@ -7100,7 +7097,8 @@ private final class AppPointer {
         self.pid = pid
         self.wid = wid
         watch = AxWatch(pid)
-        _ = startSigns
+        // connectWindowServer already made this an accessory. This passive
+        // window never needs the application's interactive launch sequence.
         panel = PointerPanel(contentRect: view.bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.level = .normal
@@ -7155,10 +7153,10 @@ private final class AppPointer {
         view.reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         view.contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         if point == nil { point = CGPoint(x: bounds.width / 2, y: bounds.height / 2) }
-        position()
+        position(reorder: true)
     }
 
-    private func position() {
+    private func position(reorder: Bool = false) {
         guard let point, let main = NSScreen.screens.first, !closed, !pointers.deferPlacement(id) else { return }
         let at = CGPoint(x: frame.minX + point.x, y: frame.minY + point.y)
         guard frame.contains(at) else { panel.orderOut(nil); shown = false; return }
@@ -7167,8 +7165,9 @@ private final class AppPointer {
         view.clip = frame.offsetBy(dx: -at.x, dy: -at.y)
         view.flipX = point.x + 42 > frame.width && point.x >= 42 ? -1 : 1
         view.flipY = point.y + 42 > frame.height && point.y >= 42 ? -1 : 1
-        panel.setFrameOrigin(origin)
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
         view.display()
+        if shown && !menu && !reorder { return }
         // Normal level, immediately above the target. Windows in front cover
         // even part of the drawing without any sampling of their contents.
         var above = wid
@@ -7178,7 +7177,8 @@ private final class AppPointer {
                (cgLayer($0) ?? 0) >= NSWindow.Level.popUpMenu.rawValue && cgBounds($0[kCGWindowBounds as String])?.contains(at) == true }) {
             above = cgWindowID(item)
         }
-        panel.level = above == wid ? .normal : .popUpMenu
+        let level: NSWindow.Level = above == wid ? .normal : .popUpMenu
+        if panel.level != level { panel.level = level }
         panel.order(.above, relativeTo: Int(above))
         shown = true
     }
@@ -7213,8 +7213,8 @@ private final class AppPointer {
         view.age = 0
         let appear = !shown
         panel.alphaValue = kind == "done" ? 1 : appear ? 0.45 : 1
-        place()
-        draw(appear)
+        if journey == nil { place() }
+        draw(appear, placed: journey == nil)
     }
 
     // Only the live drag advances the pointer. Neither a dropped frame nor a
@@ -7227,10 +7227,11 @@ private final class AppPointer {
         if shown && !view.reduce { position() }
     }
 
-    private func draw(_ appear: Bool) {
+    private func draw(_ appear: Bool, placed: Bool = false) {
         guard !closed else { return }
         let t = now - started
         view.age = t
+        let travelling = journey != nil
         if let trip = journey {
             let p = view.reduce ? 1 : 1 - pow(max(0, 1 - t / trip.duration), 3)
             let dx = trip.to.x - trip.from.x, dy = trip.to.y - trip.from.y
@@ -7262,7 +7263,7 @@ private final class AppPointer {
             return
         }
         panel.alphaValue = done ? 1 - t / duration : appear ? min(1, 0.45 + t * 4) : 1
-        if shown { view.display() }
+        if shown && !placed && !travelling { view.display() }
         let pulse = ["click", "right", "drop", "double"].contains(view.kind)
         let changes = done || (appear && t < 0.15) || journey != nil || (!view.reduce && (view.kind == "think" || t < 0.18 && view.trail != .zero || pulse && t < (view.kind == "double" ? 0.54 : 0.42)))
         let delay = shown && changes ? 1.0 / 60 : duration - t
@@ -7272,6 +7273,17 @@ private final class AppPointer {
 
 private final class AppPointers {
     private var items: [String: AppPointer] = [:]
+    // A read can be suspended while a later input or a release arrives on
+    // the same connection. Only its newest request may draw for a session.
+    private var reading: [String: Int] = [:]
+    func begin(_ message: [String: Any]) {
+        guard let event = message["pointer"] as? [String: Any], let id = text(event["id"]) else { return }
+        reading[id] = text(message["cmd"]) == "pointer" ? nil : whole(message["id"])
+    }
+    func finish(_ message: [String: Any]) {
+        guard let event = message["pointer"] as? [String: Any], let id = text(event["id"]) else { return }
+        if reading[id] == whole(message["id"]) { reading[id] = nil }
+    }
     // A display capture's exclusion list is a snapshot. Don't order a new
     // pointer onto the display between taking that list and getting pixels.
     private var pictures = 0
@@ -7291,11 +7303,12 @@ private final class AppPointers {
     }
     var numbers: [Int] { items.values.map { $0.panel.windowNumber } }
     func remove(_ id: String) { items.removeValue(forKey: id)?.close() }
-    func clear() { for id in Array(items.keys) { remove(id) } }
+    func clear() { reading.removeAll(); for id in Array(items.keys) { remove(id) } }
 
     @discardableResult
     func show(_ message: [String: Any], _ element: AXUIElement, _ reference: Any?, at: CGPoint? = nil) -> AppPointer? {
         guard var event = message["pointer"] as? [String: Any], let id = text(event["id"]),
+              reading[id] == whole(message["id"]),
               let ref = reference as? [String: Any], let wid = (ref["id"] as? NSNumber)?.uint32Value, wid != 0,
               let pid = (ref["pid"] as? NSNumber)?.int32Value, pid > 0 else { return nil }
         if items[id]?.wid != wid || items[id]?.pid != pid {
@@ -7640,7 +7653,8 @@ final class Pill {
 
     private func show(_ who: PillWho, seconds: Double, on display: CGDirectDisplayID?, card: CGRect?) {
         if words == nil {
-            _ = startSigns
+            NSApplication.shared.setActivationPolicy(.accessory)
+            NSApplication.shared.finishLaunching()
             words = panel(view, letsThrough: true)
             stop = panel(stopView, letsThrough: false)
             stopView.pressed = { [weak self] in self?.press() }
@@ -8754,6 +8768,8 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     var result: [String: Any]? = nil
     var failure: [String: Any]? = nil
     let asked = (message["id"] as? NSNumber)?.intValue
+    pointers.begin(message)
+    defer { pointers.finish(message) }
     do {
         lastActHow = nil
         stoppedActs.begin(asked, cmd == "screen_input" ? whole(message["owner"]) : nil)

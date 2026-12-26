@@ -8,6 +8,15 @@ permissions:
   contents: read
 
 jobs:
+  pill:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/pill.yml
+  drawn:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/drawn-apps.yml
+  desktop:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/desktop.yml
   mac:
     name: macOS pointer
     runs-on: macos-latest

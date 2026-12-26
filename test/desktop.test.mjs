@@ -176,6 +176,20 @@ test("a start ahead that fails is told to the call that needs an app, and the se
   await assert.rejects(backend.listApps(), /Apps can't be used on this computer: OpenSky's driver did not start/);
 });
 
+test("a driver that was let go ends its own requests, and none of the next one's", async () => {
+  // Answers after a moment, so that the first one's end comes while the second one works.
+  const program = `require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => { const { id, cmd } = JSON.parse(line); if (cmd === "ping") setTimeout(() => console.log(JSON.stringify({ id, ok: true, result: { pid: process.pid } })), 300); });`;
+  const client = new DriverClient(process.execPath, ["-e", program]);
+  try {
+    const first = await client.request("ping");
+    const left = assert.rejects(client.request("never answered"), (error) => error.code === "driver_exited");
+    await client.close();
+    const next = await client.request("ping");
+    await left;
+    assert.notEqual(next.pid, first.pid);
+  } finally { await client.close(); }
+});
+
 test("Windows: the driver is compiled and answers, ahead of a call and after it was let go", { skip: process.platform !== "win32", timeout: 60000 }, async () => {
   const backend = createWindowsBackend();
   try {

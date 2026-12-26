@@ -62,8 +62,7 @@ export class DriverClient {
     // The program itself is missing or can't be run: every waiting request hears it, and the next one tries again.
     const child = this.child;
     child.on("error", (error) => {
-      const pending = [...this.pending.values()];
-      this.pending.clear();
+      const pending = this.#leftBy(child);
       if (this.child === child) { this.child = null; noSign(this); }
       for (const one of pending) one.reject(new SkyError("driver_missing", `${this.command} could not be started: ${error.message}`));
     });
@@ -93,15 +92,21 @@ export class DriverClient {
       reportReply(this, pending, message, parseMs, line);
     });
     this.child.on("exit", (code) => {
-      for (const pending of this.pending.values()) {
+      for (const pending of this.#leftBy(child)) {
         pending.reject(new SkyError("driver_exited", `Driver exited (${code}): ${this.stderr}`));
       }
-      this.pending.clear();
       if (this.child !== child) return;
       this.child = null;
       noSign(this);
       this.onLost?.();
     });
+  }
+
+  /** The requests a driver that is gone leaves without an answer, no longer waited for. A driver that was let go can end after the next one has started. */
+  #leftBy(child) {
+    const left = [...this.pending].filter(([, one]) => one.child === child);
+    for (const [id] of left) this.pending.delete(id);
+    return left.map(([, one]) => one);
   }
 
   get connected() { return this.child !== null; }
@@ -127,6 +132,7 @@ export class DriverClient {
         reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
       }, timeoutMs);
       this.pending.set(id, {
+        child: this.child,
         cmd,
         call,
         sentAt: typeof this.onReply === "function" ? performance.now() : null,

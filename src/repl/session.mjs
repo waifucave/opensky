@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
@@ -156,6 +157,11 @@ export async function createReplSession(sky, options = {}) {
   // The running cell's clock. It stands still while the person reads a card, so an answer that takes a minute
   // does not end the cell and reset the runtime.
   let cellClock = null;
+  // Each of the kernel's requests belongs to the cell that made it, also one that goes on for a while after its cell has ended:
+  // a stopped cell's acts are refused (Sky.refuseStopped).
+  const cells = new AsyncLocalStorage();
+  let cell = null;
+  sky.stopped = () => cells.getStore()?.stopped === true;
   const access = typeof options.askAccess === "function"
     ? createAccess({ ask: options.askAccess, waitMs: options.accessWaitMs, onWait: () => cellClock?.hold() })
     : null;
@@ -191,17 +197,20 @@ export async function createReplSession(sky, options = {}) {
       return;
     }
     if (msg.op === "host") {
-      dispatch.dispatch(msg.name, msg.args).then(
+      // An answer goes to the kernel that asked: a new one counts its questions from the beginning.
+      const asked = worker;
+      const answer = (reply) => { if (asked === worker) worker?.postMessage(reply); };
+      cells.run(cell, () => dispatch.dispatch(msg.name, msg.args)).then(
         (value) => {
           try {
-            worker?.postMessage({ op: "host-result", id: msg.id, ok: true, value });
+            answer({ op: "host-result", id: msg.id, ok: true, value });
           } catch {
             // The worker may already have been reset after a timeout.
           }
         },
         (error) => {
           try {
-            worker?.postMessage({
+            answer({
               op: "host-result",
               id: msg.id,
               ok: false,
@@ -261,6 +270,9 @@ export async function createReplSession(sky, options = {}) {
   }
 
   async function evaluate(code, evalOptions = {}) {
+    if (evalOptions.signal?.aborted) return stoppedResult(0);
+    cell = { stopped: false };
+    if (evalOptions.meta) sky.currentCallMeta = evalOptions.meta;
     let cleaned = false;
     const cleanup = async () => {
       if (cleaned) return;
@@ -271,7 +283,14 @@ export async function createReplSession(sky, options = {}) {
       return await evaluateCell(code, evalOptions, cleanup);
     } finally {
       await cleanup();
+      sky.currentCallMeta = null;
     }
+  }
+
+  /** What a call that was stopped ends with. Its host no longer waits for it, so this is read only by who uses the session itself. */
+  function stoppedResult(durationMs) {
+    const text = "This call was stopped.";
+    return { text, images: [], emits: [], output: [{ type: "text", text, kind: "write" }], isError: true, errorCode: "stopped", intro: null, durationMs, touched: { sequence: [], apps: [], browsers: [] } };
   }
 
   async function evaluateCell(code, evalOptions, cleanup) {
@@ -281,16 +300,27 @@ export async function createReplSession(sky, options = {}) {
     touched.sequence.length = 0;
     const started = Date.now();
     const timeout = await new Promise((resolve, reject) => {
-      const clock = startClock(timeoutMs, async () => {
+      const own = cell;
+      // Ends the script wherever it stands, its own waits and loops too. What it had already sent is let go of (a held key or button) and
+      // ends before the keys are released; a next step of the same request is refused.
+      const end = async () => {
+        clock.stop();
+        evalOptions.signal?.removeEventListener("abort", stop);
+        own.stopped = true;
         pending.delete(id);
         const dead = worker;
         worker = null;
-        await dead?.terminate();
+        await Promise.all([dead?.terminate(), Promise.resolve(sky.backend.stopActs?.()).catch(() => {})]);
+        await sky.actsEnded();
+        await cleanup();
         ready = spawn();
         await ready;
-        await cleanup();
         sky.resetSession();
         needsDocs = true;
+      };
+      const stop = () => { void end().then(() => resolve({ stopped: true }), reject); };
+      const clock = startClock(timeoutMs, async () => {
+        await end();
         const osName = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
         const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : process.arch;
         const redacted = redactSource(code);
@@ -301,16 +331,20 @@ export async function createReplSession(sky, options = {}) {
       pending.set(id, {
         resolve: (msg) => {
           clock.stop();
+          evalOptions.signal?.removeEventListener("abort", stop);
           resolve(msg);
         },
         reject: (error) => {
           clock.stop();
+          evalOptions.signal?.removeEventListener("abort", stop);
           reject(error);
         },
       });
+      evalOptions.signal?.addEventListener("abort", stop, { once: true });
       worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {}, extension: options.extension !== false });
     });
     const durationMs = Date.now() - started;
+    if (timeout.stopped) return stoppedResult(durationMs);
     if (timeout.timeout) {
       return {
         text: "js execution timed out; kernel reset, rerun your request",

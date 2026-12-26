@@ -95,6 +95,9 @@ export class Sky {
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
+    /** Whether the call that asks was stopped (session.mjs knows). */
+    this.stopped = () => false;
+    this.acting = new Set();
   }
 
   setPolicyHook(hook) {
@@ -683,13 +686,28 @@ export class Sky {
   // using the app it is for. The act waits a little for them to stop and then gives up.
   async #unlessPerson(send) {
     for (let turn = 0; ; turn += 1) {
+      this.refuseStopped();
+      const act = send();
+      this.acting.add(act);
       try {
-        return await send();
+        return await act;
       } catch (error) {
         if (error?.code !== "person_active" || turn >= PERSON_WAIT_TURNS) throw error;
         await this.sleep(PERSON_WAIT_MS);
+      } finally {
+        this.acting.delete(act);
       }
     }
+  }
+
+  // Every act passes here, also the next step of one that takes several: a call that was stopped sends nothing more.
+  refuseStopped() {
+    if (this.stopped()) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
+  }
+
+  /** Once what was already sent when the call was stopped has ended. */
+  async actsEnded() {
+    await Promise.allSettled([...this.acting]);
   }
 
   async turnEnded(payload = {}) {

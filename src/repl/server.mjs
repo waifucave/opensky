@@ -79,6 +79,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   let takes = {};
   let elicitSeq = 0;
   const elicitWaiters = new Map();
+  /** The calls that run or wait in line, by request id. */
+  const running = new Map();
   let ask = async () => {
     throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
   };
@@ -167,7 +169,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       if (extensionLink) noticeOf(extensionLink.hello);
       return;
     }
-    if (message.method === "notifications/cancelled") return;
+    if (message.method === "notifications/cancelled") {
+      // The person pressed Stop, or the host gave the call up: it ends here, whatever its script is doing.
+      running.get(message.params?.requestId)?.abort();
+      return;
+    }
     if (message.method === "initialize") {
       elicitSupported = !moss && Boolean(message.params?.capabilities?.elicitation);
       accessOn = moss && hostAsksForAccess(message.params?.capabilities);
@@ -222,8 +228,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
         if (name === "js" || name === "js_reset" || (!moss && (name === "turn_ended" || name === "js_add_node_module_dir"))) {
           validateToolArgs(name, args);
         }
-        const result = await callTool(name, args, message);
-        send({ jsonrpc: "2.0", id: message.id, result });
+        const stop = new AbortController();
+        running.set(message.id, stop);
+        const result = await callTool(name, args, message, stop.signal).finally(() => running.delete(message.id));
+        // Nobody waits for the answer to a call that was given up.
+        if (!stop.signal.aborted) send({ jsonrpc: "2.0", id: message.id, result });
       } catch (error) {
         if (error instanceof InvalidParams || error?.rpcCode === -32602) {
           send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error.message } });
@@ -242,7 +251,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     }
   }
 
-  async function callTool(name, args, message) {
+  async function callTool(name, args, message, signal) {
     if (moss && name !== "js" && name !== "js_reset") {
       return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
     }
@@ -263,12 +272,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           meta: callMeta,
         }));
       }
-      sky.currentCallMeta = callMeta;
       const evaluated = await session.eval(args.code, {
         timeoutMs: args.timeout_ms,
         meta: callMeta,
+        signal,
       });
-      sky.currentCallMeta = null;
       if (!moss && (evaluated.touched.apps.length || evaluated.touched.browsers.length)) {
         await sky.setOverlay?.(true);
       }

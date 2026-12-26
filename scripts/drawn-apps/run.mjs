@@ -101,6 +101,18 @@ for (const where of ["behind", "front"]) {
 }
 print("OpenSky's own clicks in that window", ["Where", ...names, "The person's window"], own);
 
+// What looking costs when the window changes at once: the same click with and without it, one after the other.
+const [cx, cy] = ready.targets.drawn, times = { with: [], without: [] };
+await place("behind", ready.pid);
+for (let n = 0; n < 24; n += 1) {
+  const look = n % 2 === 0, began = performance.now();
+  await sky.backend.click({ app: about, x: cx, y: cy, button: "left", count: 1, look });
+  times[look ? "with" : "without"].push(performance.now() - began);
+  await pause(300);
+}
+const middle = (all) => Math.round(all.slice(2).sort((a, b) => a - b)[5]);
+print("A click that changes the window at once, ms from the driver's side (middle of ten)", ["with the look", "without"], [{ "with the look": middle(times.with), without: middle(times.without) }]);
+
 // An ordinary app that draws for itself: Chess, a pawn dragged two squares forward.
 spawnSync("open", ["-g", "-a", "Chess"]);
 await pause(9000);

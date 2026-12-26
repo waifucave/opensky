@@ -2111,16 +2111,23 @@ let clickAnswerWait = 1.0
 /// Sends an act that goes out as bare mouse events, which nothing confirms, and looks whether the window changed. The answer goes back to the
 /// caller, who tells the agent: `false` when it did not. nil when the window can't be looked at, or was not to be.
 func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, _ act: () throws -> Void) rethrows -> Bool? {
+    let began = ProcessInfo.processInfo.systemUptime
     guard message["look"] as? Bool == true, let window, let wid = axWindowID(window), let before = windowLook(wid),
           let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) else { try act(); return nil }
+    let sent = ProcessInfo.processInfo.systemUptime
     try act()
+    let acted = ProcessInfo.processInfo.systemUptime
+    var firstLook = acted, looks = 0
+    func ms(_ from: Double, _ to: Double) -> Int { Int(((to - from) * 1000).rounded()) }
     let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
     let answered = waitUntil(bound: clickAnswerWait, poll: 0.06, now: { ProcessInfo.processInfo.systemUptime }, done: {
         if stoppedActs.now { return true }
         guard let after = windowLook(wid) else { return true }
+        looks += 1
+        if looks == 1 { firstLook = ProcessInfo.processInfo.systemUptime }
         return lookChange(before, after).map { answersClick($0, at) } ?? false
     }, idle: { pump($0) })
-    trace("lookedFor", "changed=\(answered) wid=\(wid)")
+    trace("lookedFor", "changed=\(answered) wid=\(wid) before=\(ms(began, sent)) afterFirst=\(ms(acted, firstLook)) looks=\(looks) all=\(ms(began, ProcessInfo.processInfo.systemUptime)) size=\(before.width)x\(before.height)")
     return answered
 }
 

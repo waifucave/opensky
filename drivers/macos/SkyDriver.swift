@@ -6514,6 +6514,12 @@ func appAt(_ point: CGPoint) -> NSRunningApplication? {
     return nil
 }
 
+/// What a picture of a whole display shows: everything on it but the windows with these numbers, which the host named as its own small window over
+/// the person's screen. A number no window has now is no window.
+func screenFilter(_ display: SCDisplay, _ content: SCShareableContent, leavingOut numbers: [Int]) -> SCContentFilter {
+    SCContentFilter(display: display, excludingWindows: content.windows.filter { numbers.contains(Int($0.windowID)) })
+}
+
 func screenPicture(_ message: [String: Any]) async -> [String: Any] {
     let place = message["display"] as? [String: Any] ?? [:]
     let path = text(message["path"]) ?? defaultScreenshotPath()
@@ -6531,7 +6537,7 @@ func screenPicture(_ message: [String: Any]) async -> [String: Any] {
         config.height = height
         config.showsCursor = true
         config.capturesAudio = false
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter = screenFilter(display, content, leavingOut: (message["leaveOut"] as? [NSNumber] ?? []).map(\.intValue))
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         guard let data = jpegEncoded(image) else { return ["error": "Could not encode the picture of the screen."] }
         try data.write(to: URL(fileURLWithPath: path))

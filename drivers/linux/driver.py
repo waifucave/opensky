@@ -499,7 +499,9 @@ def screenshot(app, path):
         fail("screenshot_failed", "The window is gone")
     _, left, top = source.get_origin()
     place = tree["window"]
-    return save_picture(source, (place["screenX"] - left, place["screenY"] - top, place["width"], place["height"]), path)
+    picture = save_picture(source, (place["screenX"] - left, place["screenY"] - top, place["width"], place["height"]), path)
+    picture["windowRef"] = tree["windowRef"]
+    return picture
 
 
 # ---- reading
@@ -645,11 +647,39 @@ def build_tree(app):
             "depth": depth, "parentIndex": parent,
         })
     title = nodes[0]["name"] if nodes else ""
+    window = window_of(app, title)
     return {
-        "app": app["id"], "pid": app.get("pid"), "windowId": window_of(app, title), "windowTitle": title, "focusedIndex": focused,
+        "app": app["id"], "pid": app.get("pid"), "windowId": window, "windowTitle": title, "focusedIndex": focused,
+        "windowRef": window_ref(app, items[0][0], window, origin) if items else None,
         "window": {"screenX": origin["x"], "screenY": origin["y"], "width": origin["width"], "height": origin["height"], "title": title or app.get("displayName")},
         "nodes": nodes,
     }
+
+
+def window_ref(app, frame, window, rect):
+    # AT-SPI also identifies dialogs that share an X window, and works without X11.
+    path = safe(lambda: frame.path)
+    return {"id": window or path, "pid": app.get("pid"), "sheet": path,
+            "screenX": rect["x"], "screenY": rect["y"], "width": rect["width"], "height": rect["height"]}
+
+
+def aim_at_window(app, message):
+    ref = message.get("windowRef")
+    if not ref:
+        return message
+    frame = safe(lambda: frame_of(app))
+    rect = extents(frame)
+    window = window_of(app, safe(lambda: frame.get_name()))
+    live = window_ref(app, frame, window, rect) if rect else None
+    if (not live or not live["id"] or any(live[key] != ref.get(key) for key in ("pid", "id", "sheet", "width", "height"))
+            or safe(lambda: frame.get_state_set().contains(Atspi.StateType.ICONIFIED))):
+        fail("window_changed", "The window changed or closed. Look again before acting.")
+    aimed = {**message, "windowRef": live}
+    for axis, keys in (("screenX", ("x", "fromX", "toX")), ("screenY", ("y", "fromY", "toY"))):
+        for key in keys:
+            if key in aimed:
+                aimed[key] += live[axis] - ref[axis]
+    return aimed
 
 
 def safe(read):
@@ -755,10 +785,12 @@ def give_back():
         safe(lambda: run(["xdotool", "windowactivate", "--sync", window], check=False, timeout=5))
 
 
-def bring_forward(app, title=None):
+def bring_forward(app, title=None, expected=None):
     need_pointer()
     leave_to_person()
     window = window_of(app, title or title_of(app))
+    if expected and window != expected["id"]:
+        fail("window_changed", "The window changed or closed. Look again before acting.")
     if not window:
         fail("no_window", f"{app.get('displayName')} has no window on this screen")
     before = active_window()
@@ -800,6 +832,8 @@ def release_keys():
 def holding(combo, body):
     try:
         for part in [part for part in (combo or "").split("+") if part]:
+            if stopped():
+                return
             held_keys.append(part)
             send("keydown", part)
         body()
@@ -808,6 +842,8 @@ def holding(combo, body):
 
 
 def click_real(x, y, button, count, combo, duration):
+    if stopped():
+        return
     number = BUTTONS.get(button)
     if number is None:
         fail("invalid_argument", f"Unsupported button {button}")
@@ -827,25 +863,37 @@ def click_real(x, y, button, count, combo, duration):
 
 
 def drag_real(x, y, to_x, to_y):
+    if stopped():
+        return
     pill.stand_clear((x, y), (to_x, to_y))
     send("mousemove", "--sync", int(x), int(y))
+    if stopped():
+        return
     send("mousedown", 1)
     try:
         for step in range(1, 13):
+            if stopped():
+                return
             send("mousemove", int(x + (to_x - x) * step / 12), int(y + (to_y - y) * step / 12))
             time.sleep(0.01)
-        time.sleep(0.1)
+        hold(0.1)
     finally:
         send("mouseup", 1)
 
 
 def wheel_real(x, y, direction, pages):
+    if stopped():
+        return
     button = {"up": 4, "down": 5, "left": 6, "right": 7}.get(direction)
     if button is None:
         fail("invalid_argument", f"Unsupported scroll direction {direction}")
     pill.stand_clear((x, y))
     send("mousemove", "--sync", int(x), int(y))
-    send("click", "--repeat", max(1, min(200, round(float(pages or 1) * 5))), "--delay", 8, button)
+    remaining = max(1, min(200, round(float(pages or 1) * 5)))
+    while remaining and not stopped():
+        batch = min(5, remaining)
+        send("click", "--repeat", batch, "--delay", 8, button)
+        remaining -= batch
 
 
 def type_real(text):
@@ -930,7 +978,10 @@ def click(app, message):
         rect = extents(node)
         if rect and rect["width"] > 0:
             x, y = rect["x"] + rect["width"] // 2, rect["y"] + rect["height"] // 2
-    bring_forward(app)
+    bring_forward(app, expected=message.get("windowRef"))
+    if message.get("windowRef") and message.get("elementIndex") is None:
+        live = aim_at_window(app, message)
+        x, y = live["x"], live["y"]
     click_real(x, y, button, count, combo, duration)
     return "foreground"
 
@@ -1048,7 +1099,11 @@ def scroll(app, message):
         names = action_names(area)
         wanted = f"scroll{direction.capitalize()}"
         if wanted in names:
-            done = [safe(lambda: area.do_action(names.index(wanted))) for _ in range(max(1, min(50, round(pages))))]
+            done = []
+            for _ in range(max(1, min(50, round(pages)))):
+                if stopped():
+                    return "background"
+                done.append(safe(lambda: area.do_action(names.index(wanted))))
             if all(done):
                 return "background"
         for index in range(min(safe(area.get_child_count) or 0, 50)):
@@ -1070,8 +1125,9 @@ def scroll(app, message):
                     return "background"
             except Exception:
                 continue
-    bring_forward(app)
-    wheel_real(x, y, direction, pages)
+    bring_forward(app, expected=message.get("windowRef"))
+    live = aim_at_window(app, message)
+    wheel_real(live.get("x", x), live.get("y", y), direction, pages)
     return "foreground"
 
 
@@ -1203,7 +1259,8 @@ class Pill:
             return False
         if self.child is None or self.child.poll() is not None:
             self.answers = queue.Queue()
-            self.child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--pill"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            # Out of the accessibility tree: the pill is no app's window, and is never found as one.
+            self.child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--pill"], env={**os.environ, "NO_AT_BRIDGE": "1"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             threading.Thread(target=self.listen, args=(self.child, self.answers), daemon=True).start()
             if self.answer(10) != "ready":
                 self.missing = True
@@ -1695,6 +1752,8 @@ def handle(message):
     if cmd == "stop_act":
         stopped_acts.difference_update(message.get("acts") or [])
         return {"ok": True}
+    if stopped():
+        fail("stopped", "The call was stopped.")
     if cmd == "ping":
         ready()
         return {"platform": "linux", "display": display(), "wayland": wayland(), "atspi": Atspi is not None}
@@ -1760,7 +1819,10 @@ def handle(message):
         found = resolve(query)
         if not found.get("isRunning", True) or not found.get("pid"):
             fail("app_not_running", f"{found.get('displayName', query)} is not running, so nothing was done. Reading it again opens it.")
-    app = resolve(query, launch=True)
+    attached = cmd in ("click", "drag", "scroll") and message.get("windowRef")
+    app = resolve(query, launch=not attached)
+    if attached:
+        message = aim_at_window(app, message)
     if cmd == "ensure_app":
         return {"app": public_app(app)}
     if cmd == "tree":
@@ -1782,7 +1844,8 @@ def handle(message):
     if cmd == "click":
         how = click(app, message)
     elif cmd == "drag":
-        bring_forward(app)
+        bring_forward(app, expected=message.get("windowRef"))
+        message = aim_at_window(app, message)
         drag_real(message["fromX"], message["fromY"], message["toX"], message["toY"])
         how = "foreground"
     elif cmd == "scroll":

@@ -17,6 +17,7 @@ import { pngSize } from "../src/png.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { createSky } from "../src/sky.mjs";
 import { macApps } from "./desktop-proof/mac.mjs";
+import { readyToRead } from "./desktop-proof/ready.mjs";
 
 const here = path.join(path.dirname(fileURLToPath(import.meta.url)), "desktop-proof");
 const flag = (name) => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at + 1] : null; };
@@ -140,17 +141,22 @@ const rows = [];
 async function row(app, what, expected, body) {
   stopForThePerson();
   const before = { front: inFront(), pointer: pointer() };
+  const coveredChrome = windows && app === "Chrome" && (what === "picture while covered" || what === "type into a field");
   sky.backend.lastHow = null;
   const since = Date.now();
   let detail = "";
   let ok = false;
-  try { detail = String(await body() ?? ""); ok = true; } catch (error) { detail = error instanceof Error ? error.message : String(error); }
+  try {
+    if (coveredChrome) must(before.front === "Person", "the loaded Chrome form is not behind the person's window");
+    detail = String(await body() ?? "");
+    ok = true;
+  } catch (error) { detail = error instanceof Error ? error.message : String(error); }
   if (mac) await pause(700);
   const how = sky.backend.lastHow ?? (mac && expected !== "read" ? "background" : "read");
   const after = { front: inFront(), pointer: pointer() };
   const typed = existsSync(personFile) ? readFileSync(personFile, "utf8") : "";
   const untouched = before.front === after.front && before.pointer === after.pointer && typed === "";
-  const right = ok && (how === "foreground" || untouched) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
+  const right = ok && (untouched || (how === "foreground" && !coveredChrome)) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
   rows.push({ app, what, how, worked: ok, untouched, right, detail: detail.replace(/\s+/g, " ").slice(0, 300), before, after });
   console.log(`${right ? "ok  " : "FAIL"} ${app} | ${what} | ${how} | person untouched: ${untouched} | ${detail.replace(/\s+/g, " ").slice(0, 240)}`);
   if (how !== "foreground" && !untouched) console.log(`  moved: ${whatMoved(before, after, typed, since)}`);
@@ -179,17 +185,21 @@ async function app(label, query, { ready = 0, steps, shows, alone }) {
     // An app on a slow machine can be running well before its window is there.
     for (const until = Date.now() + 15000; ; await pause(500)) {
       text = (await js("nodeRepl.write(await list());")).text;
-      if (text.split("\n").length > 3 && (!shows || shows.test(text)) || Date.now() > until) break;
+      if (readyToRead(text, label, windows, shows) || Date.now() > until) break;
     }
     must(text.split("\n").length > 3, `almost nothing to read: ${text.slice(0, 200)}`);
     // Only a window of this run is worked in, and only its text is kept.
     if (shows) must(shows.test(text), "another window of that app is in front; nothing was done in it");
+    must(readyToRead(text, label, windows, shows), "the test document did not appear in the expected window");
     writeFileSync(path.join(out, `${label.replace(/\W+/g, "-")}.txt`), text);
     attached = true;
     return `${text.split("\n").length} lines`;
   });
   if (!attached) return;
   if (alone) await row(label, "an open app is not started again", "any", async () => { must(alone() === 1, `${alone()} copies are running`); return "one copy"; });
+  // The actual Chrome window can take focus after the startup window goes away.
+  // Establish the cover for the loaded form, then verify it before measuring.
+  if (windows && label === "Chrome" && inFront() !== "Person") await personInFront();
   await row(label, "picture while covered", "read", async () => {
     const { pictures } = await js("await app.getScreenshot();");
     must(pictures.length === 1, "no picture");
@@ -451,6 +461,17 @@ try {
     const reset = await js("await cua.screen.getScreenshot({area:null})");
     must(reset.pictures.length === 1 && reset.text.includes("Area unlocked (reset)"), "lock did not end");
     return `whole ${Buffer.byteLength(reset.pictures[0].data, "base64")} bytes, area ${w}x${h} ${Buffer.byteLength(next.pictures[0].data, "base64")} bytes, centre hit`;
+  });
+  await row("Foreground mode", "Stop during a drag releases before the destination", "foreground", async () => {
+    const front = await sky.screenFront();
+    const x = Math.round(front.window.x + front.window.width / 2) - 60;
+    const y = Math.round(front.window.y + front.window.height / 2);
+    const toX = x + 120;
+    const drag = sky.backend.screenInput({ kind: "drag", app: front, x, y, toX, toY: y });
+    await Promise.all([drag, pause(110).then(() => sky.backend.stopActs())]);
+    const cursor = await sky.backend.cursor();
+    must(cursor.X >= x && cursor.X < toX && cursor.Y === y, `drag ended at ${cursor.X},${cursor.Y} instead of stopping short`);
+    return `from ${x} towards ${toX}, stopped at ${cursor.X}`;
   });
   for (const [what, code] of [["a long text", "await cua.screen.typeText('x'.repeat(4000));"], ["a key held for nine seconds", "await cua.screen.pressKey('x', { durationMs: 9000 }); await cua.screen.typeText('after');"]]) {
     await row("Foreground mode", `Stop in the middle of ${what}`, "foreground", async () => {

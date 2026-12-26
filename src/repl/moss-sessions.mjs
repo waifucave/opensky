@@ -72,6 +72,7 @@ export function createMossSessions(root, options) {
 
   return {
     get size() { return sessions.size; },
+    actingCount(key) { return sessions.get(sessionKey(key))?.sky.acting.size ?? 0; },
     eval(code, args) {
       return use(sessionKey(args.meta?.["moss/session"]), (session) => session.eval(code, args));
     },

@@ -8,7 +8,7 @@ import { readChromeProfileName } from "./chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
-import { BROWSER_ONLY_MESSAGE, HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
+import { BROWSER_ONLY_MESSAGE, HOST_CODEX, HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
 
 const FOREGROUND_UNAVAILABLE = "Foreground mode is not available here: this host cannot ask the person for it. Attach to an app with cua.getApp(name) instead.";
 const SCREEN_ACTS = new Map([
@@ -29,8 +29,8 @@ const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because th
 
 /** What the agent reads after a click or a drag that went to the app as mouse events and changed nothing in its window. */
 export function unansweredAct(what, screen) {
-  return `The ${what} was sent to the app, which stays behind, and nothing in its window changed within a second (a clock or the like aside). If that was to be expected, go on. `
-    + `If not, this app does not take a ${what} while it is attached: don't send more of them.${screen ? " `cua.screen` works on the whole screen with the person's own mouse, with its own card; use it knowingly, if the task needs this ${what}." : ""}`;
+  return `The ${what} was sent. Within a second, nothing in its window changed enough to confirm the result. Check before repeating it.`
+    + (screen ? " If the app needs foreground input, `cua.screen` works on the whole screen with the person's own mouse and its own card." : "");
 }
 
 function finitePair(value, label) {
@@ -297,8 +297,10 @@ export function createDispatch(sky, hooks = {}) {
     let page = null;
     if (mossBrowser && (browser.id === "extension" || browser.id === "builtin")) {
       const session = await openBrowserSession(browser.id);
+      sky.refuseStopped();
       page = await session.tabs.new();
       if (url && url !== "about:blank" && typeof page.goto === "function") {
+        sky.refuseStopped();
         await page.goto(url);
       }
     } else if (typeof browser.pageFactory === "function") {
@@ -390,7 +392,7 @@ export function createDispatch(sky, hooks = {}) {
     return { state, image };
   }
 
-  async function callSky(method, args, query, approved = false) {
+  async function callSky(method, args, query, approved = false, { look = false } = {}) {
     // With a host that asks, every call asks: the host answers at once when it already knows.
     if (args?.app) {
       const found = !approved || accessNow() ? await approve(args.app, method) : met.get(String(args.app));
@@ -399,7 +401,7 @@ export function createDispatch(sky, hooks = {}) {
     }
     sky.touchAppId = null;
     try {
-      const value = await sky[method](args);
+      const value = await sky[method](args, { look: look && hooks.host !== HOST_CODEX });
       if (args?.app) hooks.acted?.(callerKey(), met.get(String(args.app))?.id ?? args.app);
       if (args?.app) noteApp(sky.touchAppId || sky.lastResolvedAppId || args.app);
       return value;
@@ -492,7 +494,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   function answeredAct(what, seen) {
-    return seen?.changed === false ? { value: null, emits: [{ type: "text", text: unansweredAct(what, accessNow() != null) }] } : { value: null };
+    return hooks.host !== HOST_CODEX && seen?.changed === false ? { value: null, emits: [{ type: "text", text: unansweredAct(what, accessNow() != null) }] } : { value: null };
   }
 
   async function appCall(args) {
@@ -535,15 +537,14 @@ export function createDispatch(sky, hooks = {}) {
       }
       const image = await readShot(shot);
       const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
+      sky.checkPicture(state, shot);
       noteApp(sky.lastResolvedAppId || app);
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
       return { value: { state: state.text, screenshot: image }, emits };
     }
-    if (method === "click") {
-      return answeredAct("click", await callSky("click", { app, ...payload }, app, true));
-    }
-    if (method === "drag") {
-      return answeredAct("drag", await callSky("drag", { app, ...payload }, app, true));
+    if (method === "click" || method === "drag") {
+      // Only a call that reports the observation should wait for it.
+      return answeredAct(method, await callSky(method, { app, ...payload }, app, true, { look: true }));
     }
     if (method === "scroll") {
       await callSky("scroll", { app, ...payload }, app, true);

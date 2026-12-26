@@ -7,7 +7,7 @@ import { ACCESS_META } from "../src/access.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
-import { calls } from "../src/repl/shared.mjs";
+import { calls } from "../src/call-context.mjs";
 import { BuiltinBrowser } from "../src/browser/builtin-client.mjs";
 import { DriverClient, SocketClient, stopActs } from "../src/backends/driver-client.mjs";
 
@@ -338,4 +338,47 @@ test("a stopped same-app waiter never acts after the active operation ends", opt
     assert.equal((await js("A", "await app.getAXState()")).failed, false);
     assert.equal(backend.events.some((e) => e.type === "type"), false);
   }, { backend, answer: (card) => { if (card.session === "B") asked.open(); return "accept"; } });
+});
+
+test("an expired input stops only its own id on its original wire after another session connects", options, async () => {
+  for (const client of [new DriverClient("unused"), new SocketClient({ socketPath: "unused" })]) {
+    const first = [], second = [];
+    function attach(log) {
+      const wire = { pendingOwn: new Map(), write(line) { log.push(JSON.parse(line)); } };
+      if (client instanceof DriverClient) client.child = { stdin: wire };
+      else client.socket = wire;
+    }
+    attach(first);
+    const expired = calls.run({ session: "A" }, () => client.request("press_key", {}, 30));
+    await Promise.resolve();
+    attach(second);
+    const active = calls.run({ session: "B" }, () => client.request("type_text"));
+    await assert.rejects(expired, { code: "driver_timeout" });
+    assert.deepEqual(first.map((row) => row.cmd), ["press_key", "stop_act"]);
+    assert.deepEqual(first[1].acts, [first[0].id]);
+    assert.deepEqual(second.map((row) => row.cmd), ["type_text"]);
+    assert.notEqual(first[0].id, second[0].id);
+    client.waiting().get(second[0].id).resolve("finished");
+    assert.equal(await active, "finished");
+  }
+});
+
+test("taking an app back starts a fresh observation even when the previous list was discarded", options, async () => {
+  const backend = createMemoryBackend();
+  const observations = [];
+  backend.click = async ({ look, quiet }) => {
+    observations.push([calls.getStore().session, look, quiet]);
+    return look ? { changed: false, quiet: "same-target" } : {};
+  };
+  await using(async ({ js }) => {
+    const click = "await app.click([10,10])";
+    assert.equal((await js("A", "const app = await cua.getApp('Notes'); " + click)).failed, false);
+    assert.equal((await js("A", "await app.getAXState(); " + click)).failed, false);
+    assert.equal((await js("B", "const app = await cua.getApp('Notes'); await app.setValue(1,'changed')")).failed, false);
+    assert.match((await js("A", click)).text, /Another session/);
+    const fresh = await js("A", "await app.getAXState(); " + click);
+    assert.match(fresh.text, /changed/);
+    assert.equal(fresh.images, 0);
+    assert.deepEqual(observations, [["A", true, undefined], ["A", false, "same-target"], ["A", true, undefined]]);
+  }, { backend });
 });

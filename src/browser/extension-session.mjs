@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { checkBrowserStep, refuseStopped } from "../call-context.mjs";
 import { SkyError } from "../errors.mjs";
 import { normalizeKeySpec, splitCombo } from "../keys.mjs";
 import { pngSize } from "../png.mjs";
@@ -33,6 +34,33 @@ const SPECIAL_KEY = {
   Left: { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37 },
   Right: { key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 },
 };
+
+// Both attaches must finish releasing a chord even if Stop arrives between keys.
+export async function pressChord(key, send) {
+  const parts = splitCombo(normalizeKeySpec(key));
+  const mods = parts.filter((part) => MOD_KEY[part]);
+  const keys = parts.filter((part) => !MOD_KEY[part]);
+  let modifiers = 0;
+  const held = [];
+  try {
+    for (const mod of mods) {
+      await send("keyDown", MOD_KEY[mod], modifiers, false);
+      held.push(mod);
+      modifiers |= MOD_BIT[mod];
+    }
+    const shift = mods.includes("shift");
+    for (const name of keys) {
+      const info = keyInfo(name, { shift });
+      await send("keyDown", info, modifiers, true);
+      await send("keyUp", info, modifiers, false);
+    }
+  } finally {
+    for (const mod of held.reverse()) {
+      modifiers &= ~MOD_BIT[mod];
+      await send("keyUp", MOD_KEY[mod], modifiers, false);
+    }
+  }
+}
 
 const DOCS = [
   "This browser is the user's Chrome, Edge, Brave, Arc, or another Chromium browser.",
@@ -85,6 +113,7 @@ export class ExtensionBrowser {
   async #newTab(url = "about:blank") {
     this.assertConnected();
     assertPageUrl(url);
+    refuseStopped();
     const result = await this.client.request("tabs.create", {
       url,
       sessionId: this.sessionId,
@@ -299,24 +328,7 @@ class ExtensionTab {
     this.#alive();
     await this.#refuseSecureFocus();
     await this.#overlay();
-    const parts = splitCombo(normalizeKeySpec(key));
-    const mods = parts.filter((part) => MOD_KEY[part]);
-    const keys = parts.filter((part) => !MOD_KEY[part]);
-    let modifiers = 0;
-    for (const mod of mods) {
-      await this.#key("keyDown", MOD_KEY[mod], modifiers, false);
-      modifiers |= MOD_BIT[mod];
-    }
-    const shift = mods.includes("shift");
-    for (const name of keys) {
-      const info = keyInfo(name, { shift });
-      await this.#key("keyDown", info, modifiers, true);
-      await this.#key("keyUp", info, modifiers, false);
-    }
-    for (const mod of [...mods].reverse()) {
-      modifiers &= ~MOD_BIT[mod];
-      await this.#key("keyUp", MOD_KEY[mod], modifiers, false);
-    }
+    await pressChord(key, (...args) => this.#key(...args));
   }
 
   async scroll(options = {}) {
@@ -456,6 +468,7 @@ class ExtensionTab {
   }
 
   async #cdp(method, params) {
+    checkBrowserStep(method, params);
     const answer = await this.client.request("cdp.send", { tabKey: this.tabKey, method, params });
     return answer?.result ?? answer;
   }

@@ -3,7 +3,7 @@ import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, CONNECT_REQUEST, FREE_NO
 import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { createMossSessions } from "./moss-sessions.mjs";
-import { calls } from "./shared.mjs";
+import { calls } from "../call-context.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
@@ -144,7 +144,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   function askHost(params) {
     const id = elicitSeq++;
     return new Promise((resolve) => {
-      const signal = calls.getStore()?.abort.signal;
+      const signal = calls.getStore()?.abort?.signal;
       const cancel = () => {
         elicitWaiters.delete(id);
         resolve({ result: { action: "cancel" } });

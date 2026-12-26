@@ -138,7 +138,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     if (whose) {
       stoppedThere.set(whose.session, takes.stopped ? Infinity : Date.now() + PILL_SECONDS * 1000);
       for (const [, call] of running) if (call.session === whose.session) call.stop.abort(PRESSED_STOP);
-      if (takes.stopped) send({ jsonrpc: "2.0", method: STOPPED_NOTICE, params: { _meta: { ...(whose.session ? { "moss/session": whose.session } : {}) } } });
+      if (takes.stopped) send({ jsonrpc: "2.0", method: STOPPED_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, kind: "stopped", session: whose.session } } } });
     }
     Promise.resolve(sky.backend.stopHeard?.()).catch(() => {});
   });

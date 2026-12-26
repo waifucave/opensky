@@ -5,7 +5,7 @@
 export const WHO_META = "opensky/who";
 /** From the host: its card at the top of the screen, `{ card: { x, y, width, height } }` in the screen's own points, or `{ card: null }` once it closed. */
 export const CARD_NOTICE = "notifications/opensky/screen-card";
-/** To the host: the person pressed Stop on the pill; the session is in `_meta["moss/session"]`. */
+/** To the host: the person pressed Stop on the pill: `{ version, kind: "stopped", session }`, where its other words are (../access.mjs). */
 export const STOPPED_NOTICE = "notifications/opensky/screen-stopped";
 /** From the host: a session is done with the screen. */
 export const ENDED_NOTICE = "notifications/opensky/screen-ended";

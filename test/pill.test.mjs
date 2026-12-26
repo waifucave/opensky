@@ -80,7 +80,7 @@ test("the person's Stop ends the running call at once, the agent reads why, and 
   assert.equal(said.error, true);
   assert.match(said.text, /The person pressed Stop on the screen/);
   const done = mcp.of("screen").length;
-  assert.deepEqual(mcp.notices.filter((one) => one.method === "notifications/opensky/screen-stopped").map((one) => one.params), [{ _meta: { "moss/session": "s1" } }]);
+  assert.deepEqual(mcp.notices.filter((one) => one.method === "notifications/opensky/screen-stopped").map((one) => one.params), [{ _meta: { [ACCESS_META]: { version: 1, kind: "stopped", session: "s1" } } }]);
   assert.equal(mcp.of("stop_heard").length, 1);
   // The host has said nothing yet: nothing more is clicked all the same, in an app of its own either; another session isn't held up.
   assert.match((await mcp.js("await cua.screen.click([500, 400])")).text, /pressed Stop/);

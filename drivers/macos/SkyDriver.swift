@@ -6800,7 +6800,6 @@ final class Pill {
     private var points: [CGPoint] = []
     private var until: TimeInterval = 0
     private var ticks: Timer?
-    private var hearing = false
     /// The person pressed Stop and the client hasn't said that it heard so.
     private(set) var stopped = false
     private(set) var shown = false
@@ -6935,13 +6934,11 @@ final class Pill {
         if shown, ProcessInfo.processInfo.systemUptime >= until { hide() }
     }
 
-    /// The helper's main loop is a plain run loop, so while the pill is there what the window server sends is taken here: in a mode of its own, where
-    /// nothing else of the helper runs.
+    /// The helper's main loop is a plain run loop, so while the pill is there what the window server sends is taken here. A request may begin inside of it;
+    /// that one's own waits (`pump`) come here again, so the Stop is heard during a long act too.
     func hearThePerson() {
-        guard ticks != nil, !hearing, Thread.isMainThread else { return }
-        hearing = true
-        defer { hearing = false }
-        while let event = NSApplication.shared.nextEvent(matching: .any, until: nil, inMode: RunLoop.Mode("opensky.pill"), dequeue: true) {
+        guard ticks != nil, Thread.isMainThread else { return }
+        while let event = NSApplication.shared.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
             NSApplication.shared.sendEvent(event)
         }
     }

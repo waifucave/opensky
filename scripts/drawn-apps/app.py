@@ -151,6 +151,13 @@ QTimer.singleShot(1500, lay_out)
 
 
 def geometry_request():
+    activate = Path(sys.argv[1] + ".front")
+    if activate.exists():
+        activate.unlink()
+        NSApp.activateIgnoringOtherApps_(True)
+        top.raise_()
+        top.requestActivate()
+        objc.objc_object(c_void_p=int(top.winId())).window().makeKeyAndOrderFront_(None)
     request = Path(sys.argv[1] + ".geometry")
     if not request.exists():
         return

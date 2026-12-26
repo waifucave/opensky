@@ -183,15 +183,17 @@ export function createMemoryBackend() {
     },
     async pill(state) {
       record("pill", { state });
+      return { applied: true };
     },
     async pillCard(card) {
       record("pill_card", { card });
     },
+    /** The person's press on the sign that is shown now, or that another one named. */
     onStopPressed(fn) {
-      this.pressStop = fn;
+      this.pressStop = (owner = events.findLast((one) => one.type === "pill")?.state.owner) => fn(owner);
     },
-    async stopHeard() {
-      record("stop_heard", {});
+    onDriverLost(fn) {
+      this.loseDriver = fn;
     },
     async ensureApp(query, options = {}) {
       const app = resolve(query);

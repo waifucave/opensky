@@ -28,6 +28,8 @@ using Forms = System.Windows.Forms;
 namespace OpenSky {
   public class DriverError : Exception {
     public readonly string Code;
+    /// The display an app is on that needs the person's keyboard.
+    public string Display;
     public DriverError(string code, string message) : base(message) { Code = code; }
   }
 
@@ -162,7 +164,8 @@ namespace OpenSky {
     static Layer words, stop;
     static Forms.Timer ticks;
     static string name = "OpenSky", color = "#1767D2", darkColor, displayName;
-    static bool shown, onStop;
+    static bool shown, onStop, away;
+    static long owner;
     static int alpha, untilTick;
     static double[] card;
     static double[][] points = new double[0][];
@@ -186,24 +189,26 @@ namespace OpenSky {
       thread.Invoke(body);
     }
 
-    public static object Show(string who, string ground, string darkGround, string display, double seconds, double[] cardAt) {
+    public static object Show(long whose, string who, string ground, string darkGround, string display, double seconds, double[] cardAt) {
       OnThread(() => {
-        name = who; color = ground.Length > 0 ? ground : "#1767D2"; darkColor = darkGround.Length > 0 ? darkGround : null; card = cardAt;
+        owner = whose; name = who; color = ground.Length > 0 ? ground : "#1767D2"; darkColor = darkGround.Length > 0 ? darkGround : null; card = cardAt;
         if (display.Length > 0) displayName = display;
         untilTick = unchecked(Environment.TickCount + (int)Math.Min(seconds * 1000, int.MaxValue / 2));
         if (!shown) { shown = true; alpha = 0; }
-        Place(); Draw();
-        words.Show(true); stop.Show(true);
+        Put();
         ticks.Start();
       });
       return new object[] { words.Handle.ToInt64(), stop.Handle.ToInt64() };
     }
-    public static void CardIs(double[] cardAt) { if (thread != null) OnThread(() => { card = cardAt; if (shown) { Place(); Draw(); } }); }
+    public static void CardIs(double[] cardAt) { if (thread != null) OnThread(() => { card = cardAt; if (shown) Put(); }); }
     public static void Hide() { if (thread != null) OnThread(() => { shown = false; stop.Show(false); }); }
-    /// An act is about to look up or press these places: the pill is off them when this returns.
+    /// An act is about to look up or press these places: the pill is off them when this returns, or not there at all while it lasts.
     public static void StandClear(params double[][] places) {
-      if (thread != null) OnThread(() => { if (!shown) return; points = places; var before = at; Place(); if (at != before) Draw(); });
+      if (thread != null) OnThread(() => { if (!shown) return; points = places; var before = at; if (away) Put(); else { Place(); if (away) Put(); else if (at != before) Draw(); } });
     }
+    /// The act is over: one that found no place is there again.
+    public static void Back() { if (thread != null) OnThread(() => { if (shown && away) { points = new double[0][]; Put(); } }); }
+    static void Put() { Place(); if (!away) Draw(); words.Show(!away); stop.Show(!away); }
 
     // While the driver holds a mouse button, Windows gives every press to the window that button went down on, the person's press on Stop too. For that long
     // the pill's thread listens to the mouse itself.
@@ -223,7 +228,7 @@ namespace OpenSky {
         if (mouse.dwExtraInfo != OwnMark) {
           Native.RECT r;
           if (message.ToInt32() == 0x201) {
-            hooked = shown && Native.GetWindowRect(stop.Handle, out r) && mouse.pt.X >= r.Left && mouse.pt.X < r.Right && mouse.pt.Y >= r.Top && mouse.pt.Y < r.Bottom;
+            hooked = shown && !away && Native.GetWindowRect(stop.Handle, out r) && mouse.pt.X >= r.Left && mouse.pt.X < r.Right && mouse.pt.Y >= r.Top && mouse.pt.Y < r.Bottom;
             if (hooked) { thread.BeginInvoke(new Action(Press)); return new IntPtr(1); }
           } else if (hooked) { hooked = false; return new IntPtr(1); }
         }
@@ -233,7 +238,7 @@ namespace OpenSky {
 
     static void Tick() {
       if (shown && unchecked(untilTick - Environment.TickCount) <= 0) { shown = false; stop.Show(false); }
-      if (shown && alpha == 255) return;
+      if (shown && (alpha == 255 || away)) return;
       if (shown) alpha = Math.Min(255, alpha + 24); else alpha = Math.Max(0, alpha - 24);
       Draw();
       if (alpha == 0) { words.Show(false); stop.Show(false); points = new double[0][]; onStop = false; ticks.Stop(); }
@@ -245,7 +250,7 @@ namespace OpenSky {
       if (!shown) return;
       shown = false; alpha = 0; onStop = false; points = new double[0][];
       stop.Show(false); words.Show(false); ticks.Stop();
-      Driver.PersonStopped();
+      Driver.PersonStopped(owner);
     }
 
     // ---- where it stands, and how it looks
@@ -289,11 +294,11 @@ namespace OpenSky {
       }
       var left = home; left.X = display.Bounds.X + far;
       var right = home; right.X = display.Bounds.Right - far - width;
-      var below = home; below.Y += (int)(120 * s);
-      at = below;
-      foreach (var place in new[] { home, left, right }) {
+      away = true;
+      foreach (int down in new[] { 0, (int)(120 * s) }) foreach (var one in new[] { home, left, right }) {
+        var place = one; place.Y += down;
         var around = place; around.Inflate((int)(12 * s), (int)(12 * s));
-        if (!points.Any(p => around.Contains((int)p[0], (int)p[1]))) { at = place; break; }
+        if (!points.Any(p => around.Contains((int)p[0], (int)p[1]))) { at = place; away = false; return; }
       }
     }
 
@@ -416,6 +421,7 @@ namespace OpenSky {
           var message = (Dictionary<string, object>)Json.DeserializeObject(line);
           message.TryGetValue("id", out id);
           currentAct = id == null ? -1 : Convert.ToInt32(id);
+          currentOwner = Text(message, "cmd") == "screen_input" ? (long)Number(message, "owner", 0) : KeysOf(message);
           reply["result"] = Handle(message);
           reply["ok"] = true;
         } catch (Exception raw) {
@@ -423,20 +429,38 @@ namespace OpenSky {
           var known = error as DriverError;
           reply["ok"] = false;
           if (error is ElementNotAvailableException) known = new DriverError("element_not_found", "That element is gone. Read the app's state again.");
-          reply["error"] = Map("code", known != null ? known.Code : "driver_error", "message", known != null ? known.Message : error.GetType().Name + ": " + error.Message);
+          reply["error"] = Map("code", known != null ? known.Code : "driver_error", "message", known != null ? known.Message : error.GetType().Name + ": " + error.Message, "display", known != null ? known.Display : null);
         }
+        currentAct = -1; currentOwner = 0;
         reply["id"] = id;
         lock (output) output.WriteLine(Json.Serialize(reply));
       }
     }
     static StreamWriter output;
 
-    // The person pressed the pill's Stop: the act on the screen that runs ends here, and nothing more is done on the screen until the client says that it heard.
-    static volatile bool personStopped, onScreen;
-    public static void PersonStopped() {
-      personStopped = true;
-      if (onScreen) lock (stoppedActs) stoppedActs.Add(currentAct);
-      lock (output) output.WriteLine("{\"event\":\"stop_pressed\"}");
+    // Whose act runs, where it works with the person's own mouse or keyboard: the number of the sign that names them (src/pill.mjs), else 0. The newest word
+    // about the sign, and the last owner the person stopped: nothing older is taken up, and nothing more is done or shown for that one.
+    static long currentOwner, stoppedOwner; static double newestSign;
+    /// The person pressed Stop on this one's sign. The act of theirs that runs ends by `Stopped`; another session's goes on.
+    public static void PersonStopped(long owner) {
+      if (owner > Interlocked.Read(ref stoppedOwner)) Interlocked.Exchange(ref stoppedOwner, owner);
+      lock (output) output.WriteLine("{\"event\":\"stop_pressed\",\"owner\":" + owner + "}");
+    }
+    static object SignIs(Dictionary<string, object> message) {
+      double number = Number(message, "number", 0); long owner = (long)Number(message, "owner", 0);
+      if (number > 0 && number <= newestSign) return Map("applied", false);
+      newestSign = number;
+      bool stopped = owner > 0 && owner <= Interlocked.Read(ref stoppedOwner);
+      if (owner == 0 || stopped || Number(message, "seconds", 0) <= 0) { Pill.Hide(); return Map("applied", owner == 0, "stopped", stopped); }
+      return Map("applied", true, "windows", Pill.Show(owner, Text(message, "name"), Text(message, "color"), Text(message, "darkColor"), Text(message, "display"), Number(message, "seconds", 0), CardOf(message)));
+    }
+    // `keys` of an attached app's text or key: "ask", or whose the person's keyboard is while the app has to come forward for it.
+    static long KeysOf(Dictionary<string, object> message) { object keys; return !message.TryGetValue("keys", out keys) || keys == null || keys is string ? 0 : Convert.ToInt64(keys); }
+    static void NeedKeyboard(Dictionary<string, object> message, AppInfo app) {
+      if (Text(message, "keys") != "ask") return;
+      LeaveToPerson();
+      var frame = Frame(app.Window); var middle = new Point((int)(frame.X + frame.Width / 2), (int)(frame.Y + frame.Height / 2));
+      throw new DriverError("needs_screen", app.Name + " has to come forward for this. Nothing was done.") { Display = Forms.Screen.FromPoint(middle).DeviceName };
     }
     static double[] CardOf(Dictionary<string, object> message) {
       if (!Has(message, "card")) return null;
@@ -462,7 +486,10 @@ namespace OpenSky {
       lock (stoppedActs) stoppedActs.UnionWith(ActsOf(message));
     }
 
-    static bool Stopped() { lock (stoppedActs) return stoppedActs.Contains(currentAct); }
+    static bool Stopped() {
+      if (currentOwner > 0 && currentOwner <= Interlocked.Read(ref stoppedOwner)) return true;
+      lock (stoppedActs) return stoppedActs.Contains(currentAct);
+    }
 
     /// Holds a key or a button for this long, or until its call is stopped.
     static void Hold(int ms) {
@@ -1276,7 +1303,7 @@ namespace OpenSky {
       } catch (InvalidOperationException) { return null; }
     }
 
-    static string TypeText(AppInfo app, string value) {
+    static string TypeText(Dictionary<string, object> message, AppInfo app, string value) {
       if (value.Length == 0) return "background";
       var target = TypingTarget(app);
       RefuseSecure(target);
@@ -1297,6 +1324,7 @@ namespace OpenSky {
           if (Until(() => TextOf(target) == wanted, 800)) return "background";
         }
       }
+      NeedKeyboard(message, app);
       Foreground(app);
       if (target != null) { try { target.SetFocus(); } catch (InvalidOperationException) { } Thread.Sleep(50); }
       var focused = AutomationElement.FocusedElement;
@@ -1340,6 +1368,7 @@ namespace OpenSky {
           return "background";
         }
       }
+      NeedKeyboard(message, app);
       Foreground(app);
       if (chosen.ContainsKey(app.Id) && target != null) { try { target.SetFocus(); } catch (InvalidOperationException) { } Thread.Sleep(50); }
       if (Writes(message)) RefuseSecure(AutomationElement.FocusedElement);
@@ -1551,7 +1580,6 @@ namespace OpenSky {
       var kind = Text(message, "kind");
       double x = Number(message, "x", 0), y = Number(message, "y", 0);
       bool onKeys = kind == "typeText" || kind == "pressKey";
-      if (personStopped) throw new DriverError("stopped", "The person pressed Stop.");
       LeaveToPerson();
       if (kind == "drag") Pill.StandClear(new[] { x, y }, new[] { Number(message, "toX", 0), Number(message, "toY", 0) }); else if (!onKeys) Pill.StandClear(new[] { x, y });
       if (Has(message, "display")) CheckDisplay((Dictionary<string, object>)message["display"]);
@@ -1613,7 +1641,7 @@ namespace OpenSky {
         case "click": { var app = PointerApp(message, query); return Act(app, () => Click(message, app)); }
         case "drag": { var app = PointerApp(message, query); return Act(app, () => Drag(message, app)); }
         case "scroll": { var app = PointerApp(message, query); return Act(app, () => Scroll(message, app)); }
-        case "type_text": { var app = Resolve(query, true); return Act(app, () => TypeText(app, Text(message, "text"))); }
+        case "type_text": { var app = Resolve(query, true); return Act(app, () => TypeText(message, app, Text(message, "text"))); }
         case "press_key": { var app = Resolve(query, true); return Act(app, () => PressKey(message, app)); }
         case "set_value": { var app = Resolve(query, true); return Act(app, () => SetValue(app, index, Text(message, "value"))); }
         case "select_text": {
@@ -1634,15 +1662,12 @@ namespace OpenSky {
         }
         case "cursor": { Native.POINT point; Native.GetCursorPos(out point); return Map("X", point.X, "Y", point.Y); }
         case "screen_info": return ScreenInfo();
-        case "pill":
-          if (!Has(message, "name") || Number(message, "seconds", 0) <= 0) { Pill.Hide(); return Map(); }
-          return Map("windows", Pill.Show(Text(message, "name"), Text(message, "color"), Text(message, "darkColor"), Text(message, "display"), Number(message, "seconds", 0), CardOf(message)));
+        case "pill": return SignIs(message);
         case "pill_card": Pill.CardIs(CardOf(message)); return Map();
         case "pill_picture": Pill.Picture(Text(message, "path")); return Map();
-        case "stop_heard": personStopped = false; return Map();
         case "screen_app_at": Pill.StandClear(new[] { Number(message, "x", 0), Number(message, "y", 0) }); { var app = AppAt(Number(message, "x", 0), Number(message, "y", 0)); return Map("app", app == null ? null : Public(app)); }
         case "screen_picture": return ScreenPicture(message);
-        case "screen_input": onScreen = true; try { return ScreenInput(message); } finally { onScreen = false; }
+        case "screen_input": try { return ScreenInput(message); } finally { Pill.Back(); }
         default: throw new DriverError("unknown_command", "Unknown command " + cmd);
       }
     }

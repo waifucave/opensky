@@ -811,11 +811,14 @@ def bring_forward(app, title=None, expected=None):
 # The acts whose call was stopped, by request id. The lines are read on a thread of their own, since a held key or a long text keeps this
 # one busy for seconds.
 stopped_acts = set()
-current_act = {"id": None}
+# The act that is being done, and whose it is where it works with the person's own mouse or keyboard (the number of the sign that names them, src/pill.mjs).
+current_act = {"id": None, "owner": None}
+# The newest word about the sign, and the last owner the person stopped: nothing older is taken up, and nothing more is done or shown for that one.
+sign = {"newest": 0, "stopped": 0}
 
 
 def stopped():
-    return current_act["id"] in stopped_acts
+    return current_act["id"] in stopped_acts or (current_act["owner"] is not None and current_act["owner"] <= sign["stopped"])
 
 
 def hold(seconds):
@@ -1102,13 +1105,28 @@ def replace_selection(node, value):
     return True
 
 
-def type_text(app, value):
+def need_keyboard(app, keys):
+    """The app takes this in no other way: it has to come forward and be typed into. Its client takes the screen for that first (`ask`), under its session's name."""
+    if keys != "ask":
+        return
+    need_pointer()
+    window = window_of(app, title_of(app))
+    place = dict(line.split("=", 1) for line in run(["xdotool", "getwindowgeometry", "--shell", window], check=False).stdout.splitlines() if "=" in line) if window else {}
+    there = None
+    if "WIDTH" in place:
+        x, y = int(place["X"]) + int(place["WIDTH"]) / 2, int(place["Y"]) + int(place["HEIGHT"]) / 2
+        there = next((one["id"] for one in screen_displays() if one["x"] <= x < one["x"] + one["width"] and one["y"] <= y < one["y"] + one["height"]), None)
+    fail("needs_screen", f"{app.get('displayName')} has to come forward for this. Nothing was done.", display=there)
+
+
+def type_text(app, value, keys=None):
     if not value:
         return "background"
     node = typing_target(app)
     refuse_secure(node)
     if node is not None and "editable" in state_names(node) and replace_selection(node, value):
         return "background"
+    need_keyboard(app, keys)
     bring_forward(app)
     if node is not None:
         safe(node.grab_focus)
@@ -1118,7 +1136,7 @@ def type_text(app, value):
     return "foreground"
 
 
-def press_key(app, combo, duration):
+def press_key(app, combo, duration, keys=None):
     node = typing_target(app)
     if writes_text(combo):
         refuse_secure(node)
@@ -1135,6 +1153,7 @@ def press_key(app, combo, duration):
                 return "background"
         if key == "return" and node.get_state_set().contains(Atspi.StateType.MULTI_LINE) and replace_selection(node, "\n"):
             return "background"
+    need_keyboard(app, keys)
     bring_forward(app)
     if app["id"] in chosen and node is not None:
         safe(node.grab_focus)
@@ -1315,6 +1334,7 @@ class Pill:
         self.shown = False
         self.answers = queue.Queue()
         self.window = 0
+        self.off = False
 
     def start(self):
         if self.missing or wayland():
@@ -1331,9 +1351,9 @@ class Pill:
 
     def listen(self, child, answers):
         for line in child.stdout:
-            if line.strip() == "pressed":
+            if line.startswith("pressed "):
                 self.shown = False
-                person_stopped()
+                person_stopped(int(line.split()[1]))
             else:
                 answers.put(line.strip())
         answers.put("")
@@ -1367,7 +1387,7 @@ class Pill:
     def show(self, message):
         if self.start():
             self.shown = True
-            said = self.tell(show={key: message.get(key) for key in ("name", "color", "darkColor", "display", "seconds", "card")})
+            said = self.tell(show={key: message.get(key) for key in ("owner", "name", "color", "darkColor", "display", "seconds", "card")})
             answer = json.loads(said) if said.startswith("{") else {"windows": []}
             self.window = answer["windows"][0] if answer["windows"] else 0
             return answer
@@ -1383,34 +1403,48 @@ class Pill:
             self.tell(card=place)
 
     def stand_clear(self, *points):
-        """An act is about to look up or press these places: the pill is off them when this returns."""
+        """An act is about to look up or press these places: the pill is off them when this returns, or not there at all while it lasts."""
         if self.shown:
-            self.tell(clear=[[float(x), float(y)] for x, y in points])
+            self.off = self.tell(clear=[[float(x), float(y)] for x, y in points]) == "away"
+
+    def back(self):
+        """The act is over: one that found no place is there again."""
+        if self.off:
+            self.stand_clear()
 
 
 pill = Pill()
-# The person pressed Stop: nothing more is done on the screen until the client says that it heard.
-person_stop = {"now": False, "screen": False}
 
 
-def person_stopped():
-    person_stop["now"] = True
-    if person_stop["screen"] and current_act["id"] is not None:
-        stopped_acts.add(current_act["id"])
-    write_line({"event": "stop_pressed"})
+def person_stopped(owner):
+    """The person pressed Stop on this one's sign. The act of theirs that runs ends by `stopped`; another session's goes on."""
+    sign["stopped"] = max(sign["stopped"], owner)
+    write_line({"event": "stop_pressed", "owner": owner})
+
+
+def sign_is(message):
+    """Who uses the screen now, or nobody. An older word than the newest one heard changes nothing, and one that was stopped is not named again."""
+    number, owner = message.get("number") or 0, message.get("owner")
+    if number and number <= sign["newest"]:
+        return {"applied": False}
+    sign["newest"] = number
+    if not owner or (message.get("seconds") or 0) <= 0 or owner <= sign["stopped"]:
+        pill.hide()
+        return {"applied": not owner, "stopped": bool(owner and owner <= sign["stopped"])}
+    return {"applied": True, **pill.show(message)}
 
 
 def pill_place(area, width, height, top, card, points):
-    """As the other systems' drivers place it: at the top centre, below the host's open card, off the places an act is for."""
+    """As the other systems' drivers place it: at the top centre, below the host's open card, off the places an act is for. None where there is no such place."""
     x, y, wide, _ = area
     home = [x + (wide - width) // 2, y + top]
     if card and home[0] - 8 < card[0] + card[2] and card[0] < home[0] + width + 8 and home[1] - 8 < card[1] + card[3] and card[1] < home[1] + height + 8:
         home[1] = int(card[1] + card[3]) + 8
-    below = [home[0], home[1] + 120]
-    for place in (home, [x + 16, home[1]], [x + wide - 16 - width, home[1]]):
-        if not any(place[0] - 12 <= px < place[0] + width + 12 and place[1] - 12 <= py < place[1] + height + 12 for px, py in points):
-            return place
-    return below
+    for up in (home[1], home[1] + 120):
+        for left in (home[0], x + 16, x + wide - 16 - width):
+            if not any(left - 12 <= px < left + width + 12 and up - 12 <= py < up + height + 12 for px, py in points):
+                return [left, up]
+    return None
 
 
 def pill_colors(given):
@@ -1478,7 +1512,7 @@ def pill_process():
     window.add(row)
     style = Gtk.CssProvider()
     Gtk.StyleContext.add_provider_for_screen(screen, style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
-    state = {"who": {}, "card": None, "points": [], "shown": False, "at": None, "timer": 0, "down": False}
+    state = {"who": {}, "card": None, "points": [], "shown": False, "away": False, "timer": 0, "down": False, "stop": [0, 0, 0, 0]}
 
     def dark():
         settings = Gtk.Settings.get_default()
@@ -1518,7 +1552,14 @@ def pill_process():
         width, height = size.width - 2 * around, size.height - 2 * around
         area, top, scale = display_area()
         card = state["card"] and [state["card"][key] / scale for key in ("x", "y", "width", "height")]
-        x, y = pill_place(area, width, height, top, card, [(px / scale, py / scale) for px, py in state["points"]])
+        place = pill_place(area, width, height, top, card, [(px / scale, py / scale) for px, py in state["points"]])
+        state["away"] = place is None
+        if place is None:
+            window.hide()
+            Gdk.Display.get_default().sync()
+            return
+        x, y = place
+        window.show_all()
         window.resize(size.width, size.height)
         window.move(int(x) - around, int(y) - around)
         window.get_window().raise_()
@@ -1551,7 +1592,7 @@ def pill_process():
             GLib.source_remove(state["timer"])
             state["timer"] = 0
         if pressed:
-            say("pressed")
+            say(f"pressed {state['who'].get('owner') or 0}")
 
     def over():
         state["timer"] = 0
@@ -1596,7 +1637,7 @@ def pill_process():
             state["points"] = message["clear"]
         if state["shown"]:
             put()
-        say("done")
+        say("away" if state["shown"] and state["away"] else "done")
         return None
 
     def read():
@@ -1658,8 +1699,6 @@ def app_at(x, y):
 def screen_input(message):
     kind = message.get("kind")
     x, y = message.get("x") or 0, message.get("y") or 0
-    if person_stop["now"]:
-        fail("stopped", "The person pressed Stop.")
     need_pointer()
     leave_to_person()
     if kind == "drag":
@@ -1693,8 +1732,9 @@ def screen_input(message):
 
 
 def below_the_pill(image, left, top):
-    """The pill's place in a picture of the screen, filled with what lies under it. A compositor keeps every window whole, also where another covers it; without
-    one nobody has that part. Returns where the pill is still to be seen, in GDK's units on the screen."""
+    """The pill's place in a picture of the screen, filled with what lies under it: a compositor keeps every window whole, also where another covers it. Only what
+    windows really show there is put in. Where that leaves anything open (no compositor, the desktop's bare ground, a window that is seen through), the picture
+    stays as it is, and the pill's place is returned, in GDK's units on the screen."""
     seen = pill.place()
     if seen is None:
         return None
@@ -1721,9 +1761,8 @@ def below_the_pill(image, left, top):
     stack = [children[index] for index in range(count.value)]
     x11.XFree(children)
     x11.XCloseDisplay(link)
-    under = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, wide * scale, high * scale)
-    under.fill(0x808080FF)
-    covered = [[x, y, wide, high]]
+    under = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, wide * scale, high * scale)
+    under.fill(0)
     for xid in stack:
         if xid == pill.window:
             continue
@@ -1739,31 +1778,16 @@ def below_the_pill(image, left, top):
         if part is None:
             continue
         part.composite(under, (sx - x) * scale, (sy - y) * scale, sw * scale, sh * scale, (sx - x) * scale, (sy - y) * scale, 1, 1, GdkPixbuf.InterpType.NEAREST, 255)
-        # What an opaque window covers whole is known.
-        if not part.get_has_alpha():
-            covered = [rest for rest in covered if not (sx <= rest[0] and sy <= rest[1] and sx + sw >= rest[0] + rest[2] and sy + sh >= rest[1] + rest[3])]
-            covered = [cut for rest in covered for cut in without(rest, (sx, sy, sw, sh))]
-    # Where no window lies under it there is only the desktop's own ground: the picture's edge beside the pill goes on there.
-    for rx, ry, rw, rh in covered:
-        beside = x - 1 if x > left else x + wide if x + wide < left + image.get_width() // scale else None
-        if beside is None:
-            return x, y, wide, high
-        for line in range(rh * scale):
-            strip = image.new_subpixbuf((beside - left) * scale, (ry - top) * scale + line, 1, 1)
-            strip.scale(under, (rx - x) * scale, (ry - y) * scale + line, rw * scale, 1, (rx - x) * scale, (ry - y) * scale + line, rw * scale, 1, GdkPixbuf.InterpType.NEAREST)
-    under.copy_area(0, 0, wide * scale, high * scale, image, (x - left) * scale, (y - top) * scale)
+    if not opaque(under.get_pixels(), under.get_width(), under.get_height(), under.get_rowstride()):
+        return x, y, wide, high
+    at_x, at_y = (x - left) * scale, (y - top) * scale
+    under.composite(image, at_x, at_y, wide * scale, high * scale, at_x, at_y, 1, 1, GdkPixbuf.InterpType.NEAREST, 255)
     return None
 
 
-def without(area, hole):
-    """The parts of an area that lie outside of another one."""
-    x, y, wide, high = area
-    left, top = max(x, hole[0]), max(y, hole[1])
-    right, bottom = min(x + wide, hole[0] + hole[2]), min(y + high, hole[1] + hole[3])
-    if left >= right or top >= bottom:
-        return [area]
-    parts = [[x, y, wide, top - y], [x, bottom, wide, y + high - bottom], [x, top, left - x, bottom - top], [right, top, x + wide - right, bottom - top]]
-    return [part for part in parts if part[2] > 0 and part[3] > 0]
+def opaque(pixels, width, height, stride):
+    """Whether every point of a picture with an alpha channel is there whole."""
+    return all(min(pixels[row * stride + 3:row * stride + 4 * width:4]) == 255 for row in range(height))
 
 
 def screen_picture(message):
@@ -1851,15 +1875,9 @@ def handle(message):
     if cmd == "screen_info":
         return screen_info()
     if cmd == "pill":
-        if message.get("name") and (message.get("seconds") or 0) > 0:
-            return pill.show(message)
-        pill.hide()
-        return {}
+        return sign_is(message)
     if cmd == "pill_card":
         pill.card(message.get("card"))
-        return {}
-    if cmd == "stop_heard":
-        person_stop["now"] = False
         return {}
     if cmd == "screen_app_at":
         pill.stand_clear((message["x"], message["y"]))
@@ -1868,11 +1886,10 @@ def handle(message):
     if cmd == "screen_picture":
         return screen_picture(message)
     if cmd == "screen_input":
-        person_stop["screen"] = True
         try:
             return screen_input(message)
         finally:
-            person_stop["screen"] = False
+            pill.back()
     known = ("ensure_app", "tree", "screenshot", "click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary")
     if cmd not in known:
         fail("unknown_command", f"Unknown command {cmd}")
@@ -1910,9 +1927,9 @@ def handle(message):
     elif cmd == "scroll":
         how = scroll(app, message)
     elif cmd == "type_text":
-        how = type_text(app, message.get("text") or "")
+        how = type_text(app, message.get("text") or "", message.get("keys"))
     elif cmd == "press_key":
-        how = press_key(app, message.get("combo"), message.get("duration") or 0)
+        how = press_key(app, message.get("combo"), message.get("duration") or 0, message.get("keys"))
     elif cmd == "set_value":
         how = set_value(app, int(message["elementIndex"]), message.get("value") or "")
     else:
@@ -1961,13 +1978,14 @@ def main():
         if isinstance(message, json.JSONDecodeError):
             reply(None, False, error={"code": "bad_json", "message": str(message)})
             continue
-        current_act["id"] = message.get("id")
+        current_act.update(id=message.get("id"), owner=message.get("owner") if message.get("cmd") == "screen_input" else message.get("keys") if isinstance(message.get("keys"), int) else None)
         try:
             reply(message.get("id"), True, handle(message))
         except DriverError as exc:
             reply(message.get("id"), False, error=exc.error)
         except Exception as exc:
             reply(message.get("id"), False, error={"code": "driver_error", "message": f"{type(exc).__name__}: {exc}"})
+        current_act.update(id=None, owner=None)
 
 
 if __name__ == "__main__":

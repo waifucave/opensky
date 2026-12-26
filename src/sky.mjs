@@ -106,6 +106,8 @@ export class Sky {
     this.screenViews = new Map();
     /** The display the last picture or reading of the screen was of, by the driver's id. */
     this.screenDisplay = undefined;
+    /** Set where the host wants the sign: takes the person's keyboard for the call that runs, on this display, and returns `{ owner, release }` (cua.mjs). */
+    this.takeKeyboard = null;
   }
 
   setPolicyHook(hook) {
@@ -453,7 +455,7 @@ export class Sky {
     required(args.text, "text");
     await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
-      await this.#unlessPerson(() => this.backend.pressKey({ app, key: combo, duration: 0 }));
+      await this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys }));
     }));
     this.#markAction(app.id);
   }
@@ -500,7 +502,7 @@ export class Sky {
     const duration = durationSeconds(args.duration);
     this.heldKeys.push({ app: app.id, key });
     try {
-      await this.#unlessPerson(() => this.backend.pressKey({ app, key, duration }));
+      await this.#typing((keys) => this.backend.pressKey({ app, key, duration, keys }));
     } finally {
       this.heldKeys = this.heldKeys.filter((item) => item.key !== key || item.app !== app.id);
     }
@@ -568,7 +570,7 @@ export class Sky {
     const app = await this.#app(args?.app);
     await this.#guard("type_text", args);
     if (typeof args.text !== "string") throw new SkyError("missing_argument", "text is required");
-    await this.#unlessPerson(() => this.backend.typeText({ app, text: args.text }));
+    await this.#typing((keys) => this.backend.typeText({ app, text: args.text, keys }));
     this.#markAction(app.id);
   }
 
@@ -623,7 +625,7 @@ export class Sky {
     }
     if (raw) {
       const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
-      this.screenTree = { appId: info.front.id, snapshot, view };
+      this.screenTree = { appId: info.front.id, snapshot, view, display: display.id };
       lines.push(formatTree(snapshot, {}));
     }
     return { text: lines.join("\n") };
@@ -721,6 +723,7 @@ export class Sky {
       act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
     }
     const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
+    const places = onKeys ? [] : [[act.x, act.y], ...(method === "drag" ? [[act.toX, act.toY]] : [])];
     if (frames.length) {
       act.display = frames[0].display;
       if (frames.length === 2 && !sameDisplay(frames[1].display, act.display)) {
@@ -728,31 +731,36 @@ export class Sky {
       }
       Object.defineProperty(act, "checkView", { value: () => frames.forEach((frame) => view.check(frame)) });
     }
-    act.app = onKeys ? await this.screenFront() : await this.backend.screenAppAt({ x: act.x, y: act.y });
-    if (act.elementApp && act.app?.id !== act.elementApp) {
-      throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.");
-    }
+    // Keys go to the app in front, on the display it is on.
+    const info = onKeys ? await this.backend.screenInfo() : null;
+    act.app = onKeys ? info.front ?? null : await this.backend.screenAppAt({ x: act.x, y: act.y });
+    const shownOn = onKeys ? this.#display(info)?.id : frames[0]?.display.id ?? this.screenTree?.display;
+    Object.defineProperty(act, "shownOn", { value: shownOn });
+    // (What covers it is said with it, and where: the host's own small window can step aside.)
+    const uncovered = (element, there) => {
+      if (element && there?.id !== element) throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.", { covered: there, places });
+    };
+    uncovered(act.elementApp, act.app);
     // Every app the act touches, for the rules about particular apps.
     const landsIn = [act.app];
     if (method === "drag") {
       const end = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
-      if (endElementApp && end?.id !== endElementApp) {
-        throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.");
-      }
+      uncovered(endElementApp, end);
       landsIn.push(end);
-      // The driver normally checks the start only. A drag can cross apps, and
-      // either endpoint can change while waiting for the person.
-      const startId = act.app?.id, endId = end?.id;
-      Object.defineProperty(act, "checkDrag", { value: async () => {
-        const startNow = await this.backend.screenAppAt({ x: act.x, y: act.y });
-        const endNow = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
-        if (startNow?.id !== startId || endNow?.id !== endId) {
-          throw new SkyError("front_changed", "The app at one end of the drag changed. Nothing was done. Look at the screen again.");
+    }
+    // The driver checks the start by itself, where an app is there. A drag can cross apps, a point can lie on the bare desktop, and what is there can change
+    // while waiting for the person.
+    if (places.length === 2 || (places.length === 1 && !act.app)) {
+      const ids = landsIn.map((app) => app?.id);
+      Object.defineProperty(act, "checkPlaces", { value: async () => {
+        for (const [index, [x, y]] of places.entries()) {
+          if ((await this.backend.screenAppAt({ x, y }))?.id === ids[index]) continue;
+          throw new SkyError("front_changed", places.length === 2 ? "The app at one end of the drag changed. Nothing was done. Look at the screen again." : "Another app is there now. Nothing was done; look at the screen again.");
         }
       } });
-      // A drag into another app touches both, so neither app's own answer is enough.
-      if (end?.id !== act.app?.id) act.app = null;
     }
+    // A drag into another app touches both, so neither app's own answer is enough.
+    if (landsIn.length === 2 && landsIn[1]?.id !== act.app?.id) act.app = null;
     // Kept off the act itself, which is what the driver is sent.
     Object.defineProperty(act, "landsIn", { value: landsIn.filter(Boolean), enumerable: false });
     return act;
@@ -762,8 +770,8 @@ export class Sky {
   // act waits a little and then gives up, with nothing done.
   async screen_input(act) {
     const send = async () => {
-      if (act.checkDrag) {
-        await act.checkDrag();
+      if (act.checkPlaces) {
+        await act.checkPlaces();
         this.refuseStopped();
       }
       if (act.spansDisplays) {
@@ -778,6 +786,23 @@ export class Sky {
     };
     await this.#unlessPerson(send);
     this.screenTree = null;
+  }
+
+  // Text and keys for an attached app. Where the app takes them in no other way it has to come forward and be typed into with the person's keyboard: the
+  // driver says so with nothing done (`needs_screen`), and does it once the screen is this session's, under its name, for as long as that lasts.
+  async #typing(send) {
+    const take = this.takeKeyboard?.();
+    try {
+      return await this.#unlessPerson(() => send(take ? "ask" : undefined));
+    } catch (error) {
+      if (!take || error?.code !== "needs_screen") throw error;
+      const { owner, release } = await take(error.details?.display);
+      try {
+        return await this.#unlessPerson(() => send(owner));
+      } finally {
+        release();
+      }
+    }
   }
 
   // The person at the keyboard comes first: a driver refuses an act (`person_active`, with nothing sent) while they are

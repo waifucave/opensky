@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { ACCESS_META } from "../src/access.mjs";
-import { DriverClient } from "../src/backends/driver-client.mjs";
+import { DriverClient, pillOf } from "../src/backends/driver-client.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
-import { HELD_SECONDS, PILL_SECONDS, cardOf, createPill, whoOf } from "../src/pill.mjs";
+import { SkyError } from "../src/errors.mjs";
+import { HELD_SECONDS, KEYS_SECONDS, PILL_SECONDS, cardOf, createPill, whoOf } from "../src/pill.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
 
@@ -30,43 +31,53 @@ async function using(run, takes = { stopped: true }) {
   const attached = await attachMcp({ input, output, sky: new Sky(backend), host: "moss" });
   let seq = 0;
   const call = (method, params) => { const id = ++seq; send({ jsonrpc: "2.0", id, method, params }); return id; };
-  const start = (code, session = "s1", who = MAPLE) => call("tools/call", { name: "js", arguments: { code, timeout_ms: 60_000 }, _meta: { "moss/session": session, ...(who ? { "opensky/who": who } : {}) } });
+  // (No name to say: a host with the one session.)
+  const start = (code, session = "s1", who = MAPLE) => call("tools/call", { name: "js", arguments: { code, timeout_ms: 60_000 }, _meta: who ? { "moss/session": session, "opensky/who": who } : {} });
   const answer = async (id) => {
     await until(() => replies.has(id), `the answer to ${id}`);
     const { result } = replies.get(id);
     return { error: result.isError, text: result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n") };
   };
   const js = (...args) => answer(start(...args));
+  const reset = () => answer(call("tools/call", { name: "js_reset", arguments: {}, _meta: {} }));
   const of = (type) => backend.events.filter((event) => event.type === type);
   const tell = (method, params) => send({ jsonrpc: "2.0", method, params });
   await until(() => true);
   call("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1, ...takes } } }, clientInfo: { name: "test", version: "0" } });
   await until(() => replies.has(1), "the greeting");
-  try { await run({ backend, start, answer, js, of, tell, notices }); } finally { attached.close(); }
+  try { await run({ backend, start, answer, js, reset, of, tell, notices }); } finally { attached.close(); }
 }
-const shown = (mcp) => mcp.of("pill").map(({ state }) => state?.name ?? null);
+const shown = (mcp) => mcp.of("pill").map(({ state }) => state.name ?? null);
+/** Every change has a higher number than all before it. */
+const rises = (mcp) => { const numbers = mcp.of("pill").map(({ state }) => state.number); assert.deepEqual(numbers, [...new Set(numbers)].sort((a, b) => a - b)); };
 const LOOP = "await cua.screen.getScreenshot(); for (;;) { await cua.screen.click([500, 400]); await new Promise((r) => setTimeout(r, 15)); }";
 
 test("the pill names who uses the screen, in their colour, from the first look on", () => using(async (mcp) => {
   await mcp.js("await cua.getApp('Notes')");
   assert.deepEqual(shown(mcp), [], "an app in the background takes nothing");
-  assert.equal((await mcp.js("await cua.screen.getScreenshot(); await cua.screen.click([500, 400])")).error, false);
-  // The look and the click of a call that holds the screen, and its end: from there on the name stays for a while.
-  assert.deepEqual(shown(mcp), ["Maple", "Maple", "Maple"]);
-  const [{ state }, , last] = mcp.of("pill");
+  const did = await mcp.js("await cua.screen.getScreenshot(); await cua.screen.click([500, 400])");
+  assert.equal(did.error, false, did.text.slice(-300));
+  // A call that holds the screen, and its end: from there on the name stays for a while. What stays the same isn't said twice.
+  assert.deepEqual(shown(mcp), ["Maple", "Maple"]);
+  rises(mcp);
+  const [{ state }, last] = mcp.of("pill");
+  assert.equal(last.state.owner, state.owner);
+  assert.equal(mcp.of("screen")[0].owner, state.owner, "the act says whose it is");
   assert.equal(state.color, "#D15F0C");
   assert.equal(state.seconds, HELD_SECONDS);
   assert.ok(last.state.seconds > PILL_SECONDS - 1 && last.state.seconds <= PILL_SECONDS);
   assert.equal(state.display, mcp.backend.screen.displays[0].id);
 }));
 
-test("two after one another: it says who uses it now, and goes with the last of them", () => using(async (mcp) => {
+test("two after one another: it says who uses it now, and goes when that one is done", () => using(async (mcp) => {
   await mcp.js("await cua.screen.getScreenshot()");
   await mcp.js("await cua.screen.getScreenshot()", "s2", { name: "Fig", color: "#2E906A" });
   mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s2" } });
   mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s1" } });
-  await until(() => shown(mcp).length === 6, "both ends");
-  assert.deepEqual(shown(mcp), ["Maple", "Maple", "Fig", "Fig", "Maple", null]);
+  await until(() => shown(mcp).length === 5, "the end");
+  await pause(20);
+  assert.deepEqual(shown(mcp), ["Maple", "Maple", "Fig", "Fig", null]);
+  rises(mcp);
 }));
 
 test("without a name it is OpenSky, and what isn't a name or a colour is left out", () => {
@@ -83,7 +94,7 @@ test("the person's Stop ends the running call at once, the agent reads why, and 
   assert.match(said.text, /The person pressed Stop on the screen/);
   const done = mcp.of("screen").length;
   assert.deepEqual(mcp.notices.filter((one) => one.method === "notifications/opensky/screen-stopped").map((one) => one.params), [{ _meta: { [ACCESS_META]: { version: 1, kind: "stopped", session: "s1" } } }]);
-  assert.equal(mcp.of("stop_heard").length, 1);
+  await until(() => shown(mcp).at(-1) === null, "nobody");
   // The host has said nothing yet: nothing more is clicked all the same, in an app of its own either; another session isn't held up.
   assert.match((await mcp.js("await cua.screen.click([500, 400])")).text, /pressed Stop/);
   assert.match((await mcp.js("const app = await cua.getApp('Notes'); await app.click(2)")).text, /pressed Stop/);
@@ -121,9 +132,9 @@ test("a press after the use was over stops nobody", () => using(async (mcp) => {
   await mcp.js("await cua.screen.getScreenshot()");
   mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s1" } });
   await until(() => shown(mcp).at(-1) === null, "the end");
-  mcp.backend.pressStop();
+  mcp.backend.pressStop(mcp.of("pill")[0].state.owner);
   assert.equal((await mcp.js("await cua.screen.getScreenshot()")).error, false);
-  assert.equal(mcp.of("stop_heard").length, 1, "the driver works again");
+  assert.equal(mcp.notices.length, 0);
 }));
 
 test("the host's card at the top is told on, also with the next pill", () => using(async (mcp) => {
@@ -145,29 +156,218 @@ test("a picture that has the sign in it says where it stands, and how to see wha
   assert.match((await mcp.js("await cua.screen.getScreenshot()")).text, /Your own sign covers \[260,8,280,36\]/);
 }));
 
-test("a host that takes no such word: the call ends the same way, and for a while nothing goes on", () => {
-  let time = 0;
-  const drawn = [];
-  const pill = createPill({ pill: async (state) => { drawn.push(state?.name ?? null); } }, { now: () => time });
-  pill.used(null, undefined, 1);
-  assert.deepEqual(pill.pressed(), { session: null });
-  assert.equal(pill.pressed(), undefined);
-  pill.used("s1", { "opensky/who": MAPLE }, 1);
-  time += PILL_SECONDS * 2000;
-  assert.deepEqual(drawn, ["OpenSky", "Maple"], "a call that goes on keeps it");
-  pill.letGo("s1");
-  time += PILL_SECONDS * 1000 + 1;
-  assert.equal(pill.pressed(), undefined, "it went by itself");
-  assert.deepEqual(drawn, ["OpenSky", "Maple", "Maple"]);
+test("only a host that takes the word of a press gets the sign: for any other nothing is drawn, said or stopped", async () => {
+  await using(async (mcp) => {
+    assert.equal((await mcp.js("await cua.screen.getScreenshot(); await cua.screen.click([500, 400])")).error, false);
+    mcp.backend.pressStop(1);
+    assert.equal((await mcp.js("await cua.screen.getScreenshot()")).error, false);
+    assert.deepEqual([mcp.of("pill"), mcp.notices, mcp.of("screen")[0].owner], [[], [], undefined]);
+  }, {});
+  // The original host: neither, whatever it can ask the person.
+  const backend = createMemoryBackend(), input = new PassThrough(), output = new PassThrough(), replies = new Map();
+  const send = (message) => input.write(encodeMessage(message));
+  const parser = createFrameParser(async (message) => {
+    if (message.method === "elicitation/create") send({ jsonrpc: "2.0", id: message.id, result: { action: "accept" } });
+    else replies.set(message.id, message);
+  });
+  output.on("data", (chunk) => parser(chunk));
+  const attached = await attachMcp({ input, output, sky: new Sky(backend) });
+  try {
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: { elicitation: {}, experimental: { [ACCESS_META]: { version: 1, stopped: true } } }, clientInfo: { name: "test", version: "0" } } });
+    await until(() => replies.has(1), "the greeting");
+    send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "js", arguments: { title: "t", code: "await cua.screen.getScreenshot(); await cua.screen.click([500, 400]); nodeRepl.write('done')" } } });
+    await until(() => replies.has(2), "the answer");
+    assert.match(JSON.stringify(replies.get(2).result.content), /done/);
+    assert.deepEqual(backend.events.filter((event) => event.type === "pill"), []);
+  } finally { attached.close(); }
 });
 
+test("one owner at a time: its time runs, it goes by itself, and a press on its sign then stops nobody", async () => {
+  let time = 1000;
+  const drawn = [];
+  const pill = createPill({ pill: async (state) => { drawn.push([state.name ?? null, state.seconds ?? 0]); return { applied: true }; } }, { now: () => time });
+  const maple = { session: "s1", meta: { "opensky/who": MAPLE } }, unnamed = { session: null, meta: {} };
+  const first = await pill.claim(unnamed, 1);
+  assert.deepEqual(pill.pressed(first), { session: null });
+  assert.equal(pill.pressed(first), undefined, "once");
+  const second = await pill.claim(maple, 1);
+  assert.ok(second > first);
+  time += PILL_SECONDS * 2000;
+  assert.equal(await pill.claim(maple, 1), second, "a call that goes on keeps it");
+  pill.letGo(maple);
+  pill.ended("s1");
+  assert.equal(pill.pressed(second), undefined);
+  assert.deepEqual(drawn, [["OpenSky", HELD_SECONDS], [null, 0], ["Maple", HELD_SECONDS], ["Maple", PILL_SECONDS], [null, 0]]);
+});
+
+test("a reading that comes back late claims nothing: neither from another session nor after its call", () => using(async (mcp) => {
+  mcp.backend.configure("Notes", { isRunning: true });
+  mcp.backend.screen.front = "Notes";
+  const read = mcp.backend.tree;
+  let come;
+  mcp.backend.tree = (...args) => new Promise((resolve) => { come = () => resolve(read(...args)); });
+  // The call returns without waiting for it.
+  assert.equal((await mcp.js("await cua.screen.getScreenshot(); void cua.screen.getState().catch(() => {}); await new Promise((r) => setTimeout(r, 200)); nodeRepl.write('returned')")).text.includes("returned"), true);
+  mcp.backend.tree = read;
+  await mcp.js("await cua.screen.getScreenshot()", "s2", { name: "Fig", color: "#2E906A" });
+  const before = shown(mcp).length;
+  come();
+  await pause(100);
+  assert.equal(shown(mcp).length, before);
+  assert.equal(shown(mcp).at(-1), "Fig");
+  mcp.backend.pressStop();
+  await until(() => mcp.notices.length === 1, "the word");
+  assert.equal(mcp.notices[0].params._meta[ACCESS_META].session, "s2");
+}));
+
+test("a press on the sign of the one before stops that one, not who has the screen since", () => using(async (mcp) => {
+  await mcp.js("await cua.screen.getScreenshot()");
+  const old = mcp.of("pill").at(-1).state.owner;
+  const id = mcp.start("await cua.screen.getScreenshot(); await new Promise((r) => setTimeout(r, 400)); await cua.screen.click([500, 400]); nodeRepl.write('went on')", "s2", { name: "Fig", color: "#2E906A" });
+  await until(() => shown(mcp).at(-1) === "Fig", "the other one");
+  mcp.backend.pressStop(old);
+  assert.match((await mcp.answer(id)).text, /went on/);
+  assert.deepEqual(mcp.notices.map((one) => one.params._meta[ACCESS_META].session), ["s1"]);
+}));
+
+test("three clicks at once claim once, and after the Stop the last thing the driver hears is that nobody has it", () => using(async (mcp) => {
+  const input = mcp.backend.screenInput;
+  let go;
+  mcp.backend.screenInput = (act) => (go ? input(act) : new Promise((resolve) => { go = () => resolve(); }));
+  const id = mcp.start("await cua.screen.getScreenshot(); await Promise.all([1, 2, 3].map(() => cua.screen.click([500, 400])));");
+  await until(() => go, "the first click");
+  await pause(50);
+  mcp.backend.pressStop();
+  go();
+  assert.match((await mcp.answer(id)).text, /pressed Stop/);
+  await pause(50);
+  assert.deepEqual(shown(mcp), ["Maple", null]);
+  mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s1" } });
+  await pause(50);
+  assert.deepEqual(shown(mcp), ["Maple", null]);
+  rises(mcp);
+}));
+
+test("that nobody has the screen is said again until the driver answers", async () => {
+  const heard = [];
+  const pill = createPill({ pill: async (state) => { heard.push(state.name ?? null); if (!state.name && heard.length < 3) throw new Error("no answer"); return {}; } });
+  await pill.claim({ session: "s1", meta: { "opensky/who": MAPLE } }, 1);
+  pill.ended("s1");
+  await until(() => heard.length === 3, "a second time");
+  assert.deepEqual(heard, ["Maple", null, null]);
+});
+
+test("a driver that went takes its sign along: a later one isn't told of it, and is not started for that", async () => {
+  // Ends at an act; else it answers, and says what it was sent on its error output.
+  const script = `process.stdin.on("data", (d) => { for (const line of String(d).trim().split("\\n")) { const m = JSON.parse(line); process.stderr.write(line + "\\n"); if (m.cmd === "screen_input") process.exit(1); process.stdout.write(JSON.stringify({ id: m.id, ok: true, result: {} }) + "\\n"); } });`;
+  const client = new DriverClient(process.execPath, ["-e", script]);
+  const backend = pillOf(client);
+  const pill = createPill(backend);
+  backend.onDriverLost(() => pill.lost());
+  const call = { session: "s1", meta: { "opensky/who": MAPLE } };
+  await pill.claim(call, 1);
+  await assert.rejects(client.request("screen_input", {}), (error) => error.code === "driver_exited");
+  pill.letGo(call);
+  await pause(50);
+  assert.equal(client.connected, false, "nothing was started to hear that nobody has it");
+  client.stderr = "";
+  await client.request("release_keys");
+  assert.doesNotMatch(client.stderr, /"pill"/);
+  await client.close();
+});
+
+test("text for an attached app that needs the person's keyboard: the screen is that session's for as long as it lasts, under its own name", () => using(async (mcp) => {
+  let forward;
+  mcp.backend.typeText = async ({ text, keys }) => {
+    if (keys === "ask") throw new SkyError("needs_screen", "It has to come forward.", { display: 7 });
+    mcp.backend.events.push({ type: "typed", text, keys });
+    await new Promise((resolve) => { forward = resolve; });
+  };
+  const id = mcp.start("const app = await cua.getApp('Notes'); await app.typeText('hello'); await new Promise((r) => setTimeout(r, 300)); nodeRepl.write('done');");
+  await until(() => mcp.of("typed").length === 1, "the text");
+  const { state } = mcp.of("pill")[0];
+  assert.deepEqual([state.name, state.display, state.seconds, mcp.of("typed")[0].keys], ["Maple", 7, HELD_SECONDS, state.owner]);
+  // Never two at the keyboard.
+  assert.match((await mcp.js("await cua.screen.getScreenshot(); await cua.screen.typeText('mine')", "s2", { name: "Fig", color: "#2E906A" })).text, /Session "s1" is using the screen/);
+  forward();
+  // Given back with its end, while its call goes on.
+  await until(() => mcp.of("pill").length === 2, "its end");
+  assert.ok(mcp.of("pill")[1].state.seconds <= KEYS_SECONDS);
+  assert.equal((await mcp.js("await cua.screen.getScreenshot()", "s2", { name: "Fig", color: "#2E906A" })).error, false);
+  assert.match((await mcp.answer(id)).text, /done/);
+}));
+
+test("text that the app takes in the background claims nothing, and while another session has the screen it is refused in one line where it needs the keyboard", () => using(async (mcp) => {
+  assert.equal((await mcp.js("const app = await cua.getApp('Notes'); await app.typeText('hello'); await app.pressKey('Return');")).error, false);
+  assert.deepEqual(mcp.of("pill"), []);
+  const holder = mcp.start("await cua.screen.getScreenshot(); await new Promise((r) => setTimeout(r, 500)); nodeRepl.write('kept');");
+  await until(() => shown(mcp).length === 1, "the holder");
+  const press = mcp.backend.pressKey;
+  mcp.backend.pressKey = async (act) => { if (act.keys === "ask") throw new SkyError("needs_screen", "It has to come forward."); return press(act); };
+  assert.match((await mcp.js("const other = await cua.getApp('Notes'); await other.pressKey('w');", "s2", { name: "Fig", color: "#2E906A" })).text, /Session "s1" is using the screen/);
+  assert.match((await mcp.answer(holder)).text, /kept/);
+  assert.equal(mcp.of("key").filter((one) => one.key === "w").length, 0);
+}));
+
+test("the person's Stop ends the key an attached app holds with their keyboard", () => using(async (mcp) => {
+  let letGo;
+  mcp.backend.pressKey = async ({ keys }) => {
+    if (keys === "ask") throw new SkyError("needs_screen", "It has to come forward.");
+    mcp.backend.events.push({ type: "key" });
+    await new Promise((resolve) => { letGo = resolve; });
+  };
+  mcp.backend.stopActs = async () => { mcp.backend.events.push({ type: "stop_acts" }); letGo(); };
+  const id = mcp.start("const app = await cua.getApp('Notes'); await app.pressKey('w', { durationMs: 10000 });");
+  await until(() => mcp.of("key").length === 1, "the key");
+  mcp.backend.pressStop();
+  assert.match((await mcp.answer(id)).text, /pressed Stop/);
+  assert.equal(mcp.of("stop_acts").length, 1);
+}));
+
+test("keys go with the display of the app in front, and so does the sign", () => using(async (mcp) => {
+  const [main] = mcp.backend.screen.displays;
+  main.id = 11;
+  mcp.backend.screen.front = "Notes";
+  mcp.backend.screen.displays.push({ ...main, id: 22, x: -800, y: -600, main: false });
+  await mcp.js("await cua.screen.getScreenshot({ display: 0 }); await cua.screen.getScreenshot({ display: 1 });");
+  assert.equal(mcp.of("pill").at(-1).state.display, 22);
+  await mcp.js("await cua.screen.pressKey('w')");
+  assert.equal(mcp.of("pill").at(-1).state.display, 11);
+}));
+
+test("a Stop after the script has ended leaves what one during it does: a new runtime and no area kept", () => using(async (mcp) => {
+  let letGo;
+  mcp.backend.pressKey = () => new Promise((resolve) => { mcp.backend.events.push({ type: "key" }); letGo = resolve; });
+  mcp.backend.stopActs = async () => letGo();
+  const id = mcp.start("globalThis.kept = 1; const app = await cua.getApp('Notes'); await cua.screen.getScreenshot({ area: [10, 10, 100, 100], lock: true }); void app.pressKey('w', { durationMs: 9000 }); await new Promise((r) => setTimeout(r, 200));");
+  await until(() => mcp.of("key").length === 1, "the key");
+  await pause(500);
+  mcp.backend.pressStop();
+  await mcp.answer(id);
+  mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s1" } });
+  const after = await mcp.js("nodeRepl.write(typeof globalThis.kept); await cua.screen.getScreenshot();");
+  assert.match(after.text, /undefined/);
+  assert.doesNotMatch(after.text, /locked on display/);
+}));
+
+test("a session without a name is free again at its end, and at a reset", () => using(async (mcp) => {
+  const nameless = (code) => mcp.start(code, undefined, null);
+  for (const free of [() => mcp.tell("notifications/opensky/screen-ended", {}), () => mcp.reset()]) {
+    await mcp.answer(nameless("await cua.screen.getScreenshot()"));
+    mcp.backend.pressStop();
+    assert.match((await mcp.answer(nameless("nodeRepl.write('x')"))).text, /pressed Stop/);
+    await free();
+    assert.match((await mcp.answer(nameless("nodeRepl.write('free')"))).text, /free/);
+  }
+}));
+
 test("a driver may say something nobody asked for", async () => {
-  const script = 'process.stdout.write(JSON.stringify({ event: "stop_pressed" }) + "\\n"); process.stdin.on("data", (d) => { const m = JSON.parse(d); process.stdout.write(JSON.stringify({ id: m.id, ok: true, result: {} }) + "\\n"); });';
+  const script = 'process.stdout.write(JSON.stringify({ event: "stop_pressed", owner: 5 }) + "\\n"); process.stdin.on("data", (d) => { const m = JSON.parse(d); process.stdout.write(JSON.stringify({ id: m.id, ok: true, result: {} }) + "\\n"); });';
   const client = new DriverClient(process.execPath, ["-e", script]);
   const heard = [];
-  client.onEvent = (event) => heard.push(event);
+  client.onEvent = (event, message) => heard.push(event, message.owner);
   await client.request("ping");
-  await until(() => heard.length === 1, "the event");
-  assert.deepEqual(heard, ["stop_pressed"]);
+  await until(() => heard.length === 2, "the event");
+  assert.deepEqual(heard, ["stop_pressed", 5]);
   await client.close();
 });

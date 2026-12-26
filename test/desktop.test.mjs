@@ -25,6 +25,10 @@ test("Stop releases a drag where it is and cuts off a long wheel turn", { skip: 
   execFileSync("python3", ["test/fixtures/stop-gestures.py"]);
 });
 
+test("the sign keeps to the newest word and to one owner, and its Stop ends that one's act alone", { skip: process.platform === "win32" }, () => {
+  execFileSync("python3", ["test/fixtures/sign.py"]);
+});
+
 test("on Windows and Linux nothing a bot reads names a Mac or its Command key; on a Mac the words are as they were", () => {
   for (const target of ["windows", "linux"]) {
     const said = [forSystem(MOSS_SERVER_INSTRUCTIONS, target), forSystem(guideFor(HOST_MOSS, { access: true, modules: false }), target), JSON.stringify(listedTools(HOST_MOSS, false, true, false, target))].join("\n");

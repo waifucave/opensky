@@ -92,8 +92,8 @@ func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = ni
 }
 
 /// Something the client didn't ask for: a line with no id.
-func tell(_ event: String) {
-    guard outputFd >= 0, var data = try? JSONSerialization.data(withJSONObject: ["event": event]) else { return }
+func tell(_ event: String, _ more: [String: Any] = [:]) {
+    guard outputFd >= 0, var data = try? JSONSerialization.data(withJSONObject: more.merging(["event": event]) { $1 }) else { return }
     data.append(0x0A)
     _ = writeAll(outputFd, data)
 }
@@ -290,6 +290,9 @@ func AXUIElementSetAttributeValue(_ element: AXUIElement, _ attribute: CFString,
 func AXUIElementPerformAction(_ element: AXUIElement, _ action: CFString) -> AXError {
     spanned(.ax) { ApplicationServices.AXUIElementPerformAction(element, action) }
 }
+
+/// A number too long for a display's, such as those that name the pill's owner.
+func whole(_ value: Any?) -> Int? { (value as? NSNumber)?.intValue }
 
 func number(_ value: Any?) -> Double? {
     if let value = value as? Double { return value }
@@ -1908,10 +1911,12 @@ func pump(_ seconds: Double) {
 final class StoppedActs {
     private let lock = NSLock()
     private var ids = Set<Int>()
-    /// The request that is being carried out (main thread).
+    /// The request that is being carried out, and whose it is where it works with the person's own mouse and keyboard: the number of the sign that names them
+    /// (src/pill.mjs). Main thread.
     var current: Int?
-    /// It is one with the person's own mouse and keyboard.
-    var onScreen = false
+    var owner: Int?
+    /// The last owner whose sign the person pressed Stop on: nothing more is done or shown for that one. Another session's act in an app of its own goes on.
+    var stoppedOwner = 0
 
     func note(_ line: String) {
         guard line.contains("\"stop_act\""), let data = line.data(using: .utf8),
@@ -1925,15 +1930,25 @@ final class StoppedActs {
         ids.subtract(over)
         lock.unlock()
     }
-    /// The person pressed Stop on the screen: the act on the screen that is being carried out ends here, before its client has heard of it. Another session's
-    /// act in an app of its own goes on.
-    func stopCurrent() {
-        guard let current, onScreen else { return }
+    func begin(_ id: Int?, _ whose: Int?) {
+        current = id
+        owner = whose
+    }
+    /// Its answer is on its way: a press that comes now has nothing left to end. (While a picture is taken another request can have begun.)
+    func end(_ id: Int?) {
+        guard current == id else { return }
+        current = nil
+        owner = nil
+    }
+    /// Another client: its numbers begin anew, and nothing that was stopped before is its.
+    func clear() {
         lock.lock()
-        ids.insert(current)
+        ids.removeAll()
         lock.unlock()
+        (current, owner, stoppedOwner) = (nil, nil, 0)
     }
     var now: Bool {
+        if let owner, owner <= stoppedOwner { return true }
         guard let current else { return false }
         lock.lock()
         defer { lock.unlock() }
@@ -5500,10 +5515,14 @@ func runSelfTest() -> Bool {
     let wide = CGRect(x: 0, y: 0, width: 1512, height: 982), pillSize = CGSize(width: 275, height: 36)
     let home = pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [])
     check("the pill is at the top centre", home == CGRect(x: 619, y: 41, width: 275, height: 36))
-    check("the pill goes below the host's card", pillPlace(display: wide, top: 41, size: pillSize, card: CGRect(x: 556, y: 0, width: 400, height: 180), points: []).minY == 188)
+    check("the pill goes below the host's card", pillPlace(display: wide, top: 41, size: pillSize, card: CGRect(x: 556, y: 0, width: 400, height: 180), points: [])?.minY == 188)
     check("a card elsewhere moves nothing", pillPlace(display: wide, top: 41, size: pillSize, card: CGRect(x: 0, y: 0, width: 300, height: 180), points: []) == home)
     let under = CGPoint(x: 850, y: 60)
-    check("the pill stands off an act's place", !pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [under]).contains(under))
+    check("the pill stands off an act's place", pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [under])?.contains(under) == false)
+    let narrow = CGRect(x: 0, y: 0, width: 640, height: 480), ends = [CGPoint(x: 320, y: 26), CGPoint(x: 460, y: 146)]
+    let clear = pillPlace(display: narrow, top: 8, size: CGSize(width: 360, height: 36), card: nil, points: ends)
+    check("on a narrow display the pill is off both ends of a drag", clear != nil && !ends.contains { clear!.insetBy(dx: -12, dy: -12).contains($0) })
+    check("where no place is clear of them it stays away", pillPlace(display: narrow, top: 8, size: CGSize(width: 620, height: 36), card: nil, points: ends) == nil)
     check("the pill stays for an act elsewhere", pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [CGPoint(x: 700, y: 500)]) == home)
     for color in ["#A97715", "#EC421E", "#1981E7", "#2E906A", "#8B68EE", "#198E97", "#708A27", "#BE54CE", "#D15F0C", "#5F70E2", "#141414", "#FAFAFA", "#1767D2", "#FFFF00", "nothing"] {
         let (ground, ink) = pillColors(color)
@@ -5530,7 +5549,16 @@ func runSelfTest() -> Bool {
     }
     check("Stop releases a drag at the last point", dragEvents == [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         && dragPoints == [.zero, CGPoint(x: 10, y: 5), CGPoint(x: 10, y: 5)])
-    stoppedActs.current = nil
+    stoppedActs.begin(6, 100)
+    stoppedActs.stoppedOwner = 100
+    check("the person's Stop ends the act of the one it named", stoppedActs.now)
+    stoppedActs.begin(7, 101)
+    check("and not the one's after it, nor a background act", !stoppedActs.now && { stoppedActs.begin(8, nil); return !stoppedActs.now }())
+    stoppedActs.end(8)
+    stoppedActs.clear()
+    stoppedActs.begin(6, 100)
+    check("another client's requests are its own", !stoppedActs.now)
+    stoppedActs.end(6)
     check("command-v writes text, command-c does not", writesText(.maskCommand, [("v", 9)]) && !writesText(.maskCommand, [("c", 8)]))
     check("a letter writes text, Return does not", writesText([], [("a", 0)]) && !writesText([], [("return", 36)]))
     check("an app is identified without being opened", identifyApp("com.apple.TextEdit")?["id"] as? String == "com.apple.TextEdit")
@@ -7015,15 +7043,12 @@ final class PillView: NSView {
 }
 
 /// Where the pill stands, in the screen's own points (y goes down): at the top centre, `top` below the display's edge, or below the host's card that is
-/// open there. Where an act is about to press, it stands aside.
-func pillPlace(display: CGRect, top: CGFloat, size: CGSize, card: CGRect?, points: [CGPoint]) -> CGRect {
+/// open there. Where an act is about to press, it stands aside; nil where there is no place clear of that.
+func pillPlace(display: CGRect, top: CGFloat, size: CGSize, card: CGRect?, points: [CGPoint]) -> CGRect? {
     var home = CGRect(x: (display.midX - size.width / 2).rounded(), y: display.minY + top, width: size.width, height: size.height)
     if let card, home.insetBy(dx: -8, dy: -8).intersects(card) { home.origin.y = card.maxY + 8 }
-    var left = home, right = home, below = home
-    left.origin.x = display.minX + 16
-    right.origin.x = display.maxX - 16 - size.width
-    below.origin.y += 120
-    return [home, left, right, below].first { place in !points.contains { place.insetBy(dx: -12, dy: -12).contains($0) } } ?? below
+    let places = [0, 120].flatMap { down in [home.minX, display.minX + 16, display.maxX - 16 - size.width].map { CGRect(x: $0, y: home.minY + down, width: size.width, height: size.height) } }
+    return places.first { place in !points.contains { place.insetBy(dx: -12, dy: -12).contains($0) } }
 }
 
 /// Whether the app in front fills its screen the macOS way, with its own bar at the top.
@@ -7094,9 +7119,12 @@ final class Pill {
     private var points: [CGPoint] = []
     private var until: TimeInterval = 0
     private var ticks: Timer?
-    /// The person pressed Stop and the client hasn't said that it heard so: until then nothing is done on the screen.
-    private(set) var stopped = false
+    /// Whose name it shows, and the newest word about that: an older one changes nothing.
+    private var owner = 0
+    private var newest = 0
     private(set) var shown = false
+    /// There is no place for it that is clear of the act that runs.
+    private var away = false
 
     /// The two windows' numbers, for a picture to leave them out.
     var numbers: [Int] { shown || (words?.isVisible ?? false) ? [words, stop].compactMap { $0?.windowNumber } : [] }
@@ -7128,7 +7156,19 @@ final class Pill {
         guard let words, let stop, let screen, let main = NSScreen.screens.first else { return false }
         let bounds = CGRect(x: screen.frame.minX, y: main.frame.maxY - screen.frame.maxY, width: screen.frame.width, height: screen.frame.height)
         let bar = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
-        let at = pillPlace(display: bounds, top: bar + (frontIsFullScreen() ? 60 : 8), size: view.pillSize, card: card, points: points)
+        guard let at = pillPlace(display: bounds, top: bar + (frontIsFullScreen() ? 60 : 8), size: view.pillSize, card: card, points: points) else {
+            away = true
+            stop.orderOut(nil)
+            words.orderOut(nil)
+            return false
+        }
+        defer {
+            if away {
+                away = false
+                words.orderFrontRegardless()
+                stop.orderFrontRegardless()
+            }
+        }
         let whole = NSRect(x: at.minX - PillView.around, y: main.frame.maxY - at.maxY - PillView.around, width: view.sizeWithShadow.width, height: view.sizeWithShadow.height)
         guard whole != words.frame else { return false }
         view.setFrameSize(whole.size)
@@ -7139,7 +7179,23 @@ final class Pill {
         return true
     }
 
-    func show(_ who: PillWho, seconds: Double, on display: CGDirectDisplayID?, card: CGRect?) {
+    /// Who uses the screen now, or nobody.
+    func isNow(_ message: [String: Any]) -> [String: Any] {
+        let word = whole(message["number"]) ?? 0, owner = whole(message["owner"]) ?? 0
+        if word > 0, word <= newest { return ["applied": false] }
+        newest = word
+        let stopped = owner > 0 && owner <= stoppedActs.stoppedOwner
+        guard owner > 0, !stopped, let name = text(message["name"]), let seconds = number(message["seconds"]), seconds > 0 else {
+            hide()
+            return ["applied": owner == 0, "stopped": stopped]
+        }
+        self.owner = owner
+        let display = number(message["display"]).map { CGDirectDisplayID($0) }
+        show(PillWho(name: name, color: text(message["color"]) ?? PillWho().color, darkColor: text(message["darkColor"])), seconds: seconds, on: display, card: pillCard(message["card"]))
+        return ["applied": true, "windows": numbers]
+    }
+
+    private func show(_ who: PillWho, seconds: Double, on display: CGDirectDisplayID?, card: CGRect?) {
         if words == nil {
             NSApplication.shared.setActivationPolicy(.accessory)
             NSApplication.shared.finishLaunching()
@@ -7163,7 +7219,7 @@ final class Pill {
         shown = true
         for window in [words, stop].compactMap({ $0 }) {
             window.alphaValue = 0
-            window.orderFrontRegardless()
+            if !away { window.orderFrontRegardless() }
         }
         fade(to: 1)
     }
@@ -7199,11 +7255,18 @@ final class Pill {
         if atOnce { away() } else { fade(to: 0, then: away) }
     }
 
-    /// An act is about to look up or press these places: the pill is off them, on the screen itself too, when this returns.
+    /// The act is over: a pill that found no place is there again.
+    func back() {
+        guard shown, away else { return }
+        points = []
+        place()
+    }
+
+    /// An act is about to look up or press these places: the pill is off them, on the screen itself too, when this returns, or not there at all while it lasts.
     func standClear(of points: [CGPoint]) {
         guard shown else { return }
         self.points = points
-        guard place(), let stop, let main = NSScreen.screens.first else { return }
+        guard place(), !away, let stop, let main = NSScreen.screens.first else { return }
         let wanted = CGPoint(x: stop.frame.minX, y: main.frame.maxY - stop.frame.maxY)
         for _ in 0..<20 {
             let record = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(stop.windowNumber)) as? [[String: Any]])?.first
@@ -7214,14 +7277,17 @@ final class Pill {
 
     private func press() {
         guard shown else { return }
-        stopped = true
-        stoppedActs.stopCurrent()
+        stoppedActs.stoppedOwner = max(stoppedActs.stoppedOwner, owner)
         hide(atOnce: true)
-        tell("stop_pressed")
+        tell("stop_pressed", ["owner": owner])
     }
 
-    /// The client heard of it, or it is another client.
-    func heard() { stopped = false }
+    /// Another client: nobody's sign, and its words count from the beginning.
+    func clear() {
+        hide(atOnce: true)
+        newest = 0
+        stoppedActs.clear()
+    }
 
     private func tick() {
         hearThePerson()
@@ -7589,18 +7655,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     if message["query"] != nil { keepStagedWindow() }
     switch cmd {
     case "pill":
-        guard let name = text(message["name"]), let seconds = number(message["seconds"]), seconds > 0 else {
-            pill.hide()
-            return [:]
-        }
-        let display = number(message["display"]).map { CGDirectDisplayID($0) }
-        pill.show(PillWho(name: name, color: text(message["color"]) ?? PillWho().color, darkColor: text(message["darkColor"])), seconds: seconds, on: display, card: pillCard(message["card"]))
-        return ["windows": pill.numbers]
+        return pill.isNow(message)
     case "pill_card":
         pill.cardIs(pillCard(message["card"]))
-        return [:]
-    case "stop_heard":
-        pill.heard()
         return [:]
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
@@ -8034,9 +8091,7 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     let asked = (message["id"] as? NSNumber)?.intValue
     do {
         lastActHow = nil
-        stoppedActs.current = asked
-        stoppedActs.onScreen = cmd == "screen_input"
-        if pill.stopped, cmd == "screen_input" { try fail("stopped", "The person pressed Stop.") }
+        stoppedActs.begin(asked, cmd == "screen_input" ? whole(message["owner"]) : nil)
         result = try await handle(message)
         if let how = lastActHow { result?["how"] = how }
     } catch let error as DriverError {
@@ -8044,6 +8099,8 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     } catch {
         failure = ["code": "driver_error", "message": error.localizedDescription]
     }
+    stoppedActs.end(asked)
+    if cmd == "screen_input" { pill.back() }
     if actBehind?.until == .infinity { actBehind?.until = ProcessInfo.processInfo.systemUptime + 1 }
     var timing: [String: Any]? = nil
     if timingReplies || traceCachedOn {
@@ -8342,8 +8399,7 @@ if let path = socketPath {
             CFRunLoopPerformBlock(mainLoop, mainMode) {
                 clientGeneration += 1
                 outputFd = -1
-                pill.hide(atOnce: true)
-                pill.heard()
+                pill.clear()
                 close(client)
                 releaseTask = Task { @MainActor in
                     _ = try? await handle(["cmd": "release_keys"])

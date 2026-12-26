@@ -63,8 +63,9 @@ export function createDesktopBackend({ platform, client, combo }) {
     async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
       return act("scroll", { query: app.id, windowRef, x, y, direction, clicks, pages, elementIndex });
     },
-    async typeText({ app, text }) { return act("type_text", { query: app.id, text }, 60000); },
-    async pressKey({ app, key, duration }) { return act("press_key", { query: app.id, combo: chord(key), duration }); },
+    // `keys`: whose the person's keyboard is while the app has to come forward for it (../sky.mjs).
+    async typeText({ app, text, keys }) { return act("type_text", { query: app.id, text, keys }, 60000); },
+    async pressKey({ app, key, duration, keys }) { return act("press_key", { query: app.id, combo: chord(key), duration, keys }); },
     async setValue({ app, elementIndex, value }) { return act("set_value", { query: app.id, elementIndex, value }); },
     async selectText({ app, elementIndex, text, prefix, suffix, selectionType }) {
       return act("select_text", { query: app.id, elementIndex, text, prefix, suffix, selectionType });

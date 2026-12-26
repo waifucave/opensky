@@ -1,3 +1,5 @@
+import { SkyError } from "./errors.mjs";
+
 // The pill at the top of the screen that says who is using this computer, with its Stop. The driver draws it (backend.pill); here is who it names, for
 // how long, and what the person's press on Stop means.
 
@@ -11,6 +13,8 @@ export const STOPPED_NOTICE = "notifications/opensky/screen-stopped";
 export const ENDED_NOTICE = "notifications/opensky/screen-ended";
 /** How long it stays after the call that used the screen is over. */
 export const PILL_SECONDS = 30;
+/** After typing or a key in an attached app that needed the person's keyboard: long enough to read it, and to press Stop. */
+export const KEYS_SECONDS = 3;
 /** While a call holds the screen the driver isn't told an end. */
 export const HELD_SECONDS = 24 * 3600;
 export const PRESSED_STOP = "The person pressed Stop on the screen. What ran ended where it stood: some of it may be done, the rest is not. Do nothing more on this computer, and wait for what they say next.";
@@ -29,45 +33,73 @@ export function cardOf(value) {
   return place && ["x", "y", "width", "height"].every((key) => Number.isFinite(place[key])) ? { x: place.x, y: place.y, width: place.width, height: place.height } : null;
 }
 
+/** One owner at a time, or none, and every change of it has a higher number than all before, also than an earlier server's: a driver keeps the newest it
+ *  heard and ignores what is older. An owner is a session from its first claim until it ends, is stopped, or another session claims; it has a number of its
+ *  own (`owner`), which its acts carry and which the driver says back with a press on Stop. A driver refuses the acts and the drawing of an owner that was
+ *  stopped by itself, without a word from here. */
 export function createPill(backend, { now = Date.now } = {}) {
-  // Who used the screen last comes last. A driver that draws no pill has no `pill`.
-  const users = new Map();
+  let newest = 0;
+  let current = null;
   let card = null;
-  // Nothing an agent does waits for the pill or fails because of it.
-  const draw = (state) => { Promise.resolve(backend.pill?.(state)).catch(() => {}); };
-  const last = () => [...users].findLast(([, one]) => one.until > now());
-  const show = ([, one]) => draw({ ...one.who, seconds: one.until === Infinity ? HELD_SECONDS : (one.until - now()) / 1000, ...(one.display == null ? {} : { display: one.display }), ...(card ? { card } : {}) });
+  /** Whose each owner's number is, for as long as a press on their sign can still mean them. */
+  const owners = new Map();
+  const next = () => { newest = Math.max(newest + 1, now()); return newest; };
+
+  // What there is now, told to the driver and confirmed. That there is nobody has to be known, so it is said again when no answer came; a driver that has
+  // gone took its sign along, and none is started to hear that.
+  async function say() {
+    const number = newest;
+    const state = current ? { owner: current.owner, ...current.who, seconds: current.until === Infinity ? HELD_SECONDS : Math.max(0, current.until - now()) / 1000,
+      ...(current.display == null ? {} : { display: current.display }), ...(card ? { card } : {}) } : {};
+    for (let turn = 0; ; turn += 1) {
+      try {
+        return await backend.pill?.({ number, ...state });
+      } catch (error) {
+        // An act goes on without a sign that can't be drawn, as before there was one.
+        if (current || newest !== number || turn === 2) return undefined;
+      }
+    }
+  }
+  const change = (one) => { current = one; next(); return say(); };
+  const over = (one) => one.until !== Infinity && one.until <= now();
+
   return {
-    used(session, meta, display) {
-      const one = { who: whoOf(meta), until: Infinity, display };
-      users.delete(session);
-      users.set(session, one);
-      show([session, one]);
+    /** The screen is this call's from here on. Resolves once the driver knows it, to the number its acts carry; a call that is over claims nothing. */
+    async claim(call, display) {
+      if (call.stopped) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
+      if (current?.call === call && current.until === Infinity && (display == null || display === current.display)) return current.owner;
+      const same = current && current.session === call.session && !over(current) ? current : null;
+      const owner = same?.owner ?? next();
+      owners.set(owner, call.session);
+      // (The last ones are enough: a press comes back within moments.)
+      if (owners.size > 100) owners.delete(owners.keys().next().value);
+      const said = await change({ owner, session: call.session, call, who: whoOf(call.meta), until: Infinity, before: same?.until ?? 0, display: display ?? same?.display });
+      if (said?.stopped === true || call.stopped) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
+      return owner;
     },
-    /** Its call is over: another session may take the screen now. The name stays a while, for the next call of the same turn. */
-    letGo(session) {
-      const one = users.get(session);
-      if (!one || one.until !== Infinity) return;
-      one.until = now() + PILL_SECONDS * 1000;
-      if (last()?.[0] === session) show([session, one]);
+    /** The call has let the screen go: another session may take it now. The name stays a while, for the next call of the same turn. */
+    letGo(call, seconds = PILL_SECONDS) {
+      if (current?.call !== call || current.until !== Infinity) return;
+      const before = current.before === Infinity ? 0 : current.before;
+      void change({ ...current, call: null, until: Math.max(before, now() + seconds * 1000) });
     },
     ended(session) {
-      const shown = last();
-      if (!users.delete(session) || shown?.[0] !== session) return;
-      const next = last();
-      if (next) show(next);
-      else draw(null);
+      for (const [owner, whose] of owners) if (whose === session) owners.delete(owner);
+      if (current?.session === session) void change(null);
     },
+    /** The driver is gone, and what it showed with it. A later one begins with nobody. */
+    lost() { if (current) void change(null); },
     card(place) {
       card = place;
-      if (last()) Promise.resolve(backend.pillCard?.(place)).catch(() => {});
+      if (current) Promise.resolve(backend.pillCard?.(place)).catch(() => {});
     },
-    /** Whose work the person stopped; nobody's, when it was over already. */
-    pressed() {
-      const shown = last();
-      if (!shown) return undefined;
-      users.delete(shown[0]);
-      return { session: shown[0] };
+    /** Whose work the person stopped, by the number of the sign they pressed; undefined when that use is over. */
+    pressed(owner) {
+      if (!owners.has(owner)) return undefined;
+      const session = owners.get(owner);
+      owners.delete(owner);
+      if (current?.owner === owner) void change(null);
+      return { session };
     },
   };
 }

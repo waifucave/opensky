@@ -31,7 +31,7 @@ const lines = () => readFileSync(file, "utf8").trim().split("\n").filter(Boolean
 const now = () => lines().at(-1);
 const helper = new DriverClient(driverCommand[0], driverCommand.slice(1));
 const heard = [];
-helper.onEvent = (event) => heard.push([event, Date.now()]);
+helper.onEvent = (event, message) => heard.push([event, message.owner]);
 const until = async (done, ms = 5000) => { const end = Date.now() + ms; while (Date.now() < end) { if (done()) return true; await sleep(20); } return false; };
 const photo = (name) => { const to = path.join(out, `${name}.png`); if (mac) execFileSync("screencapture", ["-x", "-t", "png", to]); else person("photo", to); return to; };
 const MAPLE = { name: "Maple", color: "#D15F0C" };
@@ -42,8 +42,13 @@ try {
   console.log(`pill: the display ${JSON.stringify(display)}`);
   const from = lines().length - 1;
   // Linux has one window, and says where Stop is in it.
-  const shows = async (who) => { const said = await helper.request("pill", who); stopIn = said.stop; return said.windows; };
+  // Every word about it has a higher number, and an owner their own, whom an act names (src/pill.mjs).
+  let word = 0, owner = 7;
+  const shows = async (who) => { const said = await helper.request("pill", { number: ++word, owner, ...who }); stopIn = said.stop; return said.windows; };
   let stopIn;
+  const seenHere = process.env.COMPOSITOR === "without";
+  const picture = async (name, area) => { const to = path.join(out, `${name}.png`); const said = await helper.request("screen_picture", { display: area ? { ...display, area } : display, path: to }); return { to, sign: said.sign }; };
+  const bare = !mac && !windows ? await picture("bare") : null;
   let numbers = await shows({ ...MAPLE, seconds: 60 });
   await sleep(1500);
   console.log(`pill: its windows ${JSON.stringify(numbers)}`);
@@ -72,6 +77,23 @@ try {
     const picture = await helper.request("screen_picture", { display: place, path: path.join(out, `agent-${name.length}.${mac ? "jpeg" : "png"}`) });
     const rgb = picture.path ? JSON.parse(person("pixel", picture.path, ...at, display.width)) : [];
     check(name, picture.path !== undefined && !orange(rgb), picture.error ?? rgb);
+  }
+
+  // X11: what lies under it is there point for point, its Stop's place too, whole and cut out; on the desktop's bare ground nobody has it, and that is said.
+  if (bare) {
+    const place = home.words;
+    if (!seenHere) {
+      const same = (one, x, y) => Number(person("differs", bare.to, one.to, place.x, place.y, place.width, place.height, x, y));
+      const whole = await picture("under"), cut = await picture("under-cut", { x: place.x - 10, y: 0, width: place.width + 20, height: 120 });
+      check("the agent's picture has under it just what is there", whole.sign === undefined && same(whole, 0, 0) === 0, whole.sign ?? same(whole, 0, 0));
+      check("and so has a cut-out area", cut.sign === undefined && same(cut, place.x - 10, 0) === 0, cut.sign ?? same(cut, place.x - 10, 0));
+    }
+    await helper.request("pill_card", { card: { x: display.width / 2 - 200, y: 0, width: 400, height: Math.round(display.height * 0.7) } });
+    await sleep(300);
+    const low = await picture("on-the-ground");
+    check("over the desktop's bare ground its place is said", low.sign?.[1] > display.height * 0.6, low.sign);
+    await helper.request("pill_card", {});
+    await sleep(200);
   }
 
   let before = now().presses;
@@ -105,12 +127,12 @@ try {
 
   await sleep(1000);
   const began = Date.now();
-  const act8 = { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 };
+  const act8 = { owner, kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 };
   const long = helper.request("screen_input", act8).then(() => Date.now(), () => Date.now());
   await sleep(900);
   person("click", ...onStop);
   const pressedAt = Date.now();
-  check("the person's press on Stop is heard while an act runs", await until(() => heard.length === 1, 4000), heard);
+  check("the person's press on Stop is heard while an act runs, and whose it was", await until(() => heard.length === 1, 4000) && heard[0][1] === owner, heard);
   const ended = await long;
   check("the act that ran ends at once", ended - pressedAt < 1000 && ended - began < 6000, { afterThePress: ended - pressedAt, whole: ended - began });
   await sleep(200);
@@ -118,11 +140,15 @@ try {
   check("the press took no keys from the window in front", now().key && now().active);
   await sleep(1000);
   before = now().presses;
-  const refused = await helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 }).catch((error) => error);
-  check("nothing more is pressed until the client says that it heard", refused?.code === "stopped" && now().presses === before, refused?.code);
-  await helper.request("stop_heard");
-  await helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 });
-  check("and then it works again", await until(() => now().presses === before + 1));
+  const refused = await helper.request("screen_input", { owner, kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 }).catch((error) => error);
+  check("nothing more is pressed for that one", refused?.code === "stopped" && now().presses === before, refused?.code);
+  const again = await helper.request("pill", { number: ++word, owner, ...MAPLE, seconds: 60 });
+  check("nor are they named again", again.stopped === true && JSON.parse(person("windows", ...numbers)).length === 0, again);
+  owner = 8;
+  const older = await helper.request("pill", { number: 1, owner, ...MAPLE, seconds: 60 });
+  check("an older word changes nothing", older.applied === false && JSON.parse(person("windows", ...numbers)).length === 0, older);
+  await helper.request("screen_input", { owner, kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 });
+  check("the next one works", await until(() => now().presses === before + 1));
 
   numbers = await shows({ name: "MOSS", color: "#1767D2", seconds: 1.5 });
   await sleep(600);

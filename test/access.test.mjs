@@ -565,6 +565,26 @@ const withSmall = (steps, run, capabilities = ASIDE) => {
     await run(mcp, { asides, pictures });
   });
 };
+/** The app in front with its numbered controls, and over them the host's window until it steps aside (`steps`). */
+const covered = (steps, run) => {
+  let mcp, over = false;
+  const asides = [];
+  return using({ capabilities: ASIDE, reply: async (params) => {
+    const request = params._meta[ACCESS_META];
+    if (request.kind !== "aside") return "allow";
+    if (request.points) { asides.push(request); if (steps) over = false; }
+    return { action: "accept", content: {} };
+  } }, async (made) => {
+    mcp = made;
+    mcp.backend.configure("Notes", { isRunning: true });
+    mcp.backend.screen.front = "Notes";
+    const at = mcp.backend.screenAppAt;
+    mcp.backend.screenAppAt = async (place) => (over ? { id: "com.waifucave.moss.code", displayName: "MOSS Code" } : at(place));
+    const read = mcp.backend.tree;
+    mcp.backend.tree = async (...args) => { const tree = await read(...args); over = true; return tree; };
+    await run(mcp, asides);
+  });
+};
 const SMALL_AT = { screenX: 400, screenY: 300, width: 380, height: 280 };
 
 test("the host's small window is left out of a picture of the screen, by its number", () => withSmall(true, async (mcp, { asides, pictures }) => {
@@ -592,6 +612,21 @@ test("both hold for an area cut out of the display: its picture leaves the small
   assert.deepEqual(asides.at(-1).points, [[495, 390]]);
   assert.deepEqual(mcp.events("screen").map((event) => [event.x, event.y, event.app]), [[495, 390, null]]);
 }));
+
+test("a numbered control under the small window: it steps aside, and the control is looked up again; a click, a scroll and a drag that ends there", async () => {
+  for (const act of ["click(2)", "scroll(2, 'down')", "drag([600, 50], 2)"]) await covered(true, async (mcp, asides) => {
+    const did = await mcp.js(`await cua.screen.getState(); await cua.screen.${act}`);
+    assert.equal(did.error, false, `${act}: ${did.text.slice(-200)}`);
+    assert.equal(asides.length, 1);
+    assert.equal(asides[0].points.length, act.startsWith("drag") ? 2 : 1);
+    assert.equal(mcp.events("screen").length, 1);
+  });
+  // One that stays, and another app's window: nothing is done.
+  await covered(false, async (mcp) => {
+    assert.match((await mcp.js("await cua.screen.getState(); await cua.screen.click(2)")).text, /Something else covers that element now/);
+    assert.equal(mcp.events("screen").length, 0);
+  });
+});
 
 test("a window of the host's that stays where it is remains off limits, and so it does for a host that takes no such word", async () => {
   await withSmall(false, async (mcp) => {

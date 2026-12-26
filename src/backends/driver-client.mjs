@@ -72,7 +72,7 @@ export class DriverClient {
       } catch {
         return;
       }
-      if (message.event) { this.onEvent?.(message.event); return; }
+      if (message.event) { this.onEvent?.(message.event, message); return; }
       const pending = this.pending.get(message.id);
       if (!pending) return;
       this.pending.delete(message.id);
@@ -85,9 +85,13 @@ export class DriverClient {
         pending.reject(new SkyError("driver_exited", `Driver exited (${code}): ${this.stderr}`));
       }
       this.pending.clear();
+      if (this.child !== child) return;
       this.child = null;
+      this.onLost?.();
     });
   }
+
+  get connected() { return this.child !== null; }
 
   /** The requests without an answer yet, by id. */
   waiting() {
@@ -148,14 +152,16 @@ export async function stopActs(client) {
   if (acts.length) await client.request("stop_act", { acts });
 }
 
-/** The pill that says who is using this computer (../pill.mjs), for a driver that draws one; null takes it away. */
+/** The pill that says who is using this computer (../pill.mjs), for a driver that draws one. */
 export function pillOf(client) {
   return {
-    async pill(state) { return client.request("pill", state ?? {}); },
-    async pillCard(card) { return client.request("pill_card", card ? { card } : {}); },
-    /** `fn` runs when the person pressed the pill's Stop. The driver does nothing more on the screen until `stopHeard`. */
-    onStopPressed(fn) { client.onEvent = (event) => { if (event === "stop_pressed") fn(); }; },
-    async stopHeard() { return client.request("stop_heard"); },
+    // That nobody uses the screen is no reason to start a driver: one that isn't there shows nothing.
+    async pill(state) { return state.owner || client.connected ? client.request("pill", state) : { applied: true }; },
+    async pillCard(card) { return client.connected ? client.request("pill_card", card ? { card } : {}) : {}; },
+    /** `fn(owner)` runs when the person pressed the pill's Stop, with the number of the one it named. */
+    onStopPressed(fn) { client.onEvent = (event, message) => { if (event === "stop_pressed") fn(message.owner); }; },
+    /** `fn` runs when the driver has gone, before any request that waited for it hears so. */
+    onDriverLost(fn) { client.onLost = fn; },
   };
 }
 
@@ -262,6 +268,8 @@ export class SocketClient {
     }
   }
 
+  get connected() { return this.socket !== null; }
+
   ensure() {
     if (this.socket) return Promise.resolve(this.socket);
     if (!this.connecting) {
@@ -293,7 +301,7 @@ export class SocketClient {
       } catch {
         return;
       }
-      if (message.event) { this.onEvent?.(message.event); return; }
+      if (message.event) { this.onEvent?.(message.event, message); return; }
       const pending = mine.get(message.id);
       if (!pending) return;
       mine.delete(message.id);
@@ -303,7 +311,7 @@ export class SocketClient {
     });
     socket.on("error", () => {});
     socket.on("close", () => {
-      if (this.socket === socket) this.socket = null;
+      if (this.socket === socket) { this.socket = null; this.onLost?.(); }
       for (const pending of mine.values()) {
         pending.reject(new SkyError("driver_dropped", "The OpenSky helper connection dropped"));
       }

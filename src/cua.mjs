@@ -69,6 +69,17 @@ export function createDispatch(sky, hooks = {}) {
   /** What an app was called, by the name a caller used for it. */
   const met = new Map();
 
+  // An attached app that takes text or a key in no other way comes forward and has the person's keyboard: the screen is this call's own for that long.
+  sky.takeKeyboard = () => (hooks.signs?.() ? async (display) => {
+    const release = hooks.holdKeyboard();
+    try {
+      return { owner: await hooks.claimScreen(display), release };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  } : null);
+
   async function openBrowserSession(name) {
     if (!browserSessions.has(name)) browserSessions.set(name, await hooks.openBrowser(name));
     return browserSessions.get(name);
@@ -613,6 +624,11 @@ export function createDispatch(sky, hooks = {}) {
     return answer ?? { there: false, window: null };
   }
 
+  // Who uses the screen is said on it, where the host wants that: the call claims it before an act, and once a look has succeeded.
+  async function claimScreen(display) {
+    return hooks.signs?.() ? hooks.claimScreen(display) : undefined;
+  }
+
   async function screenCall(args) {
     const method = args.method;
     const payload = args.payload ?? {};
@@ -628,7 +644,7 @@ export function createDispatch(sky, hooks = {}) {
         if (front) await hooks.useApps?.([front.id], "read");
         sky.refuseStopped();
         const state = await sky.screen_state(front, view);
-        hooks.usesScreen?.(session, sky.screenDisplay);
+        await claimScreen(sky.screenDisplay);
         return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
       }
       if (method === "getScreenshot") {
@@ -646,22 +662,27 @@ export function createDispatch(sky, hooks = {}) {
         const { id, caption: says } = shot.publish();
         // Where the system can't leave OpenSky's sign out of a picture: where it stands, and how to see what is under it.
         const caption = shot.sign ? `${says ?? ""}Your own sign covers [${shot.sign}]. To see under it, move the pointer there and look again.\n` : says;
-        hooks.usesScreen?.(session, sky.screenDisplay);
+        await claimScreen(sky.screenDisplay);
         const emits = caption ? [{ type: "text", text: caption }, { type: "image", ...image }] : [{ type: "image", ...image }];
         return { value: caption ? { ...image, view: id, caption } : image, emits: payload.emit === false ? [] : emits };
       }
       if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown screen method ${method}`);
-      let act = await sky.screenAct(method, payload);
-      // The host's small window may stand there: it steps aside, and what lies there then is looked up anew.
-      if (Number.isFinite(act.x) && act.landsIn.some(isOffLimits)) {
-        const points = [[act.x, act.y], ...(Number.isFinite(act.toX) ? [[act.toX, act.toY]] : [])];
+      // The host's small window may stand there, over a numbered control too: it steps aside, and what lies there then is looked up anew.
+      let act = null, hidden = null;
+      try { act = await sky.screenAct(method, payload); } catch (error) {
+        if (!error?.details?.covered || !isOffLimits(error.details.covered)) throw error;
+        hidden = error;
+      }
+      const points = hidden ? hidden.details.places : [[act.x, act.y], ...(Number.isFinite(act.toX) ? [[act.toX, act.toY]] : [])];
+      if (hidden || (Number.isFinite(act.x) && act.landsIn.some(isOffLimits))) {
         if ((await hostWindow(SCREEN_ACTS.get(method), points)).there) act = await sky.screenAct(method, payload);
+        else if (hidden) throw hidden;
       }
       for (const app of act.landsIn) refuseOffLimits(app);
       await askForeground(SCREEN_ACTS.get(method), act.app);
       await hooks.useApps?.(act.landsIn.map((app) => app.id), "act");
       if (view.revision !== revision) throw new Error("The view changed. Look again.");
-      hooks.usesScreen?.(session, act.display?.id ?? sky.screenDisplay);
+      act.owner = await claimScreen(act.shownOn ?? sky.screenDisplay);
       await sky.screen_input(act);
       hooks.acted?.(callerKey(), FOREGROUND_ID);
       return { value: null };

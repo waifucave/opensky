@@ -25,11 +25,12 @@ class Queues {
   }
 }
 
-/** `letScreenGo(session)`: the call that held the screen is over. */
+/** `letScreenGo(call, keys)`: the call that held the screen is over; `keys`: it held it for the person's keyboard alone, which is given back. */
 export function sharedResources({ letScreenGo } = {}) {
   const queues = new Queues();
   // A driver publishes the latest element table per app, across every caller.
   const published = new Map();
+  // The call that has the screen, for its whole length (`cua.screen`) or while an attached app needs the person's keyboard.
   let screen = null;
   let inputs = 0;
   let releasing = null;
@@ -47,16 +48,34 @@ export function sharedResources({ letScreenGo } = {}) {
     await releasing;
   }
 
+  function takeScreen(call) {
+    if (screen && screen.call !== call) {
+      const label = screen.call.session ? JSON.stringify(screen.call.session) : "(unnamed)";
+      throw new SkyError("screen_busy", "Session " + label + " is using the screen. Try again later.");
+    }
+    screen ??= { call, whole: false, keys: 0 };
+  }
+
   return {
+    /** An attached app needs the person's keyboard: the screen is this call's until the returned function is called. */
+    keyboard(call) {
+      takeScreen(call);
+      const mine = screen;
+      mine.keys += 1;
+      return () => {
+        mine.keys -= 1;
+        if (screen !== mine || mine.whole || mine.keys > 0) return;
+        screen = null;
+        letScreenGo?.(call, true);
+      };
+    },
+
     async dispatch(sky, name, args, invoke) {
       const call = calls.getStore();
       sky.refuseStopped();
       if (name === "screen") {
-        if (screen && screen !== call) {
-          const label = screen.session ? JSON.stringify(screen.session) : "(unnamed)";
-          throw new SkyError("screen_busy", "Session " + label + " is using the screen. Try again later.");
-        }
-        screen = call;
+        takeScreen(call);
+        screen.whole = true;
       }
       const op = { call, sky, name, method: args.method, release: [], apps: [],
         element: [args.payload?.target, args.payload?.from, args.payload?.to].some(Number.isInteger) };
@@ -132,9 +151,9 @@ export function sharedResources({ letScreenGo } = {}) {
           sky.turnEvents.length = 0;
         }
       } finally {
-        if (call && screen === call) {
+        if (call && screen?.call === call) {
           screen = null;
-          letScreenGo?.(call.session);
+          letScreenGo?.(call);
         }
       }
     },

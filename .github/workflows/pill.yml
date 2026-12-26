@@ -46,6 +46,9 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/pill/run.mjs screen
+      - name: Two sessions
+        if: always()
+        run: node scripts/pill/two.mjs two
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -53,6 +56,7 @@ jobs:
           path: |
             screen/*.png
             screen/*.jsonl
+            two/*.jsonl
   linux:
     name: Linux
     runs-on: ubuntu-latest
@@ -72,7 +76,9 @@ jobs:
           openbox >/dev/null 2>&1 &
           if [ "$COMPOSITOR" = with ]; then picom --backend xrender >/dev/null 2>&1 & fi
           sleep 2
-          node scripts/pill/run.mjs screen
+          node scripts/pill/run.mjs screen; one=$?
+          node scripts/pill/two.mjs two; two=$?
+          exit $((one + two))
           S
           xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/session.sh"
         env:

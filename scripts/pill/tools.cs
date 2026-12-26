@@ -28,12 +28,13 @@ static class Tools {
   [STAThread] static void Main(string[] a) {
     SetProcessDPIAware();
     if (a[0] == "stage") {
-      var area = Screen.PrimaryScreen.WorkingArea; bool full = false; string last = "", path = a[1];
+      var area = Screen.PrimaryScreen.WorkingArea; bool full = false, held = false; string last = "", path = a[1];
       var form = new Stage { Text = "Stage", StartPosition = FormStartPosition.Manual, Location = area.Location, Size = new Size(area.Width, area.Height / 2), BackColor = Color.FromArgb(237, 237, 237) };
+      form.KeyPreview = true; form.KeyDown += (s, e) => held = true; form.KeyUp += (s, e) => held = false;
       var timer = new System.Windows.Forms.Timer { Interval = 15 };
       timer.Tick += (s, e) => {
         bool front = GetForegroundWindow() == form.Handle;
-        var now = "{\"active\":" + (front ? "true" : "false") + ",\"key\":" + (front && form.ContainsFocus ? "true" : "false") + ",\"presses\":" + form.Presses + ",\"full\":" + (full ? "true" : "false") + "}";
+        var now = "{\"active\":" + (front ? "true" : "false") + ",\"key\":" + (front && form.ContainsFocus ? "true" : "false") + ",\"presses\":" + form.Presses + ",\"held\":" + (held ? "true" : "false") + ",\"full\":" + (full ? "true" : "false") + "}";
         if (now != last) { last = now; File.AppendAllText(path, now + "\n"); }
         if (File.Exists(path + ".full")) { File.Delete(path + ".full"); form.FormBorderStyle = FormBorderStyle.None; form.Bounds = Screen.PrimaryScreen.Bounds; full = true; }
       };

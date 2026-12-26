@@ -8,7 +8,7 @@ import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
 import { forSystem } from "./text.mjs";
-import { CARD_NOTICE, ENDED_NOTICE, PILL_SECONDS, PRESSED_STOP, STOPPED_NOTICE, cardOf, createPill } from "../pill.mjs";
+import { CARD_NOTICE, ENDED_NOTICE, KEYS_SECONDS, PRESSED_STOP, STOPPED_NOTICE, cardOf, createPill } from "../pill.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
@@ -83,10 +83,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   let elicitSeq = 0;
   const elicitWaiters = new Map();
   const pill = createPill(sky.backend);
-  // The sessions the person stopped on the screen, and until when nothing they ask for is done: until the host says that the session's use is over, or,
-  // for a host that doesn't take the word, a while.
-  const stoppedThere = new Map();
-  const sessionOf = (message) => message.params?._meta?.["moss/session"] ?? null;
+  // The sign is there for a host that takes the word of a press on it, and for no other.
+  const signs = () => takes.stopped === true;
+  // The sessions the person stopped on the screen: nothing they ask for is done until the host says that the session's use is over.
+  const stoppedThere = new Set();
+  const sessionOf = (message) => message.params?._meta?.["moss/session"] || null;
   /** The calls that run or wait in line, by request id. */
   const running = new Map();
   let ask = async () => {
@@ -111,8 +112,9 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     hostTakes: (kind) => takes[kind] === true,
     whenFree: (who) => watch.start(who),
     acted: (session, id) => watch.stop(session, id),
-    usesScreen: (session, meta, display) => pill.used(session ?? null, meta, display),
-    letScreenGo: (session) => pill.letGo(session ?? null),
+    signs,
+    claimScreen: (call, display) => pill.claim(call, display),
+    letScreenGo: (call, keys) => (keys ? pill.letGo(call, KEYS_SECONDS) : pill.letGo(call)),
     accessWaitMs,
   });
   let framing = "content-length";
@@ -131,15 +133,14 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   extensionLink?.onHello(noticeOf);
   extensionLink?.onRelease(() => noticeOf(null));
   sky.overlay = sky.overlay ?? { active: false };
-  sky.backend.onStopPressed?.(() => {
-    const whose = pill.pressed();
-    if (whose) {
-      stoppedThere.set(whose.session, takes.stopped ? Infinity : Date.now() + PILL_SECONDS * 1000);
-      for (const [, call] of running) if (call.session === whose.session) call.stop.abort(PRESSED_STOP);
-      if (takes.stopped) send({ jsonrpc: "2.0", method: STOPPED_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, kind: "stopped", session: whose.session } } } });
-    }
-    Promise.resolve(sky.backend.stopHeard?.()).catch(() => {});
+  sky.backend.onStopPressed?.((owner) => {
+    const whose = pill.pressed(owner);
+    if (!whose) return;
+    stoppedThere.add(whose.session);
+    for (const [, call] of running) if (call.session === whose.session) call.stop.abort(PRESSED_STOP);
+    send({ jsonrpc: "2.0", method: STOPPED_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, kind: "stopped", session: whose.session } } } });
   });
+  sky.backend.onDriverLost?.(() => pill.lost());
   const send = (message) => output.write(encodeMessage(message, framing));
   function askHost(params) {
     const id = elicitSeq++;
@@ -200,8 +201,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return;
     }
     if (moss && message.method === ENDED_NOTICE) {
+      // (Without a name: the one session of a host that names none.)
       const owner = sessionOf(message);
-      if (typeof owner !== "string" || !owner) return;
       session.endScreen(owner);
       stoppedThere.delete(owner);
       pill.ended(owner);
@@ -293,7 +294,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
     }
     if (name === "js") {
-      if ((stoppedThere.get(sessionOf(message)) ?? 0) > Date.now()) return { content: [{ type: "text", text: PRESSED_STOP }], isError: true };
+      if (stoppedThere.has(sessionOf(message))) return { content: [{ type: "text", text: PRESSED_STOP }], isError: true };
       if (args.code === "") {
         return {
           content: [{ type: "text", text: "js expects non-empty JavaScript source" }],
@@ -314,7 +315,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
         timeoutMs: args.timeout_ms,
         meta: callMeta,
         signal,
-      }).finally(() => { if (!moss) pill.letGo(sessionOf(message)); });
+      });
       if (!moss && (evaluated.touched.apps.length || evaluated.touched.browsers.length)) {
         await sky.setOverlay?.(true);
       }
@@ -349,14 +350,14 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     }
     if (name === "js_reset") {
       await session.reset(message.params?._meta?.["moss/session"], signal);
+      // A session without a name can't be told apart from the next one: a reset is its new beginning.
+      if (sessionOf(message) === null && !signal.aborted) stoppedThere.delete(null);
       return { content: [{ type: "text", text: "js kernel reset" }], isError: false };
     }
     if (name === "turn_ended") {
       const key = `${args.session_id}\0${args.turn_id}`;
       if (!finishedTurns.has(key)) {
         finishedTurns.add(key);
-        stoppedThere.delete(sessionOf(message));
-        pill.ended(sessionOf(message));
         await sky.setOverlay?.(false);
         await sky.turnEnded(args);
       }

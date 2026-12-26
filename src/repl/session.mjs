@@ -198,7 +198,9 @@ export async function createReplSession(sky, options = {}) {
     askAside: (request) => options.askAside?.(request),
     whenFree: (who) => options.whenFree?.(who),
     acted: (session, id) => options.acted?.(session, id),
-    usesScreen: (session, display) => options.usesScreen?.(session, sky.currentCallMeta, display),
+    signs: () => options.signs?.() === true,
+    claimScreen: (display) => options.claimScreen(calls.getStore(), display),
+    holdKeyboard: () => options.resources?.keyboard(calls.getStore()),
     ...(moss ? { openBrowser: options.openBrowser ?? owned.open } : {}),
   });
 
@@ -322,6 +324,7 @@ export async function createReplSession(sky, options = {}) {
       // A step the script didn't wait for may still hold a key or a button: it is this call's until it ends, and Stop ends it.
       const own = cell, letGo = () => { void stopActsOf(own); };
       evalOptions.signal?.addEventListener("abort", letGo, { once: true });
+      if (evalOptions.signal?.aborted && !own.ended) letGo();
       try { await afterCell(cell); } finally { evalOptions.signal?.removeEventListener("abort", letGo); }
     };
     let result;
@@ -329,10 +332,20 @@ export async function createReplSession(sky, options = {}) {
       result = await evaluateCell(code, evalOptions, cleanup);
     } finally {
       await cleanup();
+      // Stopped after the script had come to its end: the same as while it ran.
+      if (evalOptions.signal?.aborted && !cell.ended) await startOver(cell);
       cell = null;
     }
-    // Stopped by the person on the screen, however the script itself came to its end.
-    return typeof evalOptions.signal?.reason === "string" ? stoppedResult(result.durationMs, evalOptions.signal) : result;
+    return evalOptions.signal?.aborted ? stoppedResult(result.durationMs, evalOptions.signal) : result;
+  }
+
+  /** What a stopped call leaves: nothing of its runtime, of what it had read, or of the area of the screen it kept. */
+  async function startOver(own) {
+    const dead = worker;
+    worker = null;
+    await dead?.terminate();
+    sky.resetSession(own.session);
+    needsDocs = true;
   }
 
   /** What this call had already sent lets go: a held key or button goes up. */
@@ -362,6 +375,7 @@ export async function createReplSession(sky, options = {}) {
         clock.stop();
         evalOptions.signal?.removeEventListener("abort", stop);
         own.stopped = true;
+        own.ended = true;
         own.abort.abort();
         pending.delete(id);
         const dead = worker;

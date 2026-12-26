@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
-import { ScreenView } from "./screen-view.mjs";
+import { ScreenView, sameDisplay } from "./screen-view.mjs";
 import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
@@ -132,7 +132,7 @@ export class Sky {
     this.clickedFocus?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
-    if (session) this.endScreen(session, "runtime reset");
+    if (session) this.screenViews.get(session)?.clear("runtime reset");
     else for (const view of this.screenViews.values()) view.clear("runtime reset");
     this.screenTree = null;
   }
@@ -520,7 +520,7 @@ export class Sky {
     this.#markAction(app.id);
   }
 
-  // Foreground mode. Keep only the geometry of the last picture, never its pixels.
+  // Foreground mode. Keep only picture geometry, never pixels.
   screenView(session = this.currentCallMeta?.["moss/session"]) {
     const key = typeof session === "string" && session ? session : null;
     if (!this.screenViews.has(key)) this.screenViews.set(key, new ScreenView());
@@ -530,8 +530,8 @@ export class Sky {
   endScreen(session, reason = "screen use ended") {
     const view = this.screenViews.get(session);
     if (!view) return;
-    view.clear(reason);
-    if (!view.numbered) this.screenViews.delete(session);
+    view.end(reason);
+    if (!view.notice) this.screenViews.delete(session);
     if (view === this.screenTree?.view) this.screenTree = null;
   }
 
@@ -622,9 +622,14 @@ export class Sky {
   async screenAct(method, payload) {
     const act = { kind: method };
     const view = this.screenView();
-    const frame = view.frame;
+    const frames = [];
+    const point = (target) => {
+      const at = this.#screenPoint(target, view);
+      if (at.frame) frames.push(at.frame);
+      return at;
+    };
     if (method === "click" || method === "move" || method === "scroll") {
-      const at = this.#screenPoint(payload.target, view);
+      const at = point(payload.target);
       act.x = at.x;
       act.y = at.y;
       if (at.appId) act.elementApp = at.appId;
@@ -637,8 +642,8 @@ export class Sky {
       act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
       if (payload.key) act.modifiers = payload.key;
     } else if (method === "drag") {
-      const from = this.#screenPoint(payload.from, view);
-      const to = this.#screenPoint(payload.to, view);
+      const from = point(payload.from);
+      const to = point(payload.to);
       Object.assign(act, { x: from.x, y: from.y, toX: to.x, toY: to.y });
     } else if (method === "scroll") {
       act.direction = DIRECTIONS.get(payload.direction);
@@ -658,10 +663,12 @@ export class Sky {
       act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
     }
     const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
-    const usesPicture = method === "drag" ? Array.isArray(payload.from) || Array.isArray(payload.to) : Array.isArray(payload.target);
-    if (!onKeys && usesPicture) {
-      act.display = frame.display;
-      Object.defineProperty(act, "checkView", { value: () => view.check(frame) });
+    if (frames.length) {
+      act.display = frames[0].display;
+      if (frames.length === 2 && !sameDisplay(frames[1].display, act.display)) {
+        Object.defineProperty(act, "spansDisplays", { value: true });
+      }
+      Object.defineProperty(act, "checkView", { value: () => frames.forEach((frame) => view.check(frame)) });
     }
     act.app = onKeys ? await this.screenFront() : await this.backend.screenAppAt({ x: act.x, y: act.y });
     if (act.elementApp && act.app?.id !== act.elementApp) {
@@ -684,6 +691,11 @@ export class Sky {
   // act waits a little and then gives up, with nothing done.
   async screen_input(act) {
     const send = async () => {
+      if (act.spansDisplays) {
+        const info = await this.backend.screenInfo();
+        this.refuseStopped();
+        this.screenView().checkLayout(info.displays);
+      }
       act.checkView?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
       const saved = await this.backend.clipboardGet();

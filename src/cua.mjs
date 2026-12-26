@@ -608,7 +608,11 @@ export function createDispatch(sky, hooks = {}) {
       hooks.acted?.(callerKey(), FOREGROUND_ID);
       return { value: null };
     } catch (error) {
-      if (error?.code === "display_changed") view.clear("display changed");
+      if (error?.code === "display_changed") {
+        // An older picture can be on a different display from the current lock.
+        const info = await sky.backend.screenInfo().catch(() => null);
+        view.checkLayout(info?.displays ?? []);
+      }
       if (method === "getScreenshot" && (error?.code === "access_refused" || error?.code === "access_pending")) {
         sky.endScreen(session, "access ended");
       }

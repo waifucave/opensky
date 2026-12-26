@@ -676,3 +676,21 @@ test("Stop releases the current lock, even with the next picture still in flight
   assert.equal((await screenPicture(mcp)).size.width, 800);
   assert.equal(mcp.events("screen").length, 0);
 }));
+
+test("a display replaced during approval invalidates even a formerly unnumbered point", async () => {
+  let display;
+  await using({ reply: (params) => {
+    if (params._meta[ACCESS_META].action === "click") display.id = "new";
+    return { action: "accept" };
+  } }, async (mcp) => {
+    display = mcp.backend.screen.displays[0];
+    display.id = "old";
+    await screenPicture(mcp);
+    assert.match((await mcp.js("await cua.screen.click([10,20])")).text, /Display changed/);
+    const fresh = await screenPicture(mcp);
+    assert.match(fresh.text, /Whole display 0/);
+    assert.equal((await mcp.js("await cua.screen.click([10,20])")).error, true);
+    assert.equal(mcp.events("screen").length, 0);
+    assert.equal((await mcp.js("await cua.screen.click([10,20," + fresh.id + "])")).error, false);
+  });
+});

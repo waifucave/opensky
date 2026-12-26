@@ -593,7 +593,6 @@ export class Sky {
     const image = await this.backend.screenPicture({ display, path: file });
     if (image?.error) return { url: null, error: image.error };
     if (image?.bytes) await writeFile(file, image.bytes);
-    this.screenPlace = display;
     return {
       url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height,
       publish: () => { this.refuseStopped(); return plan.publish(image); },

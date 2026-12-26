@@ -39,6 +39,7 @@ export class ScreenView {
 
   clear(reason) {
     if (this.lock) this.notice = "Area unlocked (" + reason + "). ";
+    if (reason === "display changed") this.numbered = true;
     this.lock = null;
     this.frame = null;
     this.revision++;
@@ -53,7 +54,6 @@ export class ScreenView {
 
   checkLayout(displays) {
     if (this.frame && !sameDisplay(this.frame.display, displays[this.frame.index])) {
-      this.numbered = true;
       this.clear("display changed");
     }
   }
@@ -66,7 +66,6 @@ export class ScreenView {
     const display = displays[index];
     if (!Number.isInteger(index) || !display) throw new SkyError("no_display", "There is no display " + index + ", counted from 0");
     if (this.frame && this.frame.index !== index) {
-      this.numbered = true;
       this.clear("display changed");
     }
     const crop = area === undefined ? this.lock?.area : area === null ? null : rectangle(area, display);

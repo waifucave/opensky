@@ -135,8 +135,7 @@ export class Sky {
     this.unanswered?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
-    if (session) this.screenViews.get(session)?.clear("runtime reset");
-    else for (const view of this.screenViews.values()) view.clear("runtime reset");
+    this.screenViews.get(session ?? null)?.clear("runtime reset");
     this.screenTree = null;
   }
 
@@ -755,9 +754,9 @@ export class Sky {
     await Promise.allSettled([...this.acting]);
   }
 
-  async turnEnded(payload = {}) {
+  async turnEnded(payload = {}, { releaseKeys = true } = {}) {
     this.turnEvents.push({ ...payload, at: this.now() });
-    await this.backend.releaseKeys?.();
+    if (releaseKeys) await this.backend.releaseKeys?.();
     if (this.clipboardDirty) {
       await this.backend.clipboardSet(this.clipboardDirty);
       this.clipboardDirty = null;

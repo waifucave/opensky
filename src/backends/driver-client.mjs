@@ -3,6 +3,7 @@ import net from "node:net";
 import readline from "node:readline";
 import { performance } from "node:perf_hooks";
 import { SkyError } from "../errors.mjs";
+import { calls } from "../repl/shared.mjs";
 
 // Measurement hook. A client whose `onReply` is a function calls it once per reply with
 // { cmd, ms, parseMs, bytes, timing }: the round trip seen here, the JSON.parse time of the
@@ -93,6 +94,8 @@ export class DriverClient {
   }
 
   request(cmd, params = {}, timeoutMs = 20000) {
+    const call = calls.getStore();
+    if (call?.stopped && ACTS.has(cmd)) return Promise.reject(new SkyError("stopped", "This call was stopped."));
     this.start();
     const id = this.nextId;
     this.nextId += 1;
@@ -103,6 +106,7 @@ export class DriverClient {
       }, timeoutMs);
       this.pending.set(id, {
         cmd,
+        call,
         sentAt: typeof this.onReply === "function" ? performance.now() : null,
         resolve: (value) => {
           clearTimeout(timer);
@@ -129,7 +133,8 @@ const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_
 
 /** The acts a driver still works on let go: a held key or button goes up, and the rest of a long text is not typed. */
 export async function stopActs(client) {
-  const acts = [...client.waiting()].filter(([, one]) => ACTS.has(one.cmd)).map(([id]) => id);
+  const call = calls.getStore();
+  const acts = [...client.waiting()].filter(([, one]) => ACTS.has(one.cmd) && (!call || call === one.call)).map(([id]) => id);
   if (acts.length) await client.request("stop_act", { acts });
 }
 
@@ -285,7 +290,9 @@ export class SocketClient {
   }
 
   attempt(cmd, params, timeoutMs) {
+    const call = calls.getStore();
     return this.ensure().then((socket) => {
+      if (call?.stopped && ACTS.has(cmd)) throw new SkyError("stopped", "This call was stopped.");
       const id = this.nextId;
       this.nextId += 1;
       return new Promise((resolve, reject) => {
@@ -295,6 +302,7 @@ export class SocketClient {
         }, timeoutMs);
         socket.pendingOwn.set(id, {
           cmd,
+          call,
           sentAt: typeof this.onReply === "function" ? performance.now() : null,
           resolve: (value) => {
             clearTimeout(timer);

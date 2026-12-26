@@ -233,7 +233,7 @@ test("a js call drives a tab on the browser attach: open, snapshot, act, picture
   }
 });
 
-test("two sessions share one browser runtime but only ever see and drive their own tabs", async () => {
+test("two script runtimes share a browser listener but only ever see and drive their own tabs", async () => {
   // MOSS serves every session from this one server process, so both sessions reach the same runtime
   // (opened once, one listener) while each tab belongs to the session that opened it.
   const made = [];
@@ -258,7 +258,7 @@ test("two sessions share one browser runtime but only ever see and drive their o
     const a = await jsAs("s_a", "const browser = await cua.browsers.get(\"extension\");\nconst tabA = await browser.tabs.new(\"https://a.example/\");\nnodeRepl.write(await tabA.snapshot());");
     assert.equal(a.result.isError, false, textOf(a));
     assert.match(textOf(a), /in tab 1/);
-    const b = await jsAs("s_b", "const tabB = await browser.tabs.new(\"https://b.example/\");\nnodeRepl.write(await tabB.snapshot());\nnodeRepl.write(JSON.stringify((await cua.listTabs()).map((t) => t.id)));");
+    const b = await jsAs("s_b", "const browser = await cua.browsers.get(\"extension\");\nconst tabB = await browser.tabs.new(\"https://b.example/\");\nnodeRepl.write(await tabB.snapshot());\nnodeRepl.write(JSON.stringify((await cua.listTabs()).map((t) => t.id)));");
     assert.equal(b.result.isError, false, textOf(b));
     assert.match(textOf(b), /in tab 2/);
     assert.deepEqual(opened, ["extension"], "one runtime for both sessions, opened once");
@@ -267,10 +267,14 @@ test("two sessions share one browser runtime but only ever see and drive their o
     const bTabs = JSON.parse(textOf(bLists).trim());
     assert.equal(bTabs.length, 1);
     assert.match(bTabs[0].url, /b\.example/);
-    const bSteals = await jsAs("s_b", "await tabA.snapshot()");
+    const names = await jsAs("s_b", "nodeRepl.write(typeof tabA)");
+    assert.equal(textOf(names), "undefined");
+    const aId = textOf(await jsAs("s_a", "nodeRepl.write(tabA.id)"));
+    assert.notEqual(aId, bTabs[0].id);
+    const bSteals = await jsAs("s_b", `await (await cua.getTab(${JSON.stringify(aId)})).snapshot()`);
     assert.equal(bSteals.result.isError, true);
     assert.match(textOf(bSteals), /Tab not found/);
-    const bGets = await jsAs("s_b", "await cua.getTab(tabA.id)");
+    const bGets = await jsAs("s_b", `await cua.getTab(${JSON.stringify(aId)})`);
     assert.equal(bGets.result.isError, true);
     assert.match(textOf(bGets), /Tab not found/);
     const aStill = await jsAs("s_a", "nodeRepl.write(await tabA.snapshot());");
@@ -659,8 +663,7 @@ test("Codex mode is unchanged: no level texts, and the guide ignores moss/level"
 });
 
 test("every session's tool list carries the whole guide, not only the first reply", async () => {
-  // One server process serves every session and only its first call gets the guide in the reply; the description is
-  // what a later session reads.
+  // The tool list carries the guide even when the session's first call has already shown it.
   const mcp = await connect();
   try {
     await mcp.js("nodeRepl.write('first')");

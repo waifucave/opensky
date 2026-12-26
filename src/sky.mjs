@@ -106,8 +106,6 @@ export class Sky {
     this.screenViews = new Map();
     /** The display the last picture or reading of the screen was of, by the driver's id. */
     this.screenDisplay = undefined;
-    /** Before an act on an attached app at these points of the screen: what the host keeps above the others steps aside (cua.mjs). */
-    this.makeWay = async () => {};
   }
 
   setPolicyHook(hook) {
@@ -389,7 +387,6 @@ export class Sky {
     const point = accessibilityOnly ? { screenX: 0, screenY: 0, windowRef: app.windowRef } : this.#point(app, args, true);
     const target = this.#observation(app, point.windowRef, look,
       ["click", point.x, point.y, args.element_index, button, count, args.key, args.duration]);
-    if (!accessibilityOnly) await this.makeWay("click", [[point.screenX, point.screenY]]);
     const seen = await this.#unlessPerson(() => this.backend.click({
       app,
       windowRef: point.windowRef,
@@ -415,7 +412,6 @@ export class Sky {
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
     const target = this.#observation(app, from.windowRef, look, ["drag", from.x, from.y, to.x, to.y]);
-    await this.makeWay("drag", [[from.screenX, from.screenY], [to.screenX, to.screenY]]);
     const seen = await this.#unlessPerson(() => this.backend.drag({
       app,
       windowRef: from.windowRef,
@@ -523,7 +519,6 @@ export class Sky {
     const span = direction === "up" || direction === "down"
       ? (node?.bounds?.height || app.window?.height || 400)
       : (node?.bounds?.width || app.window?.width || 400);
-    await this.makeWay("scroll", [[point.screenX, point.screenY]]);
     const clicks = Math.max(1, Math.round((pages * span) / 100));
     await this.#unlessPerson(() => this.backend.scroll({
       app,

@@ -2,9 +2,11 @@
 // so this file stays within C# 5.
 //
 // An act on an attached app goes through UI Automation, or a message to the control's own window, and leaves the
-// person's pointer, keyboard and front window alone. Only when the app offers neither does it come to the front and
-// use the real pointer and keyboard. Every reply to an act says which it was: "background", "foreground", or "brief"
-// when the app came to the front by itself for a moment and the person's window was put back.
+// person's pointer, keyboard and front window alone. A click, a scroll or a drag it takes in neither way is refused before
+// anything is done: an attached app never uses the person's mouse. Typing and keys it takes in no other way bring it
+// forward for a moment. Every reply to an act says which it was: "background", "foreground", or "brief" when the app came
+// to the front by itself for a moment and the person's window was put back. The real pointer is foreground mode's alone
+// (`screen_input`).
 
 using System;
 using System.Collections;
@@ -942,8 +944,8 @@ namespace OpenSky {
     }
 
     // The window the person had in front before an act needed an app there, and the app it gave way to. Typing and keys leave nothing
-    // open that closes with the focus, so after them the person's window goes back when the call is over (GiveBack); after the pointer
-    // the app stays, because a menu may be open.
+    // open that closes with the focus, so after them the person's window goes back when the call is over (GiveBack); after a key
+    // that opens or walks a menu it stays, because the menu is open.
     static IntPtr personWindow, broughtForward;
     static bool byKeys;
 
@@ -1031,31 +1033,196 @@ namespace OpenSky {
       return false;
     }
 
+    static DriverError NoWay(AppInfo app, string what) { return new DriverError("no_background_way", app.Name + " doesn't take " + what + " in the background. Nothing was done."); }
+
+    // The innermost of the app's own windows at a place on the screen, also when another app's window covers it. Chrome and what is built
+    // on it take the mouse in their outer window; the ones inside can be another tab's.
+    static IntPtr WindowAt(AppInfo app, double x, double y) {
+      var hwnd = app.Window;
+      if (IsChromium(hwnd)) return hwnd;
+      while (true) {
+        var at = new Native.POINT { X = (int)x, Y = (int)y };
+        Native.ScreenToClient(hwnd, ref at);
+        var child = Native.RealChildWindowFromPoint(hwnd, at);
+        if (child == IntPtr.Zero || child == hwnd) return hwnd;
+        hwnd = child;
+      }
+    }
+
+    // Windows that take the mouse as messages while another app is in front, as measured (scripts/without-pointer): Chrome, Edge and
+    // Electron all of it, the file list of File Explorer its clicks, a plain edit control the wheel and the right button.
+    static bool IsChromium(IntPtr hwnd) { return WindowClass(hwnd).StartsWith("Chrome_", StringComparison.Ordinal); }
+    static bool TakesClicks(IntPtr hwnd) { return IsChromium(hwnd) || WindowClass(hwnd) == "DirectUIHWND"; }
+
+    static IntPtr PlaceIn(IntPtr hwnd, double x, double y) {
+      var at = new Native.POINT { X = (int)x, Y = (int)y };
+      Native.ScreenToClient(hwnd, ref at);
+      return new IntPtr((at.Y << 16) | (at.X & 0xffff));
+    }
+
+    static void ClickSent(IntPtr hwnd, double x, double y, string button, int count, int hold) {
+      uint down = 0x0201; int held = 1;
+      if (button == "right" || button == "r") { down = 0x0204; held = 2; } else if (button == "middle" || button == "m") { down = 0x0207; held = 0x10; }
+      var place = PlaceIn(hwnd, x, y);
+      if (Stopped()) return;
+      Native.PostMessage(hwnd, 0x0200, IntPtr.Zero, place);
+      for (int i = 0; i < count && !Stopped(); i++) {
+        // Every second press is a double click's, as Windows itself sends it.
+        Native.PostMessage(hwnd, i % 2 == 1 ? down + 2 : down, new IntPtr(held), place);
+        // Close together, so that nothing the first press sets off comes between the two of a double click.
+        if (count == 1 || hold > 0) Hold(Math.Max(15, hold));
+        Native.PostMessage(hwnd, down + 1, IntPtr.Zero, place);
+        if (i + 1 < count) Thread.Sleep(1);
+      }
+    }
+
+    // How a window looks, a number for each point, also while it is covered. null when it does not draw itself.
+    static int[] LookOf(IntPtr hwnd, out int width) {
+      Native.RECT box; Native.GetWindowRect(hwnd, out box);
+      width = box.Right - box.Left; int height = box.Bottom - box.Top;
+      if (width < 2 || height < 2) return null;
+      using (var picture = new Bitmap(width, height, PixelFormat.Format32bppRgb)) {
+        using (var graphics = Graphics.FromImage(picture)) {
+          var hdc = graphics.GetHdc(); bool drawn = Native.PrintWindow(hwnd, hdc, 2); graphics.ReleaseHdc(hdc);
+          if (!drawn) return null;
+        }
+        var bits = picture.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+        try { var points = new int[width * height]; Marshal.Copy(bits.Scan0, points, 0, points.Length); return points; } finally { picture.UnlockBits(bits); }
+      }
+    }
+
+    static int WindowsOf(uint pid) { int count = 0; Native.EnumWindows((hwnd, _) => { if (Native.IsWindowVisible(hwnd) && PidOf(hwnd) == pid) count++; return true; }, IntPtr.Zero); return count; }
+
+    // Whether the window answered a message that nothing else confirms; the reply says so. null: it was not looked at.
+    static bool? answered;
+
+    // Sends the act and looks for up to a second whether the app's window changed at that place, or by more than a corner such as a clock,
+    // or whether the app opened a window (a menu).
+    static void Looking(Dictionary<string, object> message, AppInfo app, double x, double y, Action act) {
+      object look; int width = 0, later;
+      var before = message.TryGetValue("look", out look) && look is bool && (bool)look ? LookOf(app.Window, out width) : null;
+      if (before == null) { act(); return; }
+      int windows = WindowsOf(app.Pid);
+      bool behind = Native.GetForegroundWindow() != app.Window;
+      Native.RECT box; Native.GetWindowRect(app.Window, out box);
+      int atX = (int)x - box.Left, atY = (int)y - box.Top;
+      act();
+      answered = Until(() => {
+        if (Stopped() || WindowsOf(app.Pid) != windows) return true;
+        var after = LookOf(app.Window, out later);
+        if (after == null || later != width || after.Length != before.Length) return true;
+        int changed = 0, left = int.MaxValue, top = int.MaxValue, right = -1, bottom = -1;
+        // An app that came to the front by itself draws its title bar anew; that is no answer to the click.
+        int caption = behind && Native.GetForegroundWindow() == app.Window && atY > 48 ? 48 * width : 0;
+        for (int i = caption; i < after.Length; i++) {
+          if (((after[i] ^ before[i]) & 0xffffff) == 0) continue;
+          int px = i % width, py = i / width; changed++;
+          if (px < left) left = px; if (px > right) right = px; if (py < top) top = py; if (py > bottom) bottom = py;
+        }
+        return changed > 0 && (changed >= after.Length / 100 || (atX >= left - 40 && atX <= right + 40 && atY >= top - 40 && atY <= bottom + 40));
+      }, 1000);
+    }
+
+    // Whether what is drawn at a place belongs to that element: something else, a header that stays put, can lie over it.
+    static bool IsAt(AppInfo app, Published item, double x, double y) {
+      List<Published> elements;
+      if (!published.TryGetValue(app.Id, out elements)) return false;
+      var top = elements.Where(e => e.Bounds.Width > 0 && e.Bounds.Contains(x, y)).OrderBy(e => e.Bounds.Width * e.Bounds.Height).FirstOrDefault();
+      if (top == null) return false;
+      for (var element = top.Element; element != null; element = TreeWalker.ControlViewWalker.GetParent(element)) {
+        if (Automation.Compare(element, item.Element)) return true;
+        if (element.Current.NativeWindowHandle == app.Window.ToInt32()) return false;
+      }
+      return false;
+    }
+
+    static TextPatternRange TextPlace(AutomationElement element, double x, double y) {
+      object pattern;
+      if (!element.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return null;
+      try { return ((TextPattern)pattern).RangeFromPoint(new System.Windows.Point(x, y)); }
+      catch (ArgumentException) { return null; } catch (InvalidOperationException) { return null; }
+    }
+
+    static Published TextAt(AppInfo app, double x, double y) {
+      List<Published> elements;
+      if (!published.TryGetValue(app.Id, out elements)) { Tree(app); elements = published[app.Id]; }
+      return elements.Where(e => !e.Secure && IsTextTarget(e) && e.Bounds.Width > 0 && e.Bounds.Contains(x, y)).OrderBy(e => e.Bounds.Width * e.Bounds.Height).FirstOrDefault();
+    }
+
     static string Click(Dictionary<string, object> message, AppInfo app) {
       double x = Number(message, "x", 0), y = Number(message, "y", 0);
-      bool plain = (Text(message, "button") == "" || Text(message, "button") == "left" || Text(message, "button") == "l") && Number(message, "count", 1) == 1 && Number(message, "duration", 0) == 0 && !Has(message, "combo");
+      var button = Text(message, "button");
+      int count = (int)Math.Max(1, Number(message, "count", 1)), hold = (int)(Math.Min(10, Number(message, "duration", 0)) * 1000);
+      bool left = button == "" || button == "left" || button == "l", keyed = Has(message, "combo"), indexed = Has(message, "elementIndex");
+      bool plain = left && count == 1 && hold == 0 && !keyed;
       Published item = null;
-      if (Has(message, "elementIndex")) item = ElementAt(app, (int)Number(message, "elementIndex", -1));
-      else if (plain) {
+      if (indexed) {
+        item = ElementAt(app, (int)Number(message, "elementIndex", -1));
+        var bounds = item.Element.Current.BoundingRectangle;
+        if (!bounds.IsEmpty && bounds.Width > 0) { x = bounds.X + bounds.Width / 2; y = bounds.Y + bounds.Height / 2; }
+      } else if (plain) {
         List<Published> elements;
         if (!published.TryGetValue(app.Id, out elements)) { Tree(app); elements = published[app.Id]; }
         // The smallest thing at that point that can be pressed or typed into.
         item = elements.Where(e => e.Bounds.Width > 0 && e.Bounds.Contains(x, y) && (IsTextTarget(e) || e.Actions.Any(a => a == "press" || a == "toggle" || a == "select" || a == "expand" || a == "collapse")))
           .OrderBy(e => e.Bounds.Width * e.Bounds.Height).FirstOrDefault();
       }
+      // A message has no key held down with it: the app would look at the person's keyboard.
+      if (keyed) throw NoWay(app, "a click with a key held");
+      var hwnd = WindowAt(app, x, y);
+      bool inside = Frame(app.Window).Contains(x, y) && !Native.IsIconic(app.Window);
       if (item != null && plain) {
-        if (IsTextTarget(item)) { chosen[app.Id] = item.Element; if (Native.GetForegroundWindow() != app.Window) return "background"; }
-        else if (PressPattern(item.Element)) { chosen.Remove(app.Id); return "background"; }
+        if (IsTextTarget(item)) {
+          chosen[app.Id] = item.Element;
+          if (Native.GetForegroundWindow() == app.Window) {
+            // It has the keys already: the field gets them, and the caret goes where the point is.
+            try { item.Element.SetFocus(); } catch (InvalidOperationException) { }
+            var caret = indexed || item.Secure ? null : TextPlace(item.Element, x, y);
+            if (caret != null) { try { caret.Select(); } catch (InvalidOperationException) { } }
+          }
+          return "background";
+        }
+        // Chrome and what is built on it, and File Explorer's list, come forward when they are pressed through their accessibility
+        // interface, and not for a message.
+        if (inside && (IsChromium(hwnd) || (TakesClicks(hwnd) && item.Actions.Contains("select"))) && (!indexed || IsAt(app, item, x, y))) { chosen.Remove(app.Id); Looking(message, app, x, y, () => ClickSent(hwnd, x, y, button, 1, 0)); return "background"; }
+        if (PressPattern(item.Element)) { chosen.Remove(app.Id); return "background"; }
       }
-      if (item != null && Has(message, "elementIndex")) {
-        var bounds = item.Element.Current.BoundingRectangle;
-        if (!bounds.IsEmpty && bounds.Width > 0) { x = bounds.X + bounds.Width / 2; y = bounds.Y + bounds.Height / 2; }
+      if (inside && TakesClicks(hwnd) && (!indexed || IsAt(app, item, x, y))) {
+        var field = left ? TextAt(app, x, y) : null;
+        if (field != null) chosen[app.Id] = field.Element; else if (left) chosen.Remove(app.Id);
+        Looking(message, app, x, y, () => ClickSent(hwnd, x, y, button, count, hold));
+        return "background";
       }
-      Foreground(app);
-      AimAtWindow(message, app);
-      if (!Has(message, "elementIndex")) { x = Number(message, "x", x); y = Number(message, "y", y); }
-      ClickReal(message, x, y);
-      return "foreground";
+      if (left && hold == 0 && (count == 2 || count == 3) && !indexed) {
+        var text = TextAt(app, x, y);
+        var range = text == null ? null : TextPlace(text.Element, x, y);
+        if (range != null) {
+          range.ExpandToEnclosingUnit(count == 2 ? TextUnit.Word : TextUnit.Paragraph);
+          range.Select();
+          chosen[app.Id] = text.Element;
+          return "background";
+        }
+      }
+      if (inside && count == 1 && hold == 0 && (button == "right" || button == "r") && TakesCharacters(hwnd)) { Looking(message, app, x, y, () => ClickSent(hwnd, x, y, button, 1, 0)); return "background"; }
+      if (indexed && TakesClicks(hwnd)) throw new DriverError("element_not_in_view", "That element is out of view in " + app.Name + ", or something lies over it. Nothing was done; scroll to it and read the list again.");
+      throw NoWay(app, hold > 0 ? "a held click there" : !left ? "a " + (button == "r" ? "right" : button == "m" ? "middle" : button) + " click there" : count > 1 ? "a double click there" : "this click");
+    }
+
+    // A drag over a text selects it. Any other can turn into Windows' own drag and drop, which goes by where the real pointer is and
+    // lets go there: that is not known beforehand, so it is refused.
+    static string Drag(Dictionary<string, object> message, AppInfo app) {
+      double x = Number(message, "fromX", 0), y = Number(message, "fromY", 0), toX = Number(message, "toX", 0), toY = Number(message, "toY", 0);
+      var text = TextAt(app, x, y);
+      if (text != null) {
+        TextPatternRange from = TextPlace(text.Element, x, y), to = TextPlace(text.Element, toX, toY);
+        if (from != null && to != null) {
+          bool ahead = from.CompareEndpoints(TextPatternRangeEndpoint.Start, to, TextPatternRangeEndpoint.Start) <= 0;
+          var range = (ahead ? from : to).Clone();
+          range.MoveEndpointByRange(TextPatternRangeEndpoint.End, ahead ? to : from, TextPatternRangeEndpoint.Start);
+          if (range.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End) != 0) { range.Select(); chosen[app.Id] = text.Element; return "background"; }
+        }
+      }
+      throw NoWay(app, "this drag");
     }
 
     // The field typing goes to: the one a click chose, else the one the app itself has focused.
@@ -1191,6 +1358,14 @@ namespace OpenSky {
       var candidates = new List<AutomationElement>();
       for (var element = start; element != null; element = TreeWalker.ControlViewWalker.GetParent(element)) { candidates.Add(element); if (element.Current.NativeWindowHandle == app.Window.ToInt32()) break; }
       if (start == null) candidates.AddRange(elements.Where(e => e.Bounds.Width > 0 && e.Bounds.Contains(x, y)).OrderBy(e => e.Bounds.Width * e.Bounds.Height).Select(e => e.Element));
+      if (start != null) {
+        var bounds = start.Current.BoundingRectangle;
+        if (!bounds.IsEmpty && bounds.Width > 0) { x = bounds.X + bounds.Width / 2; y = bounds.Y + bounds.Height / 2; }
+      }
+      // Chrome and what is built on it come forward when they are scrolled through their accessibility interface, and not for a message.
+      var there = WindowAt(app, x, y);
+      bool inside = Frame(app.Window).Contains(x, y) && !Native.IsIconic(app.Window);
+      if (inside && IsChromium(there)) { WheelSent(there, x, y, direction, pages); return "background"; }
       foreach (var element in candidates) {
         object raw;
         if (!element.TryGetCurrentPattern(ScrollPattern.Pattern, out raw)) continue;
@@ -1201,10 +1376,16 @@ namespace OpenSky {
         if (sideways) scroll.SetScrollPercent(next, ScrollPattern.NoScroll); else scroll.SetScrollPercent(ScrollPattern.NoScroll, next);
         return "background";
       }
-      Foreground(app);
-      AimAtWindow(message, app);
-      WheelReal(Number(message, "x", x), Number(message, "y", y), direction, pages);
-      return "foreground";
+      if (inside && TakesCharacters(there)) { WheelSent(there, x, y, direction, pages); return "background"; }
+      throw NoWay(app, "a scroll there");
+    }
+
+    static void WheelSent(IntPtr hwnd, double x, double y, string direction, double pages) {
+      bool sideways = direction == "left" || direction == "right";
+      int notches = (int)Math.Max(1, Math.Min(200, Math.Round(pages * 5))), delta = direction == "up" || direction == "right" ? 120 : -120;
+      // The wheel's message says its place on the screen, not in the window.
+      var place = new IntPtr(((int)y << 16) | ((int)x & 0xffff));
+      for (int i = 0; i < notches && !Stopped(); i++) { Native.PostMessage(hwnd, sideways ? 0x020Eu : 0x020Au, new IntPtr(delta << 16), place); Thread.Sleep(8); }
     }
 
     static string SetValue(AppInfo app, int index, string value) {
@@ -1392,13 +1573,14 @@ namespace OpenSky {
       return published.TryGetValue(app.Id, out elements) && elements.Any(e => { try { return e.Role == "ProgressBar" && !e.Element.Current.IsOffscreen; } catch (ElementNotAvailableException) { return false; } });
     }
 
-    static object Done(string how) { return Map("ok", true, "how", how); }
+    static object Done(string how) { return answered == null ? Map("ok", true, "how", how) : Map("ok", true, "how", how, "changed", answered.Value); }
 
     // Some apps come to the front by themselves when their accessibility interface is used. The person's window goes
     // straight back in front, and the reply says it happened.
     static object Act(AppInfo app, Func<string> body) {
       var before = Native.GetForegroundWindow();
       if (before == app.Window) LeaveToPerson(); // the person may be working in this very app
+      answered = null;
       var how = body();
       if (how != "background" || before == app.Window || before == IntPtr.Zero || PidOf(before) == app.Pid) return Done(how);
       if (!Until(() => PidOf(Native.GetForegroundWindow()) == app.Pid, 200)) return Done(how);
@@ -1429,7 +1611,7 @@ namespace OpenSky {
         case "tree": return Map("snapshot", Tree(Resolve(query, true)));
         case "screenshot": return Screenshot(Resolve(query, true), Text(message, "path"));
         case "click": { var app = PointerApp(message, query); return Act(app, () => Click(message, app)); }
-        case "drag": { var app = PointerApp(message, query); Foreground(app); AimAtWindow(message, app); DragReal(Number(message, "fromX", 0), Number(message, "fromY", 0), Number(message, "toX", 0), Number(message, "toY", 0)); return Done("foreground"); }
+        case "drag": { var app = PointerApp(message, query); return Act(app, () => Drag(message, app)); }
         case "scroll": { var app = PointerApp(message, query); return Act(app, () => Scroll(message, app)); }
         case "type_text": { var app = Resolve(query, true); return Act(app, () => TypeText(app, Text(message, "text"))); }
         case "press_key": { var app = Resolve(query, true); return Act(app, () => PressKey(message, app)); }

@@ -3,7 +3,7 @@ name: Desktop
 on:
   workflow_call:
   push:
-    branches: [main, "lane/like-sky"]
+    branches: [main, "lane/like-sky", "lane/attached-without-the-pointer"]
   pull_request:
 
 jobs:

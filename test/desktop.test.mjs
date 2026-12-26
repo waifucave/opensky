@@ -21,13 +21,17 @@ test("Stop releases a drag where it is and cuts off a long wheel turn", { skip: 
   execFileSync("python3", ["test/fixtures/stop-gestures.py"]);
 });
 
+test("Stop releases a drag where it is and cuts off a long wheel turn", { skip: process.platform === "win32" }, () => {
+  execFileSync("python3", ["test/fixtures/stop-gestures.py"]);
+});
+
 test("on Windows and Linux nothing a bot reads names a Mac or its Command key; on a Mac the words are as they were", () => {
   for (const target of ["windows", "linux"]) {
     const said = [forSystem(MOSS_SERVER_INSTRUCTIONS, target), forSystem(guideFor(HOST_MOSS, { access: true, modules: false }), target), JSON.stringify(listedTools(HOST_MOSS, false, true, false, target))].join("\n");
     assert.doesNotMatch(said, /\bMac\b|macOS|super\+|bundle id/);
     assert.match(said, /Apps on this computer/);
     assert.match(said, /ctrl\+c/);
-    assert.match(said, /its window comes to the front for the act, with the real mouse and keyboard while the person isn't using them/);
+    assert.match(said, /never use the person's mouse: one the app doesn't take there is refused, with nothing done/);
     assert.match(said, target === "windows" ? /cua\.getApp\(\\?"Notepad/ : /cua\.getApp\(\\?"Files/);
     for (const text of Object.values(listedTools(HOST_MOSS, false, true, false, target)[0]._meta["moss/descriptionByLevel"])) assert.ok(text.length < 8192, `${target}: ${text.length}`);
   }

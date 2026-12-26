@@ -4,7 +4,7 @@ name: Drawn apps
 on:
   workflow_call:
   push:
-    branches: ["lane/clicks-in-drawn-apps", "lane/click-proofs", "lane/step-one-mends"]
+    branches: ["lane/clicks-in-drawn-apps", "lane/click-proofs", "lane/step-one-mends", "lane/attached-without-the-pointer"]
   pull_request:
     paths: ["drivers/macos/**", "scripts/drawn-apps/**", ".github/workflows/drawn-apps.yml"]
 

@@ -33,6 +33,8 @@ export function unansweredAct(what, screen) {
     + (screen ? " If the app needs foreground input, `cua.screen` works on the whole screen with the person's own mouse and its own card." : "");
 }
 
+const SCREEN_INSTEAD = " `cua.screen` is the other way: it works on the whole screen with the person's own mouse and has its own card.";
+
 function finitePair(value, label) {
   if (!Array.isArray(value) || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) {
     throw new Error(`${label} must include finite x and y coordinates`);
@@ -66,10 +68,6 @@ export function createDispatch(sky, hooks = {}) {
   const browserSessions = new Map();
   /** What an app was called, by the name a caller used for it. */
   const met = new Map();
-
-  // An act on an attached app may need the real pointer, except on a Mac: the host's small window, which stays a while after the screen was used, steps off
-  // the place first, so that the act lands in the window it was read from.
-  if (sky.target !== "mac") sky.makeWay = async (action, points) => { if (hooks.screenInUse?.()) await hostWindow(action, points); };
 
   async function openBrowserSession(name) {
     if (!browserSessions.has(name)) browserSessions.set(name, await hooks.openBrowser(name));
@@ -411,7 +409,7 @@ export function createDispatch(sky, hooks = {}) {
       return value;
     } catch (error) {
       if (sky.touchAppId) noteApp(sky.touchAppId);
-      throw plainError(error, query ?? args?.app);
+      throw refusedAct(plainError(error, query ?? args?.app));
     }
   }
 
@@ -495,6 +493,12 @@ export function createDispatch(sky, hooks = {}) {
       }
     }
     throw new Error(`Unknown cua call ${name}`);
+  }
+
+  // An attached app never uses the person's mouse: where that leaves no way, the other one is named and the agent chooses.
+  function refusedAct(error) {
+    if (error.code === "no_background_way" && accessNow() != null) error.message += SCREEN_INSTEAD;
+    return error;
   }
 
   function answeredAct(what, seen) {

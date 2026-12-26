@@ -166,7 +166,7 @@ const DESKTOP_WORDS = {
   "by name, bundle id or path": "by name, identifier or path",
   '"super+c" (super is Command)': '"ctrl+c"',
 };
-const DESKTOP_REACH = "Acts reach the app in the background where it offers a way. Else its window comes to the front for the act, with the real mouse and keyboard while the person isn't using them, and theirs comes back.";
+const DESKTOP_REACH = "Clicks, scrolls and drags reach the app in the background and never use the person's mouse: one the app doesn't take there is refused, with nothing done. Typing and keys it takes in no other way bring its window forward for a moment, and theirs comes back.";
 
 /** Any of this file's texts, as the system whose apps are driven (`backend.words`) should read. */
 export function forSystem(text, system) {

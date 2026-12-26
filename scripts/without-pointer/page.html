@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>Measure</title>
+<style>body{margin:0;height:6000px;background:#eee}#c{position:fixed;left:0;top:0;width:100%;height:100%;background:#246}</style>
+<div id="c"></div>
+<!-- Something that is dragged by the system's own drag and drop, which goes by where the real pointer is. -->
+<div id="d" draggable="true" style="position:fixed;left:500px;top:150px;width:180px;height:200px;background:#a52">item</div>
+<script>
+const n = { down: 0, up: 0, click: 0, double: 0, menu: 0, wheel: 0, moved: 0, starts: 0, ends: 0 };
+const say = () => { document.title = "Measure " + JSON.stringify({ ...n, y: Math.round(scrollY) }).replace(/[{}"]/g, ""); };
+let held = null;
+addEventListener("mousedown", (e) => { n.down++; held = e.clientX; say(); });
+addEventListener("mousemove", (e) => { if (held !== null && e.buttons === 1) { n.moved = Math.round(e.clientX - held); say(); } });
+addEventListener("mouseup", () => { n.up++; held = null; say(); });
+addEventListener("click", () => { n.click++; say(); });
+addEventListener("dblclick", () => { n.double++; say(); });
+addEventListener("contextmenu", () => { n.menu++; say(); });
+addEventListener("dragstart", (e) => { n.starts++; e.dataTransfer.setData("text/plain", "dragged"); say(); });
+addEventListener("dragend", (e) => { n.ends++; n.effect = e.dataTransfer.dropEffect; say(); });
+addEventListener("wheel", () => { n.wheel++; say(); }, { passive: true });
+addEventListener("scroll", say);
+say();
+</script>

@@ -593,39 +593,6 @@ test("both hold for an area cut out of the display: its picture leaves the small
   assert.deepEqual(mcp.events("screen").map((event) => [event.x, event.y, event.app]), [[495, 390, null]]);
 }));
 
-test("an act on an attached app may take the real pointer: while the screen is in use, the small window steps off its place first", async () => {
-  const asides = [];
-  await using({ capabilities: ASIDE, reply: async (params) => {
-    const request = params._meta[ACCESS_META];
-    if (request.kind !== "aside") return "allow";
-    asides.push([request.action, request.points]);
-    return { action: "accept", content: {} };
-  } }, async (mcp) => {
-    const act = "{ const app = await cua.getApp('Notes'); await app.click(2); }";
-    assert.equal((await mcp.js(act)).error, false);
-    assert.deepEqual(asides, [], "nobody uses the screen: nothing of the host's is over it");
-    await mcp.js("await cua.screen.getScreenshot()");
-    const clicked = await mcp.js(act);
-    assert.equal(clicked.error, false, clicked.text);
-    const { x, y } = mcp.events("click").at(-1);
-    assert.deepEqual(asides, [["get_screenshot", undefined], ["click", [[x, y]]]]);
-  });
-});
-
-test("on a Mac an act on an attached app goes to the app itself: nothing is asked aside for it", async () => {
-  const asides = [];
-  await using({ platform: "macos", capabilities: ASIDE, reply: async (params) => {
-    const request = params._meta[ACCESS_META];
-    if (request.kind === "aside") asides.push(request.action);
-    return "allow";
-  } }, async (mcp) => {
-    await mcp.js("await cua.screen.getScreenshot()");
-    const clicked = await mcp.js("const app = await cua.getApp('Notes'); await app.click(2)");
-    assert.equal(clicked.error, false, clicked.text);
-    assert.deepEqual(asides, ["get_screenshot"]);
-  });
-});
-
 test("a window of the host's that stays where it is remains off limits, and so it does for a host that takes no such word", async () => {
   await withSmall(false, async (mcp) => {
     await mcp.js("await cua.screen.getScreenshot()");

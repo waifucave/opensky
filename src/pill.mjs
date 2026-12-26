@@ -62,8 +62,6 @@ export function createPill(backend, { now = Date.now } = {}) {
       card = place;
       if (last()) Promise.resolve(backend.pillCard?.(place)).catch(() => {});
     },
-    /** Whether anyone uses the screen, or did a moment ago. */
-    shown() { return last() !== undefined; },
     /** Whose work the person stopped; nobody's, when it was over already. */
     pressed() {
       const shown = last();

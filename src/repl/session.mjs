@@ -199,7 +199,6 @@ export async function createReplSession(sky, options = {}) {
     whenFree: (who) => options.whenFree?.(who),
     acted: (session, id) => options.acted?.(session, id),
     usesScreen: (session, display) => options.usesScreen?.(session, sky.currentCallMeta, display),
-    screenInUse: () => options.screenInUse?.() === true,
     ...(moss ? { openBrowser: options.openBrowser ?? owned.open } : {}),
   });
 

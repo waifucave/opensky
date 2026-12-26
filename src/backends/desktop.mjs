@@ -1,6 +1,6 @@
 // What the Windows and Linux drivers have in common. An act's reply says how it reached the app: "background"
-// (the app's own accessibility interface or a message to it) or "foreground" (in front, with the real pointer and
-// keyboard). `lastHow` keeps the last one.
+// (the app's own accessibility interface or a message to it) or "foreground" (in front, with the real keyboard; the
+// real pointer only in foreground mode). `lastHow` keeps the last one.
 import { SkyError } from "../errors.mjs";
 import { pillOf, stopActs } from "./driver-client.mjs";
 
@@ -56,8 +56,8 @@ export function createDesktopBackend({ platform, client, combo }) {
         throw error;
       }
     },
-    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex }) {
-      return act("click", { query: app.id, windowRef, x, y, button, count, elementIndex, combo: chord(key), duration });
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, look }) {
+      return act("click", { query: app.id, windowRef, x, y, button, count, elementIndex, combo: chord(key), duration, look: look === true });
     },
     async drag({ app, windowRef, fromX, fromY, toX, toY }) { return act("drag", { query: app.id, windowRef, fromX, fromY, toX, toY }); },
     async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {

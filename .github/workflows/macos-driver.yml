@@ -60,7 +60,7 @@ jobs:
           for i in $(seq 1 20); do test -s "$RUNNER_TEMP/helper.pid" && break; sleep 0.1; done
           test "$(cat "$RUNNER_TEMP/helper.pid")" = "$PID"
           echo "helper.pid holds the helper's pid"
-          node scripts/helper-socket-check.mjs "$SOCK" --probe | tee "$RUNNER_TEMP/probe.txt"
+          node scripts/helper-socket-check.mjs "$SOCK" --probe --measure-queue | tee "$RUNNER_TEMP/probe.txt"
           grep -q "first connection: list_apps count>0=true" "$RUNNER_TEMP/probe.txt"
           grep -q "second connection: list_apps count>0=true" "$RUNNER_TEMP/probe.txt"
           grep -q "first connection: app_icon png=true side=64 small=true" "$RUNNER_TEMP/probe.txt"

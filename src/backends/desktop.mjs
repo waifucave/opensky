@@ -56,12 +56,12 @@ export function createDesktopBackend({ platform, client, combo }) {
         throw error;
       }
     },
-    async click({ app, x, y, button, count, key, duration, elementIndex, look }) {
-      return act("click", { query: app.id, x, y, button, count, elementIndex, combo: chord(key), duration, look: look === true });
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, look }) {
+      return act("click", { query: app.id, windowRef, x, y, button, count, elementIndex, combo: chord(key), duration, look: look === true });
     },
-    async drag({ app, fromX, fromY, toX, toY }) { return act("drag", { query: app.id, fromX, fromY, toX, toY }); },
-    async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
-      return act("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });
+    async drag({ app, windowRef, fromX, fromY, toX, toY }) { return act("drag", { query: app.id, windowRef, fromX, fromY, toX, toY }); },
+    async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
+      return act("scroll", { query: app.id, windowRef, x, y, direction, clicks, pages, elementIndex });
     },
     async typeText({ app, text }) { return act("type_text", { query: app.id, text }, 60000); },
     async pressKey({ app, key, duration }) { return act("press_key", { query: app.id, combo: chord(key), duration }); },

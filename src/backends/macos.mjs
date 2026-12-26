@@ -133,7 +133,7 @@ export function guardGrants(client, { dontLaunch = false, hostName = null } = {}
 }
 
 export function createMacosBackend(options = {}) {
-  const client = createMacosClient(options);
+  const client = options.client ?? createMacosClient(options);
   if (options.grants === true && client instanceof SocketClient) {
     guardGrants(client, { dontLaunch: !client.appPath, hostName: hostHelperName(options.env) });
   }
@@ -226,9 +226,9 @@ export function createMacosBackend(options = {}) {
         restore,
       }, 20000);
     },
-    async click({ app, x, y, button, count, key, duration, elementIndex, accessibilityOnly, look }) {
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, accessibilityOnly, look, quiet }) {
       return act("click", {
-        query: app.id,
+        query: app.id, windowRef,
         x,
         y,
         button,
@@ -238,13 +238,14 @@ export function createMacosBackend(options = {}) {
         combo: key ? toMacCombo(key) : undefined,
         duration,
         look: look === true,
+        quiet,
       });
     },
-    async drag({ app, fromX, fromY, toX, toY, look }) {
-      return act("drag", { query: app.id, fromX, fromY, toX, toY, look: look === true });
+    async drag({ app, windowRef, fromX, fromY, toX, toY, look, quiet }) {
+      return act("drag", { query: app.id, windowRef, fromX, fromY, toX, toY, look: look === true, quiet });
     },
-    async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
-      return act("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });
+    async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
+      return act("scroll", { query: app.id, windowRef, x, y, direction, clicks, pages, elementIndex });
     },
     async typeText({ app, text }) {
       return act("type_text", { query: app.id, text });

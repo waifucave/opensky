@@ -1,4 +1,4 @@
-// A click that went to the app as a mouse event and changed nothing in its window: the agent reads so, once until it looks at the app again.
+// The same target in the same unchanged window yields one observation, including over reads.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
@@ -14,7 +14,7 @@ async function using(changed, hooks, run) {
   const cua = createDispatch(new Sky(backend), { elicit: async () => true, ...hooks });
   const act = (method, payload = {}) => cua.dispatch("app", { appId: "Notes", method, payload });
   await act("getAXState", { emit: false });
-  await run({ act, click: () => act("click", { x: 200, y: 20 }), read: () => act("getAXState", { emit: false }), looks });
+  await run({ backend, act, click: () => act("click", { x: 200, y: 20 }), read: () => act("getAXState", { emit: false }), looks });
 }
 const said = (result) => (result.emits ?? []).map((item) => item.text);
 
@@ -62,13 +62,13 @@ test("no visible response does not prove that the app missed the input", () => {
   }
 });
 
-test("said once: the next clicks don't wait for it, until the app is read again", async () => {
+test("a read alone does not restart the wait for the same target", async () => {
   await using(false, {}, async ({ click, read, looks }) => {
     assert.equal(said(await click()).length, 1);
     assert.equal(said(await click()).length, 0);
     await read();
-    assert.equal(said(await click()).length, 1);
-    assert.deepEqual(looks, [true, false, true]);
+    assert.equal(said(await click()).length, 0);
+    assert.deepEqual(looks, [true, false, false]);
   });
 });
 
@@ -102,4 +102,42 @@ test("an act an attached app takes in no way without the person's mouse: one lin
   const said = await refused({ access: () => host });
   assert.ok(said.startsWith(`${line} \`cua.screen\` is the other way`), said);
   assert.match(said, /the person's own mouse/);
+});
+
+test("unchanged targets are distinct and survive picture and list reads until content changes", async () => {
+  await using(false, {}, async ({ act, backend, click, read, looks }) => {
+    await click();
+    await act("getScreenshot", { emit: false });
+    await click();
+    await act("click", { x: 100, y: 80 });
+    await read();
+    await click();
+    const nodes = backend.snapshot("Notes").nodes;
+    nodes[1].value = "New body";
+    backend.configure("Notes", { nodes });
+    await read();
+    await click();
+    assert.deepEqual(looks, [true, false, true, false, true]);
+  });
+});
+
+test("a moved window keeps a quiet target, a replacement starts fresh, and a repeat can detect a repaint", async () => {
+  const backend = createMemoryBackend(), requests = [];
+  backend.click = async ({ look, quiet }) => {
+    requests.push([look, quiet]);
+    return quiet ? { changed: true } : { changed: false, quiet: "frame-one" };
+  };
+  const sky = new Sky(backend);
+  const read = async () => (await sky.get_app_state({ app: "Notes", capture: false })).text;
+  const click = () => sky.click({app:"Notes", x: 10, y: 30});
+  await read();
+  await click();
+  backend.configure("Notes", { window: { ...backend.snapshot("Notes").window, screenX: -500 } });
+  await read();
+  await click();
+  await click();
+  backend.configure("Notes", { windowId: 99 });
+  await read();
+  await click();
+  assert.deepEqual(requests, [[true,undefined], [false,"frame-one"], [true,undefined], [true,undefined]]);
 });

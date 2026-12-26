@@ -115,6 +115,45 @@ export function startClock(ms, fire) {
   };
 }
 
+// A server has exactly one listener per browser transport. Session-specific state
+// (including the public tab handles) lives in that session's own dispatch.
+export function browserConnections(options) {
+  const opening = new Map();
+  let builtin;
+  let runtime;
+  async function connect(name) {
+    if (options.openBrowser) return options.openBrowser(name);
+    if (name === "builtin") {
+      const { BuiltinBrowser, BuiltinClient } = await import("../browser/builtin-client.mjs");
+      const client = new BuiltinClient({
+        socketPath: process.env.OPENSKY_BUILTIN_SOCKET,
+        sessionOf: () => calls.getStore()?.session ?? null,
+      });
+      await client.listen();
+      builtin = new BuiltinBrowser(client);
+      return builtin;
+    }
+    const { setupBrowserRuntime } = await import("../browser/runtime.mjs");
+    runtime ??= await setupBrowserRuntime({
+      ...(options.extensionLink ? { extensionClient: options.extensionLink } : {}),
+      extensionSocketPath: process.env.OPENSKY_BROWSER_SOCKET,
+      extensionDev: process.env.OPENSKY_BROWSER_DEV === "1",
+    });
+    return runtime.agent.browsers.get(name);
+  }
+  return {
+    open(name) {
+      if (!opening.has(name)) opening.set(name, connect(name).catch((error) => { opening.delete(name); throw error; }));
+      return opening.get(name);
+    },
+    async close() {
+      await Promise.allSettled(opening.values());
+      await builtin?.close().catch(() => {});
+      await runtime?.agent.extensionBrowser?.close().catch(() => {});
+    },
+  };
+}
+
 export async function createReplSession(sky, options = {}) {
   const moduleDirs = [];
   const moss = options.host === HOST_MOSS;
@@ -124,36 +163,9 @@ export async function createReplSession(sky, options = {}) {
   let readyResolve = null;
   const pending = new Map();
   const touched = { sequence: [] };
-  // MOSS mode's browser attach: the browser runtime's one extension browser, created lazily on first use
-  // (connecting waits for the extension, which a plain list must not pay for). An injected
-  // `options.openBrowser` replaces it in tests; the owned runtime's browser is closed with the session.
-  let ownedBrowserRuntime = null;
-  let ownedBuiltinBrowser = null;
-  async function defaultOpenBrowser(name) {
-    if (name === "builtin") {
-      if (!ownedBuiltinBrowser) {
-        const { BuiltinBrowser, BuiltinClient } = await import("../browser/builtin-client.mjs");
-        const client = new BuiltinClient({
-          socketPath: process.env.OPENSKY_BUILTIN_SOCKET,
-          sessionOf: () => {
-            const meta = calls.getStore()?.meta;
-            const value = meta && typeof meta === "object" ? meta["moss/session"] : undefined;
-            return typeof value === "string" && value ? value : null;
-          },
-        });
-        await client.listen();
-        ownedBuiltinBrowser = new BuiltinBrowser(client);
-      }
-      return ownedBuiltinBrowser;
-    }
-    ownedBrowserRuntime ??= (await import("../browser/runtime.mjs")).setupBrowserRuntime({
-      ...(options.extensionLink ? { extensionClient: options.extensionLink } : {}),
-      extensionSocketPath: process.env.OPENSKY_BROWSER_SOCKET,
-      extensionDev: process.env.OPENSKY_BROWSER_DEV === "1",
-    });
-    const { agent } = await ownedBrowserRuntime;
-    return agent.browsers.get(name);
-  }
+  const owned = moss && !options.openBrowser ? browserConnections(options) : null;
+  const owner = Symbol("runtime");
+  let closed = false;
   // Each of the kernel's requests belongs to the cell that made it, also one that goes on for a while after its cell has ended:
   // a stopped cell's acts are refused (Sky.refuseStopped).
   let cell = null;
@@ -175,6 +187,8 @@ export async function createReplSession(sky, options = {}) {
       throw new Error(ELICIT_UNAVAILABLE);
     },
     access: () => (access && options.accessOn?.() !== false ? access : null),
+    nextTabId: options.nextTabId,
+    useApps: options.resources?.use,
     noteApp(id) { touched.sequence.push({ kind: "app", id: String(id) }); },
     noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
     ...(options.browserOnly === true ? { browserOnly: true } : {}),
@@ -183,7 +197,7 @@ export async function createReplSession(sky, options = {}) {
     hostTakes: (kind) => options.hostTakes?.(kind) === true,
     whenFree: (who) => options.whenFree?.(who),
     acted: (session, id) => options.acted?.(session, id),
-    ...(moss ? { openBrowser: options.openBrowser ?? defaultOpenBrowser } : {}),
+    ...(moss ? { openBrowser: options.openBrowser ?? owned.open } : {}),
   });
 
   function failPending(error) {
@@ -203,7 +217,9 @@ export async function createReplSession(sky, options = {}) {
       // An answer goes to the kernel that asked: a new one counts its questions from the beginning.
       const asked = worker;
       const answer = (reply) => { if (asked === worker) worker?.postMessage(reply); };
-      calls.run(cell, () => dispatch.dispatch(msg.name, msg.args)).then(
+      if (!cell || cell.stopped) return;
+      const run = () => dispatch.dispatch(msg.name, msg.args);
+      calls.run(cell, () => options.resources ? options.resources.dispatch(sky, msg.name, msg.args, run) : run()).then(
         (value) => {
           try {
             answer({ op: "host-result", id: msg.id, ok: true, value });
@@ -238,34 +254,44 @@ export async function createReplSession(sky, options = {}) {
     worker = new Worker(new URL("./kernel-worker.mjs", import.meta.url), {
       execArgv: ["--experimental-vm-modules", "--disable-warning=ExperimentalWarning"],
     });
-    worker.on("message", onMessage);
-    worker.on("error", (error) => failPending(error));
-    const ready = new Promise((resolve) => {
+    const spawned = worker;
+    const ready = new Promise((resolve, reject) => {
       readyResolve = resolve;
+      const failed = (error) => {
+        if (worker !== spawned) return;
+        worker = null;
+        readyResolve = null;
+        reject(error);
+        failPending(error);
+      };
+      spawned.on("message", (msg) => { if (worker === spawned) onMessage(msg); });
+      spawned.on("error", failed);
+      spawned.on("exit", () => failed(new Error("The script runtime exited. Run the call again.")));
     });
     worker.postMessage({ op: "init", target: sky.target, words: sky.backend?.words ?? null, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true, modules: options.modules !== false, extension: options.extension !== false });
     return ready;
   }
 
-  let ready = spawn();
-  await ready;
+  await spawn();
 
   // Work the host would otherwise do when a turn ends: let go of held keys and put back
   // a clipboard an interrupted paste left changed. It must run before sky.resetSession(),
   // which forgets the dirty clipboard.
-  async function afterCell() {
+  async function afterCell(call) {
     if (typeof options.afterCell !== "function") return;
     try {
-      await options.afterCell();
+      await options.afterCell(call);
     } catch (error) {
       console.error(`opensky: end-of-call cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   async function resetKernel(session, signal) {
-    if (signal?.aborted) return;
-    await afterCell();
-    if (signal?.aborted) return;
+    if (signal?.aborted || closed) return;
+    await afterCell({ session, writes: new Set() });
+    if (signal?.aborted || closed) return;
+    if (!worker) await spawn();
+    if (signal?.aborted || closed) return;
     const id = ++seq;
     const done = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
     worker.postMessage({ op: "reset", id });
@@ -276,17 +302,28 @@ export async function createReplSession(sky, options = {}) {
 
   async function evaluate(code, evalOptions = {}) {
     if (evalOptions.signal?.aborted) return stoppedResult(0);
-    cell = { stopped: false, meta: evalOptions.meta ?? {} };
+    if (closed) throw new Error("OpenSky is closing.");
+    if (!worker) {
+      sky.resetSession(evalOptions.meta?.["moss/session"]);
+      needsDocs = true;
+      await spawn();
+      if (evalOptions.signal?.aborted) return stoppedResult(0);
+    }
+    const session = evalOptions.meta?.["moss/session"];
+    cell = { stopped: false, owner, meta: evalOptions.meta ?? {}, session: typeof session === "string" && session ? session : null, abort: new AbortController(), writes: new Set() };
     let cleaned = false;
     const cleanup = async () => {
       if (cleaned) return;
       cleaned = true;
-      await afterCell();
+      cell.stopped = true;
+      cell.abort.abort();
+      await afterCell(cell);
     };
     try {
       return await evaluateCell(code, evalOptions, cleanup);
     } finally {
       await cleanup();
+      cell = null;
     }
   }
 
@@ -310,18 +347,20 @@ export async function createReplSession(sky, options = {}) {
         clock.stop();
         evalOptions.signal?.removeEventListener("abort", stop);
         own.stopped = true;
+        own.abort.abort();
         pending.delete(id);
         const dead = worker;
         worker = null;
-        await Promise.all([dead?.terminate(), Promise.resolve(sky.backend.stopActs?.()).catch(() => {})]);
+        await Promise.all([dead?.terminate(), sky.acting.size
+          ? calls.run(own, async () => { try { await sky.backend.stopActs?.(); } catch { /* the driver may have closed */ } })
+          : undefined]);
         await sky.actsEnded();
         await cleanup();
-        ready = spawn();
-        await ready;
-        sky.resetSession(own.meta["moss/session"]);
+        sky.resetSession(own.session);
         needsDocs = true;
       };
       const stop = () => { void end().then(() => resolve({ stopped: true }), reject); };
+      own.stop = stop;
       const clock = startClock(timeoutMs, async () => {
         await end();
         const osName = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
@@ -337,14 +376,10 @@ export async function createReplSession(sky, options = {}) {
           evalOptions.signal?.removeEventListener("abort", stop);
           resolve(msg);
         },
-        reject: (error) => {
-          clock.stop();
-          evalOptions.signal?.removeEventListener("abort", stop);
-          reject(error);
-        },
+        reject: (error) => { void end().then(() => reject(error), reject); },
       });
       evalOptions.signal?.addEventListener("abort", stop, { once: true });
-      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {}, extension: options.extension !== false, access: options.accessOn?.() === true });
+      worker.postMessage({ op: "eval", id, code: String(code), meta: own.meta, extension: options.extension !== false, access: options.accessOn?.() === true });
     });
     const durationMs = Date.now() - started;
     if (timeout.stopped) return stoppedResult(durationMs);
@@ -419,20 +454,13 @@ export async function createReplSession(sky, options = {}) {
       return run;
     },
     async close() {
+      closed = true;
+      if (cell && !cell.stopped) cell.stop?.();
+      await evalQueue;
       const current = worker;
       worker = null;
       await current?.terminate();
-      if (ownedBrowserRuntime) {
-        try {
-          const { agent } = await ownedBrowserRuntime;
-          await agent.extensionBrowser?.close?.();
-        } catch { /* the session is closing either way */ }
-        ownedBrowserRuntime = null;
-      }
-      if (ownedBuiltinBrowser) {
-        try { await ownedBuiltinBrowser.close(); } catch { /* the session is closing either way */ }
-        ownedBuiltinBrowser = null;
-      }
+      await owned?.close();
     },
   };
 }

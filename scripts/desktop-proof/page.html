@@ -9,5 +9,5 @@
 <div style="height: 3000px"></div><ul id="long"></ul><p>the end</p>
 <script>// Longer than an element list may be, as many pages are.
 for (let n = 1; n <= 900; n += 1) { const line = document.createElement("li"); line.textContent = `line ${n} of a long page`; document.getElementById("long").append(line); }
-for (const [name, says] of [["dblclick", "clicked twice"], ["contextmenu", "menu asked for"]]) addEventListener(name, () => { document.getElementById("mouse").textContent = says; });
+for (const [name, says] of [["click", "clicked once"], ["dblclick", "clicked twice"], ["contextmenu", "menu asked for"]]) addEventListener(name, () => { document.getElementById("mouse").textContent = says; });
 addEventListener("scroll", () => { document.getElementById("where").textContent = scrollY > 0 ? "scrolled down" : "at the top"; });</script>

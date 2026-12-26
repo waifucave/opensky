@@ -102,7 +102,7 @@ async function task(label, cells, { seed, page, expect, repeats = n, images = 0 
   const counts = [];
   try {
     for (let i = -1; i < repeats; i++) {
-      assert.equal((await h.reset()).isError, false);
+      assert.equal((await h.reset({ "moss/session": "task" })).isError, false);
       h.backend.configure("Notes", { isRunning: true, nodes: structuredClone(initial) });
       if (page) page.calls.length = 0;
       asks = 0;

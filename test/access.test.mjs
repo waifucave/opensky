@@ -72,7 +72,7 @@ test("attaching to an app asks once, and later calls in the session go through w
 
 test("the answer outlives a reset of the runtime, but not the session it was given in", () => using({ person: () => "session" }, async (mcp) => {
   await mcp.js("await cua.getApp('Notes')");
-  await mcp.request("tools/call", { name: "js_reset", arguments: {} });
+  await mcp.request("tools/call", { name: "js_reset", arguments: {}, _meta: { "moss/session": "s1" } });
   assert.equal((await mcp.js("await cua.getApp('Notes')")).error, false);
   assert.equal(mcp.store.cards.length, 1);
   await mcp.js("await cua.getApp('Notes')", { session: "s2" });

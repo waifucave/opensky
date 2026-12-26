@@ -2,8 +2,9 @@ name: Drawn apps
 
 # Which clicks reach a window that its program draws by itself (Qt Quick), behind another window and in front.
 on:
+  workflow_call:
   push:
-    branches: ["lane/clicks-in-drawn-apps", "lane/step-one-mends"]
+    branches: ["lane/clicks-in-drawn-apps", "lane/click-proofs", "lane/step-one-mends"]
   pull_request:
     paths: ["drivers/macos/**", "scripts/drawn-apps/**", ".github/workflows/drawn-apps.yml"]
 
@@ -28,7 +29,12 @@ jobs:
       - name: The helper
         run: node scripts/build-helper.mjs
       - name: Click it each way
+        env:
+          OPENSKY_TRACE_FILE: ${{ runner.temp }}/trace.txt
         run: node scripts/drawn-apps/run.mjs "$RUNNER_TEMP/drawn" --python "$(which python)"
+      - name: What looking took
+        if: always()
+        run: grep lookedFor "$RUNNER_TEMP/trace.txt" | tail -60
       - uses: actions/upload-artifact@v4
         if: always()
         with:

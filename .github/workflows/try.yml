@@ -1,12 +1,14 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/step-one-mends"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole"]
 
 permissions:
   contents: read
 
 jobs:
+  drawn:
+    uses: ./.github/workflows/drawn-apps.yml
   driver:
     uses: ./.github/workflows/macos-driver.yml
   desktop:
@@ -47,7 +49,9 @@ jobs:
           before="$RUNNER_TEMP/before"
           mkdir -p "$before/bench"
           baseline=e216933351b199988f468012f679ac162cea6ef5
-          if [ "$GITHUB_REF_NAME" = lane/step-one-mends ]; then baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676; fi
+          case "$GITHUB_REF_NAME" in
+            lane/step-one-mends|lane/step-one-whole) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
+          esac
           echo "Baseline $baseline"
           git archive "$baseline" src package.json | tar -x -C "$before"
           cp bench/cdp-direct.mjs bench/lib.mjs "$before/bench/"

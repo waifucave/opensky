@@ -2,6 +2,8 @@ import { register } from "node:module";
 import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, CONNECT_REQUEST, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess, hostTakes } from "../access.mjs";
 import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
+import { createMossSessions } from "./moss-sessions.mjs";
+import { calls } from "../call-context.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
@@ -70,7 +72,7 @@ export function listedTools(host, browserOnly, access, modules, words, extension
   return JSON.parse(JSON.stringify(tools), (_, value) => (typeof value === "string" ? forSystem(value, words) : value));
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, extension, extensionLink, accessWaitMs, freeWatch } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, extension, extensionLink, accessWaitMs, freeWatch, idleMs } = {}) {
   const moss = host === HOST_MOSS;
   let elicitSupported = false;
   // MOSS mode only: whether the host said it asks the person for access (../access.mjs). Off, nothing is asked.
@@ -86,14 +88,9 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   };
   /** Whether agents are told of the way through their browser's extension: with a link, once the host said that it takes that up. */
   const way = () => (extensionLink ? takes.connect === true : extension !== false);
-  const session = await createReplSession(sky, {
+  const session = await (moss ? createMossSessions : createReplSession)(sky, {
     host,
-    // MOSS mode does the end-of-turn work after every call: held keys go up and a
-    // clipboard an interrupted paste changed is put back.
-    afterCell: moss ? async () => {
-      await sky.turnEnded({ hook_event_name: "js_call_end" });
-      sky.turnEvents.length = 0;
-    } : undefined,
+    idleMs,
     outputCharLimit,
     tokenLimit: OUTPUT_TOKEN_LIMIT,
     elicit: elicit ?? ((params) => ask(params)),
@@ -129,7 +126,17 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   function askHost(params) {
     const id = elicitSeq++;
     return new Promise((resolve) => {
-      elicitWaiters.set(id, resolve);
+      const signal = calls.getStore()?.abort?.signal;
+      const cancel = () => {
+        elicitWaiters.delete(id);
+        resolve({ result: { action: "cancel" } });
+      };
+      if (signal?.aborted) return cancel();
+      signal?.addEventListener("abort", cancel, { once: true });
+      elicitWaiters.set(id, (message) => {
+        signal?.removeEventListener("abort", cancel);
+        resolve(message);
+      });
       send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
     });
   }
@@ -176,7 +183,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     }
     if (moss && message.method === "notifications/opensky/screen-ended") {
       const owner = message.params?._meta?.["moss/session"];
-      if (typeof owner === "string" && owner) sky.endScreen(owner);
+      if (typeof owner === "string" && owner) session.endScreen(owner);
       return;
     }
     if (message.method === "initialize") {
@@ -339,12 +346,13 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     watch.close();
     // Let go of held keys and restore the clipboard, then stop the runtime.
     closing ??= (async () => {
+      if (moss) await session.close();
       try {
         await sky.turnEnded({ hook_event_name: "server_shutdown" });
       } catch {
         // The helper may already be gone.
       }
-      await session.close();
+      if (!moss) await session.close();
     })();
     return closing;
   }

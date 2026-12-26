@@ -17,6 +17,7 @@ import { pngSize } from "../src/png.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { createSky } from "../src/sky.mjs";
 import { macApps } from "./desktop-proof/mac.mjs";
+import { readyToRead } from "./desktop-proof/ready.mjs";
 
 const here = path.join(path.dirname(fileURLToPath(import.meta.url)), "desktop-proof");
 const flag = (name) => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at + 1] : null; };
@@ -140,11 +141,16 @@ const rows = [];
 async function row(app, what, expected, body) {
   stopForThePerson();
   const before = { front: inFront(), pointer: pointer() };
+  const coveredChrome = windows && app === "Chrome" && (what === "picture while covered" || what === "type into a field");
   sky.backend.lastHow = null;
   const since = Date.now();
   let detail = "";
   let ok = false;
-  try { detail = String(await body() ?? ""); ok = true; } catch (error) { detail = error instanceof Error ? error.message : String(error); }
+  try {
+    if (coveredChrome) must(before.front === "Person", "the loaded Chrome form is not behind the person's window");
+    detail = String(await body() ?? "");
+    ok = true;
+  } catch (error) { detail = error instanceof Error ? error.message : String(error); }
   if (mac) await pause(700);
   const how = sky.backend.lastHow ?? (mac && expected !== "read" ? "background" : "read");
   const after = { front: inFront(), pointer: pointer() };
@@ -152,7 +158,7 @@ async function row(app, what, expected, body) {
   const untouched = before.front === after.front && before.pointer === after.pointer && typed === "";
   // An attached app may come forward for typing and keys; the person's pointer stays where it is all the same.
   const pointerKept = app === "Foreground mode" || before.pointer === after.pointer;
-  const right = ok && pointerKept && (how === "foreground" || untouched) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
+  const right = ok && pointerKept && (untouched || (how === "foreground" && !coveredChrome)) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
   rows.push({ app, what, how, worked: ok, untouched, right, detail: detail.replace(/\s+/g, " ").slice(0, 300), before, after });
   console.log(`${right ? "ok  " : "FAIL"} ${app} | ${what} | ${how} | person untouched: ${untouched} | ${detail.replace(/\s+/g, " ").slice(0, 240)}`);
   if (how !== "foreground" && !untouched) console.log(`  moved: ${whatMoved(before, after, typed, since)}`);
@@ -181,17 +187,21 @@ async function app(label, query, { ready = 0, steps, shows, alone }) {
     // An app on a slow machine can be running well before its window is there.
     for (const until = Date.now() + 15000; ; await pause(500)) {
       text = (await js("nodeRepl.write(await list());")).text;
-      if (text.split("\n").length > 3 && (!shows || shows.test(text)) || Date.now() > until) break;
+      if (readyToRead(text, label, windows, shows) || Date.now() > until) break;
     }
     must(text.split("\n").length > 3, `almost nothing to read: ${text.slice(0, 200)}`);
     // Only a window of this run is worked in, and only its text is kept.
     if (shows) must(shows.test(text), "another window of that app is in front; nothing was done in it");
+    must(readyToRead(text, label, windows, shows), "the test document did not appear in the expected window");
     writeFileSync(path.join(out, `${label.replace(/\W+/g, "-")}.txt`), text);
     attached = true;
     return `${text.split("\n").length} lines`;
   });
   if (!attached) return;
   if (alone) await row(label, "an open app is not started again", "any", async () => { must(alone() === 1, `${alone()} copies are running`); return "one copy"; });
+  // The actual Chrome window can take focus after the startup window goes away.
+  // Establish the cover for the loaded form, then verify it before measuring.
+  if (windows && label === "Chrome" && inFront() !== "Person") await personInFront();
   await row(label, "picture while covered", "read", async () => {
     const { pictures } = await js("await app.getScreenshot();");
     must(pictures.length === 1, "no picture");
@@ -343,7 +353,9 @@ const folder = [
 ];
 /** An act an attached app takes in no way without the person's mouse: refused before anything is done, and the other way is named. */
 const refusal = (what, code) => [`${what}: refused, and cua.screen is named`, "read", async () => {
-  const had = (await js("nodeRepl.write(await list());")).text;
+  // A page can still be settling from the row before.
+  let had = "";
+  for (let n = 0; n < 10; n += 1) { const now = (await js("nodeRepl.write(await list());")).text; if (now === had) break; had = now; await pause(500); }
   let said = "";
   try { await js(code); } catch (error) { said = error.message; }
   must(/doesn't take .* in the background\. Nothing was done\. `cua\.screen` is the other way/.test(said), `it said: ${said || "nothing"}`);
@@ -365,7 +377,7 @@ const words = [
 ];
 const says = (what, code, words) => [what, "background", async () => {
   const { text } = await js(`${FIND} ${code} let now = ""; for (let n = 0; n < 6 && !${words}.test(now); n += 1) { await new Promise((done) => setTimeout(done, 500)); now = await list(); } nodeRepl.write(now);`);
-  must(words.test(text), `the page did not hear of it; the agent was ${/nothing in its window changed/.test(text) ? "" : "not "}told: ${text.split("\n").filter((line) => /menu|clicked|clicks yet|scrolled|at the top|Save/i.test(line)).slice(0, 12).join(" / ")}`);
+  must(words.test(text), `the page did not hear of it; the agent was ${/nothing in its window changed/.test(text) ? "" : "not "}told: ${text.split("\n").filter((line) => /menu asked for|clicked (once|twice)|no clicks yet|scrolled down|at the top|Inspect|Save (page|as)/.test(line)).slice(0, 8).join(" / ")}`);
   return "the page says so";
 }];
 const onPage = [
@@ -385,6 +397,10 @@ await pause(5000);
 watchFronts();
 
 try {
+  if (process.argv.includes("--measure-queue")) {
+    const { measureDriverQueue } = await import("../bench/driver-queue.mjs");
+    await measureDriverQueue(sky.target + " cursor", () => sky.backend.listApps({ all: true }), () => sky.backend.cursor());
+  }
   if (mac) {
     await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, GUIDE_BROWSER, refused, told, hearsFree, steps: { editor, folder, web, ownTab }, only: flag("--only")?.split(",") });
   } else if (windows) {

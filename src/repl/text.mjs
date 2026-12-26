@@ -200,7 +200,7 @@ const MOSS_LINES = {
   state: "- `cua.getState()`: `{ apps, browsers }`.",
   browser: OWN_BROWSER_SECTION,
   read: "- Act on the latest list and read again in the same call, e.g. `await app.click(n); await app.getAXState()`.",
-  cleanup: "- After each call, held keys are released and a clipboard changed by an interrupted paste is restored.",
+  cleanup: "- After each call, held keys are released and interrupted pastes restore the clipboard. After 15 idle minutes, kept names expire.",
 };
 
 const CODEX_LINES = {

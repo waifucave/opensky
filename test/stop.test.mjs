@@ -42,7 +42,7 @@ async function using({ asks = false, answer, openBrowser } = {}, run) {
   const stop = (id) => send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "cancelled" } });
   const acts = () => backend.events.filter((event) => ["click", "type", "key", "screen", "scroll", "drag"].includes(event.type));
   await answerTo(call("initialize", { protocolVersion: "2025-06-18", capabilities: asks ? { experimental: { [ACCESS_META]: { version: 1 } } } : {}, clientInfo: { name: "test", version: "0" } }));
-  try { await run({ backend, sky, cards, replies, start, call, js, stop, acts }); } finally { attached.close(); }
+  try { await run({ backend, sky, sessions: attached.session, cards, replies, start, call, js, stop, acts }); } finally { attached.close(); }
 }
 
 /** Stopped, nothing more comes, no answer is sent, and the next call works. */
@@ -132,7 +132,8 @@ for (const target of ["cua.screen", "app"]) {
     await until(() => finish, "paste preparation");
     mcp.stop(id);
     await until(() => stopping, "Stop");
-    const tracked = mcp.sky.acting.size;
+    const tracked = mcp.sessions.actingCount("s1");
+    assert.equal(mcp.sessions.actingCount("s2"), 0);
     finish();
     await endsHere(mcp, id);
     assert.ok(tracked > 0, "the paste is tracked until the clipboard is back");
@@ -253,3 +254,36 @@ test("a driver is told which of its requests are stopped acts, and nothing when 
   await stopActs({ ...client, waiting: () => new Map([[7, { cmd: "tree" }]]) });
   assert.equal(sent.length, 1);
 });
+
+test("a cancelled reset behind its own session leaves both sessions' kept names in place", () => using({}, async (mcp) => {
+  const list = mcp.backend.listApps;
+  let resume;
+  mcp.backend.listApps = async () => {
+    await new Promise((resolve) => { resume = resolve; });
+    return list();
+  };
+  const first = mcp.start("const draft = 17; await cua.listApps()", "s1");
+  await until(() => resume, "the running call");
+  const reset = mcp.call("tools/call", { name: "js_reset", arguments: {}, _meta: { "moss/session": "s1" } });
+  mcp.stop(reset);
+  assert.equal((await mcp.js("const draft = 28", "s2")).error, false);
+  resume();
+  assert.equal((await mcp.js("nodeRepl.write(draft)", "s1")).text, "17");
+  assert.equal((await mcp.js("nodeRepl.write(draft)", "s2")).text, "28");
+  assert.equal(mcp.replies.get(first).result.isError, false);
+  assert.equal(mcp.replies.has(reset), false);
+}));
+
+test("a reset cancelled during end-of-call cleanup does not erase the worker's names", () => using({}, async (mcp) => {
+  assert.equal((await mcp.js("const draft = 17", null)).error, false);
+  let resume;
+  const release = mcp.backend.releaseKeys;
+  mcp.backend.releaseKeys = () => new Promise((resolve) => { resume = resolve; });
+  const reset = mcp.call("tools/call", { name: "js_reset", arguments: {} });
+  await until(() => resume, "reset cleanup");
+  mcp.stop(reset);
+  mcp.backend.releaseKeys = release;
+  resume();
+  assert.equal((await mcp.js("nodeRepl.write(draft)", null)).text, "17");
+  assert.equal(mcp.replies.has(reset), false);
+}));

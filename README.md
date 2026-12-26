@@ -77,6 +77,14 @@ OpenSky draws no window and keeps no answers. A host that wants to be asked decl
 - MOSS's own windows, and the system's own permission and password windows, are off limits: refused without a question, attached or in the foreground (`src/app-rules.mjs`).
 - A host that does not declare it is asked nothing and has no foreground mode. Codex mode keeps its own prompts.
 
+## MOSS sessions
+
+Send the same `_meta["moss/session"]` on each `js` and `js_reset` for one bot. Calls without a name share the unnamed runtime. Each session runs its own scripts in order. Other bots can run while one sleeps, loops or waits for a card. Stop, timeout, reset and a worker failure affect only that session. After 15 minutes with no running or queued call its worker retires. The next call starts fresh with the guide, so get handles again. The server keeps the shared browser connections open.
+
+One script holds the screen from its first `cua.screen` call through cleanup. A competing bot immediately hears which session is using it and to try later. A picture-area lock sets the crop for future pictures. It leaves the mouse free between scripts. Operations on one app run in order. If another session took over the app's element list, read it again before acting. A paste keeps the clipboard until it puts the original contents back.
+
+The Windows and Linux drivers still handle native requests in order. Some Mac requests can overlap while the helper awaits a result. See the [session and driver measurements](bench/RESULTS-sessions.md).
+
 ## Foreground mode
 
 `cua.screen` works with the person's own mouse and keyboard in what is on the screen, with no app attached: `getState()` (the app in front and its elements), `getScreenshot({ display })`, `click`, `move`, `drag`, `scroll`, `typeText`, `paste` and `pressKey`. Targets are element numbers from its `getState()` or points of its picture.

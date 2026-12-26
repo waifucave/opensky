@@ -3,7 +3,7 @@ import net from "node:net";
 import readline from "node:readline";
 import { performance } from "node:perf_hooks";
 import { SkyError } from "../errors.mjs";
-import { refuseStopped } from "../call-context.mjs";
+import { calls, refuseStopped } from "../call-context.mjs";
 
 // Measurement hook. A client whose `onReply` is a function calls it once per reply with
 // { cmd, ms, parseMs, bytes, timing }: the round trip seen here, the JSON.parse time of the
@@ -93,7 +93,8 @@ export class DriverClient {
     return this.pending;
   }
 
-  request(cmd, params = {}, timeoutMs = 20000) {
+  async request(cmd, params = {}, timeoutMs = 20000) {
+    const call = calls.getStore();
     if (ACTS.has(cmd)) refuseStopped();
     this.start();
     const input = this.child.stdin;
@@ -107,6 +108,7 @@ export class DriverClient {
       }, timeoutMs);
       this.pending.set(id, {
         cmd,
+        call,
         sentAt: typeof this.onReply === "function" ? performance.now() : null,
         resolve: (value) => {
           clearTimeout(timer);
@@ -140,7 +142,8 @@ function stopTimedOut(client, stream, cmd, id) {
 
 /** The acts a driver still works on let go: a held key or button goes up, and the rest of a long text is not typed. */
 export async function stopActs(client) {
-  const acts = [...client.waiting()].filter(([, one]) => ACTS.has(one.cmd)).map(([id]) => id);
+  const call = calls.getStore();
+  const acts = [...client.waiting()].filter(([, one]) => ACTS.has(one.cmd) && (!call || call === one.call)).map(([id]) => id);
   if (acts.length) await client.request("stop_act", { acts });
 }
 
@@ -296,6 +299,7 @@ export class SocketClient {
   }
 
   attempt(cmd, params, timeoutMs) {
+    const call = calls.getStore();
     return this.ensure().then((socket) => {
       // While connecting, the action has no request id for stop_act yet.
       if (ACTS.has(cmd)) refuseStopped();
@@ -309,6 +313,7 @@ export class SocketClient {
         }, timeoutMs);
         socket.pendingOwn.set(id, {
           cmd,
+          call,
           sentAt: typeof this.onReply === "function" ? performance.now() : null,
           resolve: (value) => {
             clearTimeout(timer);

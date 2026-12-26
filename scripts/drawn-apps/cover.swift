@@ -16,7 +16,7 @@ FileManager.default.createFile(atPath: file, contents: nil)
 let out = FileHandle(forWritingAtPath: file)!
 Timer.scheduledTimer(withTimeInterval: 0.005, repeats: true) { _ in
     let place = NSEvent.mouseLocation
-    let now = "{\"active\":\(app.isActive),\"key\":\(window.isKeyWindow),\"text\":\(box.stringValue.count),\"front\":\"\(NSWorkspace.shared.frontmostApplication?.localizedName ?? "")\",\"pointer\":\"\(Int(place.x)),\(Int(place.y))\"}"
+    let now = "{\"pid\":\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0),\"active\":\(app.isActive),\"key\":\(window.isKeyWindow),\"text\":\(box.stringValue.count),\"front\":\"\(NSWorkspace.shared.frontmostApplication?.localizedName ?? "")\",\"pointer\":\"\(Int(place.x)),\(Int(place.y))\"}"
     if now != last { last = now; out.write((now + "\n").data(using: .utf8)!) }
     if FileManager.default.fileExists(atPath: file + ".front") {
         try? FileManager.default.removeItem(atPath: file + ".front")

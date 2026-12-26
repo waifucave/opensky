@@ -43,7 +43,7 @@ const place = async (where, pid) => {
   if (where === "front" && lines(person).at(-1)?.active) await pause(1000);
   if (where === "behind") writeFileSync(`${person}.front`, "");
   else if (pid === ready.pid) writeFileSync(`${log}.front`, "");
-  else spawnSync("osascript", ["-e", `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`]);
+  else spawnSync("osascript", ["-e", `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`], { timeout: 20000 });
   const placed = () => {
     const last = lines(person).at(-1);
     return where === "behind" ? last?.active && last.key && last.pid === cover.pid : last?.pid === pid;
@@ -247,9 +247,10 @@ const others = [];
 const note = path.join(out, "note.txt");
 writeFileSync(note, "alpha beta gamma delta epsilon zeta eta theta\n");
 const page = path.join(out, "canvas.html");
-writeFileSync(page, `<!doctype html><title>canvas 0</title><style>body{margin:0}</style><canvas id=c width=1600 height=1200></canvas><script>let n=0;const g=c.getContext("2d");const draw=()=>{g.fillStyle=n%2?"teal":"navy";g.fillRect(0,0,1600,1200)};draw();c.onclick=(e)=>{n++;document.title="canvas "+n+" trusted "+e.isTrusted;draw()}</script>`);
+writeFileSync(page, `<!doctype html><title>canvas 0</title><style>body{margin:0}</style><canvas id=c width=1600 height=1200></canvas><script>let n=0;const g=c.getContext("2d");const draw=()=>{g.fillStyle=n%2?"teal":"navy";g.fillRect(0,0,1600,1200)};draw();c.onclick=(e)=>{n++;document.title="canvas "+n+" at "+Date.now()+" trusted "+e.isTrusted;draw()}</script>`);
 for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrome", page]]) {
-  spawnSync("open", ["-g", "-a", name, file]);
+  console.log("Starting trials for", name);
+  spawnSync("open", ["-g", "-a", name, file], { timeout: 30000 });
   await pause(name === "TextEdit" ? 4000 : 12000);
   for (const where of ["behind", "front"]) {
     try {
@@ -273,12 +274,27 @@ for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrom
         got = selected ? `selected ${JSON.stringify(selected.slice(0, 60))}` : "no new selection observed";
         if (selected && words) wrong.push(`TextEdit ${where}: selected text but reported an unchanged window`);
       } else {
+        const before = sky.trees.get(sky.lastResolvedAppId);
+        const began = Date.now();
         words = said(await act(name, "click", { x: width / 2, y: height * 0.7 }));
+        const returned = Date.now();
         await pause(700);
-        got = `${count(list)} to ${count(await read())} clicks`;
+        const later = await read();
+        const after = sky.trees.get(sky.lastResolvedAppId);
+        const clicked = Number(/canvas \d+ at (\d+)/.exec(later)?.[1]);
+        got = `${count(list)} to ${count(later)} clicks`;
+        console.log("Canvas observation", { name, where, got, from: before.windowRef?.id, to: after.windowRef?.id,
+          titleChanged: before.windowTitle !== after.windowTitle, clickMs: clicked - began, returnedMs: returned - began, words });
+        if (count(later) > count(list) && words) wrong.push(`${name} ${where}: the counter advanced but the click was reported unchanged`);
+        if (name === "Safari" && where === "front" && (count(list) < 0 || count(later) !== count(list) + 1)) {
+          wrong.push("Safari: did not verify exactly one foreground canvas click");
+        }
       }
       others.push({ App: name, Where: where, Result: got, "The agent is told": words.slice(0, 60) || "nothing", "The person's window": person() });
-    } catch (error) { others.push({ App: name, Where: where, Result: `not tried: ${error.message.slice(0, 250)}` }); }
+    } catch (error) {
+      if (name === "Safari" && where === "front") wrong.push("Safari foreground canvas trial failed: " + error.message);
+      others.push({ App: name, Where: where, Result: `not tried: ${error.message.slice(0, 250)}` });
+    }
   }
   spawnSync("pkill", ["-x", name]);
 }

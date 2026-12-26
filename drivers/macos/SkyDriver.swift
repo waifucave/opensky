@@ -1684,6 +1684,17 @@ final class ActionTree {
         return bound
     }
 
+    // Reuse the page already found during hit testing. An observation never walks
+    // the whole tree just to find a page title.
+    func observedPage() -> AXUIElement? {
+        if let built, let nodes = built.snapshot["nodes"] as? [[String: Any]],
+           let index = nodes.firstIndex(where: { text($0["role"]) == "AXWebArea" }), index < built.elements.count {
+            return built.elements[index]
+        }
+        guard let read = publishedWindowByPid[pid], let bound, CFEqual(read, bound.element) else { return nil }
+        return publishedByPid[pid]?.first { $0.role == "AXWebArea" }?.element
+    }
+
     /// The last read's elements, only when that read walked the window that is key now.
     /// A search over the whole window (a keypad, the scroll area under a point) may use them
     /// instead of a walk; per-element liveness alone could not see an element added since.
@@ -2271,7 +2282,19 @@ var quietWindows: [String: QuietWindow] = [:]
 var quietOrder: [String] = []
 let clickAnswerWait = 1.0
 
-func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, _ act: () throws -> Void) rethrows -> [String: Any]? {
+// A composited page may change without a change in its window backing. A changed
+// title rules out a "nothing changed" report. It does not prove which act did it.
+struct WindowTitles: Equatable {
+    let window: String
+    let page: String
+
+    init(_ window: AXUIElement, _ page: AXUIElement?) {
+        self.window = axString(window, AX.title)
+        self.page = page.map { axString($0, AX.title) + "\n" + axString($0, AX.description) } ?? ""
+    }
+}
+
+func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, page: AXUIElement?, _ act: () throws -> Void) rethrows -> [String: Any]? {
     let began = ProcessInfo.processInfo.systemUptime
     let prior = text(message["quiet"])
     guard message["look"] as? Bool == true || prior != nil, let window, let wid = axWindowID(window), let before = windowLook(wid),
@@ -2281,12 +2304,14 @@ func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoi
         trace("lookedFor", "unchanged target wid=\(wid) looks=0")
         return nil
     }
+    let titles = WindowTitles(window, page)
     let sent = ProcessInfo.processInfo.systemUptime
     try act()
     let acted = ProcessInfo.processInfo.systemUptime
     var firstLook = acted, looks = 0
     var moving = Set<Int>()
     var change = LookChange.still
+    var windowTitleChanged = false, pageTitleChanged = false
     func ms(_ from: Double, _ to: Double) -> Int { Int(((to - from) * 1000).rounded()) }
     let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
     pump(0.016)
@@ -2295,8 +2320,21 @@ func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoi
         looks += 1
         if looks == 1 { firstLook = ProcessInfo.processInfo.systemUptime }
         change = lookChange(before, after, at: at, ignoring: &moving)
+        if change == .still && (looks == 1 || page != nil) {
+            let current = WindowTitles(window, page)
+            windowTitleChanged = current.window != titles.window
+            pageTitleChanged = current.page != titles.page
+            if windowTitleChanged || pageTitleChanged { change = .uncertain }
+        }
         return change != .still
     }, idle: { pump(min($0, looks < 4 ? 0.016 : 0.06)) })
+    if change == .still {
+        let current = WindowTitles(window, page)
+        windowTitleChanged = current.window != titles.window
+        pageTitleChanged = current.page != titles.page
+        if windowTitleChanged || pageTitleChanged || axWindowID(window) != wid { change = .uncertain }
+    }
+    trace("lookedFor", "wid=\(wid) titleChanged=\(windowTitleChanged) webTitleChanged=\(pageTitleChanged) farTiles=\(moving.count)")
     trace("lookedFor", "result=\(change) wid=\(wid) before=\(ms(began, sent)) afterFirst=\(ms(acted, firstLook)) looks=\(looks) all=\(ms(began, ProcessInfo.processInfo.systemUptime)) size=\(before.width)x\(before.height)")
     switch change {
     case .uncertain: return ["ok": true, "repainted": true]
@@ -3096,7 +3134,7 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
             try fail("no_focused_element", "Refusing to send keys to a background app")
         }
     }
-    return try lookingFor(message, window, point) {
+    return try lookingFor(message, window, point, page: tree.observedPage()) {
         try address.checkBeforePress()
         if stoppedActs.now { return }
         for code in codes {
@@ -7427,7 +7465,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let address = try tree.pointerAddress()
         let from = CGPoint(x: number(aimed["fromX"]) ?? 0, y: number(aimed["fromY"]) ?? 0)
         let to = CGPoint(x: number(aimed["toX"]) ?? 0, y: number(aimed["toY"]) ?? 0)
-        let changed = try lookingFor(aimed, address.element, to) {
+        let changed = try lookingFor(aimed, address.element, to, page: tree.observedPage()) {
             try address.checkBeforePress()
             dragInApp(from, to, address)
         }

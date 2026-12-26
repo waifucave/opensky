@@ -86,7 +86,243 @@ namespace OpenSky {
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder id);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref uint size);
+    // The pill's windows.
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+    [StructLayout(LayoutKind.Sequential)] public struct TRACKMOUSEEVENT { public int cbSize; public uint dwFlags; public IntPtr hwndTrack; public uint dwHoverTime; }
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr screen, ref POINT at, ref SIZE size, IntPtr from, ref POINT fromAt, uint key, ref BLENDFUNCTION blend, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT track);
+    [DllImport("user32.dll")] public static extern IntPtr GetMessageExtraInfo();
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr monitor, int kind, out uint x, out uint y);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr ShellExecute(IntPtr owner, string verb, string file, string args, string folder, int show);
+  }
+
+  // The pill: who is using this computer, and the person's Stop (src/pill.mjs). Two windows over all others on a thread of their own: the words let every
+  // click through, Stop doesn't. Neither takes the focus, and Windows leaves both out of every picture of the screen.
+  static class Pill {
+    // The driver marks the mouse input that it sends, so that Stop never takes the agent's press for the person's.
+    public static readonly IntPtr OwnMark = new IntPtr(0x4F53);
+    const int Height = 36, Around = 24, WidestName = 240, Inset = 4;
+    const string Rest = " using your computer";
+
+    class Layer : Forms.NativeWindow {
+      readonly bool through;
+      bool down, over;
+      public Layer(bool through) {
+        this.through = through;
+        CreateHandle(new Forms.CreateParams { Caption = "OpenSky", Style = unchecked((int)0x80000000), ExStyle = 0x80000 | 0x80 | 0x08000000 | 0x8 | (through ? 0x20 : 0) });
+        // Left out of pictures (Windows 10 2004 and later; an older one says no, and the pill is seen in them).
+        Native.SetWindowDisplayAffinity(Handle, 0x11);
+      }
+      public void Draw(Bitmap picture, int x, int y, byte alpha) {
+        var screen = Native.GetDC(IntPtr.Zero); var dc = Native.CreateCompatibleDC(screen); var bits = picture.GetHbitmap(Color.FromArgb(0)); var before = Native.SelectObject(dc, bits);
+        try {
+          var at = new Native.POINT { X = x, Y = y }; var size = new Native.SIZE { Width = picture.Width, Height = picture.Height }; var from = new Native.POINT();
+          var blend = new Native.BLENDFUNCTION { SourceConstantAlpha = alpha, AlphaFormat = 1 };
+          Native.UpdateLayeredWindow(Handle, screen, ref at, ref size, dc, ref from, 0, ref blend, 2);
+        } finally { Native.SelectObject(dc, before); Native.DeleteObject(bits); Native.DeleteDC(dc); Native.ReleaseDC(IntPtr.Zero, screen); }
+      }
+      // Shown over the others, at its place and size, with no focus.
+      public void Show(bool on) { Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1u | 0x2u | 0x10u | (on ? 0x40u : 0x80u)); if (!on) { down = false; over = false; } }
+      static bool ThePersons { get { return Native.GetMessageExtraInfo() != OwnMark; } }
+      protected override void WndProc(ref Forms.Message m) {
+        if (!through) {
+          if (m.Msg == 0x21) { m.Result = new IntPtr(3); return; } // pressed: no focus
+          if (m.Msg == 0x20) { Forms.Cursor.Current = Forms.Cursors.Arrow; m.Result = new IntPtr(1); return; }
+          if (m.Msg == 0x200 && !over) {
+            over = true;
+            var track = new Native.TRACKMOUSEEVENT { cbSize = Marshal.SizeOf(typeof(Native.TRACKMOUSEEVENT)), dwFlags = 2, hwndTrack = Handle };
+            Native.TrackMouseEvent(ref track);
+            PointerOnStop(true);
+          }
+          if (m.Msg == 0x2A3) { over = false; PointerOnStop(false); }
+          if (m.Msg == 0x201) { down = ThePersons; return; }
+          if (m.Msg == 0x202) { var pressed = down && ThePersons; down = false; if (pressed) Press(); return; }
+        }
+        base.WndProc(ref m);
+      }
+    }
+
+    static Forms.Control thread;
+    static Layer words, stop;
+    static Forms.Timer ticks;
+    static string name = "OpenSky", color = "#1767D2", darkColor, displayName;
+    static bool shown, onStop;
+    static int alpha, untilTick;
+    static double[] card;
+    static double[][] points = new double[0][];
+    static Rectangle at;
+
+    static void OnThread(Action body) {
+      if (thread == null) {
+        var ready = new ManualResetEvent(false);
+        var own = new Thread(() => {
+          try { Native.SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
+          var control = new Forms.Control(); control.CreateControl(); var made = control.Handle;
+          words = new Layer(true); stop = new Layer(false);
+          ticks = new Forms.Timer { Interval = 15 }; ticks.Tick += (s, e) => Tick();
+          thread = control; ready.Set();
+          Forms.Application.Run();
+        }) { IsBackground = true };
+        own.SetApartmentState(ApartmentState.STA);
+        own.Start();
+        ready.WaitOne();
+      }
+      thread.Invoke(body);
+    }
+
+    public static object Show(string who, string ground, string darkGround, string display, double seconds, double[] cardAt) {
+      OnThread(() => {
+        name = who; color = ground.Length > 0 ? ground : "#1767D2"; darkColor = darkGround.Length > 0 ? darkGround : null; card = cardAt;
+        if (display.Length > 0) displayName = display;
+        untilTick = unchecked(Environment.TickCount + (int)Math.Min(seconds * 1000, int.MaxValue / 2));
+        if (!shown) { shown = true; alpha = 0; }
+        Place(); Draw();
+        words.Show(true); stop.Show(true);
+        ticks.Start();
+      });
+      return new object[] { words.Handle.ToInt64(), stop.Handle.ToInt64() };
+    }
+    public static void CardIs(double[] cardAt) { if (thread != null) OnThread(() => { card = cardAt; if (shown) { Place(); Draw(); } }); }
+    public static void Hide() { if (thread != null) OnThread(() => { shown = false; stop.Show(false); }); }
+    /// An act is about to look up or press these places: the pill is off them when this returns.
+    public static void StandClear(params double[][] places) {
+      if (thread != null) OnThread(() => { if (!shown) return; points = places; var before = at; Place(); if (at != before) Draw(); });
+    }
+
+    static void Tick() {
+      if (shown && unchecked(untilTick - Environment.TickCount) <= 0) { shown = false; stop.Show(false); }
+      if (shown && alpha == 255) return;
+      if (shown) alpha = Math.Min(255, alpha + 24); else alpha = Math.Max(0, alpha - 24);
+      Draw();
+      if (alpha == 0) { words.Show(false); stop.Show(false); points = new double[0][]; onStop = false; ticks.Stop(); }
+    }
+
+    static void PointerOnStop(bool over) { onStop = over; if (shown) Draw(); }
+
+    static void Press() {
+      if (!shown) return;
+      shown = false; alpha = 0; onStop = false; points = new double[0][];
+      stop.Show(false); words.Show(false); ticks.Stop();
+      Driver.PersonStopped();
+    }
+
+    // ---- where it stands, and how it looks
+
+    static Forms.Screen Display() { return Forms.Screen.AllScreens.FirstOrDefault(s => string.Equals(s.DeviceName, displayName, StringComparison.OrdinalIgnoreCase)) ?? Forms.Screen.PrimaryScreen; }
+    static float Scale() {
+      var bounds = Display().Bounds; uint x = 96, y;
+      try { if (Native.GetDpiForMonitor(Native.MonitorFromPoint(new Native.POINT { X = bounds.X + bounds.Width / 2, Y = bounds.Y + bounds.Height / 2 }, 2), 0, out x, out y) != 0) x = 96; } catch (DllNotFoundException) { }
+      return x / 96f;
+    }
+    static Font Letters(float scale) { return new Font("Segoe UI Semibold", 13 * scale, FontStyle.Regular, GraphicsUnit.Pixel); }
+    static float Width(Graphics graphics, string text, Font font) { return graphics.MeasureString(text, font, 10000, Format()).Width; }
+    static StringFormat Format() { return new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap }; }
+
+    struct Shape { public string Name; public float NameWidth, RestWidth, StopWidth, Whole; }
+    static Shape Measure(Graphics graphics, Font font, float s) {
+      var kept = name;
+      while (kept.Length > 1 && Width(graphics, kept == name ? kept : kept + "\u2026", font) > WidestName * s) kept = kept.Substring(0, kept.Length - 1);
+      if (kept != name) kept = kept.TrimEnd() + "\u2026";
+      var shape = new Shape { Name = kept, NameWidth = Width(graphics, kept, font), RestWidth = Width(graphics, Rest, font), StopWidth = (12 + 10 + 7 + 12) * s + Width(graphics, "Stop", font) };
+      shape.Whole = 16 * s + shape.NameWidth + shape.RestWidth + 14 * s + shape.StopWidth + Inset * s;
+      return shape;
+    }
+
+    // The foreground window without a title bar that covers its whole display.
+    static bool FrontIsFullScreen(Rectangle display) {
+      var front = Native.GetForegroundWindow(); Native.RECT r;
+      if (front == IntPtr.Zero || !Native.GetWindowRect(front, out r) || (Native.GetWindowLong(front, -16) & 0xC00000) == 0xC00000) return false;
+      var text = new StringBuilder(64); Native.GetClassName(front, text, text.Capacity);
+      return text.ToString() != "Progman" && text.ToString() != "WorkerW" && r.Left <= display.Left && r.Top <= display.Top && r.Right >= display.Right && r.Bottom >= display.Bottom;
+    }
+
+    static void Place() {
+      var display = Display(); var s = Scale(); int width;
+      using (var none = new Bitmap(1, 1)) using (var graphics = Graphics.FromImage(none)) using (var font = Letters(s)) width = (int)Math.Ceiling(Measure(graphics, font, s).Whole);
+      int height = (int)(Height * s), top = display.WorkingArea.Top + (int)((FrontIsFullScreen(display.Bounds) ? 60 : 8) * s), gap = (int)(8 * s), far = (int)(16 * s);
+      var home = new Rectangle(display.Bounds.X + (display.Bounds.Width - width) / 2, top, width, height);
+      if (card != null) {
+        var open = new RectangleF((float)card[0], (float)card[1], (float)card[2], (float)card[3]); var near = home; near.Inflate(gap, gap);
+        if (open.IntersectsWith(near)) home.Y = (int)Math.Ceiling(open.Bottom) + gap;
+      }
+      var left = home; left.X = display.Bounds.X + far;
+      var right = home; right.X = display.Bounds.Right - far - width;
+      var below = home; below.Y += (int)(120 * s);
+      at = below;
+      foreach (var place in new[] { home, left, right }) {
+        var around = place; around.Inflate((int)(12 * s), (int)(12 * s));
+        if (!points.Any(p => around.Contains((int)p[0], (int)p[1]))) { at = place; break; }
+      }
+    }
+
+    static double Part(int value) { var c = value / 255.0; return c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4); }
+    static double Light(Color c) { return 0.2126 * Part(c.R) + 0.7152 * Part(c.G) + 0.0722 * Part(c.B); }
+    static bool Dark() {
+      try { using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) return key != null && Convert.ToInt32(key.GetValue("AppsUseLightTheme", 1)) == 0; } catch (Exception) { return false; }
+    }
+    // White words, on the colour made as much darker as they need to be read, or dark words on a colour that is nearly white.
+    static void Colors(out Color ground, out Color ink) {
+      Color given; try { given = ColorTranslator.FromHtml(Dark() && darkColor != null ? darkColor : color); } catch (Exception) { given = ColorTranslator.FromHtml("#1767D2"); }
+      ink = Color.FromArgb(20, 20, 20); ground = given;
+      if (Light(given) > 0.7) return;
+      ink = Color.White;
+      for (double keep = 1; 1.05 / (Light(ground) + 0.05) < 4.5 && keep > 0; ) { keep -= 0.02; ground = Color.FromArgb((int)(given.R * keep), (int)(given.G * keep), (int)(given.B * keep)); }
+    }
+    static System.Drawing.Drawing2D.GraphicsPath Round(RectangleF box) {
+      var path = new System.Drawing.Drawing2D.GraphicsPath(); float d = box.Height;
+      path.AddArc(box.X, box.Y, d, d, 90, 180); path.AddArc(box.Right - d, box.Y, d, d, 270, 180); path.CloseFigure();
+      return path;
+    }
+
+    /// What was drawn last, for a check: no picture of the screen shows it.
+    public static void Picture(string path) { OnThread(() => { if (last != null) last.Save(path, ImageFormat.Png); }); }
+    static Bitmap last;
+
+    static void Draw() {
+      var s = Scale(); int around = (int)(Around * s); Color ground, ink; Colors(out ground, out ink);
+      using (var picture = new Bitmap(at.Width + 2 * around, at.Height + 2 * around, PixelFormat.Format32bppPArgb))
+      using (var graphics = Graphics.FromImage(picture)) using (var font = Letters(s)) {
+        graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        var shape = Measure(graphics, font, s); var body = new RectangleF(around, around, at.Width, at.Height);
+        for (int i = 12; i >= 1; i--) {
+          var soft = body; soft.Inflate(i * s * 0.9f, i * s * 0.9f); soft.Offset(0, 4 * s);
+          using (var path = Round(soft)) using (var brush = new SolidBrush(Color.FromArgb(6, 0, 0, 0))) graphics.FillPath(brush, path);
+        }
+        using (var path = Round(body)) using (var brush = new SolidBrush(ground)) using (var line = new Pen(Color.FromArgb(40, ink), s)) {
+          graphics.FillPath(brush, path);
+          var inner = body; inner.Inflate(-s / 2, -s / 2); using (var edge = Round(inner)) graphics.DrawPath(line, edge);
+        }
+        var part = new RectangleF(body.Right - Inset * s - shape.StopWidth, body.Y + Inset * s, shape.StopWidth, body.Height - 2 * Inset * s);
+        using (var path = Round(part)) using (var brush = new SolidBrush(Color.FromArgb(onStop ? 87 : 46, Light(ground) < 0.03 ? Color.White : Color.Black))) graphics.FillPath(brush, path);
+        using (var brush = new SolidBrush(ink)) {
+          var y = body.Y + (body.Height - font.GetHeight(graphics)) / 2;
+          graphics.DrawString(shape.Name, font, brush, body.X + 16 * s, y, Format());
+          graphics.DrawString(Rest, font, brush, body.X + 16 * s + shape.NameWidth, y, Format());
+          using (var square = new System.Drawing.Drawing2D.GraphicsPath()) {
+            float left = part.X + 12 * s, up = part.Y + part.Height / 2 - 5 * s, side = 10 * s, d = 5 * s;
+            square.AddArc(left, up, d, d, 180, 90); square.AddArc(left + side - d, up, d, d, 270, 90); square.AddArc(left + side - d, up + side - d, d, d, 0, 90); square.AddArc(left, up + side - d, d, d, 90, 90);
+            square.CloseFigure();
+            graphics.FillPath(brush, square);
+          }
+          graphics.DrawString("Stop", font, brush, part.X + 29 * s, y, Format());
+        }
+        graphics.Flush();
+        if (last != null) last.Dispose();
+        last = (Bitmap)picture.Clone();
+        words.Draw(picture, at.X - around, at.Y - around, (byte)alpha);
+        var cut = Rectangle.Round(part);
+        using (var own = picture.Clone(cut, PixelFormat.Format32bppPArgb)) stop.Draw(own, at.X - around + cut.X, at.Y - around + cut.Y, (byte)alpha);
+      }
+    }
   }
 
   class AppInfo {
@@ -130,7 +366,7 @@ namespace OpenSky {
     static void Loop() {
       try { Native.SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
       var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
-      var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+      output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
       var lines = new BlockingCollection<string>();
       new Thread(() => {
         string read;
@@ -154,8 +390,22 @@ namespace OpenSky {
           reply["error"] = Map("code", known != null ? known.Code : "driver_error", "message", known != null ? known.Message : error.GetType().Name + ": " + error.Message);
         }
         reply["id"] = id;
-        output.WriteLine(Json.Serialize(reply));
+        lock (output) output.WriteLine(Json.Serialize(reply));
       }
+    }
+    static StreamWriter output;
+
+    // The person pressed the pill's Stop: the act on the screen that runs ends here, and nothing more is done on the screen until the client says that it heard.
+    static volatile bool personStopped, onScreen;
+    public static void PersonStopped() {
+      personStopped = true;
+      if (onScreen) lock (stoppedActs) stoppedActs.Add(currentAct);
+      lock (output) output.WriteLine("{\"event\":\"stop_pressed\"}");
+    }
+    static double[] CardOf(Dictionary<string, object> message) {
+      if (!Has(message, "card")) return null;
+      var card = (Dictionary<string, object>)message["card"];
+      return new[] { Number(card, "x", 0), Number(card, "y", 0), Number(card, "width", 0), Number(card, "height", 0) };
     }
 
     // The acts whose call was stopped, by request id. The lines are read on a thread of their own, since a held key or a long text
@@ -553,7 +803,7 @@ namespace OpenSky {
       ownInputSent = true; lastOwnInput = Environment.TickCount;
     }
 
-    static Native.INPUT Mouse(uint flags, int data) { var input = new Native.INPUT { type = 0 }; input.u.mi.dwFlags = flags; input.u.mi.mouseData = data; return input; }
+    static Native.INPUT Mouse(uint flags, int data) { var input = new Native.INPUT { type = 0 }; input.u.mi.dwFlags = flags; input.u.mi.mouseData = data; input.u.mi.dwExtraInfo = Pill.OwnMark; return input; }
     static Native.INPUT Key(ushort vk, ushort scan, uint flags) { var input = new Native.INPUT { type = 1 }; input.u.ki.wVk = vk; input.u.ki.wScan = scan; input.u.ki.dwFlags = flags; return input; }
     static void MoveTo(double x, double y) { Native.SetCursorPos((int)x, (int)y); Send(Mouse(0x0001, 0)); }
 
@@ -648,6 +898,7 @@ namespace OpenSky {
       uint down = 0x0002, up = 0x0004;
       if (button == "right" || button == "r") { down = 0x0008; up = 0x0010; } else if (button == "middle" || button == "m") { down = 0x0020; up = 0x0040; }
       int count = (int)Math.Max(1, Number(message, "count", 1)), hold = (int)(Math.Min(10, Number(message, "duration", 0)) * 1000);
+      Pill.StandClear(new[] { x, y });
       MoveTo(x, y); Thread.Sleep(30);
       PressKeys(message, () => {
         for (int i = 0; i < count && !Stopped(); i++) { Send(Mouse(down, 0)); Hold(Math.Max(15, hold)); Send(Mouse(up, 0)); if (i + 1 < count) Thread.Sleep(40); }
@@ -655,12 +906,14 @@ namespace OpenSky {
     }
 
     static void DragReal(double x, double y, double toX, double toY) {
+      Pill.StandClear(new[] { x, y }, new[] { toX, toY });
       MoveTo(x, y); Thread.Sleep(50); Send(Mouse(0x0002, 0)); Thread.Sleep(100);
       for (int step = 1; step <= 16; step++) { MoveTo(x + (toX - x) * step / 16, y + (toY - y) * step / 16); Thread.Sleep(12); }
       Thread.Sleep(100); Send(Mouse(0x0004, 0));
     }
 
     static void WheelReal(double x, double y, string direction, double pages) {
+      Pill.StandClear(new[] { x, y });
       MoveTo(x, y); Thread.Sleep(20);
       bool sideways = direction == "left" || direction == "right";
       int notches = (int)Math.Max(1, Math.Min(200, Math.Round(pages * 5))), delta = direction == "up" || direction == "right" ? 120 : -120;
@@ -1025,7 +1278,9 @@ namespace OpenSky {
       var kind = Text(message, "kind");
       double x = Number(message, "x", 0), y = Number(message, "y", 0);
       bool onKeys = kind == "typeText" || kind == "pressKey";
+      if (personStopped) throw new DriverError("stopped", "The person pressed Stop.");
       LeaveToPerson();
+      if (kind == "drag") Pill.StandClear(new[] { x, y }, new[] { Number(message, "toX", 0), Number(message, "toY", 0) }); else if (!onKeys) Pill.StandClear(new[] { x, y });
       if (Has(message, "display")) CheckDisplay((Dictionary<string, object>)message["display"]);
       var there = onKeys ? Front() : AppAt(x, y);
       if (Has(message, "expect") && (there == null || !Same(there.Id, Text(message, "expect")))) throw new DriverError("front_changed", "Another app is there now. Nothing was done; look at the screen again.");
@@ -1104,9 +1359,15 @@ namespace OpenSky {
         }
         case "cursor": { Native.POINT point; Native.GetCursorPos(out point); return Map("X", point.X, "Y", point.Y); }
         case "screen_info": return ScreenInfo();
-        case "screen_app_at": { var app = AppAt(Number(message, "x", 0), Number(message, "y", 0)); return Map("app", app == null ? null : Public(app)); }
+        case "pill":
+          if (!Has(message, "name") || Number(message, "seconds", 0) <= 0) { Pill.Hide(); return Map(); }
+          return Map("windows", Pill.Show(Text(message, "name"), Text(message, "color"), Text(message, "darkColor"), Text(message, "display"), Number(message, "seconds", 0), CardOf(message)));
+        case "pill_card": Pill.CardIs(CardOf(message)); return Map();
+        case "pill_picture": Pill.Picture(Text(message, "path")); return Map();
+        case "stop_heard": personStopped = false; return Map();
+        case "screen_app_at": Pill.StandClear(new[] { Number(message, "x", 0), Number(message, "y", 0) }); { var app = AppAt(Number(message, "x", 0), Number(message, "y", 0)); return Map("app", app == null ? null : Public(app)); }
         case "screen_picture": return ScreenPicture(message);
-        case "screen_input": return ScreenInput(message);
+        case "screen_input": onScreen = true; try { return ScreenInput(message); } finally { onScreen = false; }
         default: throw new DriverError("unknown_command", "Unknown command " + cmd);
       }
     }

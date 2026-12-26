@@ -68,8 +68,16 @@ def fail(code, message, **details):
 def reply(message_id, ok, result=None, error=None):
     payload = {"id": message_id, "ok": ok}
     payload["result" if ok else "error"] = result if ok else error
-    sys.stdout.write(json.dumps(payload) + "\n")
-    sys.stdout.flush()
+    write_line(payload)
+
+
+writing = threading.Lock()
+
+
+def write_line(payload):
+    with writing:
+        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.flush()
 
 
 def display():
@@ -803,6 +811,7 @@ def click_real(x, y, button, count, combo, duration):
     number = BUTTONS.get(button)
     if number is None:
         fail("invalid_argument", f"Unsupported button {button}")
+    pill.stand_clear((x, y))
     send("mousemove", "--sync", int(x), int(y))
 
     def press():
@@ -818,6 +827,7 @@ def click_real(x, y, button, count, combo, duration):
 
 
 def drag_real(x, y, to_x, to_y):
+    pill.stand_clear((x, y), (to_x, to_y))
     send("mousemove", "--sync", int(x), int(y))
     send("mousedown", 1)
     try:
@@ -833,6 +843,7 @@ def wheel_real(x, y, direction, pages):
     button = {"up": 4, "down": 5, "left": 6, "right": 7}.get(direction)
     if button is None:
         fail("invalid_argument", f"Unsupported scroll direction {direction}")
+    pill.stand_clear((x, y))
     send("mousemove", "--sync", int(x), int(y))
     send("click", "--repeat", max(1, min(200, round(float(pages or 1) * 5))), "--delay", 8, button)
 
@@ -1172,6 +1183,300 @@ def app_for_window(window):
     return app or {"id": identity(int(pid), ""), "displayName": run(["xdotool", "getwindowname", window], check=False).stdout.strip() or os.path.basename(command[0] if command else ""), "path": " ".join(command), "isRunning": True, "pid": int(pid)}
 
 
+# ---- the pill: who is using this computer, and the person's Stop (src/pill.mjs)
+#
+# It is drawn by a second process of this file (`driver.py --pill`), since GTK wants a loop of its own while this one is busy with an act for seconds. It
+# goes when this process does. X11 alone: its window lies over all others, takes no focus, and lets every click through but the ones on Stop. X11 has no way
+# to leave a window out of a picture of the screen, so there it is seen in them. Without GTK 3 for Python there is none.
+
+
+class Pill:
+    def __init__(self):
+        self.child = None
+        self.missing = False
+        self.shown = False
+        self.answers = queue.Queue()
+
+    def start(self):
+        if self.missing or wayland():
+            return False
+        if self.child is None or self.child.poll() is not None:
+            self.answers = queue.Queue()
+            self.child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--pill"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            threading.Thread(target=self.listen, args=(self.child, self.answers), daemon=True).start()
+            if self.answer(10) != "ready":
+                self.missing = True
+                self.child.kill()
+        return not self.missing
+
+    def listen(self, child, answers):
+        for line in child.stdout:
+            if line.strip() == "pressed":
+                self.shown = False
+                person_stopped()
+            else:
+                answers.put(line.strip())
+        answers.put("")
+
+    def answer(self, seconds):
+        try:
+            return self.answers.get(timeout=seconds)
+        except queue.Empty:
+            return ""
+
+    def tell(self, **message):
+        """Returns what the drawing process says once it has done it, on the screen itself too."""
+        try:
+            self.child.stdin.write(json.dumps(message) + "\n")
+            self.child.stdin.flush()
+        except (OSError, ValueError):
+            return ""
+        return self.answer(2)
+
+    def show(self, message):
+        if self.start():
+            self.shown = True
+            said = self.tell(show={key: message.get(key) for key in ("name", "color", "darkColor", "display", "seconds", "card")})
+            return json.loads(said) if said.startswith("{") else {"windows": []}
+        return {"windows": []}
+
+    def hide(self):
+        if self.shown:
+            self.shown = False
+            self.tell(hide=True)
+
+    def card(self, place):
+        if self.shown:
+            self.tell(card=place)
+
+    def stand_clear(self, *points):
+        """An act is about to look up or press these places: the pill is off them when this returns."""
+        if self.shown:
+            self.tell(clear=[[float(x), float(y)] for x, y in points])
+
+
+pill = Pill()
+# The person pressed Stop: nothing more is done on the screen until the client says that it heard.
+person_stop = {"now": False, "screen": False}
+
+
+def person_stopped():
+    person_stop["now"] = True
+    if person_stop["screen"] and current_act["id"] is not None:
+        stopped_acts.add(current_act["id"])
+    write_line({"event": "stop_pressed"})
+
+
+def pill_place(area, width, height, top, card, points):
+    """As the other systems' drivers place it: at the top centre, below the host's open card, off the places an act is for."""
+    x, y, wide, _ = area
+    home = [x + (wide - width) // 2, y + top]
+    if card and home[0] - 8 < card[0] + card[2] and card[0] < home[0] + width + 8 and home[1] - 8 < card[1] + card[3] and card[1] < home[1] + height + 8:
+        home[1] = int(card[1] + card[3]) + 8
+    below = [home[0], home[1] + 120]
+    for place in (home, [x + 16, home[1]], [x + wide - 16 - width, home[1]]):
+        if not any(place[0] - 12 <= px < place[0] + width + 12 and place[1] - 12 <= py < place[1] + height + 12 for px, py in points):
+            return place
+    return below
+
+
+def pill_colors(given):
+    """The ground and the words on it: white, on the colour made as much darker as they need to be read, or dark ones on a colour that is nearly white."""
+    def light(color):
+        parts = [value / 255 / 12.92 if value / 255 <= 0.04045 else ((value / 255 + 0.055) / 1.055) ** 2.4 for value in color]
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+    try:
+        color = [int(given[index:index + 2], 16) for index in (1, 3, 5)]
+    except (TypeError, ValueError):
+        color = [0x17, 0x67, 0xD2]
+    if light(color) > 0.7:
+        return color, (20, 20, 20), light(color)
+    ground, keep = color, 1.0
+    while 1.05 / (light(ground) + 0.05) < 4.5 and keep > 0:
+        keep -= 0.02
+        ground = [int(value * keep) for value in color]
+    return ground, (255, 255, 255), light(ground)
+
+
+def pill_process():
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import Gdk, GdkX11, GLib, Gtk, Pango
+    if not Gtk.init_check([])[0]:
+        return
+    x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+    shape = ctypes.CDLL(ctypes.util.find_library("Xext"))
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+
+    class XRectangle(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short), ("width", ctypes.c_ushort), ("height", ctypes.c_ushort)]
+    shape.XShapeCombineRectangles.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(XRectangle), ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    link = ctypes.c_void_p(x11.XOpenDisplay(None))
+
+    screen = Gdk.Screen.get_default()
+    window = Gtk.Window(type=Gtk.WindowType.POPUP)
+    window.set_title("OpenSky")
+    window.set_accept_focus(False)
+    window.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+    window.set_resizable(False)
+    see_through = screen.is_composited() and screen.get_rgba_visual() is not None
+    if see_through:
+        window.set_visual(screen.get_rgba_visual())
+    around = 24 if see_through else 0
+    row = Gtk.Box(name="pill")
+    name = Gtk.Label(name="who")
+    name.set_ellipsize(Pango.EllipsizeMode.END)
+    rest = Gtk.Label(label=" using your computer")
+    stop = Gtk.EventBox(name="stop")
+    stop.set_visible_window(True)
+    stop.set_margin_start(14)
+    inside = Gtk.Box(spacing=7)
+    inside.set_margin_start(12)
+    inside.set_margin_end(12)
+    square = Gtk.Box(name="square")
+    square.set_size_request(10, 10)
+    square.set_valign(Gtk.Align.CENTER)
+    inside.pack_start(square, False, False, 0)
+    inside.pack_start(Gtk.Label(label="Stop"), False, False, 0)
+    stop.add(inside)
+    for part in (name, rest, stop):
+        row.pack_start(part, False, False, 0)
+    window.add(row)
+    style = Gtk.CssProvider()
+    Gtk.StyleContext.add_provider_for_screen(screen, style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+    state = {"who": {}, "card": None, "points": [], "shown": False, "at": None, "timer": 0, "down": False}
+
+    def dark():
+        settings = Gtk.Settings.get_default()
+        return settings.get_property("gtk-application-prefer-dark-theme") or settings.get_property("gtk-theme-name").lower().endswith("-dark")
+
+    def look():
+        who = state["who"]
+        ground, ink, light = pill_colors((dark() and who.get("darkColor")) or who.get("color") or "#1767D2")
+        over = "255,255,255" if light < 0.03 else "0,0,0"
+        rgb = lambda color: ",".join(str(value) for value in color)
+        style.load_from_data(f"""
+          window {{ background: transparent; }}
+          #pill {{ margin: {around}px; min-height: 28px; padding: 4px 4px 4px 16px; border-radius: {18 if see_through else 0}px; background: rgb({rgb(ground)});
+                  box-shadow: {"0 4px 14px rgba(0,0,0,0.3)" if see_through else "none"}; }}
+          #pill label {{ color: rgb({rgb(ink)}); font-size: 13px; font-weight: 500; }}
+          #stop {{ min-height: 28px; border-radius: 14px; background: rgba({over},0.18); }}
+          #stop.over {{ background: rgba({over},0.34); }}
+          #square {{ background: rgb({rgb(ink)}); border-radius: 2.5px; }}
+        """.encode())
+        name.set_text(who.get("name") or "OpenSky")
+        name.set_max_width_chars(28)
+
+    def display_area():
+        shown = Gdk.Display.get_default()
+        scale = Gdk.get_default_root_window().get_scale_factor()
+        monitors = [shown.get_monitor(index) for index in range(shown.get_n_monitors())]
+        wanted = state["who"].get("display")
+        monitor = next((one for one in monitors if GdkX11.X11Monitor.get_output(one) == wanted), None) or shown.get_primary_monitor() or monitors[0]
+        whole, free = monitor.get_geometry(), monitor.get_workarea()
+        front = screen.get_active_window()
+        full = front is not None and which("xprop") is not None and "_NET_WM_STATE_FULLSCREEN" in subprocess.run(
+            ["xprop", "-id", str(front.get_xid()), "_NET_WM_STATE"], capture_output=True, text=True).stdout
+        return (whole.x, whole.y, whole.width, whole.height), max(free.y - whole.y, 0) + (60 if full else 8), scale
+
+    def put():
+        size = window.get_preferred_size()[1]
+        width, height = size.width - 2 * around, size.height - 2 * around
+        area, top, scale = display_area()
+        card = state["card"] and [state["card"][key] / scale for key in ("x", "y", "width", "height")]
+        x, y = pill_place(area, width, height, top, card, [(px / scale, py / scale) for px, py in state["points"]])
+        window.resize(size.width, size.height)
+        window.move(int(x) - around, int(y) - around)
+        window.get_window().raise_()
+        # Only Stop takes the pointer.
+        place = stop.get_allocation()
+        part = XRectangle(place.x * scale, place.y * scale, place.width * scale, place.height * scale)
+        Gdk.Display.get_default().sync()
+        shape.XShapeCombineRectangles(link, window.get_window().get_xid(), 2, 0, 0, ctypes.byref(part), 1, 0, 0)
+        if not see_through:
+            # No compositor: the round ends are cut out of the window itself, a row at a time.
+            wide, high = size.width * scale, size.height * scale
+            rows = (XRectangle * high)()
+            for line in range(high):
+                off = abs(line + 0.5 - high / 2)
+                cut = round(high / 2 - max((high / 2) ** 2 - off ** 2, 0) ** 0.5)
+                rows[line] = XRectangle(cut, line, wide - 2 * cut, 1)
+            shape.XShapeCombineRectangles(link, window.get_window().get_xid(), 0, 0, 0, rows, high, 0, 0)
+        x11.XSync(link, 0)
+        state["stop"] = [place.x * scale, place.y * scale, place.width * scale, place.height * scale]
+
+    def say(text):
+        print(text, flush=True)
+
+    def away(pressed=False):
+        state.update(shown=False, points=[], down=False)
+        stop.get_style_context().remove_class("over")
+        window.hide()
+        Gdk.Display.get_default().sync()
+        if state["timer"]:
+            GLib.source_remove(state["timer"])
+            state["timer"] = 0
+        if pressed:
+            say("pressed")
+
+    def over():
+        state["timer"] = 0
+        away()
+        return False
+
+    def pressing(_, event):
+        state["down"] = event.button == 1
+
+    def released(widget, event):
+        place, inside_it = widget.get_allocation(), state["down"]
+        state["down"] = False
+        if inside_it and 0 <= event.x < place.width and 0 <= event.y < place.height:
+            away(pressed=True)
+
+    stop.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+    stop.connect("button-press-event", pressing)
+    stop.connect("button-release-event", released)
+    stop.connect("enter-notify-event", lambda *_: stop.get_style_context().add_class("over"))
+    stop.connect("leave-notify-event", lambda *_: stop.get_style_context().remove_class("over"))
+
+    def told(line):
+        message = json.loads(line)
+        if "show" in message:
+            state["who"], state["card"] = message["show"], message["show"].get("card")
+            look()
+            window.show_all()
+            state["shown"] = True
+            if state["timer"]:
+                GLib.source_remove(state["timer"])
+            state["timer"] = GLib.timeout_add(int(min(message["show"]["seconds"] * 1000, 2 ** 31 - 1)), over)
+            # The sizes are known once GTK has laid it out.
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+            put()
+            return say(json.dumps({"windows": [window.get_window().get_xid()], "stop": state["stop"]}))
+        if message.get("hide"):
+            away()
+        if "card" in message:
+            state["card"] = message["card"]
+        if "clear" in message:
+            state["points"] = message["clear"]
+        if state["shown"]:
+            put()
+        say("done")
+        return None
+
+    def read():
+        for line in sys.stdin:
+            GLib.idle_add(lambda text=line: told(text) and False)
+        GLib.idle_add(Gtk.main_quit)
+
+    window.realize()
+    threading.Thread(target=read, daemon=True).start()
+    say("ready")
+    Gtk.main()
+
+
 def screen_displays():
     Gdk, GdkX11 = gdk()
     shown = Gdk.Display.get_default()
@@ -1220,8 +1525,14 @@ def app_at(x, y):
 def screen_input(message):
     kind = message.get("kind")
     x, y = message.get("x") or 0, message.get("y") or 0
+    if person_stop["now"]:
+        fail("stopped", "The person pressed Stop.")
     need_pointer()
     leave_to_person()
+    if kind == "drag":
+        pill.stand_clear((x, y), (message["toX"], message["toY"]))
+    elif kind not in ("typeText", "pressKey"):
+        pill.stand_clear((x, y))
     if message.get("display"):
         check_display(message["display"])
     there = app_for_window(active_window()) if kind in ("typeText", "pressKey") else app_at(x, y)
@@ -1326,13 +1637,29 @@ def handle(message):
         return {"X": int(place["X"]), "Y": int(place["Y"])}
     if cmd == "screen_info":
         return screen_info()
+    if cmd == "pill":
+        if message.get("name") and (message.get("seconds") or 0) > 0:
+            return pill.show(message)
+        pill.hide()
+        return {}
+    if cmd == "pill_card":
+        pill.card(message.get("card"))
+        return {}
+    if cmd == "stop_heard":
+        person_stop["now"] = False
+        return {}
     if cmd == "screen_app_at":
+        pill.stand_clear((message["x"], message["y"]))
         app = app_at(message["x"], message["y"])
         return {"app": public_app(app) if app else None}
     if cmd == "screen_picture":
         return screen_picture(message)
     if cmd == "screen_input":
-        return screen_input(message)
+        person_stop["screen"] = True
+        try:
+            return screen_input(message)
+        finally:
+            person_stop["screen"] = False
     known = ("ensure_app", "tree", "screenshot", "click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary")
     if cmd not in known:
         fail("unknown_command", f"Unknown command {cmd}")
@@ -1408,6 +1735,8 @@ def read_lines(lines):
 
 
 def main():
+    if "--pill" in sys.argv:
+        return pill_process()
     ready()
     lines = queue.Queue()
     threading.Thread(target=read_lines, args=(lines,), daemon=True).start()

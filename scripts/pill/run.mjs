@@ -13,43 +13,58 @@ if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== 
 }
 const out = path.resolve(process.argv[2]), here = import.meta.dirname, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 mkdirSync(out, { recursive: true });
-for (const name of ["stage", "person"]) execFileSync("swiftc", ["-o", path.join(out, name), path.join(here, `${name}.swift`)]);
+const mac = process.platform === "darwin", windows = process.platform === "win32", drivers = path.join(here, "../../drivers");
+const tools = path.join(out, "tools.exe");
+if (mac) for (const name of ["stage", "person"]) execFileSync("swiftc", ["-o", path.join(out, name), path.join(here, `${name}.swift`)]);
+if (windows) {
+  execFileSync(path.join(process.env.WINDIR, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"), ["/nologo", "/target:winexe", `/out:${tools}`, "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", path.join(here, "tools.cs")], { stdio: "inherit" });
+}
+const [stageCommand, personCommand, driverCommand] = mac ? [[path.join(out, "stage")], [path.join(out, "person")], [process.env.OPENSKY_DRIVER]]
+  : windows ? [[tools, "stage"], [tools], ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(drivers, "windows/driver.ps1")]]
+    : [["python3", path.join(here, "stage.py")], ["python3", path.join(here, "person.py")], ["python3", "-u", path.join(drivers, "linux/driver.py")]];
 const problems = [];
 const check = (what, ok, more = "") => { console.log(`pill: ${ok ? "ok" : "NOT"} ${what}${more === "" ? "" : ` (${JSON.stringify(more)})`}`); if (!ok) problems.push(what); };
-const person = (...args) => execFileSync(path.join(out, "person"), args.map(String), { encoding: "utf8" }).trim();
+const person = (...args) => execFileSync(personCommand[0], [...personCommand.slice(1), ...args.map(String)], { encoding: "utf8" }).trim();
 const file = path.join(out, "stage.jsonl");
-const stage = spawn(path.join(out, "stage"), [file], { stdio: "inherit" });
+const stage = spawn(stageCommand[0], [...stageCommand.slice(1), file], { stdio: "inherit" });
 const lines = () => readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const now = () => lines().at(-1);
-const helper = new DriverClient(process.env.OPENSKY_DRIVER, []);
+const helper = new DriverClient(driverCommand[0], driverCommand.slice(1));
 const heard = [];
 helper.onEvent = (event) => heard.push([event, Date.now()]);
 const until = async (done, ms = 5000) => { const end = Date.now() + ms; while (Date.now() < end) { if (done()) return true; await sleep(20); } return false; };
-const photo = (name) => { const to = path.join(out, `${name}.png`); execFileSync("screencapture", ["-x", "-t", "png", to]); return to; };
+const photo = (name) => { const to = path.join(out, `${name}.png`); if (mac) execFileSync("screencapture", ["-x", "-t", "png", to]); else person("photo", to); return to; };
 const MAPLE = { name: "Maple", color: "#D15F0C" };
 
 try {
   await until(() => existsSync(file) && now()?.key === true, 8000);
   const info = await helper.request("screen_info"), display = info.displays[0];
   console.log(`pill: the display ${JSON.stringify(display)}`);
-  let numbers = (await helper.request("pill", { ...MAPLE, seconds: 60 })).windows;
+  const from = lines().length - 1;
+  // Linux has one window, and says where Stop is in it.
+  const shows = async (who) => { const said = await helper.request("pill", who); stopIn = said.stop; return said.windows; };
+  let stopIn;
+  let numbers = await shows({ ...MAPLE, seconds: 60 });
   await sleep(1500);
   console.log(`pill: its windows ${JSON.stringify(numbers)}`);
   helper.child?.on("exit", (code, signal) => console.log(`pill: the helper ended (${code}, ${signal})\n${helper.stderr}`));
-  const where = () => { const all = JSON.parse(person("windows", ...numbers)); return { words: all.find((one) => one.number === numbers[0]), stop: all.find((one) => one.number === numbers[1]) }; };
+  const where = () => { const all = JSON.parse(person("windows", ...numbers)); const words = all.find((one) => one.number === numbers[0]); return { words, stop: stopIn && words ? { x: words.x + stopIn[0], y: words.y + stopIn[1], width: stopIn[2], height: stopIn[3] } : all.find((one) => one.number === numbers[1]) }; };
   const middle = (one) => [Math.round(one.x + one.width / 2), Math.round(one.y + one.height / 2)];
   const home = where();
-  if (!home.words || !home.stop) console.log(`pill: every window\n${person("all")}\nthe helper said: ${helper.stderr}`);
+  if (!home.words || !home.stop) console.log(`pill: every window\n${(mac ? person("all") : "")}\nthe helper said: ${helper.stderr}`);
   photo("shown");
   check("it is on the screen, its Stop inside it", Boolean(home.words && home.stop) && home.stop.x > home.words.x && home.stop.x + home.stop.width < home.words.x + home.words.width
-    && home.stop.y === home.words.y + 24 + 4, home);
-  check("it is at the top centre", Math.abs(middle(home.words)[0] - display.width / 2) <= 1 && home.stop.y > 24 && home.stop.y < 70);
-  check("the window in front keeps the keys", now().active && now().key && lines().slice(-3).every((one) => one.key));
+    && Math.abs(home.stop.y + home.stop.height / 2 - home.words.y - home.words.height / 2) <= 1, home);
+  check("it is at the top centre", Math.abs(middle(home.words)[0] - display.width / 2) <= 1 && home.stop.y > (mac ? 24 : 0) && home.stop.y < 70);
+  check("the window in front keeps the keys", now().active && now().key && lines().slice(from).every((one) => one.key));
   const seen = path.join(out, "shown.png");
-  const onWords = [Math.round(home.words.x + 24 + 8), middle(home.stop)[1]], onStop = middle(home.stop);
+  const onWords = [home.stop.x - 7, middle(home.stop)[1]], onStop = middle(home.stop);
   const orange = (rgb) => rgb[0] > 150 && rgb[1] < 120 && rgb[2] < 60;
-  check("a photograph of the screen shows it", orange(JSON.parse(person("pixel", seen, ...onWords, display.width))), person("pixel", seen, ...onWords, display.width));
-  for (const [name, place, at] of [["the agent's picture leaves it out", display, onWords], ["and so does a cut-out area of it", { ...display, area: { x: 0, y: 0, width: display.width, height: 200 }, output: { width: display.width, height: 200 } }, onWords]]) {
+  // (Windows leaves it out of every picture, a photograph's too.)
+  if (windows) await helper.request("pill_picture", { path: path.join(out, "drawn.png") });
+  else check("a photograph of the screen shows it", orange(JSON.parse(person("pixel", seen, ...onWords, display.width))), person("pixel", seen, ...onWords, display.width));
+  if (!mac && !windows) console.log("pill: under X11 the agent's picture has it");
+  else for (const [name, place, at] of [["the agent's picture leaves it out", display, onWords], ["and so does a cut-out area of it", { ...display, area: { x: 0, y: 0, width: display.width, height: 200 }, output: { width: display.width, height: 200 } }, onWords]]) {
     const picture = await helper.request("screen_picture", { display: place, path: path.join(out, `agent-${name.length}.jpeg`) });
     const rgb = picture.path ? JSON.parse(person("pixel", picture.path, ...at, display.width)) : [];
     check(name, picture.path !== undefined && !orange(rgb), picture.error ?? rgb);
@@ -86,7 +101,9 @@ try {
 
   await sleep(1000);
   const began = Date.now();
-  const long = helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 }).then(() => Date.now(), () => Date.now());
+  // (On Windows a held button keeps the pointer's presses with the window it went down on, the person's too: there it is a long text.)
+  const act8 = windows ? { kind: "typeText", text: "a".repeat(20_000) } : { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 };
+  const long = helper.request("screen_input", act8).then(() => Date.now(), () => Date.now());
   await sleep(900);
   person("click", ...onStop);
   const pressedAt = Date.now();
@@ -104,17 +121,17 @@ try {
   await helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 });
   check("and then it works again", await until(() => now().presses === before + 1));
 
-  numbers = (await helper.request("pill", { name: "MOSS", color: "#1767D2", seconds: 1.5 })).windows;
+  numbers = await shows({ name: "MOSS", color: "#1767D2", seconds: 1.5 });
   await sleep(600);
   photo("session");
-  check("another one is named in their own colour", JSON.parse(person("windows", ...numbers)).length === 2);
+  check("another one is named in their own colour", JSON.parse(person("windows", ...numbers)).length === numbers.length && numbers.length > 0);
   await sleep(1600);
   check("it goes by itself when its time is over", JSON.parse(person("windows", ...numbers)).length === 0);
 
   writeFileSync(`${file}.full`, "");
   if (await until(() => now().full === true, 6000)) {
     await sleep(2500);
-    numbers = (await helper.request("pill", { ...MAPLE, seconds: 20 })).windows;
+    numbers = await shows({ ...MAPLE, seconds: 20 });
     await sleep(600);
     photo("full-screen");
     const there = where();

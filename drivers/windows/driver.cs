@@ -1303,28 +1303,56 @@ namespace OpenSky {
       } catch (InvalidOperationException) { return null; }
     }
 
+    static string Lines(string text) { return text == null ? null : text.Replace("\r\n", "\n").Replace('\r', '\n'); }
+
+    // What the app made of a text it took in the background, where that isn't what was put there; and by app the field a try changed nothing in, with what it held.
+    static string holds;
+    static readonly Dictionary<string, KeyValuePair<AutomationElement, string>> tried = new Dictionary<string, KeyValuePair<AutomationElement, string>>();
+    static void Holds(string now, string wanted) { if (now != null && Lines(now).Trim() != Lines(wanted).Trim()) holds = now; }
+    static string Taken(AutomationElement target, string wanted, int length) {
+      if (wanted != null && !Until(() => Lines(TextOf(target)) == Lines(wanted), 1000 + length)) Holds(TextOf(target), wanted);
+      return "background";
+    }
+    // The field that hadn't changed has by now: the app was only slow, and typing in front would bring the text twice.
+    static bool TakenLate(AppInfo app) {
+      KeyValuePair<AutomationElement, string> one;
+      if (!tried.TryGetValue(app.Id, out one)) return false;
+      tried.Remove(app.Id);
+      string now; try { now = TextOf(one.Key); } catch (ElementNotAvailableException) { now = null; }
+      if (now == null || now == one.Value) return false;
+      holds = now;
+      return true;
+    }
+
+    // In the background as far as the app takes it there. Any change of the field's text means that it did: only where nothing changed is it typed in front.
     static string TypeText(Dictionary<string, object> message, AppInfo app, string value) {
       if (value.Length == 0) return "background";
       var target = TypingTarget(app);
       RefuseSecure(target);
-      if (target != null) {
+      // (`keys` is an owner: this was asked before, the background try is behind it.)
+      bool asked = KeysOf(message) > 0;
+      if (!asked) tried.Remove(app.Id);
+      if (target != null && !asked) {
         var hwnd = new IntPtr(target.Current.NativeWindowHandle);
         var before = TextOf(target);
+        var wanted = before == null ? null : Inserted(target, before, value);
         if (TakesCharacters(hwnd)) {
           foreach (char ch in value.Replace("\r\n", "\n")) {
             if (Stopped()) return "background";
             Native.PostMessage(hwnd, 0x0102, new IntPtr(ch == '\n' ? '\r' : ch), new IntPtr(1));
           }
-          if (before == null || Until(() => TextOf(target) != before, 1500)) return "background";
+          if (before == null || Until(() => TextOf(target) != before, 1500)) return Taken(target, wanted, value.Length);
         }
         object pattern;
-        var wanted = before == null ? null : Inserted(target, before, value);
         if (wanted != null && target.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && !((ValuePattern)pattern).Current.IsReadOnly) {
           ((ValuePattern)pattern).SetValue(wanted);
           if (Until(() => TextOf(target) == wanted, 800)) return "background";
+          if (TextOf(target) != before) { Holds(TextOf(target), wanted); return "background"; }
         }
+        if (before != null) tried[app.Id] = new KeyValuePair<AutomationElement, string>(target, before);
       }
       NeedKeyboard(message, app);
+      if (TakenLate(app)) return "background";
       Foreground(app);
       if (target != null) { try { target.SetFocus(); } catch (InvalidOperationException) { } Thread.Sleep(50); }
       var focused = AutomationElement.FocusedElement;
@@ -1601,14 +1629,18 @@ namespace OpenSky {
       return published.TryGetValue(app.Id, out elements) && elements.Any(e => { try { return e.Role == "ProgressBar" && !e.Element.Current.IsOffscreen; } catch (ElementNotAvailableException) { return false; } });
     }
 
-    static object Done(string how) { return answered == null ? Map("ok", true, "how", how) : Map("ok", true, "how", how, "changed", answered.Value); }
+    static object Done(string how) {
+      var done = answered == null ? Map("ok", true, "how", how) : Map("ok", true, "how", how, "changed", answered.Value);
+      if (holds != null) done["holds"] = holds.Length > 2000 ? holds.Substring(0, 2000) : holds;
+      return done;
+    }
 
     // Some apps come to the front by themselves when their accessibility interface is used. The person's window goes
     // straight back in front, and the reply says it happened.
     static object Act(AppInfo app, Func<string> body) {
       var before = Native.GetForegroundWindow();
       if (before == app.Window) LeaveToPerson(); // the person may be working in this very app
-      answered = null;
+      answered = null; holds = null;
       var how = body();
       if (how != "background" || before == app.Window || before == IntPtr.Zero || PidOf(before) == app.Pid) return Done(how);
       if (!Until(() => PidOf(Native.GetForegroundWindow()) == app.Pid, 200)) return Done(how);

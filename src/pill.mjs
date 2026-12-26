@@ -33,6 +33,9 @@ export function cardOf(value) {
   return place && ["x", "y", "width", "height"].every((key) => Number.isFinite(place[key])) ? { x: place.x, y: place.y, width: place.width, height: place.height } : null;
 }
 
+/** The driver that would do the act hasn't confirmed whose the screen is: it went, or something else came in between. */
+export const signLost = () => new SkyError("sign_lost", "The screen was no longer this session's when this was to begin. Nothing was done. Look at the screen again.");
+
 /** One owner at a time, or none, and every change of it has a higher number than all before, also than an earlier server's: a driver keeps the newest it
  *  heard and ignores what is older. An owner is a session from its first claim until it ends, is stopped, or another session claims; it has a number of its
  *  own (`owner`), which its acts carry and which the driver says back with a press on Stop. A driver refuses the acts and the drawing of an owner that was
@@ -53,29 +56,44 @@ export function createPill(backend, { now = Date.now } = {}) {
       ...(current.display == null ? {} : { display: current.display }), ...(card ? { card } : {}) } : {};
     for (let turn = 0; ; turn += 1) {
       try {
-        return await backend.pill?.({ number, ...state });
+        return backend.pill ? await backend.pill({ number, ...state }) : { applied: true };
       } catch (error) {
-        // An act goes on without a sign that can't be drawn, as before there was one.
+        // (A claim without an answer is none: `confirmed`.)
         if (current || newest !== number || turn === 2) return undefined;
       }
     }
   }
-  const change = (one) => { current = one; next(); return say(); };
+  const change = (one) => {
+    current = one;
+    next();
+    const said = say();
+    if (one) one.said = said;
+    return said;
+  };
   const over = (one) => one.until !== Infinity && one.until <= now();
+  // The owner's number, once the driver has said that the sign is theirs. Every act of a call waits for that, also one beside the act that claimed. A
+  // later word about the same owner (another display) is the one that counts then.
+  async function confirmed(one, call) {
+    const said = await one.said;
+    if (said?.stopped === true || call.stopped) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
+    if (current?.owner !== one.owner) throw signLost();
+    if (current.said !== one.said) return confirmed(current, call);
+    if (said?.applied !== true) throw signLost();
+    return one.owner;
+  }
 
   return {
     /** The screen is this call's from here on. Resolves once the driver knows it, to the number its acts carry; a call that is over claims nothing. */
     async claim(call, display) {
       if (call.stopped) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
-      if (current?.call === call && current.until === Infinity && (display == null || display === current.display)) return current.owner;
+      if (current?.call === call && current.until === Infinity && (display == null || display === current.display)) return confirmed(current, call);
       const same = current && current.session === call.session && !over(current) ? current : null;
       const owner = same?.owner ?? next();
       owners.set(owner, call.session);
       // (The last ones are enough: a press comes back within moments.)
       if (owners.size > 100) owners.delete(owners.keys().next().value);
-      const said = await change({ owner, session: call.session, call, who: whoOf(call.meta), until: Infinity, before: same?.until ?? 0, display: display ?? same?.display });
-      if (said?.stopped === true || call.stopped) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
-      return owner;
+      void change({ owner, session: call.session, call, who: whoOf(call.meta), until: Infinity, before: same?.until ?? 0, display: display ?? same?.display });
+      return confirmed(current, call);
     },
     /** The call has let the screen go: another session may take it now. The name stays a while, for the next call of the same turn. */
     letGo(call, seconds = PILL_SECONDS) {

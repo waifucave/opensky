@@ -64,6 +64,63 @@ assert not sent and not came
 act.update(id=8, owner=14)
 assert state["press_key"]({"displayName": "Stage", "id": "stage"}, "w", 0, 14) == "foreground" and came == [True]
 
+
+
+# A field takes text in the background, or it is typed in front: never both, whatever the field makes of it.
+class Field:
+    def __init__(self, change, held=""):
+        self.text, self.change, self.edits = held, change, 0
+
+    def set_text_contents(self, text):
+        self.edits += 1
+        self.text = self.change(self.text, text)
+
+    def set_caret_offset(self, _):
+        pass
+
+    def grab_focus(self):
+        pass
+
+    def get_state_set(self):
+        return type("States", (), {"contains": lambda *_: False})()
+
+
+def insert(node, start, value, _):
+    node.set_text_contents(node.text[:start] + value + node.text[start:])
+
+
+atspi = type("Atspi", (), {
+    "Text": type("Text", (), {"get_caret_offset": lambda node: len(node.text), "get_n_selections": lambda _: 0}),
+    "EditableText": type("EditableText", (), {"insert_text": insert, "delete_text": lambda *_: None}),
+    "StateType": type("StateType", (), {"MULTI_LINE": 1})})
+typed, stage = [], {"displayName": "Stage", "id": "stage"}
+state.update(Atspi=atspi, full_text=lambda node: node.text, state_names=lambda _: ["editable"], refuse_secure=lambda _: None, type_real=typed.append)
+
+
+def type_into(field, value, keys):
+    """The caption with it, or whether the keyboard is needed."""
+    state["typing_target"], state["made"]["holds"] = (lambda _: field), None
+    try:
+        return state["type_text"](stage, value, keys), state["made"]["holds"]
+    except state["DriverError"] as refused:
+        return refused.error["code"], None
+
+
+capitals = Field(lambda _, new: new.upper())
+assert type_into(capitals, "a", "ask") == ("background", "A") and (capitals.text, capitals.edits) == ("A", 1), capitals.text
+assert type_into(capitals, "b", None) == ("background", "AB") and capitals.text == "AB" and not typed
+plain = Field(lambda _, new: new)
+assert type_into(plain, "a", "ask") == ("background", None) and (plain.text, plain.edits) == ("a", 1)
+# One that takes nothing: the keyboard is asked for with the field as it was, and the second time nothing is tried again.
+closed = Field(lambda old, _: old, "kept")
+assert type_into(closed, "a", "ask") == ("needs_screen", None) and closed.text == "kept" and not typed
+tries = closed.edits
+assert type_into(closed, "a", 14) == ("foreground", None) and closed.edits == tries and typed == ["a"]
+# One that was only slow has it by then.
+assert type_into(closed, "b", "ask") == ("needs_screen", None)
+closed.text = "keptb"
+assert type_into(closed, "b", 14) == ("background", "keptb") and typed == ["a"]
+
 # Where the pill stands: off both ends of a drag, also on a narrow display, or not at all.
 place, ends = state["pill_place"], [(320, 26), (460, 146)]
 at = place((0, 0, 640, 480), 360, 36, 8, None, ends)

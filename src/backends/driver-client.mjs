@@ -4,6 +4,7 @@ import readline from "node:readline";
 import { performance } from "node:perf_hooks";
 import { SkyError } from "../errors.mjs";
 import { calls, refuseStopped } from "../call-context.mjs";
+import { signLost } from "../pill.mjs";
 
 // Measurement hook. A client whose `onReply` is a function calls it once per reply with
 // { cmd, ms, parseMs, bytes, timing }: the round trip seen here, the JSON.parse time of the
@@ -35,6 +36,10 @@ function reportReply(client, pending, message, parseMs, line) {
 }
 
 export class DriverClient {
+  /** The owner whose sign this connection's driver has confirmed, and the newest word about it that was sent. */
+  signed = null;
+  sign = null;
+
   constructor(command, args, options = {}) {
     this.command = command;
     this.args = args;
@@ -59,7 +64,7 @@ export class DriverClient {
     child.on("error", (error) => {
       const pending = [...this.pending.values()];
       this.pending.clear();
-      if (this.child === child) this.child = null;
+      if (this.child === child) { this.child = null; noSign(this); }
       for (const one of pending) one.reject(new SkyError("driver_missing", `${this.command} could not be started: ${error.message}`));
     });
     child.stdin.on("error", () => {});
@@ -76,6 +81,7 @@ export class DriverClient {
       const pending = this.pending.get(message.id);
       if (!pending) return;
       this.pending.delete(message.id);
+      signSaid(this, message);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
       reportReply(this, pending, message, parseMs, line);
@@ -87,6 +93,7 @@ export class DriverClient {
       this.pending.clear();
       if (this.child !== child) return;
       this.child = null;
+      noSign(this);
       this.onLost?.();
     });
   }
@@ -101,10 +108,12 @@ export class DriverClient {
   async request(cmd, params = {}, timeoutMs = 20000) {
     const call = calls.getStore();
     if (ACTS.has(cmd)) refuseStopped();
+    refuseUnsigned(this, cmd, params);
     this.start();
     const input = this.child.stdin;
     const id = this.nextId;
     this.nextId += 1;
+    if (cmd === "pill") signSent(this, id, params);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -133,8 +142,25 @@ export class DriverClient {
     this.child.stdin.end();
     this.child.kill();
     this.child = null;
+    noSign(this);
   }
 }
+
+// Whose sign the driver on this connection has confirmed (../pill.mjs). Real input carries its owner, and goes to no other driver than that one: a fresh
+// one knows of no sign, and of no Stop. Looked at in the same turn as the request is written.
+function refuseUnsigned(client, cmd, params) {
+  const owner = cmd === "screen_input" ? params.owner : typeof params.keys === "number" ? params.keys : null;
+  if (owner != null && owner !== client.signed) throw signLost();
+}
+function signSent(client, id, { owner = null }) {
+  client.sign = { id, owner };
+  if (owner !== client.signed) client.signed = null;
+}
+/** The driver's answer to the newest word about the sign. */
+function signSaid(client, message) {
+  if (message.id === client.sign?.id) client.signed = message.ok && message.result?.applied === true ? client.sign.owner : null;
+}
+function noSign(client) { client.signed = null; client.sign = null; }
 
 const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input"]);
 
@@ -194,6 +220,9 @@ const RETRY_FAST_MS = 500;
 // The same request/close surface as DriverClient, over a Unix socket to a helper app that
 // something else (or this client, through Launch Services) started.
 export class SocketClient {
+  signed = null;
+  sign = null;
+
   constructor(options) {
     this.socketPath = options.socketPath;
     this.appPath = options.appPath ?? null;
@@ -305,13 +334,14 @@ export class SocketClient {
       const pending = mine.get(message.id);
       if (!pending) return;
       mine.delete(message.id);
+      if (this.socket === socket) signSaid(this, message);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new SkyError(message.error?.code ?? "driver_error", message.error?.message ?? "Driver failed", message.error));
       reportReply(this, pending, message, parseMs, line);
     });
     socket.on("error", () => {});
     socket.on("close", () => {
-      if (this.socket === socket) { this.socket = null; this.onLost?.(); }
+      if (this.socket === socket) { this.socket = null; noSign(this); this.onLost?.(); }
       for (const pending of mine.values()) {
         pending.reject(new SkyError("driver_dropped", "The OpenSky helper connection dropped"));
       }
@@ -324,8 +354,10 @@ export class SocketClient {
     return this.ensure().then((socket) => {
       // While connecting, the action has no request id for stop_act yet.
       if (ACTS.has(cmd)) refuseStopped();
+      refuseUnsigned(this, cmd, params);
       const id = this.nextId;
       this.nextId += 1;
+      if (cmd === "pill") signSent(this, id, params);
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           socket.pendingOwn.delete(id);
@@ -375,6 +407,7 @@ export class SocketClient {
   async close() {
     const socket = this.socket;
     this.socket = null;
+    noSign(this);
     if (socket) socket.destroy();
   }
 }

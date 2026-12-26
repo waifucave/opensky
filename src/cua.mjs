@@ -516,6 +516,11 @@ export function createDispatch(sky, hooks = {}) {
     return hooks.host !== HOST_CODEX && seen?.changed === false ? { value: null, emits: [{ type: "text", text: unansweredAct(what, accessNow() != null) }] } : { value: null };
   }
 
+  // The app made something else of the text: said once, with what the field holds, so that nobody types it again.
+  function typed(done) {
+    return done?.holds == null ? { value: null } : { value: null, emits: [{ type: "text", text: `The app changed the text. The field holds ${JSON.stringify(done.holds.length > 300 ? `${done.holds.slice(0, 300)}…` : done.holds)} now.` }] };
+  }
+
   async function appCall(args) {
     let app = args.appId;
     const method = args.method;
@@ -573,22 +578,12 @@ export function createDispatch(sky, hooks = {}) {
       await callSky("select_text", { app, ...payload }, app, true);
       return { value: null };
     }
-    if (method === "setValue") {
-      await callSky("set_value", { app, ...payload }, app, true);
-      return { value: null };
-    }
-    if (method === "paste") {
-      await callSky("paste", { app, ...payload }, app, true);
-      return { value: null };
-    }
-    if (method === "pressKey") {
-      await callSky("press_key", { app, ...payload }, app, true);
-      return { value: null };
-    }
+    if (method === "setValue") return typed(await callSky("set_value", { app, ...payload }, app, true));
+    if (method === "paste") return typed(await callSky("paste", { app, ...payload }, app, true));
+    if (method === "pressKey") return typed(await callSky("press_key", { app, ...payload }, app, true));
     if (method === "typeText") {
       if (payload.element_index != null) await callSky("click", { app, element_index: payload.element_index }, app, true);
-      await callSky("type_text", { app, text: payload.text }, app, true);
-      return { value: null };
+      return typed(await callSky("type_text", { app, text: payload.text }, app, true));
     }
     if (method === "performSecondaryAction") {
       await callSky("perform_secondary_action", { app, ...payload }, app, true);
@@ -635,7 +630,12 @@ export function createDispatch(sky, hooks = {}) {
     if (typeof sky.backend.screenInfo !== "function") throw new Error(`Foreground mode is not available on this system (${sky.target}).`);
     const session = callerKey();
     const view = sky.screenView(session);
-    const revision = view.revision;
+    const revision = view.revision, ends = view.ends;
+    // A look that took its time names nobody when the host has ended this use of the screen meanwhile.
+    const looked = async () => {
+      if (view.ends !== ends) throw new Error("The use of the screen was ended meanwhile. Look again if you still need it.");
+      await claimScreen(sky.screenDisplay);
+    };
     try {
       if (method === "getState") {
         const front = await sky.screenFront();
@@ -644,7 +644,7 @@ export function createDispatch(sky, hooks = {}) {
         if (front) await hooks.useApps?.([front.id], "read");
         sky.refuseStopped();
         const state = await sky.screen_state(front, view);
-        await claimScreen(sky.screenDisplay);
+        await looked();
         return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
       }
       if (method === "getScreenshot") {
@@ -662,7 +662,7 @@ export function createDispatch(sky, hooks = {}) {
         const { id, caption: says } = shot.publish();
         // Where the system can't leave OpenSky's sign out of a picture: where it stands, and how to see what is under it.
         const caption = shot.sign ? `${says ?? ""}Your own sign covers [${shot.sign}]. To see under it, move the pointer there and look again.\n` : says;
-        await claimScreen(sky.screenDisplay);
+        await looked();
         const emits = caption ? [{ type: "text", text: caption }, { type: "image", ...image }] : [{ type: "image", ...image }];
         return { value: caption ? { ...image, view: id, caption } : image, emits: payload.emit === false ? [] : emits };
       }
@@ -723,8 +723,7 @@ export function createDispatch(sky, hooks = {}) {
       };
     }
     const skyMethod = method;
-    await callSky(skyMethod, payload, payload.app);
-    return { value: null };
+    return typed(await callSky(skyMethod, payload, payload.app));
   }
 
   async function tabCall(args) {

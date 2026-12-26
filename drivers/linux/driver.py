@@ -1070,9 +1070,10 @@ def typing_target(app):
     return None
 
 
-def replace_selection(node, value):
-    """Puts `value` where the field's caret or selection is, through its own text interface. True only when the field then
-    holds exactly that; False leaves the typing to the foreground, where the app itself knows the place."""
+def replace_selection(app, node, value):
+    """Puts `value` where the field's caret or selection is, through its own text interface. True when the app took it, also where it made something else of
+    it (`made`: what the field holds then). False only while nothing in the field has changed: the typing is then left to the foreground, where the app
+    itself knows the place, and can't come twice."""
     before = full_text(node)
     try:
         start = end = Atspi.Text.get_caret_offset(node)
@@ -1095,13 +1096,32 @@ def replace_selection(node, value):
         if value:
             Atspi.EditableText.insert_text(node, start, value, len(value.encode("utf-8")))
 
-    safe(insert)
-    if not until(lambda: full_text(node) == wanted, 0.4):
-        # Browsers take a field's whole text, not an insertion.
-        safe(lambda: node.set_text_contents(wanted))
-        if not until(lambda: full_text(node) == wanted, 0.4):
-            return False
-    safe(lambda: node.set_caret_offset(start + len(value)))
+    # Browsers take a field's whole text, not an insertion.
+    for edit in (insert, lambda: node.set_text_contents(wanted)):
+        safe(edit)
+        if until(lambda: full_text(node) == wanted, 0.4):
+            safe(lambda: node.set_caret_offset(start + len(value)))
+            return True
+        now = full_text(node)
+        if now != before:
+            made["holds"] = now if now.strip() != wanted.strip() else None
+            return True
+    tried[app["id"]] = (node, before)
+    return False
+
+
+# What the app made of a text it took in the background, where that isn't what was put there; and by app the field a try changed nothing in, with what it held.
+made = {"holds": None}
+tried = {}
+
+
+def taken_late(app):
+    """The field that hadn't changed has by now: the app was only slow, and typing in front would bring the text twice."""
+    node, before = tried.pop(app["id"], (None, None))
+    now = None if node is None else full_text(node)
+    if now is None or now == before:
+        return False
+    made["holds"] = now
     return True
 
 
@@ -1124,9 +1144,14 @@ def type_text(app, value, keys=None):
         return "background"
     node = typing_target(app)
     refuse_secure(node)
-    if node is not None and "editable" in state_names(node) and replace_selection(node, value):
+    # (`keys` is an owner: this was asked before, the background try is behind it.)
+    if not isinstance(keys, int):
+        tried.pop(app["id"], None)
+        if node is not None and "editable" in state_names(node) and replace_selection(app, node, value):
+            return "background"
+        need_keyboard(app, keys)
+    if taken_late(app):
         return "background"
-    need_keyboard(app, keys)
     bring_forward(app)
     if node is not None:
         safe(node.grab_focus)
@@ -1140,7 +1165,10 @@ def press_key(app, combo, duration, keys=None):
     node = typing_target(app)
     if writes_text(combo):
         refuse_secure(node)
-    if node is not None and not duration and "editable" in state_names(node):
+    asked = isinstance(keys, int)
+    if not asked:
+        tried.pop(app["id"], None)
+    if not asked and node is not None and not duration and "editable" in state_names(node):
         key = (combo or "").casefold()
         if key == "ctrl+a":
             if safe(lambda: Atspi.Text.get_n_selections(node)):
@@ -1149,11 +1177,13 @@ def press_key(app, combo, duration, keys=None):
                 return "background"
         if key == "ctrl+v":
             text = clipboard_get()["text"]
-            if text and replace_selection(node, text):
+            if text and replace_selection(app, node, text):
                 return "background"
-        if key == "return" and node.get_state_set().contains(Atspi.StateType.MULTI_LINE) and replace_selection(node, "\n"):
+        if key == "return" and node.get_state_set().contains(Atspi.StateType.MULTI_LINE) and replace_selection(app, node, "\n"):
             return "background"
     need_keyboard(app, keys)
+    if taken_late(app):
+        return "background"
     bring_forward(app)
     if app["id"] in chosen and node is not None:
         safe(node.grab_focus)
@@ -1920,6 +1950,7 @@ def handle(message):
     gave_way["windows"] = windows_of(app.get("pid"))
     if cmd == "select_text":
         return select_text(app, message)
+    made["holds"] = None
     if cmd == "click":
         how = click(app, message)
     elif cmd == "drag":
@@ -1934,7 +1965,8 @@ def handle(message):
         how = set_value(app, int(message["elementIndex"]), message.get("value") or "")
     else:
         how = secondary(app, int(message["elementIndex"]), message["action"])
-    return {"ok": True, "how": how}
+    holds = made["holds"]
+    return {"ok": True, "how": how, **({} if holds is None else {"holds": holds[:2000]})}
 
 
 accessibility_asked = False

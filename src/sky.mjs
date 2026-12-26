@@ -71,6 +71,12 @@ function menuRole(role) {
   return /menu/i.test(String(role ?? ""));
 }
 
+/** Another input that is part of the same act: it keeps whose it is, and the app it is for. */
+const keyOf = (act, key) => ({ kind: "pressKey", ...key, app: act.app, ...(act.owner == null ? {} : { owner: act.owner }) });
+
+/** The app took the text and made something else of it: what the field holds now, for the caller to read. */
+const madeOf = (done) => (typeof done?.holds === "string" ? { holds: done.holds } : undefined);
+
 export class Sky {
   constructor(backend, options = {}) {
     this.backend = backend;
@@ -453,11 +459,13 @@ export class Sky {
       throw new SkyError("invalid_argument", "format must be text, md, or html");
     }
     required(args.text, "text");
+    let done;
     await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
-      await this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys }));
+      done = await this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys }));
     }));
     this.#markAction(app.id);
+    return madeOf(done);
   }
 
   async #withClipboard(text, format, paste) {
@@ -501,12 +509,14 @@ export class Sky {
     toMacCombo(this.target === "mac" ? raw : key);
     const duration = durationSeconds(args.duration);
     this.heldKeys.push({ app: app.id, key });
+    let done;
     try {
-      await this.#typing((keys) => this.backend.pressKey({ app, key, duration, keys }));
+      done = await this.#typing((keys) => this.backend.pressKey({ app, key, duration, keys }));
     } finally {
       this.heldKeys = this.heldKeys.filter((item) => item.key !== key || item.app !== app.id);
     }
     this.#markAction(app.id);
+    return madeOf(done);
   }
 
   async scroll(args) {
@@ -562,16 +572,18 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
-    await this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys }));
+    const done = await this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys }));
     this.#markAction(app.id);
+    return madeOf(done);
   }
 
   async type_text(args) {
     const app = await this.#app(args?.app);
     await this.#guard("type_text", args);
     if (typeof args.text !== "string") throw new SkyError("missing_argument", "text is required");
-    await this.#typing((keys) => this.backend.typeText({ app, text: args.text, keys }));
+    const done = await this.#typing((keys) => this.backend.typeText({ app, text: args.text, keys }));
     this.#markAction(app.id);
+    return madeOf(done);
   }
 
   // Foreground mode. Keep only picture geometry, never pixels.
@@ -782,14 +794,15 @@ export class Sky {
       act.checkView?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
       return this.#withClipboard(act.text, act.format, () =>
-        this.backend.screenInput({ kind: "pressKey", key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, app: act.app }));
+        this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0 })));
     };
     await this.#unlessPerson(send);
     this.screenTree = null;
   }
 
   // Text and keys for an attached app. Where the app takes them in no other way it has to come forward and be typed into with the person's keyboard: the
-  // driver says so with nothing done (`needs_screen`), and does it once the screen is this session's, under its name, for as long as that lasts.
+  // driver says so with nothing in the field changed (`needs_screen`), and does it once the screen is this session's, under its name, for as long as that
+  // lasts. What it tried in the background isn't tried again then.
   async #typing(send) {
     const take = this.takeKeyboard?.();
     try {

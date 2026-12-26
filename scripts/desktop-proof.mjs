@@ -267,6 +267,12 @@ const web = [
     must(/Ann\b/.test(field) && !/Ada/.test(field), `the field says: ${field}`);
     return "Ada became Ann";
   }],
+  ["a field that writes capitals gets the text once", "any", async () => {
+    const { text } = await js(`${FIND} await app.click(lineOf(await list(), /(field|entry|area)[^\\n]*Capitals/)); await app.typeText('ab'); await new Promise((done) => setTimeout(done, 300)); nodeRepl.write(await list());`);
+    const field = text.split("\n").find((line) => /(field|entry|area).*Capitals/.test(line)) ?? "";
+    must(/\bAB\b/.test(field) && !/AB\w/i.test(field.replace("Capitals", "")), `the field says: ${field}`);
+    return `it holds AB${/The field holds "AB" now/.test(text) ? ", and the caption says so" : ""}`;
+  }],
   ["scroll a page", "any", async () => {
     const { text } = await js("await app.scroll([300, 300], 'down', 1); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());");
     must(/scrolled down/.test(text), "the page did not move");

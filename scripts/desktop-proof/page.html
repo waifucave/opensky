@@ -3,6 +3,7 @@
 <p><label>Name <input id="name" aria-label="Name"></label>
 <button id="save" onclick="document.getElementById('state').textContent = 'saved ' + document.getElementById('name').value">Save</button></p>
 <p id="state">nothing saved</p>
+<p><input id="capitals" aria-label="Capitals" oninput="this.value = this.value.toUpperCase()"></p>
 <p><input type="password" aria-label="Secret" value="dummy123"></p>
 <p id="where" style="position: fixed; right: 10px; top: 0">at the top</p>
 <p id="mouse" style="position: fixed; right: 10px; top: 24px">no clicks yet</p>

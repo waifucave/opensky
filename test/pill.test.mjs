@@ -1,9 +1,13 @@
 // The pill that says who is using this computer: whom it names, how long, and the person's press on its Stop.
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { ACCESS_META } from "../src/access.mjs";
-import { DriverClient, pillOf } from "../src/backends/driver-client.mjs";
+import { DriverClient, SocketClient, pillOf } from "../src/backends/driver-client.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { SkyError } from "../src/errors.mjs";
 import { HELD_SECONDS, KEYS_SECONDS, PILL_SECONDS, cardOf, createPill, whoOf } from "../src/pill.mjs";
@@ -250,7 +254,7 @@ test("three clicks at once claim once, and after the Stop the last thing the dri
 
 test("that nobody has the screen is said again until the driver answers", async () => {
   const heard = [];
-  const pill = createPill({ pill: async (state) => { heard.push(state.name ?? null); if (!state.name && heard.length < 3) throw new Error("no answer"); return {}; } });
+  const pill = createPill({ pill: async (state) => { heard.push(state.name ?? null); if (!state.name && heard.length < 3) throw new Error("no answer"); return { applied: true }; } });
   await pill.claim({ session: "s1", meta: { "opensky/who": MAPLE } }, 1);
   pill.ended("s1");
   await until(() => heard.length === 3, "a second time");
@@ -259,7 +263,7 @@ test("that nobody has the screen is said again until the driver answers", async 
 
 test("a driver that went takes its sign along: a later one isn't told of it, and is not started for that", async () => {
   // Ends at an act; else it answers, and says what it was sent on its error output.
-  const script = `process.stdin.on("data", (d) => { for (const line of String(d).trim().split("\\n")) { const m = JSON.parse(line); process.stderr.write(line + "\\n"); if (m.cmd === "screen_input") process.exit(1); process.stdout.write(JSON.stringify({ id: m.id, ok: true, result: {} }) + "\\n"); } });`;
+  const script = `process.stdin.on("data", (d) => { for (const line of String(d).trim().split("\\n")) { const m = JSON.parse(line); process.stderr.write(line + "\\n"); if (m.cmd === "screen_input") process.exit(1); process.stdout.write(JSON.stringify({ id: m.id, ok: true, result: { applied: true } }) + "\\n"); } });`;
   const client = new DriverClient(process.execPath, ["-e", script]);
   const backend = pillOf(client);
   const pill = createPill(backend);
@@ -275,6 +279,116 @@ test("a driver that went takes its sign along: a later one isn't told of it, and
   assert.doesNotMatch(client.stderr, /"pill"/);
   await client.close();
 });
+
+// A driver that ends at its first word about a sign, or at the first request after it; each start begins with that word again. It says what it was sent.
+const goneAt = (when, applied = true) => `let n = 0; process.stdin.on("data", (d) => { for (const line of String(d).trim().split("\\n")) { const m = JSON.parse(line); process.stderr.write(line + "\\n"); if (m.cmd === ${JSON.stringify(when)}) process.exit(1); process.stdout.write(JSON.stringify({ id: m.id, ok: true, result: { applied: ${applied} } }) + "\\n"); } });`;
+async function driven(script, run) {
+  const client = new DriverClient(process.execPath, ["-e", script]);
+  const heard = [];
+  const start = client.start.bind(client);
+  client.start = () => { const fresh = !client.child; start(); if (fresh) client.child.stderr.on("data", (d) => heard.push(...String(d).trim().split("\n").map((line) => JSON.parse(line).cmd))); };
+  const backend = pillOf(client), pill = createPill(backend);
+  backend.onDriverLost(() => pill.lost());
+  try { await run({ client, pill, heard, call: { session: "s1", meta: { "opensky/who": MAPLE } } }); } finally { await client.close(); }
+}
+const noSign = (error) => error.code === "sign_lost" && /Nothing was done/.test(error.message);
+
+test("a driver that goes while it draws the sign: the claim fails, and a later driver gets no input for it", () => driven(goneAt("pill"), async ({ client, pill, heard, call }) => {
+  await assert.rejects(pill.claim(call, 1), noSign);
+  await assert.rejects(client.request("screen_input", { owner: 1 }), noSign);
+  await client.request("release_keys");
+  assert.deepEqual(heard, ["pill", "release_keys"]);
+}));
+
+test("a driver that goes after the sign was there: the act is refused, and the next claim is shown by the new driver before its input", () => driven(goneAt("quit"), async ({ client, pill, heard, call }) => {
+  const owner = await pill.claim(call, 1);
+  await assert.rejects(client.request("quit"));
+  await assert.rejects(client.request("screen_input", { owner }), noSign);
+  await assert.rejects(client.request("press_key", { keys: owner }), noSign);
+  const later = await pill.claim(call, 1);
+  assert.notEqual(later, owner);
+  await client.request("screen_input", { owner: later });
+  assert.deepEqual(heard, ["pill", "quit", "pill", "screen_input"]);
+}));
+
+test("a sign the driver did not take up is none: nothing is sent for it", () => driven(goneAt("quit", false), async ({ client, pill, heard, call }) => {
+  await assert.rejects(pill.claim(call, 1), noSign);
+  await assert.rejects(client.request("screen_input", { owner: 1 }), noSign);
+  assert.deepEqual(heard, ["pill"]);
+}));
+
+test("over a socket the same: input goes to the helper that has the sign", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "os-")), socketPath = path.join(dir, "s");
+  const heard = [];
+  let last;
+  const server = net.createServer((socket) => {
+    last = socket;
+    socket.on("error", () => {});
+    socket.on("data", (d) => { for (const line of String(d).trim().split("\n")) { const m = JSON.parse(line); heard.push(m.cmd); socket.write(`${JSON.stringify({ id: m.id, ok: true, result: { applied: true } })}\n`); } });
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  const client = new SocketClient({ socketPath });
+  const backend = pillOf(client), pill = createPill(backend);
+  let lost = 0;
+  backend.onDriverLost(() => { lost += 1; pill.lost(); });
+  const call = { session: "s1", meta: { "opensky/who": MAPLE } };
+  try {
+    const owner = await pill.claim(call, 1);
+    await client.request("screen_input", { owner });
+    last.destroy();
+    await until(() => lost === 1, "the loss");
+    await assert.rejects(client.request("screen_input", { owner }), noSign);
+    assert.deepEqual(heard, ["pill", "screen_input"]);
+  } finally {
+    await client.close();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("two acts of one call at once: neither has the claim before the sign is there", async () => {
+  let drawn;
+  const pill = createPill({ pill: () => new Promise((resolve) => { drawn = () => resolve({ applied: true }); }) });
+  const call = { session: "s1", meta: { "opensky/who": MAPLE } }, claimed = [];
+  const both = Promise.all([pill.claim(call, 1), pill.claim(call, 1)].map((one) => one.then((owner) => claimed.push(owner))));
+  await pause(30);
+  assert.deepEqual(claimed, []);
+  drawn();
+  await both;
+  assert.equal(claimed.length, 2);
+  assert.equal(claimed[0], claimed[1]);
+});
+
+test("every input of a paste is its owner's, so the driver's own Stop ends it too", () => using(async (mcp) => {
+  await mcp.js("await cua.screen.getScreenshot(); await cua.screen.paste('hello', { format: 'text' }); await cua.screen.pressKey('ctrl+v');");
+  const { owner } = mcp.of("pill")[0].state;
+  assert.deepEqual(mcp.of("screen").map((one) => [one.kind, one.owner]), [["pressKey", owner], ["pressKey", owner]]);
+}));
+
+test("a look that was still waiting when the host ended the use of the screen names nobody", () => using(async (mcp) => {
+  const read = mcp.backend.tree;
+  let go;
+  mcp.backend.screen.front = "Notes";
+  mcp.backend.tree = async (...args) => { await new Promise((resolve) => { go = resolve; }); return read.apply(mcp.backend, args); };
+  await mcp.js("await cua.screen.getScreenshot()");
+  const id = mcp.start("let said = 'none'; try { await cua.screen.getState(); } catch (error) { said = error.message; } nodeRepl.write(said);");
+  await until(() => go, "the read");
+  mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s1" } });
+  await until(() => shown(mcp).at(-1) === null, "the end");
+  const before = shown(mcp).length;
+  go();
+  assert.match((await mcp.answer(id)).text, /was ended meanwhile/);
+  await pause(50);
+  assert.deepEqual(shown(mcp).slice(before), []);
+}));
+
+test("a field that makes something else of the text took it: it is typed once, claims nothing, and the caller reads what it holds", () => using(async (mcp) => {
+  const asked = [];
+  mcp.backend.typeText = async ({ keys }) => { asked.push(keys); return { how: "background", holds: "A" }; };
+  assert.match((await mcp.js("const app = await cua.getApp('Notes'); await app.typeText('a');")).text, /The field holds "A" now/);
+  assert.deepEqual(asked, ["ask"]);
+  assert.deepEqual(mcp.of("pill"), []);
+}));
 
 test("text for an attached app that needs the person's keyboard: the screen is that session's for as long as it lasts, under its own name", () => using(async (mcp) => {
   let forward;

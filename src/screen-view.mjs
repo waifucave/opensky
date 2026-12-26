@@ -37,6 +37,8 @@ export class ScreenView {
   notice = "";
   numbered = false;
   revision = 0;
+  /** How often its use of the screen was ended. */
+  ends = 0;
 
   clear(reason) {
     if (this.lock) this.notice = "Area unlocked (" + reason + "). ";
@@ -47,6 +49,7 @@ export class ScreenView {
   }
 
   end(reason) {
+    this.ends++;
     this.clear(reason);
     this.frames.clear();
     this.numbered = false;

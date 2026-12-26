@@ -111,7 +111,7 @@ export function sharedResources({ letScreenGo } = {}) {
       op.apps = ids;
       for (const id of ids) await queues.take("app:" + id, op);
       const foreground = op.name === "screen";
-      const writing = kind === "act";
+      const writing = kind === "act" || kind === "menu";
       op.read = kind === "read" || (kind === "picture" && sky.backend.platform !== "macos");
       for (const id of ids) {
         const previous = published.get(id);
@@ -134,7 +134,7 @@ export function sharedResources({ letScreenGo } = {}) {
       while (releasing) await releasing.catch(() => {});
       sky.refuseStopped();
       inputs++;
-      call.usedInput = true;
+      if (kind !== "menu") call.usedInput = true;
       op.writing = new Promise((resolve) => { op.done = resolve; });
       call.writes.add(op.writing);
     },

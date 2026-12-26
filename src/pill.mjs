@@ -53,6 +53,7 @@ export function createPill(backend, { now = Date.now } = {}) {
   async function say() {
     const number = newest;
     const state = current ? { owner: current.owner, ...current.who, seconds: current.until === Infinity ? HELD_SECONDS : Math.max(0, current.until - now()) / 1000,
+      ...(current.openStamp == null ? {} : { openStamp: current.openStamp }),
       ...(current.display == null ? {} : { display: current.display }), ...(card ? { card } : {}) } : {};
     for (let turn = 0; ; turn += 1) {
       try {
@@ -84,15 +85,18 @@ export function createPill(backend, { now = Date.now } = {}) {
 
   return {
     /** The screen is this call's from here on. Resolves once the driver knows it, to the number its acts carry; a call that is over claims nothing. */
-    async claim(call, display) {
+    async claim(call, display, openStamp) {
       if (call.stopped) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
-      if (current?.call === call && current.until === Infinity && (display == null || display === current.display)) return confirmed(current, call);
-      const same = current && current.session === call.session && !over(current) ? current : null;
+      // A Mac can lock and unlock inside a single script. Neither an earlier
+      // confirmation nor its timed extension can cross that change.
+      const live = current?.openStamp === openStamp ? current : null;
+      if (live?.call === call && live.until === Infinity && (display == null || display === live.display)) return confirmed(live, call);
+      const same = live && live.session === call.session && !over(live) ? live : null;
       const owner = same?.owner ?? next();
       owners.set(owner, call.session);
       // (The last ones are enough: a press comes back within moments.)
       if (owners.size > 100) owners.delete(owners.keys().next().value);
-      void change({ owner, session: call.session, call, who: whoOf(call.meta), until: Infinity, before: same?.until ?? 0, display: display ?? same?.display });
+      void change({ owner, session: call.session, call, openStamp, who: whoOf(call.meta), until: Infinity, before: same?.until ?? 0, display: display ?? same?.display });
       return confirmed(current, call);
     },
     /** The call has let the screen go: another session may take it now. The name stays a while, for the next call of the same turn. */

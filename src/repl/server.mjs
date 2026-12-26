@@ -4,6 +4,7 @@ import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { createMossSessions } from "./moss-sessions.mjs";
 import { calls } from "../call-context.mjs";
+import { desktopOperation } from "../locked-apps.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
@@ -113,7 +114,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     whenFree: (who) => watch.start(who),
     acted: (session, id) => watch.stop(session, id),
     signs,
-    claimScreen: (call, display) => pill.claim(call, display),
+    claimScreen: (call, display) => pill.claim(call, display, desktopOperation()?.stamp),
     letScreenGo: (call, keys) => (keys ? pill.letGo(call, KEYS_SECONDS) : pill.letGo(call)),
     accessWaitMs,
   });
@@ -223,7 +224,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           protocolVersion: "2025-06-18",
           // To a host that asks the person, OpenSky says that it will ask, and whether js has modules: so the host
           // never takes a silent OpenSky for one that asks.
-          capabilities: { tools: { listChanged: true }, ...(accessOn ? { experimental: { [ACCESS_META]: { version: ACCESS_VERSION, modules: modules !== false } } } : {}) },
+          capabilities: { tools: { listChanged: true }, ...(accessOn ? { experimental: { [ACCESS_META]: {
+            version: ACCESS_VERSION, modules: modules !== false,
+            ...(signs() && !browserOnly && sky.backend.pill ? { stopped: true } : {}),
+            ...(sky.target === "mac" && !browserOnly && sky.backend.lockState && sky.backend.lockedState && sky.backend.pressLockedMenu ? { locked: true } : {}),
+          } } } : {}) },
           serverInfo: { name: "opensky", version: packageVersion() },
           instructions: forSystem(moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS, sky.backend?.words),
         },

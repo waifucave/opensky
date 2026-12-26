@@ -9,6 +9,8 @@
 //   Without that OpenSky asks nothing, as before.
 // - OpenSky answers under the same name in its own capabilities: { version: 1, modules: true or false }. Only then may
 //   the host take it that every app is asked for. `modules` says whether js has imports and fetch (repl/moss.mjs).
+//   Optional `locked: true` beside `modules` says the Mac supports the limited app operations below.
+//   A host that handles the pill's Stop declares `stopped: true`. OpenSky confirms it beside `modules` where that sign is available.
 // - OpenSky sends `elicitation/create` with a request under `_meta["opensky/access"]`:
 //     kind     "app" or "foreground"
 //     id       the app's one identifier on this system (a bundle id on a Mac), however the caller spelled
@@ -16,6 +18,7 @@
 //     name     the name to show
 //     system   "mac", "windows" or "linux"
 //     action   what the call is about to do, such as "get_app_state" or "click"
+//     locked   true only for an app read/open or a press in its menus while the Mac is locked
 //     session  the calling session, as the host named it in the call's `_meta["moss/session"]`, or null
 //     note     only when there is one: a line to show with the question, such as "This app can run commands."
 //     app      foreground only: { id, name } of the app the act would land in, or null when it is unknown
@@ -90,7 +93,7 @@ export function hostTakes(capabilities) {
   return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true, [KIND_ASIDE]: declared.aside === true, connect: declared.connect === true, stopped: declared.stopped === true };
 }
 
-export function accessRequest({ kind, id, name, system, action, session, app, note, also, why, points }) {
+export function accessRequest({ kind, id, name, system, action, session, app, note, also, why, points, locked }) {
   const request = {
     version: ACCESS_VERSION,
     kind,
@@ -104,6 +107,7 @@ export function accessRequest({ kind, id, name, system, action, session, app, no
   if (also?.length) request.also = also.map(short);
   if (why) request.why = short(why);
   if (points?.length) request.points = points.map(([x, y]) => [Math.round(x), Math.round(y)]);
+  if (locked === true && kind === KIND_APP && system === "mac") request.locked = true;
   if (kind === KIND_FOREGROUND) request.app = app?.id ? { id: short(app.id), name: short(app.name || app.id) } : null;
   return request;
 }
@@ -184,7 +188,7 @@ export function createAccess({ ask, waitMs = ANSWER_WAIT_MS, onWait }) {
     say: (fields) => put(accessRequest(fields)),
     async need(fields) {
       const request = accessRequest(fields);
-      const key = JSON.stringify([request.session, request.kind, request.id, request.app?.id ?? null, request.action]);
+      const key = JSON.stringify([request.session, request.kind, request.id, request.app?.id ?? null, request.action, request.locked === true]);
       if (!open.has(key)) open.set(key, put(request).finally(() => open.delete(key)));
       const answer = await open.get(key);
       if (answer !== "allow") throw accessError(answer === "refuse" ? "refuse" : "later", request);

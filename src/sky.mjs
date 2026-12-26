@@ -1,4 +1,6 @@
 import { appendFileSync, existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { checkLogin, desktopOperation, lockedRefusal, menuText } from "./locked-apps.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -99,6 +101,8 @@ export class Sky {
     this.idTables = new Map();
     this.previousTextRead = new Map();
     this.readApps = new Map();
+    this.lockedMenus = new Map();
+    this.needsFreshRead = new Set();
     this.captureFailures = 0;
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
@@ -139,6 +143,8 @@ export class Sky {
   }
 
   resetSession(session = this.currentCallMeta?.["moss/session"]) {
+    this.lockedMenus.clear();
+    this.needsFreshRead.clear();
     this.trees.clear();
     this.pointWindows.clear();
     this.idTables.clear();
@@ -159,6 +165,50 @@ export class Sky {
     const folded = needle.toLowerCase();
     if (cached.id === needle || cached.path === needle || String(cached.displayName ?? "").toLowerCase() === folded) return cached;
     return null;
+  }
+
+  // Only a change of login state invalidates the session's ordinary app and
+  // screen targets. Keep the high-water marks so an old number cannot be reused.
+  observeLogin(stamp) {
+    if (this.loginStamp === stamp) return;
+    this.loginStamp = stamp;
+    for (const id of this.readApps.keys()) this.needsFreshRead.add(id);
+    this.resolvedApp = null;
+    this.screenDisplay = undefined;
+    this.trees.clear();
+    this.pointWindows.clear();
+    this.previousTextRead.clear();
+    this.clickedFocus.clear();
+    this.unanswered.clear();
+    this.lastActionAt.clear();
+    this.lockedMenus.clear();
+    for (const table of this.idTables.values()) table.byKey.clear();
+    this.endScreen(this.currentCallMeta?.["moss/session"] ?? null, "lock changed");
+  }
+
+  async #lockedState(query, capture, pictureOnly = false) {
+    const op = desktopOperation();
+    if (!op?.app) throw lockedRefusal();
+    await checkLogin(this);
+    if (!pictureOnly) this.lockedMenus.delete(op.app.id);
+    let file;
+    if (capture) {
+      const dir = this.#captureDir({ count: !pictureOnly });
+      await mkdir(dir, { recursive: true });
+      file = path.join(dir, `Window ${randomUUID()}.jpeg`);
+    }
+    this.refuseStopped();
+    // This read can launch an app. Stop must reach its request in the driver.
+    const result = await this.#track(this.backend.lockedState(query, op.app, op.stamp, file, pictureOnly));
+    await checkLogin(this);
+    const app = result.app;
+    if (result.stamp !== op.stamp || app?.id !== op.app.id || (op.app.pid && op.app.pid !== app.pid)) throw windowChanged();
+    this.lastResolvedAppId = this.touchAppId = app.id;
+    this.readApps.set(app.id, { id: app.id, path: app.path, displayName: app.displayName });
+    this.#noteUse(app.id);
+    const screenshot = { url: file && result.fileWritten ? pathToFileURL(file).href : null, width: result.width, height: result.height, error: result.error };
+    if (pictureOnly) return screenshot;
+    return { app: app.path || app.id, screenshot, text: menuText(this, result, Boolean(screenshot.url), this.#idTable(app.id)) };
   }
 
   // The name cache is a snapshot. After quit it still says isRunning, so ask the driver
@@ -259,6 +309,8 @@ export class Sky {
   async get_app_state(args) {
     const query = required(args?.app, "app");
     const capture = args?.capture !== false;
+    if (desktopOperation()?.locked) return this.#lockedState(query, capture);
+    if (desktopOperation()) await checkLogin(this);
     const macos = this.backend.platform === "macos" && this.backend.restoreMinimized;
     // A state read with capture:false (getApp / getAXState) walks the tree, then unparks.
     // The walk is recorded before any capture stream, so a minimized getAXState keeps the
@@ -357,6 +409,7 @@ export class Sky {
       app: app.path || app.id,
       screenshot,
     };
+    if (desktopOperation()) await checkLogin(this);
     if (snapshot.windowRef) this.readWindows.set(state, snapshot.windowRef);
     this.checkPicture(state, screenshot);
     let read = Boolean(initialRead);
@@ -377,10 +430,20 @@ export class Sky {
       },
     });
     this.#noteUse(app.id);
+    this.needsFreshRead.delete(app.id);
     return state;
   }
 
   async click(args, { look = true } = {}) {
+    const op = desktopOperation();
+    if (op?.locked) {
+      const menu = op.menu;
+      if (!menu || this.lockedMenus.get(op.app.id)?.get(args.element_index) !== menu) throw lockedRefusal();
+      await this.#guard("click", args);
+      this.lockedMenus.delete(op.app.id);
+      await this.#unlessPerson(() => this.backend.pressLockedMenu(op.app.id, menu));
+      return;
+    }
     const app = await this.#app(args?.app, true);
     if (!app.windowRef) await this.backend.unminimize?.(app);
     await this.#guard("click", args);
@@ -474,7 +537,7 @@ export class Sky {
     this.refuseStopped();
     this.clipboardDirty = saved;
     try {
-      await this.backend.clipboardSet(clipboardPayload(text, format));
+      await this.backend.clipboardSet(clipboardPayload(text, format), { initial: true });
       this.refuseStopped();
       await paste();
     } finally {
@@ -1016,6 +1079,8 @@ export class Sky {
   }
 
   async captureFresh(query, options = {}) {
+    if (desktopOperation()?.locked) return this.#lockedState(query, true, true);
+    if (desktopOperation()) await checkLogin(this);
     traceJs("captureFresh");
     const app = await this.forgetIfQuit(query) ?? await this.backend.ensureApp(query, { background: true });
     this.resolvedApp = app;
@@ -1025,7 +1090,9 @@ export class Sky {
       const state = await this.get_app_state({ app: app.id, capture: true });
       return state.screenshot;
     }
-    return this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
+    const shot = await this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
+    if (desktopOperation()) await checkLogin(this);
+    return shot;
   }
 
   checkPicture(state, picture) {

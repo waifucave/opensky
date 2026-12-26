@@ -1,12 +1,32 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked"]
 
 permissions:
   contents: read
 
 jobs:
+  locked:
+    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked'
+    name: Locked apps on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/build-helper.mjs
+      - run: swiftc scripts/locked-fixture.swift -o "$RUNNER_TEMP/locked-fixture"
+      - name: App window, menus and refusals on a locked runner
+        env:
+          OPENSKY_RUNNER: ${{ runner.environment }}
+        run: node scripts/locked-apps-proof.mjs
   drawn:
     uses: ./.github/workflows/drawn-apps.yml
   driver:
@@ -50,7 +70,7 @@ jobs:
           mkdir -p "$before/bench"
           baseline=e216933351b199988f468012f679ac162cea6ef5
           case "$GITHUB_REF_NAME" in
-            lane/step-one-mends|lane/step-one-whole) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
+            lane/step-one-mends|lane/step-one-whole|lane/while-locked|lane/pill-and-locked) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
           esac
           echo "Baseline $baseline"
           git archive "$baseline" src package.json | tar -x -C "$before"

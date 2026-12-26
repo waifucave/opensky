@@ -162,7 +162,7 @@ function signSaid(client, message) {
 }
 function noSign(client) { client.signed = null; client.sign = null; }
 
-const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input"]);
+const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input", "locked_menu", "locked_app_state"]);
 
 // The driver's deadline can precede the script's. Stop on the same connection
 // without waiting for a second deadline or sending an old id to a new helper.

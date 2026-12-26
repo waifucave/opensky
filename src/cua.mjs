@@ -5,6 +5,7 @@ import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND
 import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
 import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
+import { checkLogin, desktopCall, desktopOperation, lockedMenu, lockedRefusal } from "./locked-apps.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
@@ -71,9 +72,11 @@ export function createDispatch(sky, hooks = {}) {
 
   // An attached app that takes text or a key in no other way comes forward and has the person's keyboard: the screen is this call's own for that long.
   sky.takeKeyboard = () => (hooks.signs?.() ? async (display) => {
+    // The app may have asked for the keyboard long after the original card.
+    if (desktopOperation()) await beforeClaim();
     const release = hooks.holdKeyboard();
     try {
-      return { owner: await hooks.claimScreen(display), release };
+      return { owner: await claimScreen(display), release };
     } catch (error) {
       release();
       throw error;
@@ -93,8 +96,23 @@ export function createDispatch(sky, hooks = {}) {
       if (!known) throw new Error(`Invalid app: ${query}`);
       refuseOffLimits(known);
       for (const name of [query, known.id, known.path]) if (name) met.set(String(name), known);
-      await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known), also: otherWays(known) });
+      const op = desktopOperation();
+      const menu = lockedMenu(sky, known, action);
+      const locked = op?.locked && (action === "get_app_state" || Boolean(menu));
+      try {
+        await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known), also: otherWays(known), locked });
+      } catch (error) {
+        if (op?.locked && error.code === "access_refused") {
+          throw new Error("The host did not allow this action while the Mac is locked. Nothing was done.");
+        }
+        throw error;
+      }
       sky.refuseStopped();
+      if (op?.locked) {
+        if (!locked) throw lockedRefusal();
+        op.app = known;
+        op.menu = menu;
+      }
       return known;
     }
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
@@ -102,7 +120,10 @@ export function createDispatch(sky, hooks = {}) {
     refuseOffLimits(found);
     if (moss) met.set(String(query), found);
     // A MOSS host that does not ask for access decides before the call arrives; nothing is asked here.
-    if (moss) return found;
+    if (moss) {
+      if (desktopOperation()?.locked) throw new Error("The host must allow access before an app can be used while the Mac is locked.");
+      return found;
+    }
     const params = appElicitation({
       action,
       appId: found.id,
@@ -409,7 +430,13 @@ export function createDispatch(sky, hooks = {}) {
     // With a host that asks, every call asks: the host answers at once when it already knows.
     if (args?.app) {
       const found = !approved || accessNow() ? await approve(args.app, method) : met.get(String(args.app));
-      await hooks.useApps?.([found?.id ?? args.app], "act");
+      const op = desktopOperation();
+      await hooks.useApps?.([found?.id ?? args.app], op?.menu ? "menu" : "act");
+      if (op) {
+        await checkLogin(sky);
+        if (op.locked && !op.menu) throw lockedRefusal();
+        if (!op.locked && sky.needsFreshRead.has(found?.id ?? args.app)) throw new Error("The lock state changed. Read the app again before acting.");
+      }
       if (found) args = { ...args, app: answered(found, args.app) };
     }
     sky.touchAppId = null;
@@ -431,6 +458,7 @@ export function createDispatch(sky, hooks = {}) {
     },
     async dispatch(name, args = {}) {
       try {
+        if (moss && !hooks.browserOnly) return await desktopCall(sky, name, args, () => run(name, args));
         return await run(name, args);
       } catch (error) {
         const app = { getApp: args.target, app: args.appId, computer: args.payload?.app, screen: FOREGROUND_ID }[name];
@@ -549,6 +577,12 @@ export function createDispatch(sky, hooks = {}) {
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
+      if (desktopOperation()?.locked) {
+        const state = await appState(app, { capture: true });
+        const image = await readShot(state.screenshot);
+        const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
+        return { value: { state: state.text, screenshot: image }, emits };
+      }
       const found = await approve(app, "get_app_state");
       await hooks.useApps?.([found.id], "read");
       app = answered(found, app);
@@ -600,6 +634,8 @@ export function createDispatch(sky, hooks = {}) {
         kind: KIND_FOREGROUND, id: FOREGROUND_ID, name: FOREGROUND_NAME, system: sky.target, action, session: callerKey(),
         app: app ? { id: app.id, name: app.displayName } : null, note: app ? noteFor(app) : null, also: app ? otherWays(app) : null,
       });
+      if (desktopOperation()?.locked) throw lockedRefusal();
+      await checkLogin(sky);
       return;
     }
     if (moss || typeof hooks.elicit !== "function") throw new Error(FOREGROUND_UNAVAILABLE);
@@ -619,9 +655,18 @@ export function createDispatch(sky, hooks = {}) {
     return answer ?? { there: false, window: null };
   }
 
-  // Who uses the screen is said on it, where the host wants that: the call claims it before an act, and once a look has succeeded.
+  async function beforeClaim() {
+    if (desktopOperation()?.locked) throw lockedRefusal();
+    await checkLogin(sky);
+  }
+
+  // The host may have taken time over the card, and the driver over the sign.
+  // No real input until it confirmed this owner in the same unlocked session.
   async function claimScreen(display) {
-    return hooks.signs?.() ? hooks.claimScreen(display) : undefined;
+    if (!hooks.signs?.()) return undefined;
+    const owner = await hooks.claimScreen(display);
+    if (desktopOperation()) await checkLogin(sky);
+    return owner;
   }
 
   async function screenCall(args) {
@@ -633,6 +678,7 @@ export function createDispatch(sky, hooks = {}) {
     const revision = view.revision, ends = view.ends;
     // A look that took its time names nobody when the host has ended this use of the screen meanwhile.
     const looked = async () => {
+      if (desktopOperation()) await beforeClaim();
       if (view.ends !== ends) throw new Error("The use of the screen was ended meanwhile. Look again if you still need it.");
       await claimScreen(sky.screenDisplay);
     };
@@ -681,6 +727,7 @@ export function createDispatch(sky, hooks = {}) {
       for (const app of act.landsIn) refuseOffLimits(app);
       await askForeground(SCREEN_ACTS.get(method), act.app);
       await hooks.useApps?.(act.landsIn.map((app) => app.id), "act");
+      if (desktopOperation()) await beforeClaim();
       if (view.revision !== revision) throw new Error("The view changed. Look again.");
       act.owner = await claimScreen(act.shownOn ?? sky.screenDisplay);
       await sky.screen_input(act);

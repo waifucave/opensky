@@ -465,7 +465,7 @@ function assignStableIdsAt(snapshot, previous) {
       : {}),
   }))));
   const printed = nodesInPrintOrder(simplified, snapshot);
-  const fresh = table.byKey.size === 0;
+  const fresh = table.byKey.size === 0 && table.nextId === 0;
   const used = new Set(table.byKey.values());
   const nodes = printed.map((node, ordinal) => {
     let index = table.byKey.get(node.key);

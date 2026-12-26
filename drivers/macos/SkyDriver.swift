@@ -6585,8 +6585,8 @@ final class PillView: NSView {
         put(" using your computer", x: body.minX + 16 + Self.width(name), width: Self.restWidth + 1)
 
         let stop = stopFrame
-        // Always towards black, so that white words on it are read even better than on the pill.
-        NSColor(white: 0, alpha: pointerOnStop ? 0.34 : 0.18).setFill()
+        // Towards black, so that white words on it are read even better than on the pill; on a pill that is nearly black itself, towards white.
+        NSColor(white: luminance(colors.ground) < 0.03 ? 1 : 0, alpha: pointerOnStop ? 0.34 : 0.18).setFill()
         NSBezierPath(roundedRect: stop, xRadius: stop.height / 2, yRadius: stop.height / 2).fill()
         colors.words.setFill()
         NSBezierPath(roundedRect: NSRect(x: stop.minX + 12, y: stop.midY - 5, width: 10, height: 10), xRadius: 2.5, yRadius: 2.5).fill()

@@ -41,7 +41,8 @@ try {
   const home = where();
   if (!home.words || !home.stop) console.log(`pill: every window\n${person("all")}\nthe helper said: ${helper.stderr}`);
   photo("shown");
-  check("it is on the screen, its Stop inside it", Boolean(home.words && home.stop) && home.stop.x > home.words.x && home.stop.x + home.stop.width < home.words.x + home.words.width, home);
+  check("it is on the screen, its Stop inside it", Boolean(home.words && home.stop) && home.stop.x > home.words.x && home.stop.x + home.stop.width < home.words.x + home.words.width
+    && home.stop.y === home.words.y + 24 + 4, home);
   check("it is at the top centre", Math.abs(middle(home.words)[0] - display.width / 2) <= 1 && home.stop.y > 24 && home.stop.y < 70);
   check("the window in front keeps the keys", now().active && now().key && lines().slice(-3).every((one) => one.key));
   const seen = path.join(out, "shown.png");

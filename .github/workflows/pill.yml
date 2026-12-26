@@ -1,0 +1,38 @@
+name: The pill
+
+# The sign that says who uses the computer: its pictures as the helper draws them, and the thing itself on a runner's own screen.
+on:
+  push:
+    branches: ["lane/using-pill", "lane/step-two"]
+  pull_request:
+    paths: ["drivers/macos/**", "scripts/pill/**", "src/pill.mjs", ".github/workflows/pill.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/build-helper.mjs --out "$RUNNER_TEMP/app"
+      - name: As it is drawn
+        run: |
+          mkdir -p "$RUNNER_TEMP/pill"
+          OPENSKY_PILL_PICTURES="$RUNNER_TEMP/pill" "$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" < test/fixtures/pill/pictures.json
+      - name: On the runner's own screen
+        run: OPENSKY_DRIVER="$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" node scripts/pill/run.mjs "$RUNNER_TEMP/screen"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pill
+          path: |
+            ${{ runner.temp }}/pill/*.png
+            ${{ runner.temp }}/screen/*.png
+            ${{ runner.temp }}/screen/*.jpeg
+            ${{ runner.temp }}/screen/*.jsonl

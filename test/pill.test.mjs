@@ -5,7 +5,7 @@ import test from "node:test";
 import { ACCESS_META } from "../src/access.mjs";
 import { DriverClient } from "../src/backends/driver-client.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
-import { PILL_SECONDS, cardOf, createPill, whoOf } from "../src/pill.mjs";
+import { HELD_SECONDS, PILL_SECONDS, cardOf, createPill, whoOf } from "../src/pill.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
 
@@ -51,10 +51,12 @@ test("the pill names who uses the screen, in their colour, from the first look o
   await mcp.js("await cua.getApp('Notes')");
   assert.deepEqual(shown(mcp), [], "an app in the background takes nothing");
   assert.equal((await mcp.js("await cua.screen.getScreenshot(); await cua.screen.click([500, 400])")).error, false);
-  assert.deepEqual(shown(mcp), ["Maple", "Maple"]);
-  const { state } = mcp.of("pill")[0];
+  // The look and the click of a call that holds the screen, and its end: from there on the name stays for a while.
+  assert.deepEqual(shown(mcp), ["Maple", "Maple", "Maple"]);
+  const [{ state }, , last] = mcp.of("pill");
   assert.equal(state.color, "#D15F0C");
-  assert.ok(state.seconds > PILL_SECONDS - 1 && state.seconds <= PILL_SECONDS);
+  assert.equal(state.seconds, HELD_SECONDS);
+  assert.ok(last.state.seconds > PILL_SECONDS - 1 && last.state.seconds <= PILL_SECONDS);
   assert.equal(state.display, mcp.backend.screen.displays[0].id);
 }));
 
@@ -63,8 +65,8 @@ test("two after one another: it says who uses it now, and goes with the last of 
   await mcp.js("await cua.screen.getScreenshot()", "s2", { name: "Fig", color: "#2E906A" });
   mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s2" } });
   mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s1" } });
-  await until(() => shown(mcp).length === 4, "both ends");
-  assert.deepEqual(shown(mcp), ["Maple", "Fig", "Maple", null]);
+  await until(() => shown(mcp).length === 6, "both ends");
+  assert.deepEqual(shown(mcp), ["Maple", "Maple", "Fig", "Fig", "Maple", null]);
 }));
 
 test("without a name it is OpenSky, and what isn't a name or a colour is left out", () => {
@@ -90,6 +92,17 @@ test("the person's Stop ends the running call at once, the agent reads why, and 
   // Once the host says that the turn is over, the session may be asked for something new.
   mcp.tell("notifications/opensky/screen-ended", { _meta: { "moss/session": "s1" } });
   assert.equal((await mcp.js("await cua.screen.getScreenshot()")).error, false);
+}));
+
+test("the Stop ends the call of the one who has the screen, and no other's", () => using(async (mcp) => {
+  const other = mcp.start("const app = await cua.getApp('Notes'); let n = 0; while (n < 40) { await app.click(2); n += 1; await new Promise((r) => setTimeout(r, 15)); } nodeRepl.write('all ' + n);", "s2", { name: "Fig", color: "#2E906A" });
+  const holder = mcp.start(LOOP);
+  await until(() => mcp.of("screen").length > 2 && mcp.of("click").length > 2, "both at work");
+  mcp.backend.pressStop();
+  assert.match((await mcp.answer(holder)).text, /pressed Stop/);
+  const said = await mcp.answer(other);
+  assert.equal(said.error, false, said.text);
+  assert.match(said.text, /all 40/);
 }));
 
 test("a press after the use was over stops nobody", () => using(async (mcp) => {
@@ -121,9 +134,12 @@ test("a host that takes no such word: the call ends the same way, and for a whil
   assert.deepEqual(pill.pressed(), { session: null });
   assert.equal(pill.pressed(), undefined);
   pill.used("s1", { "opensky/who": MAPLE }, 1);
+  time += PILL_SECONDS * 2000;
+  assert.deepEqual(drawn, ["OpenSky", "Maple"], "a call that goes on keeps it");
+  pill.letGo("s1");
   time += PILL_SECONDS * 1000 + 1;
   assert.equal(pill.pressed(), undefined, "it went by itself");
-  assert.deepEqual(drawn, ["OpenSky", "Maple"]);
+  assert.deepEqual(drawn, ["OpenSky", "Maple", "Maple"]);
 });
 
 test("a driver may say something nobody asked for", async () => {

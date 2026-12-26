@@ -65,7 +65,7 @@ export const EXTENSION_BROWSER_NAME = "your own browser";
 /** The actions that only look. Everything else acts. */
 export const READ_ACTIONS = ["get_app_state", "get_screen_state", "get_screenshot"];
 
-/** How long one call waits for a person before it ends with "no answer yet". One runtime serves every session. */
+/** How long one call waits for a person before it ends with "no answer yet". */
 export const ANSWER_WAIT_MS = 45_000;
 
 const MAX_TEXT = 512;

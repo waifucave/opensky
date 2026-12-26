@@ -1781,6 +1781,8 @@ final class StoppedActs {
     private var ids = Set<Int>()
     /// The request that is being carried out (main thread).
     var current: Int?
+    /// It is one with the person's own mouse and keyboard.
+    var onScreen = false
 
     func note(_ line: String) {
         guard line.contains("\"stop_act\""), let data = line.data(using: .utf8),
@@ -1794,9 +1796,10 @@ final class StoppedActs {
         ids.subtract(over)
         lock.unlock()
     }
-    /// The person pressed Stop on the screen: the request that is being carried out ends here, before its client has heard of it.
+    /// The person pressed Stop on the screen: the act on the screen that is being carried out ends here, before its client has heard of it. Another session's
+    /// act in an app of its own goes on.
     func stopCurrent() {
-        guard let current else { return }
+        guard let current, onScreen else { return }
         lock.lock()
         ids.insert(current)
         lock.unlock()
@@ -6789,6 +6792,11 @@ final class StopView: NSView {
     }
 }
 
+/// A panel that stays where it is put: its shadow may lie over the menu bar, and macOS would push the whole window down for that.
+final class PillPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
 /// The pill on the screen the agent works on. Its words let every click through; its Stop doesn't. It never takes the focus, and it is in no picture.
 final class Pill {
     private let view = PillView(frame: .zero)
@@ -6800,7 +6808,7 @@ final class Pill {
     private var points: [CGPoint] = []
     private var until: TimeInterval = 0
     private var ticks: Timer?
-    /// The person pressed Stop and the client hasn't said that it heard so.
+    /// The person pressed Stop and the client hasn't said that it heard so: until then nothing is done on the screen.
     private(set) var stopped = false
     private(set) var shown = false
 
@@ -6808,7 +6816,7 @@ final class Pill {
     var numbers: [Int] { shown || (words?.isVisible ?? false) ? [words, stop].compactMap { $0?.windowNumber } : [] }
 
     private func panel(_ content: NSView, letsThrough: Bool) -> NSPanel {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = PillPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.title = "\(helperName): Stop"
         panel.isFloatingPanel = true
         // Over every app's windows, under the menu bar and what opens from it.
@@ -6944,9 +6952,6 @@ final class Pill {
     }
 }
 let pill = Pill()
-
-/// What works the person's apps or screen: nothing of it runs between the person's Stop and the client's word that it heard of it.
-let actCommands: Set<String> = ["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input"]
 
 /// A card's place as the client says it, in the screen's own points.
 func pillCard(_ value: Any?) -> CGRect? {
@@ -7741,7 +7746,8 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     do {
         lastActHow = nil
         stoppedActs.current = asked
-        if pill.stopped, actCommands.contains(cmd) { try fail("stopped", "The person pressed Stop.") }
+        stoppedActs.onScreen = cmd == "screen_input"
+        if pill.stopped, cmd == "screen_input" { try fail("stopped", "The person pressed Stop.") }
         result = try await handle(message)
         if let how = lastActHow { result?["how"] = how }
     } catch let error as DriverError {

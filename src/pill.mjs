@@ -9,7 +9,10 @@ export const CARD_NOTICE = "notifications/opensky/screen-card";
 export const STOPPED_NOTICE = "notifications/opensky/screen-stopped";
 /** From the host: a session is done with the screen. */
 export const ENDED_NOTICE = "notifications/opensky/screen-ended";
+/** How long it stays after the call that used the screen is over. */
 export const PILL_SECONDS = 30;
+/** While a call holds the screen the driver isn't told an end. */
+export const HELD_SECONDS = 24 * 3600;
 export const PRESSED_STOP = "The person pressed Stop on the screen. What ran ended where it stood: some of it may be done, the rest is not. Do nothing more on this computer, and wait for what they say next.";
 
 const NAME_MAX = 80;
@@ -33,13 +36,20 @@ export function createPill(backend, { now = Date.now } = {}) {
   // Nothing an agent does waits for the pill or fails because of it.
   const draw = (state) => { Promise.resolve(backend.pill?.(state)).catch(() => {}); };
   const last = () => [...users].findLast(([, one]) => one.until > now());
-  const show = ([, one]) => draw({ ...one.who, seconds: (one.until - now()) / 1000, ...(one.display == null ? {} : { display: one.display }), ...(card ? { card } : {}) });
+  const show = ([, one]) => draw({ ...one.who, seconds: one.until === Infinity ? HELD_SECONDS : (one.until - now()) / 1000, ...(one.display == null ? {} : { display: one.display }), ...(card ? { card } : {}) });
   return {
     used(session, meta, display) {
-      const one = { who: whoOf(meta), until: now() + PILL_SECONDS * 1000, display };
+      const one = { who: whoOf(meta), until: Infinity, display };
       users.delete(session);
       users.set(session, one);
       show([session, one]);
+    },
+    /** Its call is over: another session may take the screen now. The name stays a while, for the next call of the same turn. */
+    letGo(session) {
+      const one = users.get(session);
+      if (!one || one.until !== Infinity) return;
+      one.until = now() + PILL_SECONDS * 1000;
+      if (last()?.[0] === session) show([session, one]);
     },
     ended(session) {
       const shown = last();

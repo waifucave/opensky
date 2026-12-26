@@ -1,41 +1,12 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/moss-small-window", "lane/using-pill"]
+    branches: ["lane/a-runtime-per-session", "lane/moss-small-window", "lane/using-pill"]
 
 permissions:
   contents: read
 
 jobs:
-  pill:
-    name: The pill as it is drawn
-    if: github.ref_name == 'lane/using-pill'
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - run: |
-          node scripts/build-helper.mjs --out "$RUNNER_TEMP/app"
-          mkdir -p "$RUNNER_TEMP/pill"
-          OPENSKY_PILL_PICTURES="$RUNNER_TEMP/pill" "$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" < test/fixtures/pill/pictures.json
-          ls "$RUNNER_TEMP/pill"
-      - name: On the runner's own screen
-        run: OPENSKY_DRIVER="$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" node scripts/pill/run.mjs "$RUNNER_TEMP/pill-screen"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pill-screen
-          path: |
-            ${{ runner.temp }}/pill-screen/*.png
-            ${{ runner.temp }}/pill-screen/*.jpeg
-            ${{ runner.temp }}/pill-screen/*.jsonl
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pill
-          path: ${{ runner.temp }}/pill
   driver:
     uses: ./.github/workflows/macos-driver.yml
   desktop:

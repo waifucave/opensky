@@ -141,17 +141,22 @@ const rows = [];
 async function row(app, what, expected, body) {
   stopForThePerson();
   const before = { front: inFront(), pointer: pointer() };
+  const coveredChrome = windows && app === "Chrome" && (what === "picture while covered" || what === "type into a field");
   sky.backend.lastHow = null;
   const since = Date.now();
   let detail = "";
   let ok = false;
-  try { detail = String(await body() ?? ""); ok = true; } catch (error) { detail = error instanceof Error ? error.message : String(error); }
+  try {
+    if (coveredChrome) must(before.front === "Person", "the loaded Chrome form is not behind the person's window");
+    detail = String(await body() ?? "");
+    ok = true;
+  } catch (error) { detail = error instanceof Error ? error.message : String(error); }
   if (mac) await pause(700);
   const how = sky.backend.lastHow ?? (mac && expected !== "read" ? "background" : "read");
   const after = { front: inFront(), pointer: pointer() };
   const typed = existsSync(personFile) ? readFileSync(personFile, "utf8") : "";
   const untouched = before.front === after.front && before.pointer === after.pointer && typed === "";
-  const right = ok && (how === "foreground" || untouched) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
+  const right = ok && (untouched || (how === "foreground" && !coveredChrome)) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
   rows.push({ app, what, how, worked: ok, untouched, right, detail: detail.replace(/\s+/g, " ").slice(0, 300), before, after });
   console.log(`${right ? "ok  " : "FAIL"} ${app} | ${what} | ${how} | person untouched: ${untouched} | ${detail.replace(/\s+/g, " ").slice(0, 240)}`);
   if (how !== "foreground" && !untouched) console.log(`  moved: ${whatMoved(before, after, typed, since)}`);
@@ -192,6 +197,9 @@ async function app(label, query, { ready = 0, steps, shows, alone }) {
   });
   if (!attached) return;
   if (alone) await row(label, "an open app is not started again", "any", async () => { must(alone() === 1, `${alone()} copies are running`); return "one copy"; });
+  // The actual Chrome window can take focus after the startup window goes away.
+  // Establish the cover for the loaded form, then verify it before measuring.
+  if (windows && label === "Chrome" && inFront() !== "Person") await personInFront();
   await row(label, "picture while covered", "read", async () => {
     const { pictures } = await js("await app.getScreenshot();");
     must(pictures.length === 1, "no picture");

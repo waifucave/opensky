@@ -129,7 +129,7 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 - \`app.performSecondaryAction(element, name)\` runs an extra action the element lists, such as "show menu".
 
 ### Working rules
-- Read, act, read again: actions use the list you read last, and elements come and go.
+@@READ@@
 - Prefer element numbers; use a point, from a fresh picture, only for what the list lacks.
 - A read after an action waits briefly while the app reports loading; slow content may need another.
 - @@REACH@@
@@ -143,20 +143,17 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 /** What a caller is told that looks for a direct connection to the person's browser where there is none. */
 export const OWN_BROWSER_AS_APP = "The person's own browser is an app here: open it with cua.getApp(\"Google Chrome\"), or the browser they name or have open, and work in its window. They see one card for it and have nothing to set up, so give them no steps. For pages that need no sign-in of theirs, cua.browsers.get(\"builtin\") is MOSS's own browser.";
 
-const OWN_BROWSER_SECTION = `### The person's own browser
-"My Chrome", "my browser", pages behind their sign-ins: an app like any other. They see one card and set nothing up, so never give them steps.
-- \`const chrome = await cua.getApp("Google Chrome")\`, or the browser they name or have open.
-- Work in a tab of your own: click "New Tab", \`typeText(address, addressField)\`, \`pressKey("Return")\`, read again. Leave their tabs; close yours when done.
+const OWN_BROWSER_SECTION = `### Their browser
+"My Chrome" or their sign-ins? Use \`const chrome = await cua.getApp("Google Chrome")\` or the browser they name. One card, no setup steps. Use New Tab, \`typeText(address,addressField)\`, \`pressKey("Return")\`, read again. Leave their tabs alone, close yours.
 
 `;
-const EXTENSION_LINE = ` When \`cua.browsers.list()\` has \`extension\`, their own browser is connected: use \`get("extension")\`, in background tabs of yours.`;
+const EXTENSION_LINE = ` If \`cua.browsers.list()\` includes \`extension\`, use \`get("extension")\` for their browser in your own background tabs.`;
 
-const mossBrowserSection = (extension) => `### Web pages in tabs of your own
-- \`cua.browsers.get("builtin")\` is MOSS's browser: it works at once, in tabs the person can watch and take over (while they hold one, its calls are refused).${extension ? EXTENSION_LINE : ""} \`cua.listTabs()\` lists yours.
-- \`const tab = await browser.tabs.new(url)\`: opens a tab, prints its snapshot. \`tab.snapshot()\` numbered elements; \`tab.screenshot()\` a picture, returns \`{ width, height, mimeType }\`; \`tab.content()\` the page's text.
-- Act, then snapshot again: \`tab.click({ selector })\`, \`{ x, y }\` or a snapshot elementIndex; \`tab.type(text, { selector })\` (it also sets date, time and colour fields); \`tab.select({ selector }, option)\` chooses in a drop-down; \`tab.press(key)\`; \`tab.scroll({ deltaY })\`; \`tab.wait({ selector })\` or \`{ ms }\`; \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.close()\`.
-- Keep handles in top-level consts; usable in later calls and after \`js_reset\`.
-- Password and payment fields are the person's to fill in: their values are left out and typing into one is refused. Other sign-in steps follow the rules below.`;
+const mossBrowserSection = (extension) => `### Web pages
+- \`const browser = await cua.browsers.get("builtin")\` opens MOSS's browser. The person can watch or take over (calls refused until released).${extension ? EXTENSION_LINE : ""} \`cua.listTabs()\` lists yours.
+- \`const tab = await browser.tabs.new(url)\` prints the first snapshot. After acting, in the same call use \`nodeRepl.write(await tab.snapshot())\` or just the relevant lines. If a known element will appear, use \`await tab.wait({ selector })\` before reading. Verify the result.
+- \`tab.click({ selector })\`, a number or \`{x,y}\`. \`tab.type(text,{selector})\` also sets dates, times and colours. \`tab.select({selector},option)\`, \`tab.press(key)\`, \`tab.scroll({deltaY})\`, \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.content()\`, \`tab.close()\`. \`tab.screenshot()\` shows a picture and returns \`{width,height,mimeType}\`.
+- Only the person fills password and payment fields. Values are omitted and typing refused. Other sign-in steps follow the rules below.`;
 
 /** The words above for Windows and Linux: what they name otherwise, and how an act reaches an app there. */
 const DESKTOP_WORDS = {
@@ -182,9 +179,9 @@ export function forSystem(text, system) {
 const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without bringing it forward. Typing, keys and paste go to its focused element: a text field is edited in the background. Shortcuts, other keys and scrolling some web pages bring the app forward for a moment.";
 
 /** Shown only to a host that asks the person for access (../access.mjs): what is asked, and foreground mode. */
-export const ACCESS_SECTION = `### Asking, and the foreground
-- The first use of an app shows the person a card. "Does not allow": go on without it. "Has not answered yet": go on, try again later.
-- \`cua.screen\` works with the person's own mouse and keyboard in what is on the screen, with its own card. Only for what an attached app cannot do: \`getState()\`, \`getScreenshot()\`, then \`click(target, opts)\`, \`move\`, \`drag(from, to)\`, \`scroll(target, direction, pages)\`, \`typeText\`, \`paste\`, \`pressKey\`. Points are pixels of the screen picture. It waits while the person is using them. Password fields are theirs.
+export const ACCESS_SECTION = `### Foreground
+- First use shows a card. If refused, go on without it. If unanswered, try later.
+- \`cua.screen\` uses their mouse and keyboard with its own card. Only when an attached app cannot do it. Use \`getState()\`, \`getScreenshot()\`, then \`click(target, opts)\`, \`move\`, \`drag(from, to)\`, \`scroll(target, direction, pages)\`, \`typeText\`, \`paste\`, \`pressKey\`. Use picture pixels. It waits while the person is using them. Passwords are theirs.
 `;
 
 /** The same for a system where only the person's own browser is asked about. */
@@ -201,17 +198,19 @@ export const NO_MODULES_MESSAGE = "Modules and fetch are not allowed in this run
 const MOSS_LINES = {
   state: "- `cua.getState()`: `{ apps, browsers }`.",
   browser: OWN_BROWSER_SECTION,
-  cleanup: "- After every call, held keys are released and a clipboard left changed by a cut-off paste is restored.",
+  read: "- Act on the latest list and read again in the same call, e.g. `await app.click(n); await app.getAXState()`.",
+  cleanup: "- After each call, held keys are released and a clipboard changed by an interrupted paste is restored.",
 };
 
 const CODEX_LINES = {
   state: "- `cua.getState()`: `{ apps, browsers }`; browsers cannot be used from a js call yet.",
   browser: "",
+  read: "- Read, act, read again: actions use the list you read last, and elements come and go.",
   cleanup: "- When the turn ends, held keys are released and a clipboard left changed by a cut-off paste is restored.\n- The first action on an app asks the user through the host's approval prompt; if they decline, the call fails.",
 };
 
 function guideBody(lines, access = false, modules = true, extension = true) {
-  return GUIDE_TEMPLATE.replace("@@REACH@@", () => MAC_REACH).replace("@@MODULES@@", () => (modules ? MODULES_LINE : NO_MODULES_LINE)).replace("@@SCREEN@@", () => (access ? ACCESS_SECTION : "")).replace("@@STATE@@", lines.state).replace("@@BROWSER@@", () => (lines.browser ? lines.browser + mossBrowserSection(extension) : "")).replace("@@CLEANUP@@", lines.cleanup);
+  return GUIDE_TEMPLATE.replace("@@READ@@", lines.read).replace("@@REACH@@", () => MAC_REACH).replace("@@MODULES@@", () => (modules ? MODULES_LINE : NO_MODULES_LINE)).replace("@@SCREEN@@", () => (access ? ACCESS_SECTION : "")).replace("@@STATE@@", lines.state).replace("@@BROWSER@@", () => (lines.browser ? lines.browser + mossBrowserSection(extension) : "")).replace("@@CLEANUP@@", lines.cleanup);
 }
 
 /** Codex mode only: the one line on browsers. */

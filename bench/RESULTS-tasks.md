@@ -46,3 +46,7 @@ The renderer indexes, Spotlight cache, 5 ms initial connect poll, action resolut
 6. **Measure on a granted test Mac before changing typing or settling.** 100 posted characters have a nominal 0.8–1.2 s of pauses. Batching may lose characters, break shortcuts or delay interruption. Prefer direct field edits where supported. Do not remove busy checks, the scroll quiet period or evidence of readiness. No new native timing assumption.
 
 A language rewrite, worker startup tuning, base64 tweaks and transport changes have little leverage on these tasks. Reusing an old page, tree or picture could put a click in the wrong place. Reducing the first tab's 88k text by default needs a separate design for finding omitted elements. Reducing a six-second sleep blindly is a poor trade if it costs another model turn.
+
+## Changes measured separately
+
+**Guide.** Full MOSS description with access and extension on and modules off, 8,242 → 7,854 characters. Its guide alone fell from 7,304 to 6,916. Codex stayed at 5,289. The advice describes the two replays above (3 → 2 and 4 → 2 calls with the same checks). Those are script comparisons, not evidence that a particular model will adopt the pattern.

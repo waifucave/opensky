@@ -4,6 +4,7 @@ Writes to argv[1], a line of JSON each: where its targets are, every mouse event
   child    a native child window  view    a plain view of macOS, which takes no click while its app is behind
   poll     as drawn, but it goes by where the mouse is, not by the event          dead    takes nothing; a clock runs in its corner"""
 import json
+import os
 import sys
 import time
 
@@ -146,5 +147,22 @@ def lay_out():
     lay_out.keep = plain
 
 
+# It comes forward when `<argv[1]>.front` appears, and says whenever it has the front or the keys, or has lost them.
+def look_up():
+    if os.path.exists(sys.argv[1] + ".front"):
+        os.remove(sys.argv[1] + ".front")
+        NSApp.activateIgnoringOtherApps_(True)
+        top.raise_()
+        top.requestActivate()
+    now = dict(isActive=bool(NSApp.isActive()), isKey=NSApp.keyWindow() is not None)
+    if now != look_up.last:
+        look_up.last = now
+        say(**now)
+
+
+look_up.last = None
+timer = QTimer()
+timer.timeout.connect(look_up)
+timer.start(20)
 QTimer.singleShot(1500, lay_out)
 app.exec()

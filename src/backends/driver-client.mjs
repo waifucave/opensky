@@ -139,6 +139,17 @@ export async function stopActs(client) {
   if (acts.length) await client.request("stop_act", { acts });
 }
 
+/** The pill that says who is using this computer (../pill.mjs), for a driver that draws one; null takes it away. */
+export function pillOf(client) {
+  return {
+    async pill(state) { return client.request("pill", state ?? {}); },
+    async pillCard(card) { return client.request("pill_card", card ? { card } : {}); },
+    /** `fn` runs when the person pressed the pill's Stop. The driver does nothing more on the screen until `stopHeard`. */
+    onStopPressed(fn) { client.onEvent = (event) => { if (event === "stop_pressed") fn(); }; },
+    async stopHeard() { return client.request("stop_heard"); },
+  };
+}
+
 // Starts an app bundle through Launch Services. Resolves as soon as `open` is running, not
 // when it exits: `open` can take longer than the caller is willing to wait, and the caller
 // waits for the socket instead. The handle's `failure` is set if `open` exits non-zero, so

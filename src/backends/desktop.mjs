@@ -2,7 +2,7 @@
 // (the app's own accessibility interface or a message to it) or "foreground" (in front, with the real pointer and
 // keyboard). `lastHow` keeps the last one.
 import { SkyError } from "../errors.mjs";
-import { stopActs } from "./driver-client.mjs";
+import { pillOf, stopActs } from "./driver-client.mjs";
 
 // Before the first request that needs apps, and again until it says yes, the driver is asked whether it can work here at all. When it
 // can't, the answer is one plain line (`why` makes it from the driver's ping, or from its failing to start); browser tabs never come this way.
@@ -78,6 +78,7 @@ export function createDesktopBackend({ platform, client, combo }) {
     // Seconds since the person last touched the mouse or the keyboard, or null where the system does not say.
     async personIdle() { return (await client.request("person_idle")).seconds ?? null; },
     async cursor() { return client.request("cursor"); },
+    ...pillOf(client),
     async screenInfo() { return client.request("screen_info", {}, 60000); },
     async screenAppAt({ x, y }) { return (await client.request("screen_app_at", { x, y })).app || null; },
     async screenPicture({ display, path: file }) { return client.request("screen_picture", { display, path: file }); },

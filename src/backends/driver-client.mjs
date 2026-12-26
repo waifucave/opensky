@@ -71,6 +71,7 @@ export class DriverClient {
       } catch {
         return;
       }
+      if (message.event) { this.onEvent?.(message.event); return; }
       const pending = this.pending.get(message.id);
       if (!pending) return;
       this.pending.delete(message.id);
@@ -267,6 +268,7 @@ export class SocketClient {
       } catch {
         return;
       }
+      if (message.event) { this.onEvent?.(message.event); return; }
       const pending = mine.get(message.id);
       if (!pending) return;
       mine.delete(message.id);

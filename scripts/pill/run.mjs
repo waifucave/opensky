@@ -1,0 +1,125 @@
+// The pill as real windows on a runner's own screen: where it stands, whom a press reaches, and what its Stop does. It draws windows and moves the pointer,
+// so a GitHub-hosted runner only, never someone's screen.
+//   node scripts/pill/run.mjs <folder>
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { DriverClient } from "../../src/backends/driver-client.mjs";
+
+if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
+  console.error("pill: it opens windows on the screen: a GitHub-hosted runner only");
+  process.exit(2);
+}
+const out = path.resolve(process.argv[2]), here = import.meta.dirname, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+mkdirSync(out, { recursive: true });
+for (const name of ["stage", "person"]) execFileSync("swiftc", ["-o", path.join(out, name), path.join(here, `${name}.swift`)]);
+const problems = [];
+const check = (what, ok, more = "") => { console.log(`pill: ${ok ? "ok" : "NOT"} ${what}${more === "" ? "" : ` (${JSON.stringify(more)})`}`); if (!ok) problems.push(what); };
+const person = (...args) => execFileSync(path.join(out, "person"), args.map(String), { encoding: "utf8" }).trim();
+const file = path.join(out, "stage.jsonl");
+const stage = spawn(path.join(out, "stage"), [file], { stdio: "inherit" });
+const lines = () => readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const now = () => lines().at(-1);
+const helper = new DriverClient(process.env.OPENSKY_DRIVER, []);
+const heard = [];
+helper.onEvent = (event) => heard.push([event, Date.now()]);
+const until = async (done, ms = 5000) => { const end = Date.now() + ms; while (Date.now() < end) { if (done()) return true; await sleep(20); } return false; };
+const photo = (name) => { const to = path.join(out, `${name}.png`); execFileSync("screencapture", ["-x", "-t", "png", to]); return to; };
+const MAPLE = { name: "Maple", color: "#D15F0C" };
+
+try {
+  await until(() => existsSync(file) && now()?.key === true, 8000);
+  const info = await helper.request("screen_info"), display = info.displays[0];
+  console.log(`pill: the display ${JSON.stringify(display)}`);
+  let numbers = (await helper.request("pill", { ...MAPLE, seconds: 60 })).windows;
+  await sleep(600);
+  const where = () => { const all = JSON.parse(person("windows", ...numbers)); return { words: all.find((one) => one.number === numbers[0]), stop: all.find((one) => one.number === numbers[1]) }; };
+  const middle = (one) => [Math.round(one.x + one.width / 2), Math.round(one.y + one.height / 2)];
+  const home = where();
+  check("it is on the screen, its Stop inside it", Boolean(home.words && home.stop) && home.stop.x > home.words.x && home.stop.x + home.stop.width < home.words.x + home.words.width, home);
+  check("it is at the top centre", Math.abs(middle(home.words)[0] - display.width / 2) <= 1 && home.stop.y > 24 && home.stop.y < 70);
+  check("the window in front keeps the keys", now().active && now().key && lines().slice(-3).every((one) => one.key));
+  const seen = photo("shown");
+  const onWords = [Math.round(home.words.x + 24 + 8), middle(home.stop)[1]], onStop = middle(home.stop);
+  const orange = (rgb) => rgb[0] > 150 && rgb[1] < 120 && rgb[2] < 60;
+  check("a photograph of the screen shows it", orange(JSON.parse(person("pixel", seen, ...onWords, display.width))), person("pixel", seen, ...onWords, display.width));
+  for (const [name, place, at] of [["the agent's picture leaves it out", display, onWords], ["and so does a cut-out area of it", { ...display, area: { x: 0, y: 0, width: display.width, height: 200 }, output: { width: display.width, height: 200 } }, onWords]]) {
+    const picture = await helper.request("screen_picture", { display: place, path: path.join(out, `agent-${name.length}.jpeg`) });
+    const rgb = picture.path ? JSON.parse(person("pixel", picture.path, ...at, display.width)) : [];
+    check(name, picture.path !== undefined && !orange(rgb), picture.error ?? rgb);
+  }
+
+  let before = now().presses;
+  person("click", middle(home.words)[0] - 60, onWords[1]);
+  check("a press on its words reaches what lies under it", await until(() => now().presses === before + 1), now().presses);
+  check("and is no Stop", heard.length === 0);
+  person("move", ...onStop);
+  await sleep(400);
+  photo("pointer-on-stop");
+  person("move", 300, 500);
+  await sleep(1500);
+
+  before = now().presses;
+  const act = await helper.request("screen_input", { kind: "click", x: onStop[0], y: onStop[1], button: "left", count: 1 }).catch((error) => error);
+  check("the agent's own click where Stop stood reaches what lies there", !(act instanceof Error) && await until(() => now().presses === before + 1), act instanceof Error ? act.message : now().presses);
+  check("and is no Stop either", heard.length === 0);
+  const aside = where();
+  check("the pill stood aside for it", aside.stop.x !== home.stop.x || aside.stop.y !== home.stop.y, aside.stop);
+  photo("aside");
+  await sleep(300);
+  await helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 });
+  check("and is back at its place with the next act elsewhere", where().stop.x === home.stop.x && where().stop.y === home.stop.y);
+  check("no press of any of this took the keys", now().key && now().active);
+
+  await helper.request("pill_card", { card: { x: display.width / 2 - 200, y: 0, width: 400, height: 180 } });
+  await sleep(200);
+  check("it goes below the host's card", where().stop.y > 184, where().stop.y);
+  await helper.request("pill_card", {});
+  await sleep(200);
+  check("and up again when the card closes", where().stop.y === home.stop.y);
+
+  await sleep(1000);
+  const began = Date.now();
+  const long = helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 }).then(() => Date.now(), () => Date.now());
+  await sleep(900);
+  person("click", ...onStop);
+  const pressedAt = Date.now();
+  check("the person's press on Stop is heard while an act runs", await until(() => heard.length === 1, 4000), heard);
+  const ended = await long;
+  check("the act that ran ends at once", ended - pressedAt < 1000 && ended - began < 6000, { afterThePress: ended - pressedAt, whole: ended - began });
+  await sleep(200);
+  check("the pill is gone", JSON.parse(person("windows", ...numbers)).length === 0);
+  check("the press took no keys from the window in front", now().key && now().active);
+  await sleep(1000);
+  before = now().presses;
+  const refused = await helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 }).catch((error) => error);
+  check("nothing more is pressed until the client says that it heard", refused?.code === "stopped" && now().presses === before, refused?.code);
+  await helper.request("stop_heard");
+  await helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 });
+  check("and then it works again", await until(() => now().presses === before + 1));
+
+  numbers = (await helper.request("pill", { name: "MOSS", color: "#1767D2", seconds: 1.5 })).windows;
+  await sleep(600);
+  photo("session");
+  check("another one is named in their own colour", JSON.parse(person("windows", ...numbers)).length === 2);
+  await sleep(1600);
+  check("it goes by itself when its time is over", JSON.parse(person("windows", ...numbers)).length === 0);
+
+  writeFileSync(`${file}.full`, "");
+  if (await until(() => now().full === true, 6000)) {
+    await sleep(2500);
+    numbers = (await helper.request("pill", { ...MAPLE, seconds: 20 })).windows;
+    await sleep(600);
+    photo("full-screen");
+    const there = where();
+    check("over an app in full screen it stands lower", there.stop !== undefined && there.stop.y >= 60, there.stop);
+  } else console.log("pill: this runner never gave the window full screen");
+} catch (error) {
+  problems.push(error.stack ?? String(error));
+  console.error(error);
+} finally {
+  await helper.close();
+  stage.kill();
+}
+console.log(problems.length === 0 ? "pill: all right" : `pill: ${problems.length} problem(s)`);
+process.exit(problems.length === 0 ? 0 : 1);

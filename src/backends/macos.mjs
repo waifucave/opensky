@@ -180,6 +180,20 @@ export function createMacosBackend(options = {}) {
       const chord = key ?? modifiers;
       return client.request("screen_input", { ...act, expect: app?.id, combo: chord ? toMacCombo(chord) : undefined }, 60000);
     },
+    /** The pill that says who is using this computer (../pill.mjs); null takes it away. */
+    async pill(state) {
+      return client.request("pill", state ?? {});
+    },
+    async pillCard(card) {
+      return client.request("pill_card", card ? { card } : {});
+    },
+    /** `fn` runs when the person pressed the pill's Stop. The driver refuses every act until `stopHeard`. */
+    onStopPressed(fn) {
+      client.onEvent = (event) => { if (event === "stop_pressed") fn(); };
+    },
+    async stopHeard() {
+      return client.request("stop_heard");
+    },
     async setOverlay(active) {
       return client.request("overlay", { active: Boolean(active) });
     },

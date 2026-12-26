@@ -18,8 +18,14 @@ window.set_decorated(False)
 window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
 
 
-def pressed(*_):
-    state["presses"] += 1
+seen = set()
+
+
+def pressed(_, event):
+    # GTK may bring one press more than once.
+    if event.time not in seen:
+        seen.add(event.time)
+        state["presses"] += 1
 
 
 window.connect("button-press-event", pressed)

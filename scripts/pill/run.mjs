@@ -40,6 +40,7 @@ try {
   await until(() => existsSync(file) && now()?.key === true, 8000);
   const info = await helper.request("screen_info"), display = info.displays[0];
   console.log(`pill: the display ${JSON.stringify(display)}`);
+  const from = lines().length - 1;
   // Linux has one window, and says where Stop is in it.
   const shows = async (who) => { const said = await helper.request("pill", who); stopIn = said.stop; return said.windows; };
   let stopIn;
@@ -55,9 +56,9 @@ try {
   check("it is on the screen, its Stop inside it", Boolean(home.words && home.stop) && home.stop.x > home.words.x && home.stop.x + home.stop.width < home.words.x + home.words.width
     && Math.abs(home.stop.y + home.stop.height / 2 - home.words.y - home.words.height / 2) <= 1, home);
   check("it is at the top centre", Math.abs(middle(home.words)[0] - display.width / 2) <= 1 && home.stop.y > (mac ? 24 : 0) && home.stop.y < 70);
-  check("the window in front keeps the keys", now().active && now().key && lines().slice(-3).every((one) => one.key));
+  check("the window in front keeps the keys", now().active && now().key && lines().slice(from).every((one) => one.key));
   const seen = path.join(out, "shown.png");
-  const onWords = [Math.round(home.words.x + 24 + 8), middle(home.stop)[1]], onStop = middle(home.stop);
+  const onWords = [home.stop.x - 7, middle(home.stop)[1]], onStop = middle(home.stop);
   const orange = (rgb) => rgb[0] > 150 && rgb[1] < 120 && rgb[2] < 60;
   // (Windows leaves it out of every picture, a photograph's too.)
   if (windows) await helper.request("pill_picture", { path: path.join(out, "drawn.png") });
@@ -100,7 +101,9 @@ try {
 
   await sleep(1000);
   const began = Date.now();
-  const long = helper.request("screen_input", { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 }).then(() => Date.now(), () => Date.now());
+  // (On Windows a held button keeps the pointer's presses with the window it went down on, the person's too: there it is a long text.)
+  const act8 = windows ? { kind: "typeText", text: "a".repeat(20_000) } : { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 };
+  const long = helper.request("screen_input", act8).then(() => Date.now(), () => Date.now());
   await sleep(900);
   person("click", ...onStop);
   const pressedAt = Date.now();
@@ -121,7 +124,7 @@ try {
   numbers = await shows({ name: "MOSS", color: "#1767D2", seconds: 1.5 });
   await sleep(600);
   photo("session");
-  check("another one is named in their own colour", JSON.parse(person("windows", ...numbers)).length === 2);
+  check("another one is named in their own colour", JSON.parse(person("windows", ...numbers)).length === numbers.length && numbers.length > 0);
   await sleep(1600);
   check("it goes by itself when its time is over", JSON.parse(person("windows", ...numbers)).length === 0);
 

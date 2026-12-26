@@ -1330,7 +1330,10 @@ def pill_process():
     rest = Gtk.Label(label=" using your computer")
     stop = Gtk.EventBox(name="stop")
     stop.set_visible_window(True)
+    stop.set_margin_start(14)
     inside = Gtk.Box(spacing=7)
+    inside.set_margin_start(12)
+    inside.set_margin_end(12)
     square = Gtk.Box(name="square")
     square.set_size_request(10, 10)
     square.set_valign(Gtk.Align.CENTER)
@@ -1358,7 +1361,7 @@ def pill_process():
           #pill {{ margin: {around}px; min-height: 28px; padding: 4px 4px 4px 16px; border-radius: {18 if see_through else 0}px; background: rgb({rgb(ground)});
                   box-shadow: {"0 4px 14px rgba(0,0,0,0.3)" if see_through else "none"}; }}
           #pill label {{ color: rgb({rgb(ink)}); font-size: 13px; font-weight: 500; }}
-          #stop {{ margin-left: 14px; padding: 0 12px; min-height: 28px; border-radius: 14px; background: rgba({over},0.18); }}
+          #stop {{ min-height: 28px; border-radius: 14px; background: rgba({over},0.18); }}
           #stop.over {{ background: rgba({over},0.34); }}
           #square {{ background: rgb({rgb(ink)}); border-radius: 2.5px; }}
         """.encode())
@@ -1373,7 +1376,8 @@ def pill_process():
         monitor = next((one for one in monitors if GdkX11.X11Monitor.get_output(one) == wanted), None) or shown.get_primary_monitor() or monitors[0]
         whole, free = monitor.get_geometry(), monitor.get_workarea()
         front = screen.get_active_window()
-        full = front is not None and bool(front.get_state() & Gdk.WindowState.FULLSCREEN)
+        full = front is not None and which("xprop") is not None and "_NET_WM_STATE_FULLSCREEN" in subprocess.run(
+            ["xprop", "-id", str(front.get_xid()), "_NET_WM_STATE"], capture_output=True, text=True).stdout
         return (whole.x, whole.y, whole.width, whole.height), max(free.y - whole.y, 0) + (60 if full else 8), scale
 
     def put():

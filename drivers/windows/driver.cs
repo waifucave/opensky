@@ -307,7 +307,12 @@ namespace OpenSky {
           var y = body.Y + (body.Height - font.GetHeight(graphics)) / 2;
           graphics.DrawString(shape.Name, font, brush, body.X + 16 * s, y, Format());
           graphics.DrawString(Rest, font, brush, body.X + 16 * s + shape.NameWidth, y, Format());
-          graphics.FillRectangle(brush, part.X + 12 * s, part.Y + part.Height / 2 - 5 * s, 10 * s, 10 * s);
+          using (var square = new System.Drawing.Drawing2D.GraphicsPath()) {
+            float left = part.X + 12 * s, up = part.Y + part.Height / 2 - 5 * s, side = 10 * s, d = 5 * s;
+            square.AddArc(left, up, d, d, 180, 90); square.AddArc(left + side - d, up, d, d, 270, 90); square.AddArc(left + side - d, up + side - d, d, d, 0, 90); square.AddArc(left, up + side - d, d, d, 90, 90);
+            square.CloseFigure();
+            graphics.FillPath(brush, square);
+          }
           graphics.DrawString("Stop", font, brush, part.X + 29 * s, y, Format());
         }
         graphics.Flush();

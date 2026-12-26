@@ -655,16 +655,23 @@ namespace OpenSky {
     }
 
     static void DragReal(double x, double y, double toX, double toY) {
-      MoveTo(x, y); Thread.Sleep(50); Send(Mouse(0x0002, 0)); Thread.Sleep(100);
-      for (int step = 1; step <= 16; step++) { MoveTo(x + (toX - x) * step / 16, y + (toY - y) * step / 16); Thread.Sleep(12); }
-      Thread.Sleep(100); Send(Mouse(0x0004, 0));
+      if (Stopped()) return;
+      MoveTo(x, y); Hold(50);
+      if (Stopped()) return;
+      Send(Mouse(0x0002, 0));
+      try {
+        Hold(100);
+        for (int step = 1; step <= 16 && !Stopped(); step++) { MoveTo(x + (toX - x) * step / 16, y + (toY - y) * step / 16); Hold(12); }
+        Hold(100);
+      } finally { Send(Mouse(0x0004, 0)); }
     }
 
     static void WheelReal(double x, double y, string direction, double pages) {
+      if (Stopped()) return;
       MoveTo(x, y); Thread.Sleep(20);
       bool sideways = direction == "left" || direction == "right";
       int notches = (int)Math.Max(1, Math.Min(200, Math.Round(pages * 5))), delta = direction == "up" || direction == "right" ? 120 : -120;
-      for (int i = 0; i < notches; i++) { Send(Mouse(sideways ? 0x1000u : 0x0800u, delta)); Thread.Sleep(8); }
+      for (int i = 0; i < notches && !Stopped(); i++) { Send(Mouse(sideways ? 0x1000u : 0x0800u, delta)); Thread.Sleep(8); }
     }
 
     // ---- acts on an attached app

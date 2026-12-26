@@ -448,6 +448,17 @@ try {
     must(reset.pictures.length === 1 && reset.text.includes("Area unlocked (reset)"), "lock did not end");
     return `whole ${Buffer.byteLength(reset.pictures[0].data, "base64")} bytes, area ${w}x${h} ${Buffer.byteLength(next.pictures[0].data, "base64")} bytes, centre hit`;
   });
+  await row("Foreground mode", "Stop during a drag releases before the destination", "foreground", async () => {
+    const front = await sky.screenFront();
+    const x = Math.round(front.window.x + front.window.width / 2) - 60;
+    const y = Math.round(front.window.y + front.window.height / 2);
+    const toX = x + 120;
+    const drag = sky.backend.screenInput({ kind: "drag", app: front, x, y, toX, toY: y });
+    await Promise.all([drag, pause(110).then(() => sky.backend.stopActs())]);
+    const cursor = await sky.backend.cursor();
+    must(cursor.X >= x && cursor.X < toX && cursor.Y === y, `drag ended at ${cursor.X},${cursor.Y} instead of stopping short`);
+    return `from ${x} towards ${toX}, stopped at ${cursor.X}`;
+  });
   for (const [what, code] of [["a long text", "await cua.screen.typeText('x'.repeat(4000));"], ["a key held for nine seconds", "await cua.screen.pressKey('x', { durationMs: 9000 }); await cua.screen.typeText('after');"]]) {
     await row("Foreground mode", `Stop in the middle of ${what}`, "foreground", async () => {
       const id = seq + 1;

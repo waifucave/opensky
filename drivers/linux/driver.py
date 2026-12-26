@@ -818,23 +818,35 @@ def click_real(x, y, button, count, combo, duration):
 
 
 def drag_real(x, y, to_x, to_y):
+    if stopped():
+        return
     send("mousemove", "--sync", int(x), int(y))
+    if stopped():
+        return
     send("mousedown", 1)
     try:
         for step in range(1, 13):
+            if stopped():
+                return
             send("mousemove", int(x + (to_x - x) * step / 12), int(y + (to_y - y) * step / 12))
             time.sleep(0.01)
-        time.sleep(0.1)
+        hold(0.1)
     finally:
         send("mouseup", 1)
 
 
 def wheel_real(x, y, direction, pages):
+    if stopped():
+        return
     button = {"up": 4, "down": 5, "left": 6, "right": 7}.get(direction)
     if button is None:
         fail("invalid_argument", f"Unsupported scroll direction {direction}")
     send("mousemove", "--sync", int(x), int(y))
-    send("click", "--repeat", max(1, min(200, round(float(pages or 1) * 5))), "--delay", 8, button)
+    remaining = max(1, min(200, round(float(pages or 1) * 5)))
+    while remaining and not stopped():
+        batch = min(5, remaining)
+        send("click", "--repeat", batch, "--delay", 8, button)
+        remaining -= batch
 
 
 def type_real(text):
@@ -1037,7 +1049,11 @@ def scroll(app, message):
         names = action_names(area)
         wanted = f"scroll{direction.capitalize()}"
         if wanted in names:
-            done = [safe(lambda: area.do_action(names.index(wanted))) for _ in range(max(1, min(50, round(pages))))]
+            done = []
+            for _ in range(max(1, min(50, round(pages)))):
+                if stopped():
+                    return "background"
+                done.append(safe(lambda: area.do_action(names.index(wanted))))
             if all(done):
                 return "background"
         for index in range(min(safe(area.get_child_count) or 0, 50)):

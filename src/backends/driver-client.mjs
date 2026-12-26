@@ -77,6 +77,12 @@ export class DriverClient {
       } catch {
         return;
       }
+      // The Linux driver can outlive the child that drew its sign.
+      if (message.event === "sign_lost" && this.child === child && message.owner === this.sign?.owner) {
+        noSign(this);
+        this.onLost?.(message.owner);
+        return;
+      }
       if (message.event) { this.onEvent?.(message.event, message); return; }
       const pending = this.pending.get(message.id);
       if (!pending) return;
@@ -186,7 +192,7 @@ export function pillOf(client) {
     async pillCard(card) { return client.connected ? client.request("pill_card", card ? { card } : {}) : {}; },
     /** `fn(owner)` runs when the person pressed the pill's Stop, with the number of the one it named. */
     onStopPressed(fn) { client.onEvent = (event, message) => { if (event === "stop_pressed") fn(message.owner); }; },
-    /** `fn` runs when the driver has gone, before any request that waited for it hears so. */
+    /** A lost driver calls `fn()`. Loss of only its drawing child calls `fn(owner)`. */
     onDriverLost(fn) { client.onLost = fn; },
   };
 }

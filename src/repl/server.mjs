@@ -142,7 +142,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     for (const [, call] of running) if (call.session === whose.session) call.stop.abort(PRESSED_STOP);
     send({ jsonrpc: "2.0", method: STOPPED_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, kind: "stopped", session: whose.session } } } });
   });
-  sky.backend.onDriverLost?.(() => pill.lost());
+  sky.backend.onDriverLost?.((owner) => pill.lost(owner));
   const send = (message) => output.write(encodeMessage(message, framing));
   function askHost(params) {
     const id = elicitSeq++;

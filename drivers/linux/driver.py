@@ -747,6 +747,9 @@ def leave_to_person():
 
 def send(*args):
     global last_own_input
+    # The drawing child can disappear during a wait. Still let go of anything held.
+    if args[0] not in ("keyup", "mouseup"):
+        require_sign()
     run(["xdotool", *[str(arg) for arg in args]], timeout=60)
     last_own_input = time.monotonic()
 
@@ -825,7 +828,14 @@ def begin_act(message):
     current_act.update(id=message.get("id"), owner=owner, editOwner=message.get("editOwner") if keys == "ask" else None)
 
 
+def require_sign():
+    if pill.lost(current_act["owner"]):
+        fail("sign_lost", "The sign that says who uses the screen went away. Look at the screen again.")
+
+
 def stopped():
+    if pill.lost(current_act["owner"]):
+        return True
     if current_act.get("editOwner") and current_act["editOwner"] == sign["stopped"]:
         return True
     return current_act["id"] in stopped_acts or (current_act["owner"] is not None and current_act["owner"] <= sign["stopped"])
@@ -1410,6 +1420,8 @@ def app_for_window(window):
 class Pill:
     def __init__(self):
         self.child = None
+        self.owner = self.lost_owner = 0
+        self.lock = threading.Lock()
         self.shown = False
         self.answers = queue.Queue()
         self.window = 0
@@ -1419,6 +1431,8 @@ class Pill:
         if wayland():
             return False
         if self.child is None or self.child.poll() is not None:
+            if self.child is not None:
+                self.exited(self.child)
             self.answers = queue.Queue()
             # Out of the accessibility tree: the pill is no app's window, and is never found as one.
             self.child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--pill"], env={**os.environ, "NO_AT_BRIDGE": "1"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -1441,7 +1455,29 @@ class Pill:
                 person_stopped(int(line.split()[1]))
             else:
                 answers.put(line.strip())
+        self.exited(child)
         answers.put("")
+
+    def exited(self, child):
+        # A late EOF from an old child cannot take away a newer sign.
+        with self.lock:
+            if child is not self.child:
+                return
+            self.shown, self.window = False, 0
+            owner = self.owner
+            if owner:
+                self.lost_owner = max(self.lost_owner, owner)
+                self.owner = 0
+        if owner:
+            write_line({"event": "sign_lost", "owner": owner})
+
+    def lost(self, owner):
+        if not owner:
+            return False
+        child = self.child
+        if self.owner == owner and child.poll() is not None:
+            self.exited(child)
+        return owner <= self.lost_owner
 
     def answer(self, seconds):
         try:
@@ -1470,17 +1506,21 @@ class Pill:
         return self.answer(2)
 
     def show(self, message):
-        if self.start():
+        owner = message["owner"]
+        if not self.lost(owner) and self.start() and owner > self.lost_owner:
             self.shown = True
             said = self.tell(show={key: message.get(key) for key in ("owner", "name", "color", "darkColor", "display", "seconds", "card")})
             if said.startswith("{"):
                 answer = json.loads(said)
-                self.window = answer["windows"][0]
-                return answer
+                with self.lock:
+                    if self.shown and answer.get("windows") and self.child.poll() is None:
+                        self.owner, self.window = owner, answer["windows"][0]
+                        return answer
             self.end()
         return {"windows": []}
 
     def hide(self):
+        self.owner = 0
         if self.shown:
             self.shown = False
             self.tell(hide=True)
@@ -1927,6 +1967,7 @@ def handle(message):
     if cmd == "stop_act":
         stopped_acts.difference_update(message.get("acts") or [])
         return {"ok": True}
+    require_sign()
     if stopped():
         fail("stopped", "The call was stopped.")
     if cmd == "ping":
@@ -2071,7 +2112,9 @@ def main():
             continue
         begin_act(message)
         try:
-            reply(message.get("id"), True, handle(message))
+            result = handle(message)
+            require_sign()
+            reply(message.get("id"), True, result)
         except DriverError as exc:
             reply(message.get("id"), False, error=exc.error)
         except Exception as exc:

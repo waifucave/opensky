@@ -318,6 +318,32 @@ test("a sign the driver did not take up is none: nothing is sent for it", () => 
   assert.deepEqual(heard, ["pill"]);
 }));
 
+test("a failed claim is cleared at cleanup and never redrawn as a timed sign", () => using(async (mcp) => {
+  const updates = [];
+  mcp.backend.pill = async (state) => {
+    updates.push(state.owner);
+    return { applied: updates.length > 1 };
+  };
+  assert.match((await mcp.js("await cua.screen.pressKey('w')")).text, /couldn't be shown/);
+  assert.equal(mcp.of("screen").length, 0);
+  assert.ok(updates[0]);
+  assert.deepEqual(updates.slice(1), [undefined]);
+}));
+
+test("losing just the drawing child requires a new confirmed owner before the next key", async () => {
+  const script = 'process.stdin.on("data", (d) => { for (const line of String(d).trim().split("\\n")) { const m = JSON.parse(line); if (m.cmd === "lost") console.log(JSON.stringify({ event: "sign_lost", owner: m.owner })); console.log(JSON.stringify({ id: m.id, ok: true, result: { applied: true } })); } });';
+  await driven(script, async ({ client, pill, call }) => {
+    const owner = await pill.claim(call, 1);
+    await client.request("lost", { owner });
+    assert.ok(client.connected);
+    await assert.rejects(client.request("screen_input", { owner }), noSign);
+    await assert.rejects(client.request("press_key", { keys: owner }), noSign);
+    const next = await pill.claim(call, 1);
+    assert.ok(next > owner);
+    await client.request("screen_input", { owner: next });
+  });
+});
+
 test("over a socket the same: input goes to the helper that has the sign", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "os-")), socketPath = path.join(dir, "s");
   const heard = [];

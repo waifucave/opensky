@@ -80,6 +80,7 @@ export function createPill(backend, { now = Date.now } = {}) {
     if (current?.owner !== one.owner) throw signLost();
     if (current.said !== one.said) return confirmed(current, call);
     if (said?.applied !== true) throw signLost(said ? "The sign that says who uses the screen couldn't be shown." : undefined);
+    one.confirmed = true;
     return one.owner;
   }
 
@@ -107,6 +108,8 @@ export function createPill(backend, { now = Date.now } = {}) {
     /** The call has let the screen go: another session may take it now. The name stays a while, for the next call of the same turn. */
     letGo(call, seconds = PILL_SECONDS) {
       if (current?.call !== call || current.until !== Infinity) return;
+      // An unsuccessful or unfinished draw gets no timed extension.
+      if (!current.confirmed) { void change(null); return; }
       const before = current.before === Infinity ? 0 : current.before;
       void change({ ...current, call: null, until: Math.max(before, now() + seconds * 1000) });
     },
@@ -114,8 +117,8 @@ export function createPill(backend, { now = Date.now } = {}) {
       for (const [owner, whose] of owners) if (whose === session) owners.delete(owner);
       if (current?.session === session) void change(null);
     },
-    /** The driver is gone, and what it showed with it. A later one begins with nobody. */
-    lost() { if (current) void change(null); },
+    /** The whole driver is gone, or just the child that drew this owner's sign. */
+    lost(owner) { if (current && (owner == null || current.owner === owner)) void change(null); },
     card(place) {
       card = place;
       if (current) Promise.resolve(backend.pillCard?.(place)).catch(() => {});

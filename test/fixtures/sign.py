@@ -233,6 +233,28 @@ drawing.child = subprocess.Popen([python, "-c", "pass"], stdin=subprocess.PIPE, 
 drawing.answers.put("")
 assert pill(number=21, owner=21, **MAPLE) == {"applied": False, "windows": []} and not drawing.shown
 
+# After a confirmed window, EOF retires its owner even though the driver lives.
+child = type("Child", (), {"stdout": [], "poll": lambda _: None})()
+drawing.child, drawing.tell = child, lambda **_: '{"windows":[71]}'
+assert pill(number=22, owner=22, **MAPLE)["applied"]
+drawing.listen(child, state["queue"].Queue())
+assert said[-1] == {"event": "sign_lost", "owner": 22} and not drawing.shown
+sent.clear()
+for request in ({"cmd": "screen_input", "kind": "pressKey", "owner": 22}, {"cmd": "press_key", "keys": 22}):
+    state["begin_act"](request)
+    try:
+        handle(request)
+        raise AssertionError("an act went to an absent sign")
+    except state["DriverError"] as error:
+        assert error.error["code"] == "sign_lost", error.error
+assert not sent and not pill(number=23, owner=22, **MAPLE)["applied"]
+drawing.child = type("Next", (), {"poll": lambda _: None})()
+assert pill(number=24, owner=24, **FIG)["applied"]
+drawing.listen(child, state["queue"].Queue())
+state["begin_act"]({"id": 40, "cmd": "screen_input", "owner": 24})
+press_real("w", 0)
+assert [step[0] for step in sent] == ["keydown", "keyup"]
+
 # Where the pill stands: off both ends of a drag, also on a narrow display, or not at all.
 place, ends = state["pill_place"], [(320, 26), (460, 146)]
 at = place((0, 0, 640, 480), 360, 36, 8, None, ends)

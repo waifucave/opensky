@@ -364,13 +364,14 @@ const words = [
   }],
 ];
 const says = (what, code, words) => [what, "background", async () => {
-  const { text } = await js(`${FIND} ${code} await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());`);
-  must(words.test(text), "the page did not hear of it");
+  const { text } = await js(`${FIND} ${code} let now = ""; for (let n = 0; n < 6 && !${words}.test(now); n += 1) { await new Promise((done) => setTimeout(done, 500)); now = await list(); } nodeRepl.write(now);`);
+  must(words.test(text), `the page did not hear of it: ${text.split("\n").filter((line) => /menu|clicked|clicks yet|scrolled|at the top|Save/i.test(line)).slice(0, 12).join(" / ")}`);
   return "the page says so";
 }];
 const onPage = [
   windows ? says("a double click in a page", "await app.click([300, 300], { clickCount: 2 });", /clicked twice/) : refusal("a double click in a page", "await app.click([300, 300], { clickCount: 2 });"),
   refusal("a drag in a page", "await app.drag([300, 300], [380, 340]);"),
+  ["back to the top", "background", async () => { const { text } = await js("await app.scroll([300, 300], 'up', 3); await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());"); must(/at the top/.test(text), "the page did not move"); return "the page says at the top"; }],
   says("a right click on a button", "await app.click(lineOf(await list(), /button Save/), { mouseButton: 'right' });", /menu asked for/),
   ["the menu closed again with Escape", "any", async () => { await js("await app.pressKey('Escape');"); return "sent"; }],
 ];

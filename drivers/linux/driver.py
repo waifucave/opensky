@@ -714,8 +714,8 @@ def send(*args):
 
 
 # The window the person had in front before an act needed an app there, and the app it gave way to. Typing and keys leave nothing open
-# that closes with the focus, so after them the person's window goes back when the call is over; after the pointer the app stays,
-# because a menu may be open.
+# that closes with the focus, so after them the person's window goes back when the call is over; after a key that opens or walks a menu it stays,
+# because the menu is open.
 gave_way = {"person": None, "app": None, "keys": False}
 # What was in front at a call's first act, and when: a browser also comes forward by itself, when one of its tabs is opened.
 in_front = {"window": None, "at": 0.0}

@@ -618,8 +618,8 @@ namespace OpenSky {
     }
 
     // The window the person had in front before an act needed an app there, and the app it gave way to. Typing and keys leave nothing
-    // open that closes with the focus, so after them the person's window goes back when the call is over (GiveBack); after the pointer
-    // the app stays, because a menu may be open.
+    // open that closes with the focus, so after them the person's window goes back when the call is over (GiveBack); after a key
+    // that opens or walks a menu it stays, because the menu is open.
     static IntPtr personWindow, broughtForward;
     static bool byKeys;
 
@@ -704,9 +704,11 @@ namespace OpenSky {
 
     static DriverError NoWay(AppInfo app, string what) { return new DriverError("no_background_way", app.Name + " doesn't take " + what + " in the background. Nothing was done."); }
 
-    // The innermost of the app's own windows at a place on the screen, also when another app's window covers it.
+    // The innermost of the app's own windows at a place on the screen, also when another app's window covers it. Chrome and what is built
+    // on it take the mouse in their outer window; the ones inside can be another tab's.
     static IntPtr WindowAt(AppInfo app, double x, double y) {
       var hwnd = app.Window;
+      if (IsChromium(hwnd)) return hwnd;
       while (true) {
         var at = new Native.POINT { X = (int)x, Y = (int)y };
         Native.ScreenToClient(hwnd, ref at);
@@ -867,6 +869,7 @@ namespace OpenSky {
         }
       }
       if (inside && count == 1 && hold == 0 && (button == "right" || button == "r") && TakesCharacters(hwnd)) { Looking(message, app, x, y, () => ClickSent(hwnd, x, y, button, 1, 0)); return "background"; }
+      if (indexed && TakesClicks(hwnd)) throw new DriverError("element_not_in_view", "That element is out of view in " + app.Name + ", or something lies over it. Nothing was done; scroll to it and read the list again.");
       throw NoWay(app, hold > 0 ? "a held click there" : !left ? "a " + (button == "r" ? "right" : button == "m" ? "middle" : button) + " click there" : count > 1 ? "a double click there" : "this click");
     }
 

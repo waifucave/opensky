@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { createDispatch, unansweredAct } from "../src/cua.mjs";
+import { SkyError } from "../src/errors.mjs";
 import { Sky } from "../src/sky.mjs";
 
 async function using(changed, hooks, run) {
@@ -81,4 +82,24 @@ test("a drag says the same", async () => {
   const cua = createDispatch(new Sky(backend), { elicit: async () => true });
   await cua.dispatch("app", { appId: "Notes", method: "getAXState", payload: { emit: false } });
   assert.deepEqual(said(await cua.dispatch("app", { appId: "Notes", method: "drag", payload: { from_x: 20, from_y: 20, to_x: 60, to_y: 60 } })), [unansweredAct("drag", false)]);
+});
+
+test("an act an attached app takes in no way without the person's mouse: one line, and the foreground mode is named only where there is one", async () => {
+  const line = "Files doesn't take a right click there in the background. Nothing was done.";
+  const refused = async (hooks) => {
+    const backend = createMemoryBackend();
+    const input = [];
+    backend.click = async () => { throw new SkyError("no_background_way", line); };
+    backend.screenInput = async (act) => { input.push(act); };
+    const cua = createDispatch(new Sky(backend), { host: "moss", elicit: async () => true, ...hooks });
+    let said = "";
+    try { await cua.dispatch("app", { appId: "Notes", method: "getAXState" }); await cua.dispatch("app", { appId: "Notes", method: "click", payload: { x: 20, y: 30, mouse_button: "right" } }); } catch (error) { said = error.message; }
+    assert.deepEqual(input, [], "it is never switched to by itself");
+    return said;
+  };
+  assert.equal(await refused({}), line);
+  const host = { need: async () => {} };
+  const said = await refused({ access: () => host });
+  assert.ok(said.startsWith(`${line} \`cua.screen\` is the other way`), said);
+  assert.match(said, /the person's own mouse/);
 });

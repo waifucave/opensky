@@ -121,6 +121,93 @@ assert type_into(closed, "b", "ask") == ("needs_screen", None)
 closed.text = "keptb"
 assert type_into(closed, "b", 14) == ("background", "keptb") and typed == ["a"]
 
+
+
+# A text over a selection is a deletion and an insertion, then for a browser the field's whole text. No write begins after a Stop, the driver's own deletion is
+# no sign that the app took the text, and what was deleted comes back where the text didn't.
+class Marked(Field):
+    """`new` over a marked `old`. What it takes is said in `takes`; `then` runs after each write."""
+    def __init__(self, takes, then=lambda _: None):
+        super().__init__(lambda _, new: new, "old")
+        self.takes, self.then, self.writes = takes, then, []
+
+    def write(self, what, text):
+        self.writes.append(what)
+        took = what in self.takes
+        if took:
+            self.text = text
+        self.then(what)
+        return took
+
+    def set_text_contents(self, text):
+        return self.write("whole", text)
+
+
+def put(node, start, value, _):
+    return node.write("back" if value == "old" else "insert", node.text[:start] + value + node.text[start:])
+
+
+mark = type("Mark", (), {"start_offset": 0, "end_offset": 3})
+atspi.Text = type("Text", (), {"get_caret_offset": lambda _: 3, "get_n_selections": lambda _: 1, "get_selection": lambda *_: mark})
+atspi.EditableText = type("EditableText", (), {"insert_text": put, "delete_text": lambda node, start, end: node.write("delete", node.text[:start] + node.text[end:])})
+
+
+def over(field):
+    """What came of it and what the field holds. The act is 30, stopped by its request's id."""
+    state["stopped_acts"].discard(30)
+    act.update(id=30, owner=None)
+    state["typing_target"], state["made"]["holds"] = (lambda _: field), None
+    try:
+        return state["type_text"](stage, "new", "ask"), field.text, field.writes
+    except state["DriverError"] as refused:
+        return refused.error["code"], field.text, field.writes, refused.error["message"], refused.error.get("holds")
+
+
+def stop_at(write):
+    return lambda what: state["stopped_acts"].add(30) if what == write else None
+
+
+assert over(Marked(("delete", "insert"))) == ("background", "new", ["delete", "insert"])
+# The insertion is declined, the whole field is taken; and a browser that takes no deletion either.
+assert over(Marked(("delete", "whole"))) == ("background", "new", ["delete", "insert", "whole"])
+assert over(Marked(("whole",))) == ("background", "new", ["delete", "whole"])
+# Neither is taken: a failure, with the text back or what the field holds.
+assert over(Marked(("delete", "back")))[:3] == ("not_editable", "old", ["delete", "insert", "whole", "back"])
+lost = over(Marked(("delete",)))
+assert lost[:2] == ("not_editable", "") and 'The field holds "" now' in lost[3], lost
+# Stop between the writes.
+assert over(Marked(("delete", "whole", "back"), stop_at("delete")))[:3] == ("stopped", "old", ["delete", "back"])
+assert over(Marked(("delete", "whole", "back"), stop_at("insert")))[:3] == ("stopped", "old", ["delete", "insert", "back"])
+lost = over(Marked(("delete", "whole"), stop_at("insert")))
+assert lost[:3] == ("stopped", "", ["delete", "insert", "back"]) and lost[4] == "" and 'The field holds "" now' in lost[3], lost
+# With nothing marked, and with a paste.
+atspi.Text = type("Text", (), {"get_caret_offset": lambda _: 3, "get_n_selections": lambda _: 0})
+assert over(Marked(("whole",), stop_at("insert")))[:3] == ("stopped", "old", ["insert"])
+state["clipboard_get"] = lambda: {"text": "new"}
+field = Marked(("whole",), stop_at("insert"))
+state["stopped_acts"].discard(30)
+state["typing_target"] = lambda _: field
+try:
+    state["press_key"](stage, "ctrl+v", 0, "ask")
+    raise AssertionError("it went on")
+except state["DriverError"] as refused:
+    assert (refused.error["code"], field.text, field.writes) == ("stopped", "old", ["insert"]), refused.error
+state["stopped_acts"].discard(30)
+
+# No window, no sign: the drawing process ends before it is ready, or doesn't answer the draw.
+import subprocess
+import sys
+drawing, python = state["pill"], sys.executable
+del drawing.show, drawing.hide
+state["wayland"] = lambda: False
+sys.executable = "/usr/bin/false" if __import__("os").path.exists("/usr/bin/false") else "/bin/false"
+assert pill(number=20, owner=20, **MAPLE) == {"applied": False, "windows": []}
+sys.executable = python
+drawing.start = lambda: True
+drawing.child = subprocess.Popen([python, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+drawing.answers.put("")
+assert pill(number=21, owner=21, **MAPLE) == {"applied": False, "windows": []} and not drawing.shown
+
 # Where the pill stands: off both ends of a drag, also on a narrow display, or not at all.
 place, ends = state["pill_place"], [(320, 26), (460, 146)]
 at = place((0, 0, 640, 480), 360, 36, 8, None, ends)

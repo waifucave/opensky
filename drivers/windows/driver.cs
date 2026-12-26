@@ -1345,6 +1345,7 @@ namespace OpenSky {
         }
         object pattern;
         if (wanted != null && target.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && !((ValuePattern)pattern).Current.IsReadOnly) {
+          if (Stopped()) return "background"; // no write begins after a Stop
           ((ValuePattern)pattern).SetValue(wanted);
           if (Until(() => TextOf(target) == wanted, 800)) return "background";
           if (TextOf(target) != before) { Holds(TextOf(target), wanted); return "background"; }

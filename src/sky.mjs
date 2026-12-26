@@ -899,6 +899,11 @@ export class Sky {
     this.acting.add(act);
     try {
       return await act;
+    } catch (error) {
+      // Stopped with a part of it done: its caller reads what the field was left with.
+      const call = calls.getStore();
+      if (call && error?.code === "stopped" && typeof error.details?.holds === "string") call.left = error.message;
+      throw error;
     } finally {
       this.acting.delete(act);
     }

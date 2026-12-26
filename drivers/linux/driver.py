@@ -1073,7 +1073,7 @@ def typing_target(app):
 def replace_selection(app, node, value):
     """Puts `value` where the field's caret or selection is, through its own text interface. True when the app took it, also where it made something else of
     it (`made`: what the field holds then). False only while nothing in the field has changed: the typing is then left to the foreground, where the app
-    itself knows the place, and can't come twice."""
+    itself knows the place, and can't come twice. A part done, or a Stop in between, is a failure that says what the field holds."""
     before = full_text(node)
     try:
         start = end = Atspi.Text.get_caret_offset(node)
@@ -1090,24 +1090,60 @@ def replace_selection(app, node, value):
     if wanted == before:
         return True
 
-    def insert():
-        if end > start:
-            Atspi.EditableText.delete_text(node, start, end)
-        if value:
-            Atspi.EditableText.insert_text(node, start, value, len(value.encode("utf-8")))
+    marked, cut = before[start:end], before[:start] + before[end:]
 
-    # Browsers take a field's whole text, not an insertion.
-    for edit in (insert, lambda: node.set_text_contents(wanted)):
-        safe(edit)
+    def put(text):
+        return safe(lambda: Atspi.EditableText.insert_text(node, start, text, len(text.encode("utf-8"))))
+
+    def put_back():
+        """What was deleted here for a text that didn't come, in one step."""
+        if full_text(node) == cut != before:
+            put(marked)
+            until(lambda: full_text(node) == before, 0.4)
+        return full_text(node) == before
+
+    def go_on():
+        """Before each write: none begins after a Stop."""
+        if not stopped():
+            return
+        if put_back():
+            fail("stopped", "The call was stopped. Nothing in the field changed.")
+        fail("stopped", f"The call was stopped. {what_holds(node)}", holds=full_text(node)[:2000])
+
+    def taken():
         if until(lambda: full_text(node) == wanted, 0.4):
             safe(lambda: node.set_caret_offset(start + len(value)))
             return True
+        # (The driver's own deletion is no sign that the app took anything.)
         now = full_text(node)
-        if now != before:
-            made["holds"] = now if now.strip() != wanted.strip() else None
+        if now in (before, left):
+            return False
+        made["holds"] = now if now.strip() != wanted.strip() else None
+        return True
+
+    left = before
+    if marked:
+        go_on()
+        safe(lambda: Atspi.EditableText.delete_text(node, start, end))
+        until(lambda: full_text(node) != before, 0.4)
+        left = full_text(node)
+    if left != before or not marked:
+        go_on()
+        if put(value) is not False and taken():
             return True
+    # Browsers take a field's whole text, not an insertion.
+    go_on()
+    safe(lambda: node.set_text_contents(wanted))
+    if taken():
+        return True
+    if left != before:
+        fail("not_editable", f"The app didn't take the text. {'The field is as it was.' if put_back() else what_holds(node)}")
     tried[app["id"]] = (node, before)
     return False
+
+
+def what_holds(node):
+    return f"The field holds {json.dumps(full_text(node)[:300], ensure_ascii=False)} now."
 
 
 # What the app made of a text it took in the background, where that isn't what was put there; and by app the field a try changed nothing in, with what it held.
@@ -1360,14 +1396,13 @@ def app_for_window(window):
 class Pill:
     def __init__(self):
         self.child = None
-        self.missing = False
         self.shown = False
         self.answers = queue.Queue()
         self.window = 0
         self.off = False
 
     def start(self):
-        if self.missing or wayland():
+        if wayland():
             return False
         if self.child is None or self.child.poll() is not None:
             self.answers = queue.Queue()
@@ -1375,9 +1410,15 @@ class Pill:
             self.child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--pill"], env={**os.environ, "NO_AT_BRIDGE": "1"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             threading.Thread(target=self.listen, args=(self.child, self.answers), daemon=True).start()
             if self.answer(10) != "ready":
-                self.missing = True
-                self.child.kill()
-        return not self.missing
+                self.end()
+                return False
+        return True
+
+    def end(self):
+        """A drawing process that doesn't draw is none: the next word about the sign starts another."""
+        self.shown, self.window = False, 0
+        self.child.kill()
+        self.child.wait()
 
     def listen(self, child, answers):
         for line in child.stdout:
@@ -1418,9 +1459,11 @@ class Pill:
         if self.start():
             self.shown = True
             said = self.tell(show={key: message.get(key) for key in ("owner", "name", "color", "darkColor", "display", "seconds", "card")})
-            answer = json.loads(said) if said.startswith("{") else {"windows": []}
-            self.window = answer["windows"][0] if answer["windows"] else 0
-            return answer
+            if said.startswith("{"):
+                answer = json.loads(said)
+                self.window = answer["windows"][0]
+                return answer
+            self.end()
         return {"windows": []}
 
     def hide(self):
@@ -1461,7 +1504,9 @@ def sign_is(message):
     if not owner or (message.get("seconds") or 0) <= 0 or owner <= sign["stopped"]:
         pill.hide()
         return {"applied": not owner, "stopped": bool(owner and owner <= sign["stopped"])}
-    return {"applied": True, **pill.show(message)}
+    # (No window, no sign: whoever needs it doesn't have it.)
+    drawn = pill.show(message)
+    return {"applied": bool(drawn["windows"]), **drawn}
 
 
 def pill_place(area, width, height, top, card, points):

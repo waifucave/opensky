@@ -34,7 +34,7 @@ export function cardOf(value) {
 }
 
 /** The driver that would do the act hasn't confirmed whose the screen is: it went, or something else came in between. */
-export const signLost = () => new SkyError("sign_lost", "The screen was no longer this session's when this was to begin. Nothing was done. Look at the screen again.");
+export const signLost = (why = "The screen was no longer this session's when this was to begin.") => new SkyError("sign_lost", `${why} Nothing was done. Look at the screen again.`);
 
 /** One owner at a time, or none, and every change of it has a higher number than all before, also than an earlier server's: a driver keeps the newest it
  *  heard and ignores what is older. An owner is a session from its first claim until it ends, is stopped, or another session claims; it has a number of its
@@ -79,7 +79,7 @@ export function createPill(backend, { now = Date.now } = {}) {
     if (said?.stopped === true || call.stopped) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
     if (current?.owner !== one.owner) throw signLost();
     if (current.said !== one.said) return confirmed(current, call);
-    if (said?.applied !== true) throw signLost();
+    if (said?.applied !== true) throw signLost(said ? "The sign that says who uses the screen couldn't be shown." : undefined);
     return one.owner;
   }
 

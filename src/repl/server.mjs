@@ -244,7 +244,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     }
     if (message.method === "tools/list") {
       send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false, sky.backend?.words, way()) } });
-      sky.backend?.startAhead?.();
+      void sky.backend?.startAhead?.();
       return;
     }
     if (message.method === "ping") {

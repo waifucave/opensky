@@ -8,7 +8,7 @@ import { pillOf, stopActs } from "./driver-client.mjs";
 // Before the first request that needs apps, and again until it says yes, the driver is asked whether it can work here at all. When it
 // can't, the answer is one plain line (`why` makes it from the driver's ping, or from its failing to start); browser tabs never come this way.
 // A driver's start is this computer's work and not the script's: it has a limit of its own, and the call's clock stands still meanwhile. The first
-// one on a Windows computer compiles the driver and can take most of the time a call has.
+// one on a Windows computer that was just turned on can take most of the time a call has.
 export function guardReady(client, why) {
   const request = client.request.bind(client);
   let ready = false;

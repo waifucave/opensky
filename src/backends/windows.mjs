@@ -1,8 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { credentialPaths, defaultSocketPath } from "../browser/paths.mjs";
 import { toWindowsCombo } from "../keys.mjs";
 import { createDesktopBackend, guardReady } from "./desktop.mjs";
 import { DriverClient } from "./driver-client.mjs";
@@ -15,20 +12,21 @@ export function windowsNotReady(_state, failed) {
   return `Apps can't be used on this computer: OpenSky's driver did not start in Windows PowerShell (${String(failed.message).replace(/\s+/g, " ").trim().slice(0, 240)}).`;
 }
 
-/** Where the compiled driver is kept: in OpenSky's own folder, beside its browser socket, under a name that is its source's hash. Null without a source. */
-export function keptDriver(folder = credentialPaths(defaultSocketPath({ platform: "win32" })).dir) {
-  const source = createHash("sha256");
-  try {
-    for (const file of ["driver.ps1", "driver.cs"]) source.update(readFileSync(path.join(path.dirname(driverPath), file)));
-  } catch { return null; }
-  return path.join(folder, `windows-driver-${source.digest("hex")}.dll`);
-}
-
-export function createWindowsBackend({ kept = keptDriver(), client } = {}) {
-  const driver = client ?? new DriverClient("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driverPath, ...(kept ? ["-Kept", kept] : [])]);
-  const backend = createDesktopBackend({ platform: "windows", client: guardReady(driver, windowsNotReady), combo: toWindowsCombo });
-  // Once on a computer, and again after an update of OpenSky, the driver has to be compiled. It starts as soon as a host asks for the tools, so that it is
-  // there, or on its way, when somebody first uses an app. Later starts are quick and wait for that use. One that fails is told to the call that needs it.
-  backend.startAhead = () => { if (!kept || !existsSync(kept)) void driver.request("ping", {}, 60000).catch(() => {}); };
+export function createWindowsBackend({ client = new DriverClient("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driverPath]) } = {}) {
+  const start = client.request.bind(client);
+  const guarded = guardReady(client, windowsNotReady).request;
+  let used = false;
+  client.request = (...args) => { used = true; return guarded(...args); };
+  const backend = createDesktopBackend({ platform: "windows", client, combo: toWindowsCombo });
+  // The first start since the computer was turned on takes many times as long as the next, whose files Windows still holds in memory. So one is made
+  // when a host asks for the tools, once. A call that comes meanwhile uses that driver; else it ends, and nothing runs that nobody uses.
+  let ahead = false;
+  backend.startAhead = async () => {
+    if (ahead || used) return;
+    ahead = true;
+    // (One that fails is told to the call that needs an app, by its own start.)
+    await start("ping", {}, 60000).catch(() => {});
+    if (!used) await client.close();
+  };
   return backend;
 }

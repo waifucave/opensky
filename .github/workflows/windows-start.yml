@@ -7,10 +7,10 @@ on:
 permissions:
   contents: read
 
-# Each job is a machine on which OpenSky never ran: only its first start is a first start.
+# Each job is a machine on which OpenSky never ran: only its first start is a first start. "with toolkits": the PowerShell modules GitHub's image adds stay.
 jobs:
   first:
-    name: ${{ matrix.version }}, ${{ matrix.after }} ms after the tools, machine ${{ matrix.machine }}
+    name: ${{ matrix.version }}, ${{ matrix.after }} ms after the tools, ${{ matrix.modules }}, machine ${{ matrix.machine }}
     runs-on: windows-latest
     timeout-minutes: 10
     strategy:
@@ -18,9 +18,11 @@ jobs:
       matrix:
         version: [before, now]
         after: [0, 20000]
+        modules: [Windows' own modules, with toolkits]
         machine: [1, 2, 3]
         exclude:
           - { version: before, after: 20000 }
+          - { after: 20000, modules: with toolkits }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -29,6 +31,7 @@ jobs:
         with:
           node-version: 22
       - name: Only Windows' own PowerShell modules
+        if: matrix.modules != 'with toolkits'
         shell: pwsh
         run: ./scripts/windows-start/modules.ps1
       - name: The first call that needs an app
@@ -40,34 +43,4 @@ jobs:
             mkdir $root
             git archive 50df3c005e7bae7f60559851f9376f0d9f2776bd src package.json drivers/windows | (cd $root && tar -x)
           fi
-          node scripts/windows-start/first-call.mjs --root $root --after ${{ matrix.after }} --home kept ${{ matrix.version == 'before' && '--measure-only' || '' }}
-      - if: matrix.version == 'now' && matrix.after == 0
-        uses: actions/upload-artifact@v4
-        with:
-          name: kept-${{ matrix.machine }}
-          path: kept/data
-  # The kept driver on a machine that has not run it: a cold disk, as after a restart of the computer.
-  restarted:
-    name: a kept driver after a restart, machine ${{ matrix.machine }}
-    needs: first
-    runs-on: windows-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - name: Only Windows' own PowerShell modules
-        shell: pwsh
-        run: ./scripts/windows-start/modules.ps1
-      - uses: actions/download-artifact@v4
-        with:
-          name: kept-${{ matrix.machine }}
-          path: kept/data
-      - name: The first call that needs an app
-        shell: bash
-        run: node scripts/windows-start/first-call.mjs --home kept
+          node scripts/windows-start/first-call.mjs --root $root --after ${{ matrix.after }} ${{ matrix.version == 'before' && '--measure-only' || '' }}

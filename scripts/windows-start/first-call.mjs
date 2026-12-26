@@ -4,7 +4,7 @@
 // The server gets what MOSS gives it of the environment, and the folders of an account that never ran PowerShell.
 // Opens Notepad: for a runner, not for a desktop somebody uses.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ACCESS_META } from "../../src/access.mjs";
@@ -24,7 +24,6 @@ for (const [name, value] of Object.entries(process.env)) if (["PATH", "PROCESSOR
 let failed = false;
 
 for (let start = 1; start <= Number(flag("--starts", 2)); start += 1) {
-  const kept = readdirSync(path.join(home, "data")).filter((name) => name.endsWith(".dll"));
   const began = performance.now();
   const server = spawn(process.execPath, [path.join(root, "src/cli.mjs"), "repl", "--host", "moss", "--backend", "windows"], {
     stdio: ["pipe", "pipe", "inherit"], env: env,
@@ -48,7 +47,7 @@ for (let start = 1; start <= Number(flag("--starts", 2)); start += 1) {
     const text = result.content.map((item) => item.text ?? "").join("\n");
     const works = !result.isError && /Notepad/.test(text);
     if (!works) failed = true;
-    console.log(`start ${start} (${kept.length ? "a kept driver" : "no kept driver"}; tools listed after ${listed}; ${after} ms later): ${call} call ${seconds(from)}, ${works ? "Notepad read" : `failed: ${text.slice(-300)}`}`);
+    console.log(`start ${start} (tools listed after ${listed}; ${after} ms later): ${call} call ${seconds(from)}, ${works ? "Notepad read" : `failed: ${text.slice(-300)}`}`);
   }
   const ended = new Promise((resolve) => server.on("exit", resolve));
   server.stdin.end();

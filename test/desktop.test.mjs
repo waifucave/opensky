@@ -2,7 +2,7 @@
 // tabs go on. The drivers themselves are proved on real windows (scripts/desktop-proof.mjs).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { guardReady } from "../src/backends/desktop.mjs";
 import { DriverClient } from "../src/backends/driver-client.mjs";
 import { linuxNotReady } from "../src/backends/linux.mjs";
-import { createWindowsBackend, keptDriver, windowsNotReady } from "../src/backends/windows.mjs";
+import { createWindowsBackend, windowsNotReady } from "../src/backends/windows.mjs";
 import { SkyError } from "../src/errors.mjs";
 import { HOST_MOSS, MOSS_SERVER_INSTRUCTIONS, guideFor } from "../src/repl/moss.mjs";
 import { attachMcp, createFrameParser, encodeMessage, listedTools } from "../src/repl/server.mjs";
@@ -118,7 +118,7 @@ test("Windows: a driver that can't start says so with PowerShell's own words", (
 });
 
 /** A Windows driver in memory whose answers take as long as `ms` says, and OpenSky's server on it. */
-async function served(ms, options, run) {
+async function served(ms, run) {
   const asked = [];
   const client = {
     connected: false,
@@ -128,82 +128,61 @@ async function served(ms, options, run) {
       await new Promise((resolve) => setTimeout(resolve, ms[cmd] ?? 0));
       return cmd === "ping" ? { platform: "windows" } : {};
     },
-    async close() {},
+    async close() { asked.push("closed"); client.connected = false; },
   };
   const input = new PassThrough(), output = new PassThrough(), replies = new Map();
   const parser = createFrameParser((message) => replies.get(message.id)?.(message));
   output.on("data", (chunk) => parser(chunk));
-  const mcp = await attachMcp({ input, output, sky: new Sky(createWindowsBackend({ client, ...options })), host: HOST_MOSS });
+  const mcp = await attachMcp({ input, output, sky: new Sky(createWindowsBackend({ client })), host: HOST_MOSS });
   let seq = 0;
   const request = (method, params) => new Promise((resolve) => { const id = `r${++seq}`; replies.set(id, resolve); input.write(encodeMessage({ jsonrpc: "2.0", id, method, params })); });
-  const js = async (code) => (await request("tools/call", { name: "js", arguments: { code, timeout_ms: 1500 } })).result.content.map((item) => item.text).join("\n");
+  const js = async (code) => (await request("tools/call", { name: "js", arguments: { code, timeout_ms: 800 } })).result.content.map((item) => item.text).join("\n");
   try { await run({ client, asked, request, js }); } finally { mcp.close(); }
 }
 
 test("a driver's start doesn't count against the call that waits for it, also when it has to start again; the app's own work does", async () => {
-  await served({ ping: 2500 }, {}, async ({ client, asked, js }) => {
+  await served({ ping: 1200 }, async ({ client, asked, js }) => {
     assert.match(await js("await cua.getApp('Nothing')"), /Invalid app: Nothing/);
     client.connected = false;
     assert.match(await js("await cua.getApp('Nothing')"), /Invalid app: Nothing/);
     assert.equal(asked.filter((cmd) => cmd === "ping").length, 2);
   });
-  await served({ identify_app: 2500, lookup_running: 2500 }, {}, async ({ js }) => assert.match(await js("await cua.getApp('Nothing')"), /js execution timed out/));
+  await served({ identify_app: 1200, lookup_running: 1200 }, async ({ js }) => assert.match(await js("await cua.getApp('Nothing')"), /js execution timed out/));
 });
 
-test("the driver starts with the list of tools while no compiled one is kept, and else with the first use", async () => {
-  const folder = mkdtempSync(path.join(tmpdir(), "osk-"));
-  const kept = keptDriver(folder);
-  try {
-    assert.match(path.basename(kept), /^windows-driver-[0-9a-f]{64}\.dll$/);
-    for (const [there, starts] of [[false, ["ping"]], [true, []]]) {
-      if (there) writeFileSync(kept, "");
-      await served({}, { kept }, async ({ asked, request }) => {
-        await request("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
-        assert.deepEqual(asked, []);
-        assert.ok((await request("tools/list")).result.tools.length);
-        assert.deepEqual(asked, starts);
-      });
-    }
-  } finally { rmSync(folder, { recursive: true, force: true }); }
+test("the driver starts once with the first list of tools; it ends if nobody needed it, and a call that comes meanwhile uses it", async () => {
+  await served({ ping: 300 }, async ({ asked, request, js }) => {
+    await request("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
+    assert.deepEqual(asked, []);
+    assert.ok((await request("tools/list")).result.tools.length);
+    assert.deepEqual(asked, ["ping"], "the list doesn't wait for it");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await request("tools/list");
+    assert.deepEqual(asked, ["ping", "closed"]);
+    assert.match(await js("await cua.getApp('Nothing')"), /Invalid app: Nothing/);
+    assert.equal(asked[2], "ping");
+  });
+  await served({ ping: 300 }, async ({ asked, request, js }) => {
+    await request("tools/list");
+    assert.match(await js("await cua.getApp('Nothing')"), /Invalid app: Nothing/);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(!asked.includes("closed"), asked.join(" "));
+  });
 });
 
 test("a start ahead that fails is told to the call that needs an app, and the server goes on", async () => {
-  const client = new DriverClient("opensky-no-such-program", []);
-  const backend = createWindowsBackend({ client, kept: path.join(tmpdir(), "opensky-nothing-is-kept-here.dll") });
-  backend.startAhead();
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  const backend = createWindowsBackend({ client: new DriverClient("opensky-no-such-program", []) });
+  await backend.startAhead();
   await assert.rejects(backend.listApps(), /Apps can't be used on this computer: OpenSky's driver did not start/);
 });
 
-test("Windows: the compiled driver is kept and used again; one that is damaged, or that another account wrote, is made again", { skip: process.platform !== "win32", timeout: 120000 }, async () => {
-  const folder = path.join(mkdtempSync(path.join(tmpdir(), "osk-")), "new folder");
-  const kept = keptDriver(folder);
-  const start = async () => {
-    const backend = createWindowsBackend({ kept });
-    try { return (await backend.doctor()).driver; } finally { await backend.close(); }
-  };
+test("Windows: the driver is compiled and answers, ahead of a call and after it was let go", { skip: process.platform !== "win32", timeout: 60000 }, async () => {
+  const backend = createWindowsBackend();
   try {
-    assert.equal(await start(), "source");
-    assert.deepEqual(readdirSync(folder), [path.basename(kept)]);
-    assert.equal(await start(), "kept");
-    writeFileSync(kept, "not a program");
-    assert.equal(await start(), "source");
-    assert.equal(await start(), "kept");
-    execFileSync("icacls", [kept, "/setowner", "SYSTEM"]);
-    assert.equal(await start(), "source");
-    assert.equal(await start(), "kept");
-    writeFileSync(path.join(folder, `windows-driver-${"0".repeat(64)}.dll`), "an older one");
-    rmSync(kept);
-    assert.equal(await start(), "source");
-    assert.deepEqual(readdirSync(folder), [path.basename(kept)], "an older version's file goes");
-  } finally { rmSync(path.dirname(folder), { recursive: true, force: true }); }
-});
-
-test("Windows: a folder that can't be written costs the kept file and nothing else", { skip: process.platform !== "win32", timeout: 60000 }, async () => {
-  const folder = mkdtempSync(path.join(tmpdir(), "osk-"));
-  writeFileSync(path.join(folder, "a-file"), "");
-  const backend = createWindowsBackend({ kept: path.join(folder, "a-file", "driver.dll") });
-  try { assert.deepEqual(await backend.doctor(), { platform: "windows", driver: "source" }); } finally { await backend.close(); rmSync(folder, { recursive: true, force: true }); }
+    await backend.startAhead();
+    assert.deepEqual(await backend.doctor(), { platform: "windows" });
+    assert.ok(Array.isArray(await backend.listApps()));
+  } finally { await backend.close(); }
 });
 
 test("the Windows Chrome proof waits for its own form even when startup has a nonempty list", () => {

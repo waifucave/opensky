@@ -154,14 +154,19 @@ export async function createReplSession(sky, options = {}) {
     const { agent } = await ownedBrowserRuntime;
     return agent.browsers.get(name);
   }
-  // The running cell's clock. It stands still while the person reads a card, so an answer that takes a minute
-  // does not end the cell and reset the runtime.
-  let cellClock = null;
   // Each of the kernel's requests belongs to the cell that made it, also one that goes on for a while after its cell has ended:
   // a stopped cell's acts are refused (Sky.refuseStopped).
   let cell = null;
   const access = typeof options.askAccess === "function"
-    ? createAccess({ ask: options.askAccess, waitMs: options.accessWaitMs, onWait: () => cellClock?.hold() })
+    ? createAccess({
+      ask: options.askAccess,
+      waitMs: options.accessWaitMs,
+      onWait() {
+        // A slow lookup from a stopped call must not open a card or hold the next call's clock.
+        sky.refuseStopped();
+        return calls.getStore()?.clock?.hold();
+      },
+    })
     : null;
   const dispatch = createDispatch(sky, {
     host: options.host,
@@ -325,7 +330,7 @@ export async function createReplSession(sky, options = {}) {
         console.error(`${timestampMicros()} ERROR opensky: js call timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
         resolve({ timeout: true });
       });
-      cellClock = clock;
+      own.clock = clock;
       pending.set(id, {
         resolve: (msg) => {
           clock.stop();

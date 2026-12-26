@@ -176,6 +176,23 @@ for (const [action, block, expected] of [
   });
 }
 
+test("a stopped app lookup never asks for a card after the next call begins", () => using({ asks: true, answer: async () => "accept" }, async (mcp) => {
+  const identify = mcp.backend.identifyApp;
+  let finish;
+  mcp.backend.identifyApp = async (name) => {
+    const app = await identify(name);
+    await new Promise((resolve) => { finish = resolve; });
+    return app;
+  };
+  const id = mcp.start("await cua.getApp('Notes')");
+  await until(() => finish, "identifying the app");
+  mcp.stop(id);
+  assert.equal((await mcp.js("nodeRepl.write(7)", "s2")).error, false);
+  finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(mcp.cards.map((card) => card._meta[ACCESS_META].session), []);
+}));
+
 test("a card answered after Stop does nothing", () => {
   let allow;
   return using({ asks: true, answer: () => new Promise((resolve) => { allow = () => resolve("accept"); }) }, async (mcp) => {

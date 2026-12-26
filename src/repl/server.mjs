@@ -113,6 +113,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     acted: (session, id) => watch.stop(session, id),
     usesScreen: (session, meta, display) => pill.used(session ?? null, meta, display),
     letScreenGo: (session) => pill.letGo(session ?? null),
+    screenInUse: () => pill.shown(),
     accessWaitMs,
   });
   let framing = "content-length";

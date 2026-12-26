@@ -199,6 +199,7 @@ export async function createReplSession(sky, options = {}) {
     whenFree: (who) => options.whenFree?.(who),
     acted: (session, id) => options.acted?.(session, id),
     usesScreen: (session, display) => options.usesScreen?.(session, sky.currentCallMeta, display),
+    screenInUse: () => options.screenInUse?.() === true,
     ...(moss ? { openBrowser: options.openBrowser ?? owned.open } : {}),
   });
 
@@ -319,14 +320,26 @@ export async function createReplSession(sky, options = {}) {
       cleaned = true;
       cell.stopped = true;
       cell.abort.abort();
-      await afterCell(cell);
+      // A step the script didn't wait for may still hold a key or a button: it is this call's until it ends, and Stop ends it.
+      const own = cell, letGo = () => { void stopActsOf(own); };
+      evalOptions.signal?.addEventListener("abort", letGo, { once: true });
+      try { await afterCell(cell); } finally { evalOptions.signal?.removeEventListener("abort", letGo); }
     };
+    let result;
     try {
-      return await evaluateCell(code, evalOptions, cleanup);
+      result = await evaluateCell(code, evalOptions, cleanup);
     } finally {
       await cleanup();
       cell = null;
     }
+    // Stopped by the person on the screen, however the script itself came to its end.
+    return typeof evalOptions.signal?.reason === "string" ? stoppedResult(result.durationMs, evalOptions.signal) : result;
+  }
+
+  /** What this call had already sent lets go: a held key or button goes up. */
+  async function stopActsOf(call) {
+    if (!sky.acting.size) return;
+    await calls.run(call, async () => { try { await sky.backend.stopActs?.(); } catch { /* the driver may have closed */ } });
   }
 
   /** What a call that was stopped ends with. A host that stopped it no longer waits for it; one whose person pressed the pill's Stop does, and the
@@ -354,9 +367,7 @@ export async function createReplSession(sky, options = {}) {
         pending.delete(id);
         const dead = worker;
         worker = null;
-        await Promise.all([dead?.terminate(), sky.acting.size
-          ? calls.run(own, async () => { try { await sky.backend.stopActs?.(); } catch { /* the driver may have closed */ } })
-          : undefined]);
+        await Promise.all([dead?.terminate(), stopActsOf(own)]);
         await sky.actsEnded();
         await cleanup();
         sky.resetSession(own.session);

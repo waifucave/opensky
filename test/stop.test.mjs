@@ -5,6 +5,7 @@ import test from "node:test";
 import { ACCESS_META } from "../src/access.mjs";
 import { stopActs } from "../src/backends/driver-client.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
+import { BuiltinBrowser } from "../src/browser/builtin-client.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
 
@@ -14,7 +15,7 @@ const until = async (done, what) => {
   assert.fail(`never came: ${what}`);
 };
 
-async function using({ asks = false, answer } = {}, run) {
+async function using({ asks = false, answer, openBrowser } = {}, run) {
   const backend = createMemoryBackend();
   const sky = new Sky(backend);
   const input = new PassThrough();
@@ -29,7 +30,7 @@ async function using({ asks = false, answer } = {}, run) {
     } else if (message.id != null) replies.set(message.id, message);
   });
   output.on("data", (chunk) => parser(chunk));
-  const attached = await attachMcp({ input, output, sky, host: "moss" });
+  const attached = await attachMcp({ input, output, sky, host: "moss", openBrowser });
   let seq = 0;
   const call = (method, params) => { const id = ++seq; send({ jsonrpc: "2.0", id, method, params }); return id; };
   const answerTo = async (id) => { await until(() => replies.has(id), `the answer to ${id}`); return replies.get(id); };
@@ -138,6 +139,41 @@ for (const target of ["cua.screen", "app"]) {
     assert.deepEqual(mcp.acts(), []);
     assert.deepEqual(mcp.backend.events.filter((e) => e.type === "clipboard").map((e) => e.text), ["draft", "original-clipboard"]);
   }));
+}
+
+for (const [action, block, expected] of [
+  ["click(1)", "lookup", []],
+  ["click(1)", "mouseMoved", ["mouseMoved"]],
+  ["click(1)", "mousePressed", ["mouseMoved", "mousePressed", "mouseReleased"]],
+  ["press('shift+a')", "keyDown", ["keyDown Shift", "keyUp Shift"]],
+]) {
+  test("Stop in a browser " + action + " during " + block + " allows only releases", async () => {
+    let resume;
+    const sent = [];
+    const browser = new BuiltinBrowser({
+      onRelease() {},
+      async request(method, args) {
+        if (method === "create") return { tab: 1 };
+        const type = method === "eval" ? "lookup" : args.params.type;
+        if (method === "cdp") sent.push(type + (args.params.key ? " " + args.params.key : ""));
+        if (type === block && !resume) await new Promise((resolve) => { resume = resolve; });
+        if (method === "eval") return { value: [{ index: 1, name: "Run", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }] };
+        return {};
+      },
+    });
+    await using({ openBrowser: async () => browser }, async (mcp) => {
+      // Only stall the action's lookup, after the automatic snapshot on open.
+      resume = () => {};
+      assert.equal((await mcp.js("const tab = await (await cua.browsers.get('builtin')).tabs.new()")).error, false);
+      resume = null;
+      const id = mcp.start("await tab." + action);
+      await until(() => resume, block);
+      await endsHere(mcp, id);
+      resume();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(sent, expected);
+    });
+  });
 }
 
 test("a card answered after Stop does nothing", () => {

@@ -1,10 +1,10 @@
 import { chmod, mkdir, rm } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
+import { checkBrowserStep, refuseStopped } from "../call-context.mjs";
 import { SkyError } from "../errors.mjs";
-import { normalizeKeySpec, splitCombo } from "../keys.mjs";
 import { assertPageUrl } from "./cdp-policy.mjs";
-import { FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, PICKER_MESSAGE, SECURE_FIELD_MESSAGE, keyInfo } from "./extension-session.mjs";
+import { FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, PICKER_MESSAGE, SECURE_FIELD_MESSAGE, pressChord } from "./extension-session.mjs";
 import { collectNodes, fieldFactsBySelector, focusedSecureField, selectorPoint, serializeDocument, setFieldAtPoint, setFieldBySelector } from "./page-dom.mjs";
 import { isPipePath } from "./paths.mjs";
 
@@ -26,14 +26,6 @@ export function builtinPipeName(socketPath) {
 }
 
 export const BUILTIN_NOT_CONNECTED = "MOSS's built-in browser is not connected yet. It connects on its own; if this persists, restart MOSS.";
-
-const MOD_BIT = { alt: 1, ctrl: 2, super: 4, shift: 8 };
-const MOD_KEY = {
-  ctrl: { key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17 },
-  alt: { key: "Alt", code: "AltLeft", windowsVirtualKeyCode: 18 },
-  shift: { key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 },
-  super: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
-};
 
 /** The listening end of the builtin attach: the core broker (MOSS's browser service, in the daemon)
  *  connects in, and every tab call is one JSON-line request answered by it. Listening here, in the
@@ -82,6 +74,7 @@ export class BuiltinClient {
       const deadline = Date.now() + (options.connectWaitMs ?? 10_000);
       while (this.socket === null && !this.closing && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 50));
+        checkBrowserStep(args.cdpMethod, args.params);
       }
     }
     if (this.socket === null || this.closing) {
@@ -357,24 +350,7 @@ class BuiltinTab {
     this.#alive();
     await this.#refuseSecureFocus();
     const act = this.nextAct();
-    const parts = splitCombo(normalizeKeySpec(key));
-    const mods = parts.filter((part) => MOD_KEY[part]);
-    const keys = parts.filter((part) => !MOD_KEY[part]);
-    let modifiers = 0;
-    for (const mod of mods) {
-      await this.#key("keyDown", MOD_KEY[mod], modifiers, false, act);
-      modifiers |= MOD_BIT[mod];
-    }
-    const shift = mods.includes("shift");
-    for (const name of keys) {
-      const info = keyInfo(name, { shift });
-      await this.#key("keyDown", info, modifiers, true, act);
-      await this.#key("keyUp", info, modifiers, false, act);
-    }
-    for (const mod of [...mods].reverse()) {
-      modifiers &= ~MOD_BIT[mod];
-      await this.#key("keyUp", MOD_KEY[mod], modifiers, false, act);
-    }
+    await pressChord(key, (...args) => this.#key(...args, act));
   }
 
   async scroll(options = {}) {
@@ -425,12 +401,14 @@ class BuiltinTab {
   }
 
   async #eval(expression) {
+    refuseStopped();
     const result = await this.client.request("eval", { tab: this.id, expression });
     this.#remember(result);
     return result?.value;
   }
 
   async #cdp(method, params, act) {
+    checkBrowserStep(method, params);
     const result = await this.client.request("cdp", { tab: this.id, cdpMethod: method, params, ...(act !== undefined ? { act } : {}) });
     this.#remember(result);
     return result;

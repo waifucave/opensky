@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { calls } from "../call-context.mjs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
@@ -136,7 +136,7 @@ export async function createReplSession(sky, options = {}) {
         const client = new BuiltinClient({
           socketPath: process.env.OPENSKY_BUILTIN_SOCKET,
           sessionOf: () => {
-            const meta = sky.currentCallMeta;
+            const meta = calls.getStore()?.meta;
             const value = meta && typeof meta === "object" ? meta["moss/session"] : undefined;
             return typeof value === "string" && value ? value : null;
           },
@@ -159,9 +159,7 @@ export async function createReplSession(sky, options = {}) {
   let cellClock = null;
   // Each of the kernel's requests belongs to the cell that made it, also one that goes on for a while after its cell has ended:
   // a stopped cell's acts are refused (Sky.refuseStopped).
-  const cells = new AsyncLocalStorage();
   let cell = null;
-  sky.stopped = () => cells.getStore()?.stopped === true;
   const access = typeof options.askAccess === "function"
     ? createAccess({ ask: options.askAccess, waitMs: options.accessWaitMs, onWait: () => cellClock?.hold() })
     : null;
@@ -200,7 +198,7 @@ export async function createReplSession(sky, options = {}) {
       // An answer goes to the kernel that asked: a new one counts its questions from the beginning.
       const asked = worker;
       const answer = (reply) => { if (asked === worker) worker?.postMessage(reply); };
-      cells.run(cell, () => dispatch.dispatch(msg.name, msg.args)).then(
+      calls.run(cell, () => dispatch.dispatch(msg.name, msg.args)).then(
         (value) => {
           try {
             answer({ op: "host-result", id: msg.id, ok: true, value });
@@ -273,8 +271,7 @@ export async function createReplSession(sky, options = {}) {
 
   async function evaluate(code, evalOptions = {}) {
     if (evalOptions.signal?.aborted) return stoppedResult(0);
-    cell = { stopped: false };
-    if (evalOptions.meta) sky.currentCallMeta = evalOptions.meta;
+    cell = { stopped: false, meta: evalOptions.meta ?? {} };
     let cleaned = false;
     const cleanup = async () => {
       if (cleaned) return;
@@ -285,7 +282,6 @@ export async function createReplSession(sky, options = {}) {
       return await evaluateCell(code, evalOptions, cleanup);
     } finally {
       await cleanup();
-      sky.currentCallMeta = null;
     }
   }
 
@@ -317,7 +313,7 @@ export async function createReplSession(sky, options = {}) {
         await cleanup();
         ready = spawn();
         await ready;
-        sky.resetSession();
+        sky.resetSession(own.meta["moss/session"]);
         needsDocs = true;
       };
       const stop = () => { void end().then(() => resolve({ stopped: true }), reject); };

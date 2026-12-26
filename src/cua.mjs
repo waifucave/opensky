@@ -293,8 +293,10 @@ export function createDispatch(sky, hooks = {}) {
     let page = null;
     if (mossBrowser && (browser.id === "extension" || browser.id === "builtin")) {
       const session = await openBrowserSession(browser.id);
+      sky.refuseStopped();
       page = await session.tabs.new();
       if (url && url !== "about:blank" && typeof page.goto === "function") {
+        sky.refuseStopped();
         await page.goto(url);
       }
     } else if (typeof browser.pageFactory === "function") {

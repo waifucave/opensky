@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
+import { calls, refuseStopped } from "./call-context.mjs";
 import { ScreenView, sameDisplay } from "./screen-view.mjs";
 import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
@@ -98,8 +99,6 @@ export class Sky {
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
-    /** Whether the call that asks was stopped (session.mjs knows). */
-    this.stopped = () => false;
     this.acting = new Set();
     this.screenViews = new Map();
   }
@@ -751,9 +750,12 @@ export class Sky {
     }
   }
 
-  // Every act passes here, also the next step of one that takes several: a call that was stopped sends nothing more.
+  get currentCallMeta() {
+    return calls.getStore()?.meta;
+  }
+
   refuseStopped() {
-    if (this.stopped()) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
+    refuseStopped();
   }
 
   /** Once what was already sent when the call was stopped has ended. */

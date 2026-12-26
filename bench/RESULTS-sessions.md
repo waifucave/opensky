@@ -23,6 +23,8 @@ RSS is for the process after a collection, with one small retained name per call
 
 A separate warm pair used the original eight-second sleep. One sample per revision. The other caller's reply took 8,002.91 → 0.14 ms. The sleeper still took eight seconds. Actual model, app and user response times are outside these numbers.
 
+In another single run, starting all 20 workers together and keeping a different name in each took 94.8 ms. All 20 then slept 200 ms concurrently and returned their own saved name and current session. All matched, in 215.1 ms total.
+
 ## Shared resources
 
 * The script using the screen holds it until its cleanup finishes. Another session gets the holder's session name and a request to try later immediately. The screen-area preference belongs to the bot independently of that reservation.
@@ -35,3 +37,13 @@ A separate warm pair used the original eight-second sleep. One sample per revisi
 The two 80 ms requests above use a simulated one-at-a-time driver. Arrival order can differ from submission order once the workers run independently. Actual native work can still queue. No driver scheduling was changed.
 
 The runner probes use `--measure-queue` with the helper socket check or desktop proof. They count the first pair and the median of five warm pairs. The probe is a nonprompting ping on macOS and a cursor read on Windows and X11. Each is timed alone and immediately behind a list of apps on the same connection. No picture or input is needed for the measurement. See the run's “driver queue ms” lines. A difference measures contention for that workload, not the cost of every driver verb.
+
+[Run 51883586244](https://github.com/waifucave/opensky/actions/runs/51883586244), fef7af9, in ms. Both requests in a pair are timed from the start of the listing.
+
+| Probe | Alone, warm | List, warm | Probe behind list, warm | First list | Probe behind first list |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Windows cursor](https://github.com/waifucave/opensky/actions/runs/51883586244/job/160408452428) | 0.24 | 1.84 | 1.85 | 418.24 | 418.38 |
+| [X11 cursor](https://github.com/waifucave/opensky/actions/runs/51883586244/job/160408452533) | 3.09 | 12.90 | 15.71 | 33.21 | 35.77 |
+| [Mac ping](https://github.com/waifucave/opensky/actions/runs/51883586244/job/160408452685) | 1.74 | 3.14 | 4.70 | 239.72 | 21.96 |
+
+The Windows and X11 drivers process a queue on one thread. A cold request can still delay another native operation substantially. The Mac helper schedules each command on the main actor. It can run another command at a suspension point, as the first pair illustrates. Synchronous input can still occupy that actor. The Mac check did not drive a granted desktop. These numbers support keeping long waits out of the driver, and measuring specific slow commands before changing native scheduling. They do not justify parallel input on the same desktop.

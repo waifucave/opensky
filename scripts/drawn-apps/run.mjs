@@ -124,11 +124,14 @@ for (const [where, file] of [["behind", "e"], ["front", "d"]]) {
     const board = async () => (await sky.get_app_state({ app: "Chess", showBounds: true, disableDiff: true, capture: false })).text;
     const list = await board();
     if (where === "behind") console.log(list.split("\n").slice(0, 80).join("\n"));
-    const spot = (square) => { const line = list.split("\n").find((one) => new RegExp(`[, ]${square}\\b`).test(one)); const n = /bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(line ?? ""); if (!n) throw new Error(`no place for ${square}: ${line}`); return [Number(n[1]) + Number(n[3]) / 2, Number(n[2]) + Number(n[4]) / 2]; };
+    // Chess says where its squares are counted from the window's lower edge.
+    const tall = Number(/window[^\n]* bounds=[-\d.]+,[-\d.]+,[\d.]+,([\d.]+)/.exec(list)?.[1] ?? 0);
+    const spot = (square) => { const line = list.split("\n").find((one) => new RegExp(`[, ]${square}\\b`).test(one)); const n = /bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(line ?? ""); if (!n) throw new Error(`no place for ${square}: ${line}`); return [Number(n[1]) + Number(n[3]) / 2, tall - Number(n[2]) - Number(n[4]) / 2]; };
     const [a, b] = [spot(`${file}2`), spot(`${file}4`)];
     await act("Chess", "drag", { from_x: a[0], from_y: a[1], to_x: b[0], to_y: b[1] });
     await pause(2500);
     const after = await board();
+    try { const shot = await sky.captureFresh("Chess"); writeFileSync(path.join(out, `chess-${where}.png`), readFileSync(fileURLToPath(shot.url))); } catch (error) { console.log(`no picture of Chess: ${error.message}`); }
     const moved = new RegExp(`white pawn, ${file}4`).test(after);
     const saw = person();
     if (where === "behind" && saw !== "nothing") wrong.push(`the person's window noticed the drag in Chess: ${saw}`);

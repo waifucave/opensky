@@ -88,7 +88,10 @@ try {
   marked("get_app_state");
   assert.equal(question.id, calc);
   assert.equal((await backend.identifyApp(calc)).isRunning, true);
-  assert.match(opened.value.text, /Mac is locked.*\n\d+ menu item/);
+  const [notice, title, firstMenu] = opened.value.text.split("\n");
+  assert.match(notice, /Mac is locked.*window picture.*menus/);
+  assert.equal(title, 'Window: "Calculator", App: Calculator.');
+  assert.match(firstMenu, /^\d+ menu item "Calculator > About Calculator"$/);
   const bytes = (await stat(new URL(opened.value.screenshot.url))).size;
   assert.ok(bytes > 1000);
   console.log("Opened Calculator while locked, JPEG bytes", bytes);

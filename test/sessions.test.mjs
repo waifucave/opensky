@@ -7,7 +7,7 @@ import { ACCESS_META } from "../src/access.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
-import { calls } from "../src/repl/shared.mjs";
+import { calls } from "../src/call-context.mjs";
 import { BuiltinBrowser } from "../src/browser/builtin-client.mjs";
 import { DriverClient, SocketClient, stopActs } from "../src/backends/driver-client.mjs";
 
@@ -338,4 +338,27 @@ test("a stopped same-app waiter never acts after the active operation ends", opt
     assert.equal((await js("A", "await app.getAXState()")).failed, false);
     assert.equal(backend.events.some((e) => e.type === "type"), false);
   }, { backend, answer: (card) => { if (card.session === "B") asked.open(); return "accept"; } });
+});
+
+test("an expired input stops only its own id on its original wire after another session connects", options, async () => {
+  for (const client of [new DriverClient("unused"), new SocketClient({ socketPath: "unused" })]) {
+    const first = [], second = [];
+    function attach(log) {
+      const wire = { pendingOwn: new Map(), write(line) { log.push(JSON.parse(line)); } };
+      if (client instanceof DriverClient) client.child = { stdin: wire };
+      else client.socket = wire;
+    }
+    attach(first);
+    const expired = calls.run({ session: "A" }, () => client.request("press_key", {}, 30));
+    await Promise.resolve();
+    attach(second);
+    const active = calls.run({ session: "B" }, () => client.request("type_text"));
+    await assert.rejects(expired, { code: "driver_timeout" });
+    assert.deepEqual(first.map((row) => row.cmd), ["press_key", "stop_act"]);
+    assert.deepEqual(first[1].acts, [first[0].id]);
+    assert.deepEqual(second.map((row) => row.cmd), ["type_text"]);
+    assert.notEqual(first[0].id, second[0].id);
+    client.waiting().get(second[0].id).resolve("finished");
+    assert.equal(await active, "finished");
+  }
 });

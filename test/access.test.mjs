@@ -542,6 +542,54 @@ test("nothing an agent reads names a command, a host, or a product it doesn't kn
 
 
 // Points in two pictures can be numerically identical even though they are on different displays.
+test("a drag rejects a numbered start or end that the app no longer covers", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.configure("Notes", { isRunning: true });
+  mcp.backend.screen.front = "Notes";
+  const { window } = mcp.backend.snapshot("Notes");
+  for (const pair of ["2,[700,500]", "[700,500],2"]) {
+    mcp.backend.configure("Notes", { window });
+    assert.equal((await mcp.js("await cua.screen.getState()")).error, false);
+    mcp.backend.configure("Notes", { window: { ...window, screenX: 400 } });
+    const result = await mcp.js("await cua.screen.drag(" + pair + ")");
+    assert.match(result.text, /covers that element/);
+  }
+  assert.equal(mcp.events("screen").length, 0);
+}));
+
+test("if a drag destination moves to another app while waiting, neither endpoint is touched", async () => {
+  let moved = false;
+  await using({ reply: (params) => {
+    if (params._meta[ACCESS_META].action === "drag") moved = true;
+    return { action: "accept" };
+  } }, async (mcp) => {
+    await screenPicture(mcp);
+    mcp.backend.screenAppAt = async ({ x }) => ({ id: moved && x === 120 ? "other" : "notes", displayName: "Editor" });
+    const result = await mcp.js("await cua.screen.drag([100,100],[120,120])");
+    assert.equal(result.error, true);
+    assert.equal(mcp.events("screen").length, 0);
+  });
+});
+
+test("the guide inside a call includes the same screen instructions as its first answer", () => using({}, async (mcp) => {
+  const first = await mcp.js("1");
+  const again = await mcp.js("nodeRepl.write(agent.documentation.get('api'))");
+  assert.equal(again.error, false);
+  assert.ok(again.text.includes("cua.screen"));
+  assert.ok(again.text.includes("display:0"));
+  assert.ok(again.text.includes(".view"));
+  assert.equal(again.text, first.text);
+}));
+
+test("a runtime reset keeps a whole picture distinct from the next display", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.screen.displays.push({ id: 2, x: -600, y: 0, width: 600, height: 500 });
+  const first = await screenPicture(mcp);
+  await mcp.request("tools/call", { name: "js_reset", arguments: {}, _meta: { "moss/session": "s1" } });
+  const second = await screenPicture(mcp, "{display:1}");
+  assert.equal((await mcp.js("await cua.screen.click([10,20])")).error, true);
+  for (const { id } of [first, second]) assert.equal((await mcp.js("await cua.screen.click([10,20," + id + "])")).error, false);
+  assert.deepEqual(mcp.events("screen").map((event) => event.x), [10, -590]);
+}));
+
 async function screenPicture(mcp, options = "{}", session = "s1") {
   const { result } = await mcp.request("tools/call", {
     name: "js", arguments: { code: "await cua.screen.getScreenshot(" + options + ")" }, _meta: { "moss/session": session },
@@ -637,6 +685,18 @@ test("a picture the script keeps stays silent, and an invalid area never replace
   }
   assert.equal((await screenPicture(mcp)).size.width, 90);
   assert.equal((await mcp.js("await cua.screen.getScreenshot({area:[4,8,90,60],lock:true})", { session: null })).error, true);
+}));
+
+test("a failed request on a second display leaves the first lock intact", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.screen.displays.push({ id: 2, x: -600, y: 0, width: 600, height: 500 });
+  await screenPicture(mcp, "{display:0,area:[1,2,70,80],lock:true}");
+  assert.equal((await mcp.js("await cua.screen.getScreenshot({display:1,area:[500,0,200,40]})")).error, true);
+  assert.match((await screenPicture(mcp)).text, /Area \[1,2,70,80\] locked on display 0/);
+  const picture = mcp.backend.screenPicture;
+  mcp.backend.screenPicture = async () => ({ error: "capture failed" });
+  assert.equal((await mcp.js("await cua.screen.getScreenshot({display:1})")).error, true);
+  mcp.backend.screenPicture = picture;
+  assert.match((await screenPicture(mcp)).text, /Area \[1,2,70,80\] locked on display 0/);
 }));
 
 test("a crop still needs the screen card and checks the actual app at the translated point", async () => {

@@ -1,9 +1,9 @@
 // A worker owns no native connection. A call has its own identity even when a session
 // restarts or the same session has another script in line.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { calls } from "../call-context.mjs";
 import { SkyError } from "../errors.mjs";
 
-export const calls = new AsyncLocalStorage();
 const operations = new AsyncLocalStorage();
 
 // FIFO per resource. A stopped waiter never enters the critical section. Acquire

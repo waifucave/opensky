@@ -13,9 +13,31 @@ async function using(changed, hooks, run) {
   const cua = createDispatch(new Sky(backend), { elicit: async () => true, ...hooks });
   const act = (method, payload = {}) => cua.dispatch("app", { appId: "Notes", method, payload });
   await act("getAXState", { emit: false });
-  await run({ click: () => act("click", { x: 200, y: 20 }), read: () => act("getAXState", { emit: false }), looks });
+  await run({ act, click: () => act("click", { x: 200, y: 20 }), read: () => act("getAXState", { emit: false }), looks });
 }
 const said = (result) => (result.emits ?? []).map((item) => item.text);
+
+test("the focus click before typing skips the window check and preserves the next explicit check", async () => {
+  await using(false, { host: "moss" }, async ({ act, click, looks }) => {
+    assert.deepEqual(said(await act("typeText", { element_index: 1, text: "draft" })), []);
+    assert.deepEqual(looks, [false]);
+    assert.equal(said(await click()).length, 1);
+    assert.deepEqual(looks, [false, true]);
+  });
+});
+
+test("Codex keeps clicks and drags silent without inspecting window changes", async () => {
+  const backend = createMemoryBackend();
+  const looks = [];
+  backend.click = backend.drag = async ({ look }) => { looks.push(look); return { changed: false }; };
+  const cua = createDispatch(new Sky(backend), { host: "codex", elicit: async () => true });
+  const act = (method, payload) => cua.dispatch("app", { appId: "Notes", method, payload });
+  await act("getAXState");
+  assert.deepEqual(await act("click", { x: 20, y: 30 }), { value: null });
+  await act("getAXState");
+  assert.deepEqual(await act("drag", { from_x: 20, from_y: 30, to_x: 40, to_y: 50 }), { value: null });
+  assert.deepEqual(looks, [false, false]);
+});
 
 test("nothing changed: the click is no error, and the agent reads that nothing changed and what is left", async () => {
   await using(false, {}, async ({ click }) => {
@@ -29,6 +51,14 @@ test("nothing changed: the click is no error, and the agent reads that nothing c
 
 test("where the whole screen can be asked for, it is named as the other way, with whose mouse it is", () => {
   assert.match(unansweredAct("click", true), /`cua\.screen` works on the whole screen with the person's own mouse/);
+});
+
+test("no visible response does not prove that the app missed the input", () => {
+  for (const what of ["click", "drag"]) {
+    const text = unansweredAct(what, true);
+    assert.doesNotMatch(text, /does not take|stays behind|\$\{what\}/);
+    assert.match(text, /check.*before.*repeat/i);
+  }
 });
 
 test("said once: the next clicks don't wait for it, until the app is read again", async () => {

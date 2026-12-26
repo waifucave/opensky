@@ -3,7 +3,7 @@ import net from "node:net";
 import readline from "node:readline";
 import { performance } from "node:perf_hooks";
 import { SkyError } from "../errors.mjs";
-import { calls } from "../repl/shared.mjs";
+import { calls, refuseStopped } from "../call-context.mjs";
 
 // Measurement hook. A client whose `onReply` is a function calls it once per reply with
 // { cmd, ms, parseMs, bytes, timing }: the round trip seen here, the JSON.parse time of the
@@ -93,15 +93,17 @@ export class DriverClient {
     return this.pending;
   }
 
-  request(cmd, params = {}, timeoutMs = 20000) {
+  async request(cmd, params = {}, timeoutMs = 20000) {
     const call = calls.getStore();
-    if (call?.stopped && ACTS.has(cmd)) return Promise.reject(new SkyError("stopped", "This call was stopped."));
+    if (ACTS.has(cmd)) refuseStopped();
     this.start();
+    const input = this.child.stdin;
     const id = this.nextId;
     this.nextId += 1;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        stopTimedOut(this, input, cmd, id);
         reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
       }, timeoutMs);
       this.pending.set(id, {
@@ -117,7 +119,7 @@ export class DriverClient {
           reject(error);
         },
       });
-      this.child.stdin.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
+      input.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
     });
   }
 
@@ -130,6 +132,13 @@ export class DriverClient {
 }
 
 const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input"]);
+
+// The driver's deadline can precede the script's. Stop on the same connection
+// without waiting for a second deadline or sending an old id to a new helper.
+function stopTimedOut(client, stream, cmd, id) {
+  if (!ACTS.has(cmd) || stream.destroyed || stream.writableEnded) return;
+  stream.write(`${JSON.stringify({ id: client.nextId++, cmd: "stop_act", acts: [id] })}\n`);
+}
 
 /** The acts a driver still works on let go: a held key or button goes up, and the rest of a long text is not typed. */
 export async function stopActs(client) {
@@ -292,12 +301,14 @@ export class SocketClient {
   attempt(cmd, params, timeoutMs) {
     const call = calls.getStore();
     return this.ensure().then((socket) => {
-      if (call?.stopped && ACTS.has(cmd)) throw new SkyError("stopped", "This call was stopped.");
+      // While connecting, the action has no request id for stop_act yet.
+      if (ACTS.has(cmd)) refuseStopped();
       const id = this.nextId;
       this.nextId += 1;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           socket.pendingOwn.delete(id);
+          stopTimedOut(this, socket, cmd, id);
           reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
         }, timeoutMs);
         socket.pendingOwn.set(id, {
@@ -334,6 +345,8 @@ export class SocketClient {
       return await this.attempt(cmd, params, timeoutMs);
     } catch (error) {
       if (error?.code !== "driver_dropped") throw error;
+      // The helper may have acted before its reply was lost.
+      if (ACTS.has(cmd)) throw new SkyError("driver_dropped", "The helper disconnected. The action may have happened. Look again before retrying.");
       return this.attempt(cmd, params, timeoutMs);
     }
   }

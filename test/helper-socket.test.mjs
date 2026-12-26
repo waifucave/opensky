@@ -5,10 +5,59 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { SocketClient } from "../src/backends/driver-client.mjs";
+import { DriverClient, SocketClient } from "../src/backends/driver-client.mjs";
 import { createMacosClient } from "../src/backends/macos.mjs";
+import { calls } from "../src/call-context.mjs";
 
 const fake = fileURLToPath(new URL("./fixtures/fake-helper.mjs", import.meta.url));
+
+test("the driver's shorter timeout stops the long input it is about to forget", async () => {
+  for (const client of [new SocketClient({ socketPath: "/unused" }), new DriverClient("/unused", [])]) {
+    const sent = [];
+    const wire = { pendingOwn: new Map(), write: (line) => sent.push(JSON.parse(line)) };
+    if (client instanceof SocketClient) client.ensure = async () => wire;
+    else client.child = { stdin: wire };
+    await assert.rejects(client.request("type_text", { text: "long" }, 10), { code: "driver_timeout" });
+    await assert.rejects(client.request("tree", {}, 10), { code: "driver_timeout" });
+    assert.deepEqual(sent.map((line) => line.cmd), ["type_text", "stop_act", "tree"]);
+    assert.deepEqual(sent[1].acts, [sent[0].id]);
+    assert.equal(new Set(sent.map((line) => line.id)).size, 3);
+  }
+});
+
+test("Stop during reconnect discards the input before writing to the new socket", async () => {
+  const client = new SocketClient({ socketPath: "/unused" });
+  const call = { stopped: false };
+  const writes = [];
+  let connect;
+  client.ensure = () => new Promise((resolve) => { connect = resolve; });
+  const clicked = calls.run(call, () => client.request("click", { x: 10, y: 20 }));
+  call.stopped = true;
+  const pendingOwn = new Map();
+  connect({ pendingOwn, write(line) {
+    const request = JSON.parse(line);
+    writes.push(request.cmd);
+    pendingOwn.get(request.id).resolve({});
+  } });
+  await assert.rejects(clicked, { code: "stopped" });
+  assert.deepEqual(writes, []);
+});
+
+test("a lost reply never repeats an input, but a dropped read still reconnects", async () => {
+  const client = new SocketClient({ socketPath: "/unused" });
+  const attempts = [];
+  client.attempt = async (cmd) => {
+    attempts.push(cmd);
+    if (attempts.at(-2) !== cmd) throw Object.assign(new Error("reply lost"), { code: "driver_dropped" });
+    return "read";
+  };
+  for (const cmd of ["click", "drag", "scroll", "press_key", "type_text", "screen_input"]) {
+    await assert.rejects(client.request(cmd), { code: "driver_dropped" });
+    assert.equal(attempts.filter((c) => c === cmd).length, 1);
+  }
+  assert.equal(await client.request("tree"), "read");
+  assert.deepEqual(attempts.slice(-2), ["tree", "tree"]);
+});
 
 function scratch() {
   // Unix socket paths are short; stay under the system temp folder.

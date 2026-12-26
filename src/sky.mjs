@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
+import { calls, refuseStopped } from "./call-context.mjs";
 import { ScreenView, sameDisplay } from "./screen-view.mjs";
 import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
@@ -98,8 +99,6 @@ export class Sky {
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
-    /** Whether the call that asks was stopped (session.mjs knows). */
-    this.stopped = () => false;
     this.acting = new Set();
     this.screenViews = new Map();
   }
@@ -360,7 +359,7 @@ export class Sky {
     return state;
   }
 
-  async click(args) {
+  async click(args, { look = true } = {}) {
     const app = await this.#app(args?.app);
     await this.backend.unminimize?.(app);
     await this.#guard("click", args);
@@ -383,14 +382,14 @@ export class Sky {
       accessibilityOnly,
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
-      look: !this.unanswered.has(app.id),
+      look: look && !this.unanswered.has(app.id),
     }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
-    return this.#answered(app, seen);
+    if (look) return this.#answered(app, seen);
   }
 
-  async drag(args) {
+  async drag(args, { look = true } = {}) {
     const app = await this.#app(args?.app);
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
@@ -401,10 +400,10 @@ export class Sky {
       fromY: from.screenY,
       toX: to.screenX,
       toY: to.screenY,
-      look: !this.unanswered.has(app.id),
+      look: look && !this.unanswered.has(app.id),
     }));
     this.#markAction(app.id);
-    return this.#answered(app, seen);
+    if (look) return this.#answered(app, seen);
   }
 
   // Looking costs up to a second when nothing happens: once that was said, the app is read before it is looked at again.
@@ -422,18 +421,26 @@ export class Sky {
       throw new SkyError("invalid_argument", "format must be text, md, or html");
     }
     required(args.text, "text");
-    const saved = await this.backend.clipboardGet();
-    this.clipboardDirty = saved;
-    const payload = clipboardPayload(args.text, format);
-    try {
-      await this.backend.clipboardSet(payload);
+    await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
       await this.#unlessPerson(() => this.backend.pressKey({ app, key: combo, duration: 0 }));
+    }));
+    this.#markAction(app.id);
+  }
+
+  async #withClipboard(text, format, paste) {
+    this.refuseStopped();
+    const saved = await this.backend.clipboardGet();
+    this.refuseStopped();
+    this.clipboardDirty = saved;
+    try {
+      await this.backend.clipboardSet(clipboardPayload(text, format));
+      this.refuseStopped();
+      await paste();
     } finally {
       await this.backend.clipboardSet(saved);
       this.clipboardDirty = null;
     }
-    this.#markAction(app.id);
   }
 
   async perform_secondary_action(args) {
@@ -635,6 +642,7 @@ export class Sky {
   // Works out an act and the app it lands in, before anything is asked or sent.
   async screenAct(method, payload) {
     const act = { kind: method };
+    let endElementApp;
     const view = this.screenView();
     const frames = [];
     const point = (target) => {
@@ -658,6 +666,8 @@ export class Sky {
     } else if (method === "drag") {
       const from = point(payload.from);
       const to = point(payload.to);
+      if (from.appId) act.elementApp = from.appId;
+      endElementApp = to.appId;
       Object.assign(act, { x: from.x, y: from.y, toX: to.x, toY: to.y });
     } else if (method === "scroll") {
       act.direction = DIRECTIONS.get(payload.direction);
@@ -692,7 +702,20 @@ export class Sky {
     const landsIn = [act.app];
     if (method === "drag") {
       const end = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
+      if (endElementApp && end?.id !== endElementApp) {
+        throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.");
+      }
       landsIn.push(end);
+      // The driver normally checks the start only. A drag can cross apps, and
+      // either endpoint can change while waiting for the person.
+      const startId = act.app?.id, endId = end?.id;
+      Object.defineProperty(act, "checkDrag", { value: async () => {
+        const startNow = await this.backend.screenAppAt({ x: act.x, y: act.y });
+        const endNow = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
+        if (startNow?.id !== startId || endNow?.id !== endId) {
+          throw new SkyError("front_changed", "The app at one end of the drag changed. Nothing was done. Look at the screen again.");
+        }
+      } });
       // A drag into another app touches both, so neither app's own answer is enough.
       if (end?.id !== act.app?.id) act.app = null;
     }
@@ -705,6 +728,10 @@ export class Sky {
   // act waits a little and then gives up, with nothing done.
   async screen_input(act) {
     const send = async () => {
+      if (act.checkDrag) {
+        await act.checkDrag();
+        this.refuseStopped();
+      }
       if (act.spansDisplays) {
         const info = await this.backend.screenInfo();
         this.refuseStopped();
@@ -712,15 +739,8 @@ export class Sky {
       }
       act.checkView?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
-      const saved = await this.backend.clipboardGet();
-      this.clipboardDirty = saved;
-      try {
-        await this.backend.clipboardSet(clipboardPayload(act.text, act.format));
-        await this.backend.screenInput({ kind: "pressKey", key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, app: act.app });
-      } finally {
-        await this.backend.clipboardSet(saved);
-        this.clipboardDirty = null;
-      }
+      return this.#withClipboard(act.text, act.format, () =>
+        this.backend.screenInput({ kind: "pressKey", key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, app: act.app }));
     };
     await this.#unlessPerson(send);
     this.screenTree = null;
@@ -731,22 +751,30 @@ export class Sky {
   async #unlessPerson(send) {
     for (let turn = 0; ; turn += 1) {
       this.refuseStopped();
-      const act = send();
-      this.acting.add(act);
       try {
-        return await act;
+        return await this.#track(send());
       } catch (error) {
         if (error?.code !== "person_active" || turn >= PERSON_WAIT_TURNS) throw error;
         await this.sleep(PERSON_WAIT_MS);
-      } finally {
-        this.acting.delete(act);
       }
     }
   }
 
-  // Every act passes here, also the next step of one that takes several: a call that was stopped sends nothing more.
+  async #track(act) {
+    this.acting.add(act);
+    try {
+      return await act;
+    } finally {
+      this.acting.delete(act);
+    }
+  }
+
+  get currentCallMeta() {
+    return calls.getStore()?.meta;
+  }
+
   refuseStopped() {
-    if (this.stopped()) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
+    refuseStopped();
   }
 
   /** Once what was already sent when the call was stopped has ended. */

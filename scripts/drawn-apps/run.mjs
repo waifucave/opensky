@@ -101,6 +101,26 @@ for (const where of ["behind", "front"]) {
 }
 print("OpenSky's own clicks in that window", ["Where", ...names, "The person's window"], own);
 
+// Stop while the first button is held. The native event log distinguishes another
+// press from a release, even when the widget treats fast clicks as one gesture.
+{
+  const person = await place("behind", ready.pid);
+  const [x, y] = ready.targets.drawn;
+  const from = lines(log).length;
+  const events = () => lines(log).slice(from).filter((line) => [1, 2].includes(line.event));
+  const click = sky.backend.click({ app: about, x, y, button: "left", count: 3, duration: 5, look: false });
+  const deadline = Date.now() + 3000;
+  while (!events().length && Date.now() < deadline) await pause(20);
+  const held = events().map((line) => line.event);
+  const began = Date.now();
+  await Promise.all([sky.backend.stopActs(), click]);
+  await pause(200);
+  const got = events().map((line) => line.event);
+  console.log("Stop during triple click", { held, got, ms: Date.now() - began });
+  if (held.join() !== "1" || got.join() !== "1,2" || Date.now() - began >= 2000) wrong.push("Stop did not end the held triple click after its first release");
+  if (person() !== "nothing") wrong.push("the person's window noticed the interrupted click");
+}
+
 // An ordinary app that draws for itself: Chess, a pawn dragged two squares forward.
 spawnSync("open", ["-g", "-a", "Chess"]);
 await pause(9000);

@@ -419,7 +419,7 @@ function makeDocumentation() {
   return publish({
     get(name) {
       const level = levelOfMeta(state.meta);
-      if (name == null || name === "api") return forSystem(guideFor(state.host, { level, browserOnly: state.browserOnly === true, modules: state.modules, extension: state.extension }), state.words);
+      if (name == null || name === "api") return forSystem(guideFor(state.host, { level, browserOnly: state.browserOnly === true, modules: state.modules, extension: state.extension, access: state.access }), state.words);
       if (name === "confirmation" || name === "confirmation-policy") return state.host === HOST_MOSS ? mossConfirmationFor(level) : confirmationParagraph();
       throw new Error(`No document named ${name}`);
     },
@@ -915,6 +915,7 @@ parentPort.on("message", async (msg) => {
   state.output = [];
   state.rewrite = false;
   state.meta = msg.meta ?? {};
+  state.access = msg.access === true;
   installNodeRepl();
   try {
     state.extension = msg.extension !== false;

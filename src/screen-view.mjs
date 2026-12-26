@@ -56,13 +56,22 @@ export class ScreenView {
   // back into a full-display point. Numbered elements use the tree, independently of this.
   state(displays, display) {
     this.checkLayout(displays);
+    if (!this.frame && this.changedDisplay(display)) this.numbered = true;
     if (!this.frame && !this.numbered) this.frame = { display: { ...display }, index: displays.indexOf(display), ...pictureSize(display) };
+  }
+
+  // A runtime reset clears the current frame but keeps the pictures still in use.
+  changedDisplay(display) {
+    return [...this.frames.values()].some((frame) => !sameDisplay(frame.display, display));
   }
 
   checkLayout(displays) {
     const present = (frame) => displays.some((display) => sameDisplay(display, frame.display));
     for (const [id, frame] of this.frames) {
-      if (!present(frame)) this.frames.delete(id);
+      if (!present(frame)) {
+        this.frames.delete(id);
+        this.numbered = true;
+      }
     }
     if (this.frame && !sameDisplay(this.frame.display, displays[this.frame.index])) this.clear("display changed");
   }
@@ -74,10 +83,8 @@ export class ScreenView {
     const index = wanted ?? this.lock?.pinned ?? displays.indexOf(fallback);
     const display = displays[index];
     if (!Number.isInteger(index) || !display) throw new SkyError("no_display", "There is no display " + index + ", counted from 0");
-    if (this.frame && this.frame.index !== index) {
-      this.clear("display changed");
-    }
-    const crop = area === undefined ? this.lock?.area : area === null ? null : rectangle(area, display);
+    const switching = this.frame && this.frame.index !== index;
+    const crop = area === undefined ? (switching ? null : this.lock?.area) : area === null ? null : rectangle(area, display);
     const size = pictureSize(display, crop);
     const source = crop ? { ...display, area: crop, output: size } : display;
     const revision = ++this.revision;
@@ -88,11 +95,12 @@ export class ScreenView {
         if (image.width !== size.width || image.height !== size.height || (crop && !image.area)) {
           throw new SkyError("screenshot_failed", "The display did not return the requested picture. Look at the whole display again.");
         }
-        if (area === null) this.clear("reset");
+        if (switching) this.clear("display changed");
+        else if (area === null) this.clear("reset");
         if (lock) this.lock = { area: crop, pinned: wanted };
         // Even when a crop falls out of the history, we cannot tell whether an
         // unlabelled pair was copied from it. Only a new use of the screen starts clean.
-        this.numbered = !legacy && (this.numbered || Boolean(crop));
+        this.numbered = !legacy && (this.numbered || Boolean(crop) || this.changedDisplay(display));
         const id = legacy ? undefined : ++serial;
         this.frame = { id, display: { ...display }, index, crop, ...size };
         const notice = this.notice;

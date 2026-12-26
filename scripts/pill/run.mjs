@@ -33,9 +33,9 @@ try {
   const info = await helper.request("screen_info"), display = info.displays[0];
   console.log(`pill: the display ${JSON.stringify(display)}`);
   let numbers = (await helper.request("pill", { ...MAPLE, seconds: 60 })).windows;
-  await sleep(600);
+  await sleep(1500);
   console.log(`pill: its windows ${JSON.stringify(numbers)}`);
-  helper.child?.on("exit", (code, signal) => console.log(`pill: the helper ended (${code}, ${signal})`));
+  helper.child?.on("exit", (code, signal) => console.log(`pill: the helper ended (${code}, ${signal})\n${helper.stderr}`));
   const where = () => { const all = JSON.parse(person("windows", ...numbers)); return { words: all.find((one) => one.number === numbers[0]), stop: all.find((one) => one.number === numbers[1]) }; };
   const middle = (one) => [Math.round(one.x + one.width / 2), Math.round(one.y + one.height / 2)];
   const home = where();

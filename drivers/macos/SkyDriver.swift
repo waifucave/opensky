@@ -7832,6 +7832,8 @@ if let folder = ProcessInfo.processInfo.environment["OPENSKY_PILL_PICTURES"] {
     exit(drawPillPictures(into: folder) ? 0 : 1)
 }
 
+// TEMPORARY
+atexit { fputs("EXIT " + Thread.callStackSymbols.joined(separator: "\n") + "\n", stderr); fflush(stderr); usleep(300_000) }
 let mainLoop = CFRunLoopGetMain()
 let mainMode = CFRunLoopMode.commonModes.rawValue
 dataDirectory = argumentValue("--data")

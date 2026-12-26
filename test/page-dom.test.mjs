@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
-import { collectNodes, fieldFactsBySelector, focusedSecureField, paragraphMentions, selectorPoint, serializeDocument, setFieldBySelector } from "../src/browser/page-dom.mjs";
+import { collectNodes, fieldFactsBySelector, focusedSecureField, paragraphMentions, selectorPoint, serializeDocument, setFieldAtPoint, setFieldBySelector } from "../src/browser/page-dom.mjs";
 
 function element(tag, rect, options = {}) {
   const node = {
@@ -303,6 +303,20 @@ function field(tag, attrs, extra = {}) {
   node.attributes = Object.entries(attrs).map(([name, value]) => ({ name, value }));
   return node;
 }
+
+test("the Playwright evaluation argument carries the selector or point and the requested field value together", () => {
+  const label = field("input", { type: "text" });
+  const size = field("select", {});
+  size.options = [{ value: "L", text: "Large" }];
+  const document = {
+    querySelector: (selector) => selector === "#label" ? label : null,
+    elementFromPoint: (x, y) => x === 20 && y === 30 ? size : null,
+  };
+  assert.equal(run(setFieldBySelector, { document })(["#label", "draft", "set"]), "ok");
+  assert.equal(label.value, "draft");
+  assert.equal(run(setFieldAtPoint, { document })([20, 30, "Large", "select"]), "ok");
+  assert.equal(size.value, "L");
+});
 
 test("typing into a password field is refused; an ordinary field works", () => {
   const verdictFor = (focused) => run(focusedSecureField, { document: { activeElement: focused } })();

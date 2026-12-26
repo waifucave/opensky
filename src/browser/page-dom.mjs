@@ -48,6 +48,8 @@ export function fieldFactsBySelector(selector) {
 }
 
 export function setFieldBySelector(selector, value, mode) {
+  // Playwright passes one argument to evaluate. The two browser attaches call this directly.
+  if (arguments.length === 1 && Array.isArray(selector)) [selector, value, mode] = selector;
   const isSecure = (element) => {
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
@@ -128,6 +130,7 @@ export function setFieldBySelector(selector, value, mode) {
 }
 
 export function setFieldAtPoint(x, y, value, mode) {
+  if (arguments.length === 1 && Array.isArray(x)) [x, y, value, mode] = x;
   const isSecure = (element) => {
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;

@@ -297,6 +297,16 @@ test("text for an attached app that needs the person's keyboard: the screen is t
   assert.match((await mcp.answer(id)).text, /done/);
 }));
 
+test("a field's value that has to be typed with the person's keyboard claims the screen too", () => using(async (mcp) => {
+  mcp.backend.setValue = async ({ value, keys }) => {
+    if (keys === "ask") throw new SkyError("needs_screen", "It has to come forward.", { display: 7 });
+    mcp.backend.events.push({ type: "value", value, keys });
+  };
+  assert.equal((await mcp.js("const app = await cua.getApp('Notes'); await app.setValue(1, 'changed');")).error, false);
+  const { state } = mcp.of("pill")[0];
+  assert.deepEqual([state.name, state.display, mcp.of("value")], ["Maple", 7, [{ type: "value", value: "changed", keys: state.owner }]]);
+}));
+
 test("text that the app takes in the background claims nothing, and while another session has the screen it is refused in one line where it needs the keyboard", () => using(async (mcp) => {
   assert.equal((await mcp.js("const app = await cua.getApp('Notes'); await app.typeText('hello'); await app.pressKey('Return');")).error, false);
   assert.deepEqual(mcp.of("pill"), []);

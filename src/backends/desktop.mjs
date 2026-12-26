@@ -66,7 +66,7 @@ export function createDesktopBackend({ platform, client, combo }) {
     // `keys`: whose the person's keyboard is while the app has to come forward for it (../sky.mjs).
     async typeText({ app, text, keys }) { return act("type_text", { query: app.id, text, keys }, 60000); },
     async pressKey({ app, key, duration, keys }) { return act("press_key", { query: app.id, combo: chord(key), duration, keys }); },
-    async setValue({ app, elementIndex, value }) { return act("set_value", { query: app.id, elementIndex, value }); },
+    async setValue({ app, elementIndex, value, keys }) { return act("set_value", { query: app.id, elementIndex, value, keys }); },
     async selectText({ app, elementIndex, text, prefix, suffix, selectionType }) {
       return act("select_text", { query: app.id, elementIndex, text, prefix, suffix, selectionType });
     },

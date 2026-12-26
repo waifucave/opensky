@@ -1417,7 +1417,7 @@ namespace OpenSky {
       for (int i = 0; i < notches && !Stopped(); i++) { Native.PostMessage(hwnd, sideways ? 0x020Eu : 0x020Au, new IntPtr(delta << 16), place); Thread.Sleep(8); }
     }
 
-    static string SetValue(AppInfo app, int index, string value) {
+    static string SetValue(Dictionary<string, object> message, AppInfo app, int index, string value) {
       var item = ElementAt(app, index);
       RefuseSecure(item.Element);
       object pattern;
@@ -1437,7 +1437,7 @@ namespace OpenSky {
         IntPtr result;
         Native.SendMessageTimeout(hwnd, 0x00B1, IntPtr.Zero, new IntPtr(-1), 2, 1000, out result); // select all
         chosen[app.Id] = item.Element;
-        return TypeText(app, value);
+        return TypeText(message, app, value);
       }
       throw new DriverError("not_editable", "Element value is not settable");
     }
@@ -1643,7 +1643,7 @@ namespace OpenSky {
         case "scroll": { var app = PointerApp(message, query); return Act(app, () => Scroll(message, app)); }
         case "type_text": { var app = Resolve(query, true); return Act(app, () => TypeText(message, app, Text(message, "text"))); }
         case "press_key": { var app = Resolve(query, true); return Act(app, () => PressKey(message, app)); }
-        case "set_value": { var app = Resolve(query, true); return Act(app, () => SetValue(app, index, Text(message, "value"))); }
+        case "set_value": { var app = Resolve(query, true); return Act(app, () => SetValue(message, app, index, Text(message, "value"))); }
         case "select_text": {
           var app = Resolve(query, true); Dictionary<string, object> selected = null;
           var done = (Dictionary<string, object>)Act(app, () => { selected = (Dictionary<string, object>)SelectText(message, app); return "background"; });

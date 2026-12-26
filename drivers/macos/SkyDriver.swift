@@ -5552,9 +5552,9 @@ func runSelfTest() -> Bool {
     stoppedActs.begin(6, 100)
     stoppedActs.stoppedOwner = 100
     check("the person's Stop ends the act of the one it named", stoppedActs.now)
-    stoppedActs.begin(7, 101)
-    check("and not the one's after it, nor a background act", !stoppedActs.now && { stoppedActs.begin(8, nil); return !stoppedActs.now }())
-    stoppedActs.end(8)
+    stoppedActs.begin(11, 101)
+    check("and not the one's after it, nor a background act", !stoppedActs.now && { stoppedActs.begin(12, nil); return !stoppedActs.now }())
+    stoppedActs.end(12)
     stoppedActs.clear()
     stoppedActs.begin(6, 100)
     check("another client's requests are its own", !stoppedActs.now)

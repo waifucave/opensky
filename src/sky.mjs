@@ -562,7 +562,7 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
-    await this.#unlessPerson(() => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value) }));
+    await this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys }));
     this.#markAction(app.id);
   }
 

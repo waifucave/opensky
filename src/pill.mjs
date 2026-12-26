@@ -84,6 +84,11 @@ export function createPill(backend, { now = Date.now } = {}) {
   }
 
   return {
+    // An attached edit can belong to the name still on screen, even during
+    // its next call. This identifies Stop only. It never grants the keyboard.
+    editOwner(session) {
+      return current && current.session === session && !over(current) ? current.owner : undefined;
+    },
     /** The screen is this call's from here on. Resolves once the driver knows it, to the number its acts carry; a call that is over claims nothing. */
     async claim(call, display, openStamp) {
       if (call.stopped) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");

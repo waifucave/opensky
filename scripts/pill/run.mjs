@@ -142,6 +142,10 @@ try {
   before = now().presses;
   const refused = await helper.request("screen_input", { owner, kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 }).catch((error) => error);
   check("nothing more is pressed for that one", refused?.code === "stopped" && now().presses === before, refused?.code);
+  if (!mac) {
+    const edit = await helper.request("type_text", { query: info.front?.id, text: "example", keys: "ask", editOwner: owner }).catch((error) => error);
+    check("the same Stop reaches an attached edit without a keyboard claim", edit?.code === "stopped", edit?.code);
+  }
   const again = await helper.request("pill", { number: ++word, owner, ...MAPLE, seconds: 60 });
   check("nor are they named again", again.stopped === true && JSON.parse(person("windows", ...numbers)).length === 0, again);
   owner = 8;

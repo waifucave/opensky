@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { ACCESS_META } from "../src/access.mjs";
 import { DriverClient, SocketClient, pillOf } from "../src/backends/driver-client.mjs";
+import { createDesktopBackend } from "../src/backends/desktop.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { SkyError } from "../src/errors.mjs";
 import { HELD_SECONDS, KEYS_SECONDS, PILL_SECONDS, cardOf, createPill, whoOf } from "../src/pill.mjs";
@@ -430,6 +431,24 @@ test("a field that makes something else of the text took it: it is typed once, c
   assert.match((await mcp.js("const app = await cua.getApp('Notes'); await app.typeText('a');")).text, /The field holds "A" now/);
   assert.deepEqual(asked, ["ask"]);
   assert.deepEqual(mcp.of("pill"), []);
+}));
+
+test("only the displayed session's attached edits carry its Stop, without taking the keyboard", () => using(async (mcp) => {
+  const sent = [];
+  const desktop = createDesktopBackend({ combo: (key) => key, client: { async request(cmd, args) {
+    sent.push([cmd, args.keys, args.editOwner]);
+    return { how: "background" };
+  } } });
+  for (const key of ["typeText", "pressKey", "setValue"]) mcp.backend[key] = desktop[key];
+  const first = await mcp.js("const a = await cua.getApp('Notes'); await cua.screen.getScreenshot(); await a.typeText('new')");
+  assert.equal(first.error, false, first.text);
+  const owner = mcp.of("pill")[0].state.owner;
+  assert.ok(owner);
+  assert.equal((await mcp.js("await a.paste('new', {format:'text'}); await a.setValue(1, 'value')")).error, false);
+  const other = await mcp.js("const b = await cua.getApp('Notes'); await b.typeText('other')", "s2");
+  assert.equal(other.error, false, other.text);
+  assert.deepEqual(sent, [["type_text", "ask", owner], ["press_key", "ask", owner], ["set_value", "ask", owner], ["type_text", "ask", undefined]]);
+  assert.deepEqual(shown(mcp), ["Maple", "Maple"]);
 }));
 
 test("text for an attached app that needs the person's keyboard: the screen is that session's for as long as it lasts, under its own name", () => using(async (mcp) => {

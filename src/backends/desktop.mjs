@@ -2,6 +2,7 @@
 // (the app's own accessibility interface or a message to it) or "foreground" (in front, with the real keyboard; the
 // real pointer only in foreground mode). `lastHow` keeps the last one.
 import { SkyError } from "../errors.mjs";
+import { calls } from "../call-context.mjs";
 import { pillOf, stopActs } from "./driver-client.mjs";
 
 // Before the first request that needs apps, and again until it says yes, the driver is asked whether it can work here at all. When it
@@ -24,6 +25,7 @@ export function guardReady(client, why) {
 
 export function createDesktopBackend({ platform, client, combo }) {
   const act = async (cmd, params, timeoutMs) => {
+    if (params.keys === "ask") params.editOwner = calls.getStore()?.editOwner;
     const result = await client.request(cmd, params, timeoutMs);
     if (result?.how) backend.lastHow = result.how;
     return result;

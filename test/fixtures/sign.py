@@ -180,6 +180,31 @@ assert over(Marked(("delete", "whole", "back"), stop_at("delete")))[:3] == ("sto
 assert over(Marked(("delete", "whole", "back"), stop_at("insert")))[:3] == ("stopped", "old", ["delete", "insert", "back"])
 lost = over(Marked(("delete", "whole"), stop_at("insert")))
 assert lost[:3] == ("stopped", "", ["delete", "insert", "back"]) and lost[4] == "" and 'The field holds "" now' in lost[3], lost
+# Stop from the drawing listener, before the host knows the request id.
+for cmd, when, owner in [("type_text", "delete", 15), ("press_key", "insert", 16)]:
+    def pressed(write):
+        if write == when:
+            child = type("Child", (), {"stdout": ["pressed " + str(owner)]})()
+            listener = threading.Thread(target=state["pill"].listen, args=(child, state["queue"].Queue()))
+            listener.start()
+            listener.join()
+    field = Marked(("delete", "whole", "back"), pressed)
+    state["typing_target"] = lambda _: field
+    state["clipboard_get"] = lambda: {"text": "new"}
+    state["begin_act"]({"id": 31, "cmd": cmd, "keys": "ask", "editOwner": owner})
+    try:
+        if cmd == "type_text":
+            state["type_text"](stage, "new", "ask")
+        else:
+            state["press_key"](stage, "ctrl+v", 0, "ask")
+        raise AssertionError("the edit continued")
+    except state["DriverError"] as refused:
+        assert refused.error["code"] == "stopped", refused.error
+    assert 31 not in state["stopped_acts"] and field.text == "old"
+    assert field.writes == (["delete", "back"] if when == "delete" else ["delete", "insert", "back"]), field.writes
+    state["begin_act"]({"id": 32, "cmd": cmd, "keys": "ask"})
+    assert type_into(Marked(("delete", "insert")), "new", "ask")[0] == "background"
+
 # With nothing marked, and with a paste.
 atspi.Text = type("Text", (), {"get_caret_offset": lambda _: 3, "get_n_selections": lambda _: 0})
 assert over(Marked(("whole",), stop_at("insert")))[:3] == ("stopped", "old", ["insert"])

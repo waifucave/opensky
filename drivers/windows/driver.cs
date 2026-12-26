@@ -422,6 +422,7 @@ namespace OpenSky {
           message.TryGetValue("id", out id);
           currentAct = id == null ? -1 : Convert.ToInt32(id);
           currentOwner = Text(message, "cmd") == "screen_input" ? (long)Number(message, "owner", 0) : KeysOf(message);
+          editOwner = Text(message, "keys") == "ask" ? (long)Number(message, "editOwner", 0) : 0;
           reply["result"] = Handle(message);
           reply["ok"] = true;
         } catch (Exception raw) {
@@ -431,7 +432,7 @@ namespace OpenSky {
           if (error is ElementNotAvailableException) known = new DriverError("element_not_found", "That element is gone. Read the app's state again.");
           reply["error"] = Map("code", known != null ? known.Code : "driver_error", "message", known != null ? known.Message : error.GetType().Name + ": " + error.Message, "display", known != null ? known.Display : null);
         }
-        currentAct = -1; currentOwner = 0;
+        currentAct = -1; currentOwner = editOwner = 0;
         reply["id"] = id;
         lock (output) output.WriteLine(Json.Serialize(reply));
       }
@@ -440,7 +441,7 @@ namespace OpenSky {
 
     // Whose act runs, where it works with the person's own mouse or keyboard: the number of the sign that names them (src/pill.mjs), else 0. The newest word
     // about the sign, and the last owner the person stopped: nothing older is taken up, and nothing more is done or shown for that one.
-    static long currentOwner, stoppedOwner; static double newestSign;
+    static long currentOwner, editOwner, stoppedOwner; static double newestSign;
     /// The person pressed Stop on this one's sign. The act of theirs that runs ends by `Stopped`; another session's goes on.
     public static void PersonStopped(long owner) {
       if (owner > Interlocked.Read(ref stoppedOwner)) Interlocked.Exchange(ref stoppedOwner, owner);
@@ -487,6 +488,7 @@ namespace OpenSky {
     }
 
     static bool Stopped() {
+      if (editOwner > 0 && editOwner == Interlocked.Read(ref stoppedOwner)) return true;
       if (currentOwner > 0 && currentOwner <= Interlocked.Read(ref stoppedOwner)) return true;
       lock (stoppedActs) return stoppedActs.Contains(currentAct);
     }
@@ -1378,6 +1380,7 @@ namespace OpenSky {
         var hwnd = new IntPtr(target.Current.NativeWindowHandle);
         if (TakesCharacters(hwnd)) {
           uint scan = Native.MapVirtualKey(keys[0], 0) << 16 | (Extended(keys[0]) ? 1u << 24 : 0u) | 1u;
+          if (Stopped()) return "background";
           Native.PostMessage(hwnd, 0x0100, new IntPtr(keys[0]), new IntPtr(unchecked((int)scan)));
           Native.PostMessage(hwnd, 0x0101, new IntPtr(keys[0]), new IntPtr(unchecked((int)(scan | 0xC0000000u))));
           Thread.Sleep(30);
@@ -1391,6 +1394,7 @@ namespace OpenSky {
         bool all = keys[0] == 0x41;
         if (TakesCharacters(hwnd) && (chord != 0 || all)) {
           IntPtr result;
+          if (Stopped()) return "background";
           if (chord != 0) Native.SendMessageTimeout(hwnd, chord, IntPtr.Zero, IntPtr.Zero, 2, 2000, out result);
           else if (WindowClass(hwnd) == "Scintilla") Native.SendMessageTimeout(hwnd, 2013, IntPtr.Zero, IntPtr.Zero, 2, 2000, out result);
           else Native.SendMessageTimeout(hwnd, 0x00B1, IntPtr.Zero, new IntPtr(-1), 2, 2000, out result);
@@ -1451,6 +1455,7 @@ namespace OpenSky {
       RefuseSecure(item.Element);
       object pattern;
       if (item.Element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && !((ValuePattern)pattern).Current.IsReadOnly) {
+        if (Stopped()) return "background";
         ((ValuePattern)pattern).SetValue(value);
         if (!Until(() => (TextOf(item.Element) ?? "").Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n') == value.Replace("\r\n", "\n").TrimEnd('\n'), 1000)) throw new DriverError("not_editable", "Element value did not change");
         return "background";
@@ -1458,12 +1463,14 @@ namespace OpenSky {
       if (item.Element.TryGetCurrentPattern(RangeValuePattern.Pattern, out pattern) && !((RangeValuePattern)pattern).Current.IsReadOnly) {
         double number;
         if (!double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out number)) throw new DriverError("invalid_argument", "This element takes a number");
+        if (Stopped()) return "background";
         ((RangeValuePattern)pattern).SetValue(number);
         return "background";
       }
       var hwnd = new IntPtr(item.Element.Current.NativeWindowHandle);
       if (TakesCharacters(hwnd)) {
         IntPtr result;
+        if (Stopped()) return "background";
         Native.SendMessageTimeout(hwnd, 0x00B1, IntPtr.Zero, new IntPtr(-1), 2, 1000, out result); // select all
         chosen[app.Id] = item.Element;
         return TypeText(message, app, value);

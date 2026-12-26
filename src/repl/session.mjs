@@ -314,7 +314,8 @@ export async function createReplSession(sky, options = {}) {
       if (evalOptions.signal?.aborted) return stoppedResult(0, evalOptions.signal);
     }
     const session = evalOptions.meta?.["moss/session"];
-    cell = { stopped: false, owner, meta: evalOptions.meta ?? {}, session: typeof session === "string" && session ? session : null, abort: new AbortController(), writes: new Set() };
+    cell = { stopped: false, owner, meta: evalOptions.meta ?? {}, session: typeof session === "string" && session ? session : null,
+      get editOwner() { return options.editOwner?.(this.session); }, abort: new AbortController(), writes: new Set() };
     let cleaned = false;
     const cleanup = async () => {
       if (cleaned) return;

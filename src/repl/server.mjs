@@ -114,6 +114,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     whenFree: (who) => watch.start(who),
     acted: (session, id) => watch.stop(session, id),
     signs,
+    editOwner: pill.editOwner,
     claimScreen: (call, display) => pill.claim(call, display, desktopOperation()?.stamp),
     letScreenGo: (call, keys) => (keys ? pill.letGo(call, KEYS_SECONDS) : pill.letGo(call)),
     accessWaitMs,

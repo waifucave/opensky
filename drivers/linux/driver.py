@@ -817,7 +817,17 @@ current_act = {"id": None, "owner": None}
 sign = {"newest": 0, "stopped": 0}
 
 
+def begin_act(message):
+    keys = message.get("keys")
+    owner = message.get("owner") if message.get("cmd") == "screen_input" else keys if isinstance(keys, int) else None
+    # An attached edit is stopped by its own sign even before the request id
+    # comes back from the host. It still has to ask for the real keyboard.
+    current_act.update(id=message.get("id"), owner=owner, editOwner=message.get("editOwner") if keys == "ask" else None)
+
+
 def stopped():
+    if current_act.get("editOwner") and current_act["editOwner"] == sign["stopped"]:
+        return True
     return current_act["id"] in stopped_acts or (current_act["owner"] is not None and current_act["owner"] <= sign["stopped"])
 
 
@@ -1282,10 +1292,14 @@ def set_value(app, index, value):
     node = element_at(app, index)
     refuse_secure(node)
     if "editable" in state_names(node):
+        if stopped():
+            fail("stopped", "The call was stopped.")
         ok = safe(lambda: node.set_text_contents(value))
         if until(lambda: full_text(node) == value, 0.8):
             return "background"
         fail("not_editable", "Element value did not change" if ok else f"Element {index} did not accept a new value")
+    if stopped():
+        fail("stopped", "The call was stopped.")
     try:
         Atspi.Value.set_current_value(node, float(value))
         return "background"
@@ -2055,14 +2069,14 @@ def main():
         if isinstance(message, json.JSONDecodeError):
             reply(None, False, error={"code": "bad_json", "message": str(message)})
             continue
-        current_act.update(id=message.get("id"), owner=message.get("owner") if message.get("cmd") == "screen_input" else message.get("keys") if isinstance(message.get("keys"), int) else None)
+        begin_act(message)
         try:
             reply(message.get("id"), True, handle(message))
         except DriverError as exc:
             reply(message.get("id"), False, error=exc.error)
         except Exception as exc:
             reply(message.get("id"), False, error={"code": "driver_error", "message": f"{type(exc).__name__}: {exc}"})
-        current_act.update(id=None, owner=None)
+        current_act.update(id=None, owner=None, editOwner=None)
 
 
 if __name__ == "__main__":

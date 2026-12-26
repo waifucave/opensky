@@ -5,10 +5,10 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { CONFIRMATION_CATEGORIES } from "../src/policy.mjs";
-import { AUTOMATIC_ASK_FIRST, AUTOMATIC_HAND_OFF, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, automaticConfirmationParagraph, confirmationLabels, confirmationParagraph, guideFor, mossDescriptionByLevel, mossGuide, mossJsDescription, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
+import { AUTOMATIC_ASK_FIRST, AUTOMATIC_HAND_OFF, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, automaticConfirmationParagraph, confirmationLabels, confirmationParagraph, guideFor, mossDescriptionByLevel, mossGuide, modulesEnv, mossJsDescription, mossTools, packageVersion, resolveHost } from "../src/repl/moss.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
-import { BROWSER_SECTION } from "../src/repl/text.mjs";
+import { BROWSER_SECTION, NO_MODULES_LINE, NO_MODULES_MESSAGE } from "../src/repl/text.mjs";
 
 const CLI = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const FORBIDDEN = ["ChatGPT", "Codex", "codex", "rmcp", "iab", "mcpapps", "@Chrome", "OpenAI"];
@@ -18,7 +18,7 @@ function makeSky() {
   return { backend, sky: new Sky(backend, { sleep: async () => {}, now: () => 0 }) };
 }
 
-async function connect({ host = "moss", capabilities = {}, sky } = {}) {
+async function connect({ host = "moss", capabilities = {}, sky, openBrowser, browserOnly, modules } = {}) {
   const local = sky ? { sky, backend: sky.backend } : makeSky();
   const input = new PassThrough();
   const output = new PassThrough();
@@ -29,7 +29,7 @@ async function connect({ host = "moss", capabilities = {}, sky } = {}) {
     raw.push(Buffer.from(chunk).toString("utf8"));
     parser(chunk);
   });
-  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined });
+  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined, openBrowser, browserOnly, modules });
   let seq = 0;
   async function request(method, params) {
     const id = ++seq;
@@ -80,7 +80,7 @@ test("MOSS mode answers a client with no elicitation, and sends no elicitation t
     try {
       const first = await mcp.js("const app = await cua.getApp('Notes'); nodeRepl.write('opened')");
       assert.equal(first.result.isError, false);
-      assert.match(textOf(first), /## OpenSky on this Mac/);
+      assert.match(textOf(first), /## Apps on this Mac/);
       assert.match(textOf(first), /opened/);
       const second = await mcp.js("await app.click(2); await app.typeText('hello'); nodeRepl.write('acted')");
       assert.equal(second.result.isError, false, textOf(second));
@@ -109,7 +109,7 @@ test("a js call on the memory backend answers, and an empty call is refused with
     const reset = await mcp.request("tools/call", { name: "js_reset", arguments: {} });
     assert.equal(reset.result.isError, false);
     const again = await mcp.js("nodeRepl.write('fresh')");
-    assert.match(textOf(again), /## OpenSky on this Mac/);
+    assert.match(textOf(again), /## Apps on this Mac/);
   } finally {
     mcp.close();
   }
@@ -147,31 +147,254 @@ test("keys are released and a left-over clipboard is restored at the end of ever
   }
 });
 
-test("browser surfaces are refused with a plain message", async () => {
+test("MOSS mode lists its browser attaches, and every other browser is refused with a plain message", async () => {
   const mcp = await connect();
   try {
     const state = await mcp.js("const state = await cua.getState(); nodeRepl.write(JSON.stringify(state.browsers))");
-    assert.match(textOf(state), /\[\]/);
+    assert.match(textOf(state), /"builtin"/);
+    assert.match(textOf(state), /"extension"/);
     for (const code of [
       "await cua.getBrowser('chrome')",
       "await cua.getBrowser({ id: 'chromium' })",
       "await cua.createBrowserTab('chrome', 'https://example.com/')",
-      "await cua.getTab({ url: 'https://example.com/' }, { browser: 'x' })",
-      "await cua.browsers.get('extension')",
       "await agent.browsers.get('webkit')",
-      "await nodeRepl.rpc('browser', { type: 'x' })",
     ]) {
       const refused = await mcp.js(code);
       assert.equal(refused.result.isError, true, code);
-      assert.match(textOf(refused), /Web pages are not available here yet/, code);
+      assert.match(textOf(refused), /There is no browser "/, code);
+      assert.match(textOf(refused), /"builtin"/, code);
     }
+    const noTab = await mcp.js("await cua.getTab('tab-99')");
+    assert.equal(noTab.result.isError, true);
+    assert.match(textOf(noTab), /Tab not found/);
+    const rpc = await mcp.js("await nodeRepl.rpc('browser', { type: 'x' })");
+    assert.equal(rpc.result.isError, true);
+    assert.match(textOf(rpc), /browser service is not available/);
     const listed = await mcp.js("nodeRepl.write(JSON.stringify([await cua.listBrowsers(), await cua.listTabs()]))");
-    assert.match(textOf(listed), /\[\[\],\[\]\]/);
+    assert.match(textOf(listed), /"extension"/);
+    assert.match(textOf(listed), /\[\]\]$/);
     const surfaces = await mcp.js("nodeRepl.write(nodeRepl.env.OPENSKY_SURFACES)");
-    assert.match(textOf(surfaces), /computer$/);
+    assert.match(textOf(surfaces), /browser,computer$/);
   } finally {
     mcp.close();
   }
+});
+
+test("a js call drives a tab on the browser attach: open, snapshot, act, picture, close", async () => {
+  const calls = [];
+  const tab = {
+    _url: "about:blank",
+    _title: "",
+    info() { return { url: this._url, title: this._title, closed: false }; },
+    async goto(url) { calls.push(["goto", url]); this._url = url; this._title = "Example"; return url; },
+    async click(target) { calls.push(["click", target]); },
+    async type(text, opts) { calls.push(["type", text, opts]); },
+    async press(key) { calls.push(["press", key]); },
+    async scroll(opts) { calls.push(["scroll", opts]); },
+    async screenshot() { calls.push(["screenshot"]); return { bytes: new Uint8Array([137, 80, 78, 71]), width: 4, height: 3, mimeType: "image/png" }; },
+    async snapshot() { return '[0] link "Go"'; },
+    async content() { return "page text"; },
+    async wait(opts) { calls.push(["wait", opts]); },
+    async url() { return this._url; },
+    async title() { return this._title; },
+    async close() { calls.push(["close"]); },
+  };
+  const fake = { name: "extension", tabs: { new: async () => { calls.push(["tabs.new"]); return tab; }, list: async () => [tab.info()] } };
+  const opened = [];
+  const mcp = await connect({ openBrowser: async (name) => { opened.push(name); return fake; } });
+  try {
+    const first = await mcp.js("const browser = await cua.browsers.get(\"extension\");\nconst tab = await browser.tabs.new(\"https://example.com/\");\nnodeRepl.write(await tab.snapshot());\nnodeRepl.write(await tab.title());");
+    assert.equal(first.result.isError, false, textOf(first));
+    assert.match(textOf(first), /link "Go"/);
+    assert.match(textOf(first), /Example/);
+    assert.deepEqual(opened, ["extension"]);
+    assert.ok(calls.some((call) => call[0] === "goto" && call[1] === "https://example.com/"));
+    const acted = await mcp.js(`await tab.click({ selector: "#go" }); await tab.type("hi", { selector: "#q" }); await tab.press("Enter"); await tab.scroll({ deltaY: 120 }); await tab.wait({ selector: "#done" }); nodeRepl.write(await tab.url()); nodeRepl.write(await tab.content());`);
+    assert.equal(acted.result.isError, false, textOf(acted));
+    assert.match(textOf(acted), /example\.com/);
+    assert.match(textOf(acted), /page text/);
+    assert.deepEqual(calls.filter((call) => ["click", "type", "press", "scroll", "wait"].includes(call[0])), [
+      ["click", { selector: "#go" }],
+      ["type", "hi", { selector: "#q" }],
+      ["press", "Enter"],
+      ["scroll", { deltaY: 120 }],
+      ["wait", { selector: "#done" }],
+    ]);
+    const shot = await mcp.js(`const s = await tab.screenshot(); nodeRepl.write(s.width + "x" + s.height + " " + s.mimeType);`);
+    assert.equal(shot.result.isError, false, textOf(shot));
+    assert.match(textOf(shot), /4x3 image\/png/);
+    assert.ok((shot.result.content ?? []).some((item) => item.type === "image"), "the picture prints itself");
+    const closed = await mcp.js(`await tab.close(); nodeRepl.write(JSON.stringify(await cua.listTabs()));`);
+    assert.equal(closed.result.isError, false, textOf(closed));
+    assert.match(textOf(closed), /\[\]/);
+    assert.ok(calls.some((call) => call[0] === "close"));
+  } finally {
+    mcp.close();
+  }
+});
+
+test("two sessions share one browser runtime but only ever see and drive their own tabs", async () => {
+  // MOSS serves every session from this one server process, so both sessions reach the same runtime
+  // (opened once, one listener) while each tab belongs to the session that opened it.
+  const made = [];
+  const makeTab = (label) => {
+    const tab = {
+      _url: "about:blank",
+      _title: label,
+      _closed: false,
+      info() { return { url: this._url, title: this._title, closed: this._closed }; },
+      async goto(url) { this._url = url; return url; },
+      async snapshot() { return `[0] link "in ${label}"`; },
+      async close() { this._closed = true; },
+    };
+    made.push(tab);
+    return tab;
+  };
+  const runtimeBrowser = { name: "extension", tabs: { new: async () => makeTab(`tab ${made.length + 1}`), list: async () => [] } };
+  const opened = [];
+  const mcp = await connect({ openBrowser: async (name) => { opened.push(name); return runtimeBrowser; } });
+  const jsAs = (session, code) => mcp.request("tools/call", { name: "js", arguments: { code }, _meta: { "moss/session": session } });
+  try {
+    const a = await jsAs("s_a", "const browser = await cua.browsers.get(\"extension\");\nconst tabA = await browser.tabs.new(\"https://a.example/\");\nnodeRepl.write(await tabA.snapshot());");
+    assert.equal(a.result.isError, false, textOf(a));
+    assert.match(textOf(a), /in tab 1/);
+    const b = await jsAs("s_b", "const tabB = await browser.tabs.new(\"https://b.example/\");\nnodeRepl.write(await tabB.snapshot());\nnodeRepl.write(JSON.stringify((await cua.listTabs()).map((t) => t.id)));");
+    assert.equal(b.result.isError, false, textOf(b));
+    assert.match(textOf(b), /in tab 2/);
+    assert.deepEqual(opened, ["extension"], "one runtime for both sessions, opened once");
+    assert.equal(made.length, 2);
+    const bLists = await jsAs("s_b", "nodeRepl.write(JSON.stringify(await cua.listTabs()));");
+    const bTabs = JSON.parse(textOf(bLists).trim());
+    assert.equal(bTabs.length, 1);
+    assert.match(bTabs[0].url, /b\.example/);
+    const bSteals = await jsAs("s_b", "await tabA.snapshot()");
+    assert.equal(bSteals.result.isError, true);
+    assert.match(textOf(bSteals), /Tab not found/);
+    const bGets = await jsAs("s_b", "await cua.getTab(tabA.id)");
+    assert.equal(bGets.result.isError, true);
+    assert.match(textOf(bGets), /Tab not found/);
+    const aStill = await jsAs("s_a", "nodeRepl.write(await tabA.snapshot());");
+    assert.equal(aStill.result.isError, false, textOf(aStill));
+    assert.match(textOf(aStill), /in tab 1/);
+    const aCloses = await jsAs("s_a", "await tabA.close(); nodeRepl.write(String((await cua.listTabs()).length));");
+    assert.equal(aCloses.result.isError, false, textOf(aCloses));
+    assert.match(textOf(aCloses), /0$/);
+    const bStill = await jsAs("s_b", "nodeRepl.write(await tabB.snapshot()); nodeRepl.write(String((await cua.listTabs()).length));");
+    assert.equal(bStill.result.isError, false, textOf(bStill));
+    assert.match(textOf(bStill), /in tab 2/);
+    assert.match(textOf(bStill), /1$/);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("the default browser is builtin, and both browsers answer to the same tab calls", async () => {
+  const fakeFor = (label) => ({
+    name: label,
+    tabs: {
+      new: async () => ({
+        _url: "about:blank",
+        info() { return { url: this._url, title: label, closed: false }; },
+        async goto(url) { this._url = url; return url; },
+        async snapshot() { return `[0] link "in ${label}"`; },
+        async close() {},
+      }),
+      list: async () => [],
+    },
+  });
+  const opened = [];
+  const mcp = await connect({ openBrowser: async (name) => { opened.push(name); return fakeFor(name); } });
+  try {
+    const dflt = await mcp.js("const b = await cua.browsers.getDefault();\nconst t = await b.tabs.new(\"https://example.com/\");\nnodeRepl.write(await t.snapshot());\nnodeRepl.write(JSON.stringify((await cua.listBrowsers()).map((x) => x.id)));");
+    assert.equal(dflt.result.isError, false, textOf(dflt));
+    assert.match(textOf(dflt), /in builtin/);
+    assert.match(textOf(dflt), /builtin/);
+    assert.match(textOf(dflt), /extension/);
+    const ext = await mcp.js("const e = await agent.browsers.get(\"extension\");\nconst t2 = await e.tabs.new(\"https://example.org/\");\nnodeRepl.write(await t2.snapshot());");
+    assert.equal(ext.result.isError, false, textOf(ext));
+    assert.match(textOf(ext), /in extension/);
+    assert.deepEqual([...new Set(opened)].sort(), ["builtin", "extension"]);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("browser-only mode: browsers work, native apps are refused in plain words, and the guide says so", async () => {
+  const fake = {
+    name: "builtin",
+    tabs: {
+      new: async () => ({
+        _url: "about:blank",
+        info() { return { url: this._url, title: "Example", closed: false }; },
+        async goto(url) { this._url = url; return url; },
+        async snapshot() { return '[0] link "Go"'; },
+        async close() {},
+      }),
+      list: async () => [],
+    },
+  };
+  const mcp = await connect({ browserOnly: true, openBrowser: async () => fake });
+  try {
+    assert.match(mcp.init.result.instructions, /^Web pages in browser tabs/);
+    const list = await mcp.request("tools/list");
+    const desc = list.result.tools.find((tool) => tool.name === "js").description;
+    assert.match(desc, /no native apps/);
+    assert.equal(desc.includes("Finding apps"), false);
+    const refused = await mcp.js("await cua.getApp('Notes')");
+    assert.equal(refused.result.isError, true);
+    assert.match(textOf(refused), /Apps can't be used on this system\. Work in a tab of MOSS's browser/);
+    assert.match(textOf(refused), /## Web pages on this system/);
+    const apps = await mcp.js("nodeRepl.write(JSON.stringify([await cua.listApps(), nodeRepl.env.OPENSKY_SURFACES]))");
+    assert.match(textOf(apps), /\[\]|browser/);
+    assert.match(textOf(apps), /"browser"/);
+    const tabbed = await mcp.js("const b = await cua.browsers.getDefault();\nconst t = await b.tabs.new(\"https://example.com/\");\nnodeRepl.write(await t.snapshot());");
+    assert.equal(tabbed.result.isError, false, textOf(tabbed));
+    assert.match(textOf(tabbed), /link "Go"/);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("with modules off js has no imports and no fetch, says so in one line, and works on apps as before", async () => {
+  assert.equal(modulesEnv({}), true);
+  assert.equal(modulesEnv({ OPENSKY_MODULES: "off" }), false);
+  const mcp = await connect({ modules: false });
+  try {
+    for (const code of ["await import('node:fs')", "import fs from 'node:fs';", "await import('./notes.mjs')", "await import('left-pad')", "await fetch('https://example.com/')"]) {
+      const refused = await mcp.js(code);
+      assert.equal(refused.result.isError, true, code);
+      assert.ok(textOf(refused).includes(NO_MODULES_MESSAGE), `${code}: ${textOf(refused)}`);
+    }
+    const first = await mcp.js("const app = await cua.getApp('Notes');\nconst bytes = Buffer.from('kept').length;");
+    assert.equal(first.result.isError, false, textOf(first));
+    const kept = await mcp.js("await app.click(2); nodeRepl.write(`${bytes} ${typeof Buffer.from} ${new URL('https://example.com/a').pathname}`)");
+    assert.equal(kept.result.isError, false, textOf(kept));
+    assert.match(textOf(kept), /4 function \/a/);
+    const list = await mcp.request("tools/list");
+    const tool = list.result.tools.find((item) => item.name === "js");
+    for (const text of [tool.description, ...Object.values(tool._meta["moss/descriptionByLevel"])]) {
+      assert.ok(text.includes(NO_MODULES_LINE));
+      assert.equal(text.includes('await import("node:fs")'), false);
+      assert.ok(text.length <= 8192, `${text.length} characters`);
+    }
+  } finally {
+    mcp.close();
+  }
+});
+
+test("modules stay where the host leaves them on, and the browser-only guide carries the same line when they are off", async () => {
+  const mcp = await connect();
+  try {
+    const there = await mcp.js("const path = await import('node:path'); nodeRepl.write(path.basename('/a/b.txt'))");
+    assert.equal(there.result.isError, false, textOf(there));
+    assert.match(textOf(there), /b\.txt/);
+  } finally {
+    mcp.close();
+  }
+  assert.equal(mossGuide(undefined, true).includes(NO_MODULES_LINE), false);
+  assert.ok(mossGuide(undefined, true, true, false).includes(NO_MODULES_LINE));
+  assert.match(mossGuide(undefined, true, true), /first use of the user's own browser shows the person a card/);
+  assert.equal(/shows the person a card/.test(mossGuide(undefined, true)), false);
 });
 
 test("the description, the guide and every schema text avoid the old names", async () => {

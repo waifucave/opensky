@@ -1,6 +1,7 @@
 import { SkyError } from "../errors.mjs";
 
-export const GROUP_PREFIX = "opensky · ";
+/** How the extension begins the title of a group of ours: "OpenSky · " since its 1.3.0, all lower case before. */
+export const GROUP_PREFIX = "OpenSky · ";
 
 /** Methods the opensky client may send. Everything else is refused locally. */
 export const ALLOWED_METHODS = new Set([
@@ -110,5 +111,5 @@ export function timeoutFor(method, params) {
 }
 
 export function isOpenskyGroup(group) {
-  return group == null || String(group).startsWith(GROUP_PREFIX.trimEnd()) || String(group).startsWith(GROUP_PREFIX);
+  return group == null || [GROUP_PREFIX, GROUP_PREFIX.toLowerCase()].some((prefix) => String(group).startsWith(prefix.trimEnd()));
 }

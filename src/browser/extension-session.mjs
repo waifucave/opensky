@@ -3,7 +3,12 @@ import { SkyError } from "../errors.mjs";
 import { normalizeKeySpec, splitCombo } from "../keys.mjs";
 import { pngSize } from "../png.mjs";
 import { assertPageUrl, CDP_EVENTS, isOpenskyGroup } from "./cdp-policy.mjs";
-import { collectNodes, selectorPoint, serializeDocument } from "./page-dom.mjs";
+import { collectNodes, fieldFactsBySelector, focusedSecureField, selectorPoint, serializeDocument, setFieldAtPoint, setFieldBySelector } from "./page-dom.mjs";
+
+export const SECURE_FIELD_MESSAGE = "That is a password or payment field. Nothing types into one or reads its value; ask the person to fill it in themselves.";
+export const FRAME_FOCUS_MESSAGE = "The focus is inside a frame on the page, which can't be looked into, so it could be a password or payment field. Click a field on the page itself, or pass its selector, and type again.";
+export const PICKER_MESSAGE = "That opens a native menu or picker, which can't be driven here. Use select(...) to choose in a drop-down, or type(text, { selector }) with the date, time or colour to set a picker field directly.";
+export const FILE_CHOOSER_MESSAGE = "That opens a file chooser, which can't be used here. Ask the person to choose the file in the browser themselves.";
 
 const MOD_BIT = { alt: 1, ctrl: 2, super: 4, shift: 8 };
 const MOD_KEY = {
@@ -30,10 +35,9 @@ const SPECIAL_KEY = {
 };
 
 const DOCS = [
-  "This browser is the user's Chrome, Edge, Brave, Arc, or another Chromium browser through Winter for Chrome.",
-  "opensky only drives tabs it opened. They stay in a group named “opensky · …”.",
+  "This browser is the user's Chrome, Edge, Brave, Arc, or another Chromium browser.",
+  "Only tabs opened here are driven. They stay in a group of their own.",
   "Page script runs in an isolated world named winter. It never runs in the page's main world.",
-  "Turn on “Let opensky use this browser too” in the Winter for Chrome popup. Installing the host does not grant access.",
 ].join("\n");
 
 export class ExtensionBrowser {
@@ -221,6 +225,7 @@ class ExtensionTab {
 
   async click(target) {
     this.#alive();
+    await this.#refusePicker(target);
     let point = target;
     if (target?.selector) {
       point = await this.#selectorPoint(target.selector);
@@ -242,15 +247,58 @@ class ExtensionTab {
   async type(text, options = {}) {
     this.#alive();
     if (options.selector) {
+      const verdict = await this.#eval(`(${setFieldBySelector.toString()})(${JSON.stringify(options.selector)},${JSON.stringify(String(text))},"set")`);
+      if (verdict === "ok") return;
+      if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+      if (verdict === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
       const point = await this.#selectorPoint(options.selector);
       await this.#clickAt(point.x, point.y, "left", 1);
     }
+    await this.#refuseSecureFocus();
     await this.#overlay();
     await this.#cdp("Input.insertText", { text: String(text) });
   }
 
+  async select(target, value) {
+    this.#alive();
+    const option = String(value ?? "");
+    let verdict;
+    if (target?.selector) {
+      verdict = await this.#eval(`(${setFieldBySelector.toString()})(${JSON.stringify(target.selector)},${JSON.stringify(option)},"select")`);
+    } else if (target?.element_index != null || typeof target === "number") {
+      const index = typeof target === "number" ? target : target.element_index;
+      const nodes = await this.#nodes();
+      const node = nodes.find((item) => item.index === index);
+      if (!node) throw new SkyError("element_not_found", `No element_index ${index}`);
+      verdict = await this.#eval(`(${setFieldAtPoint.toString()})(${node.bounds.x + node.bounds.width / 2},${node.bounds.y + node.bounds.height / 2},${JSON.stringify(option)},"select")`);
+    } else {
+      throw new SkyError("invalid_argument", "select names a drop-down by selector or snapshot element number, like select({ selector: \"#country\" }, \"Canada\")");
+    }
+    if (verdict === "ok") return;
+    if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+    if (verdict === "missing") throw new SkyError("element_not_found", "No element matches that selector");
+    if (verdict === "missing-option") throw new SkyError("element_not_found", `No option ${JSON.stringify(option)} in that drop-down.`);
+    throw new SkyError("not_allowed", "That isn't a drop-down that can be chosen in here; pass the drop-down's selector or snapshot element number.");
+  }
+
+  async #refusePicker(target) {
+    if (target?.selector) {
+      const facts = await this.#eval(`(${fieldFactsBySelector.toString()})(${JSON.stringify(target.selector)})`);
+      if (facts?.file) throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
+      if (facts?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+      return;
+    }
+    if (target?.element_index != null || typeof target === "number") {
+      const index = typeof target === "number" ? target : target.element_index;
+      const node = (await this.#nodes()).find((item) => item.index === index);
+      if (node?.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
+      if (node?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+    }
+  }
+
   async press(key) {
     this.#alive();
+    await this.#refuseSecureFocus();
     await this.#overlay();
     const parts = splitCombo(normalizeKeySpec(key));
     const mods = parts.filter((part) => MOD_KEY[part]);
@@ -347,8 +395,14 @@ class ExtensionTab {
     this.browser.assertConnected();
     if (this.closed) throw new SkyError("tab_closed", "This tab is closed");
     if (this.stoppedByUser) {
-      throw new SkyError("not_allowed", "the user stopped opensky from controlling this tab");
+      throw new SkyError("not_allowed", "the user stopped the work in this tab");
     }
+  }
+
+  async #refuseSecureFocus() {
+    const verdict = await this.#eval(`(${focusedSecureField.toString()})()`);
+    if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+    if (verdict === "frame") throw new SkyError("not_allowed", FRAME_FOCUS_MESSAGE);
   }
 
   async #ensureWorld() {

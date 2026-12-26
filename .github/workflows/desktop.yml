@@ -1,0 +1,101 @@
+name: Desktop
+
+on:
+  push:
+    branches: [main, "lane/like-sky"]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux apps
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: A desktop and ordinary apps
+        run: |
+          # A slow mirror once took the job's whole time: each download has a limit and goes on where the last try stopped.
+          again() { for n in 1 2 3; do timeout 120 "$@" && return 0; echo "try $n of 3 ended: $1 $2 $3"; done; return 1; }
+          packages="xvfb openbox xdotool xclip x11-utils libxss1 libxcomposite1 dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 mousepad thunar weston"
+          again sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o DPkg::Lock::Timeout=30 update -qq
+          again sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o DPkg::Lock::Timeout=30 install -y -qq --download-only $packages
+          sudo apt-get install -y -qq --no-download $packages >/dev/null
+          mkdir -p "$RUNNER_TEMP/electron" && cd "$RUNNER_TEMP/electron" && npm init -y >/dev/null && npm install --no-audit --no-fund electron >/dev/null && npx install-electron --no
+      - name: Drive them
+        run: |
+          cat > "$RUNNER_TEMP/session.sh" <<'S'
+          openbox >/dev/null 2>&1 &
+          sleep 2
+          node scripts/desktop-proof.mjs --out "$RUNNER_TEMP/proof" --electron "$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
+          S
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/session.sh"
+      - name: Asking, and the browser attach, on Linux
+        if: always()
+        run: node --test test/access.test.mjs test/desktop.test.mjs test/extension-host.test.mjs test/builtin.test.mjs
+      - name: The fixture suite
+        if: always()
+        run: xvfb-run -a dbus-run-session -- bash -c 'openbox >/dev/null 2>&1 & sleep 1; node --test test/linux.test.mjs'
+      # With an X11 display beside it, as a desktop's Wayland session has.
+      - name: A Wayland session
+        if: always()
+        run: |
+          cat > "$RUNNER_TEMP/wayland.sh" <<'S'
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/wl"; mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+          # Its own settings: the proof above ended Mousepad, which would first ask about that session.
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/wl/config" XDG_DATA_HOME="$RUNNER_TEMP/wl/data" XDG_STATE_HOME="$RUNNER_TEMP/wl/state"
+          weston --backend=headless --socket=wayland-9 --idle-time=0 > "$RUNNER_TEMP/weston.log" 2>&1 &
+          for n in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-9" ] && break; sleep 0.2; done
+          [ -S "$XDG_RUNTIME_DIR/wayland-9" ] || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
+          WAYLAND_DISPLAY=wayland-9 XDG_SESSION_TYPE=wayland OPENSKY_WAYLAND=1 timeout 180 node --test test/wayland.test.mjs
+          S
+          xvfb-run -a dbus-run-session -- bash "$RUNNER_TEMP/wayland.sh"
+      - if: always()
+        run: cat "$RUNNER_TEMP/proof/proof.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-proof
+          path: |
+            ${{ runner.temp }}/proof/*.md
+            ${{ runner.temp }}/proof/*.json
+            ${{ runner.temp }}/proof/*.png
+            ${{ runner.temp }}/proof/*.txt
+  windows:
+    name: Windows apps
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: The driver starts
+        shell: pwsh
+        run: node src/cli.mjs doctor --backend windows
+      - name: An Electron program
+        shell: bash
+        run: mkdir -p "$RUNNER_TEMP/electron" && cd "$RUNNER_TEMP/electron" && npm init -y >/dev/null && npm install --no-audit --no-fund electron >/dev/null && npx install-electron --no
+      - name: Drive ordinary apps
+        shell: pwsh
+        run: node scripts/desktop-proof.mjs --out "$env:RUNNER_TEMP\proof" --electron "$env:RUNNER_TEMP\electron\node_modules\electron\dist\electron.exe"
+      # The extension attach's tests listen on Unix socket files, which Windows does not have.
+      - name: Asking, and the built-in browser attach, on Windows
+        if: always()
+        timeout-minutes: 3
+        shell: pwsh
+        run: node --test test/access.test.mjs test/desktop.test.mjs test/builtin.test.mjs
+      - if: always()
+        shell: bash
+        run: cat "$RUNNER_TEMP/proof/proof.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-proof
+          path: |
+            ${{ runner.temp }}/proof/*.md
+            ${{ runner.temp }}/proof/*.json
+            ${{ runner.temp }}/proof/*.png
+            ${{ runner.temp }}/proof/*.txt

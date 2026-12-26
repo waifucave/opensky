@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>OpenSky page</title>
+<h1>OpenSky page</h1>
+<p><label>Name <input id="name" aria-label="Name"></label>
+<button id="save" onclick="document.getElementById('state').textContent = 'saved ' + document.getElementById('name').value">Save</button></p>
+<p id="state">nothing saved</p>
+<p><input type="password" aria-label="Secret" value="dummy123"></p>
+<p id="where" style="position: fixed; right: 10px; top: 0">at the top</p>
+<div style="height: 3000px"></div><ul id="long"></ul><p>the end</p>
+<script>// Longer than an element list may be, as many pages are.
+for (let n = 1; n <= 900; n += 1) { const line = document.createElement("li"); line.textContent = `line ${n} of a long page`; document.getElementById("long").append(line); }
+addEventListener("scroll", () => { document.getElementById("where").textContent = scrollY > 0 ? "scrolled down" : "at the top"; });</script>

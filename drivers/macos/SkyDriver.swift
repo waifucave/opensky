@@ -394,9 +394,17 @@ func cachedAppIsTerminated(_ pid: pid_t, _ query: String) -> Bool {
     return known
 }
 
+/// One identifier per app: its bundle id, else its path (a program without a bundle id keeps the same one from one
+/// start to the next), else its process.
+func appIdentifier(_ app: NSRunningApplication) -> String {
+    if let id = app.bundleIdentifier, !id.isEmpty { return id }
+    if let path = app.bundleURL?.path ?? app.executableURL?.path, !path.isEmpty { return path }
+    return "pid:\(app.processIdentifier)"
+}
+
 func publicApp(_ app: NSRunningApplication) -> [String: Any] {
     [
-        "id": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "id": appIdentifier(app),
         "displayName": app.localizedName ?? "",
         "path": app.bundleURL?.path ?? "",
         "isRunning": !app.isTerminated,
@@ -410,7 +418,7 @@ func match(_ app: NSRunningApplication, _ query: String) -> Bool {
 
 /// `folded` is the query folded once by the caller, not once per running app.
 func match(_ app: NSRunningApplication, _ query: String, _ folded: String) -> Bool {
-    let values = [app.bundleIdentifier ?? "", app.localizedName ?? "", app.bundleURL?.path ?? ""]
+    let values = [appIdentifier(app), app.localizedName ?? "", app.bundleURL?.path ?? ""]
     return values.contains { value in
         value == query || value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) == folded
     }
@@ -444,7 +452,62 @@ func applicationURL(_ query: String) -> URL? {
         guard let found = names.first(where: { $0.caseInsensitiveCompare(fileName) == .orderedSame }) else { continue }
         return URL(fileURLWithPath: (root as NSString).appendingPathComponent(found))
     }
+    return applicationByShownName(trimmed)
+}
+
+/// An installed app by the name the person sees (which follows the system's language), or one that sits a folder
+/// deeper, as suites install themselves.
+func applicationByShownName(_ query: String) -> URL? {
+    let files = FileManager.default
+    func fold(_ value: String) -> String {
+        let folded = value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        return folded.hasSuffix(".app") ? String(folded.dropLast(4)) : folded
+    }
+    let wanted = fold(query)
+    func search(_ folder: String, _ deeper: Bool) -> URL? {
+        guard let names = try? files.contentsOfDirectory(atPath: folder) else { return nil }
+        for name in names where name.hasSuffix(".app") {
+            let path = (folder as NSString).appendingPathComponent(name)
+            if fold(name) == wanted || fold(files.displayName(atPath: path)) == wanted { return URL(fileURLWithPath: path) }
+        }
+        guard deeper else { return nil }
+        for name in names where !name.hasSuffix(".app") && !name.hasPrefix(".") {
+            if let found = search((folder as NSString).appendingPathComponent(name), false) { return found }
+        }
+        return nil
+    }
+    for root in applicationRoots() {
+        if let found = search(root, true) { return found }
+    }
     return nil
+}
+
+/// Which app a name, path or identifier means, without opening it. nil when it means none.
+func identifyApp(_ query: String) -> [String: Any]? {
+    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    if let app = firstRunning(where: { match($0, query, folded) }) { return publicApp(app) }
+    guard let url = applicationURL(query)?.standardizedFileURL.resolvingSymlinksInPath(),
+          url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url) else { return nil }
+    let id = bundle.bundleIdentifier ?? url.path
+    if let app = firstRunning(where: { appIdentifier($0) == id }) { return publicApp(app) }
+    var name = FileManager.default.displayName(atPath: url.path)
+    if name.lowercased().hasSuffix(".app") { name = String(name.dropLast(4)) }
+    return ["id": id, "displayName": name, "path": url.path, "isRunning": false]
+}
+
+/// An app's own icon as a small PNG in base64, for a host that shows it beside its question; nil when no such app is here.
+@MainActor
+func appIcon(_ query: String) -> String? {
+    guard let path = (firstRunning(where: { match($0, query) })?.bundleURL ?? applicationURL(query))?.path else { return nil }
+    let side = 64
+    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    context.imageInterpolation = .high
+    NSWorkspace.shared.icon(forFile: path).draw(in: NSRect(x: 0, y: 0, width: side, height: side), from: .zero, operation: .sourceOver, fraction: 1)
+    NSGraphicsContext.restoreGraphicsState()
+    return bitmap.representation(using: .png, properties: [:])?.base64EncodedString()
 }
 
 func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
@@ -1128,7 +1191,17 @@ struct BuiltTree {
     var windowElement: AXUIElement
 }
 
+/// When each process was asked to show its web pages to accessibility.
+var webAskedAt: [pid_t: TimeInterval] = [:]
+/// Chrome opens its pages two seconds after the last request, so a request with every read would put that off for good.
+let webAskAgain: TimeInterval = 30
+let webOpensWithin: TimeInterval = 3.5
+
 func enableWebAccessibility(_ root: AXUIElement) {
+    let pid = elementPid(root)
+    let now = ProcessInfo.processInfo.systemUptime
+    if let asked = webAskedAt[pid], now - asked < webAskAgain { return }
+    webAskedAt[pid] = now
     _ = AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 }
@@ -1137,6 +1210,8 @@ func looksLikeBrowser(_ app: NSRunningApplication) -> Bool {
     let id = (app.bundleIdentifier ?? "").lowercased()
     let name = (app.localizedName ?? "").lowercased()
     if name == "safari" || name.contains("chrome") || name.contains("firefox") || name.contains("edge") { return true }
+    // An app whose window is a web page, such as an editor built on Electron.
+    if let bundle = app.bundleURL, FileManager.default.fileExists(atPath: bundle.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) { return true }
     return ["safari", "chrome", "webkit", "firefox", "edge", "brave", "opera"].contains { id.contains($0) }
 }
 
@@ -1220,7 +1295,9 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
                 nodeStates.append("settable")
             }
         }
-        var storedValue = info.value
+        // What is in a password field is never read, not even as dots.
+        let secure = info.subrole == secureFieldSubrole
+        var storedValue = secure ? NSNull() : info.value
         var rich = false
         if info.role == "AXTextArea" {
             if let markdown = attributedMarkdown(element) {
@@ -1256,6 +1333,8 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         if axDumpEnabled() { dumpAccessibility(element, info, inToolbar || info.role == "AXToolbar") }
         return index
     }
+    // What a web page holds is read last: a long page must not take the room of the browser's own tabs, buttons and menus.
+    var pages: [(AxSnapshot, Int, Int, Bool)] = []
     func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool, _ inToolbar: Bool = false) {
         if nodes.count >= maxNodes || Date() >= deadline { return }
         let info = readSnapshot(element)
@@ -1265,6 +1344,10 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         if depth > 0 && listLike && !web && !onScreen(info.frame, frame) { return }
         let index = add(element, info, depth, parent, inToolbar || info.role == "AXToolbar")
         if info.role == "AXLink" && (!info.title.isEmpty || !info.detail.isEmpty) { return }
+        if info.role == "AXWebArea" && !inWeb { pages.append((info, depth, index, inToolbar)); return }
+        below(info, depth, index, web, inToolbar)
+    }
+    func below(_ info: AxSnapshot, _ depth: Int, _ index: Int, _ web: Bool, _ inToolbar: Bool) {
         let collapsed = info.disclosed == false || (info.role == "AXRow" && info.expanded == false)
         let kids = info.children
         let hugeList = kids.count > rowCap && (
@@ -1326,6 +1409,7 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
             }
         }
     }
+    for (info, depth, index, inToolbar) in pages { below(info, depth, index, true, inToolbar) }
     var focusedIndex: Any = NSNull()
     var selected = ""
     if let rawFocused = axCopy(root, AX.focusedUIElement), var focusedElement = axElementValue(rawFocused) {
@@ -1348,7 +1432,7 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
     }
     if selected.isEmpty { selected = selectionText(window) }
     let snapshot: [String: Any] = [
-        "app": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "app": appIdentifier(app),
         "appName": app.localizedName ?? "",
         "windowTitle": axString(window, AX.title),
         "pid": Int(app.processIdentifier),
@@ -1368,9 +1452,10 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         "nodes": nodes,
     ]
     if allowRetry && shouldRetryWeb(nodes, app) {
-        let deadline = Date().addingTimeInterval(0.6)
+        let asked = webAskedAt[app.processIdentifier] ?? 0
+        let opening = asked + webOpensWithin - ProcessInfo.processInfo.systemUptime
+        let deadline = Date().addingTimeInterval(max(0.6, opening))
         while Date() < deadline {
-            enableWebAccessibility(root)
             if let window = focusedWindow(root), hasWebArea(window, 0) { break }
             pump(0.12)
         }
@@ -1584,9 +1669,26 @@ func combo(from message: [String: Any]) -> (CGEventFlags, [(String, Int?)]) {
 
 var keyedPids = Set<pid_t>()
 
+/// When this helper last posted input of any kind, so that its own events are never taken for the person's.
+var lastOwnInput = -1.0
+func noteOwnInput() { lastOwnInput = ProcessInfo.processInfo.systemUptime }
+
+/// Mouse and wheel events carry the window they are for: apps leave one without it unanswered.
+func addressToWindow(_ event: CGEvent, _ pid: pid_t) {
+    guard let app = NSRunningApplication(processIdentifier: pid),
+          let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return }
+    // Where NSEvent takes its windowNumber from; it has no name in the headers.
+    if let number = CGEventField(rawValue: 51) { event.setIntegerValueField(number, value: Int64(wid)) }
+    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(wid))
+    event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(wid))
+    trace("address", "type=\(event.type.rawValue) wid=\(wid) at=\(event.location) nsWindow=\(NSEvent(cgEvent: event)?.windowNumber ?? -1)")
+}
+
 func post(_ event: CGEvent?, _ pid: pid_t) {
     guard let event else { return }
+    addressToWindow(event, pid)
     event.postToPid(pid)
+    noteOwnInput()
 }
 
 func appIsFrontmost(_ app: NSRunningApplication) -> Bool {
@@ -1612,6 +1714,7 @@ func mayPostKeyEvents(_ app: NSRunningApplication) -> Bool {
 func postKeyEvent(_ event: CGEvent?, _ pid: pid_t) {
     guard let event, pid > 0 else { return }
     event.postToPid(pid)
+    noteOwnInput()
     keyedPids.insert(pid)
 }
 
@@ -1650,6 +1753,45 @@ func pump(_ seconds: Double) {
         spanned(.wait) { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(seconds)) }
     } else {
         usleep(useconds_t(min(seconds, 2) * 1_000_000))
+    }
+}
+
+/// The acts whose call was stopped, by request id. They are noted as the line comes in, off the main thread, which a held key or a long
+/// text keeps busy for seconds.
+final class StoppedActs {
+    private let lock = NSLock()
+    private var ids = Set<Int>()
+    /// The request that is being carried out (main thread).
+    var current: Int?
+
+    func note(_ line: String) {
+        guard line.contains("\"stop_act\""), let data = line.data(using: .utf8),
+              let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any], message["cmd"] as? String == "stop_act" else { return }
+        lock.lock()
+        ids.formUnion((message["acts"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue })
+        lock.unlock()
+    }
+    func forget(_ over: [Int]) {
+        lock.lock()
+        ids.subtract(over)
+        lock.unlock()
+    }
+    var now: Bool {
+        guard let current else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return ids.contains(current)
+    }
+}
+let stoppedActs = StoppedActs()
+
+/// Holds a key or a button for this long, or until its call is stopped.
+func hold(_ seconds: Double) {
+    let end = ProcessInfo.processInfo.systemUptime + seconds
+    while !stoppedActs.now {
+        let left = end - ProcessInfo.processInfo.systemUptime
+        if left <= 0 { return }
+        pump(min(left, 0.05))
     }
 }
 
@@ -1836,64 +1978,91 @@ func buttonKind(_ name: String) -> (CGMouseButton, CGEventType, CGEventType) {
     }
 }
 
+/// A click on something in a row of a list, such as a file's name, selects that row alone, as the person's click does.
+/// true when the row is selected afterwards; false when there is no such row or it does not take it.
+@discardableResult
+func selectRowAround(_ element: AXUIElement) -> Bool {
+    var row = element
+    for _ in 0..<5 where roleName(row) != "AXRow" {
+        guard let parent = axParent(row) else { return false }
+        row = parent
+    }
+    guard roleName(row) == "AXRow" else { return false }
+    var list = row
+    for _ in 0..<4 {
+        guard let parent = axParent(list) else { break }
+        list = parent
+        if attributeSettable(list, "AXSelectedRows") {
+            _ = AXUIElementSetAttributeValue(list, "AXSelectedRows" as CFString, [row] as CFArray)
+            break
+        }
+    }
+    if boolAttr(row, AX.selected) != true { _ = AXUIElementSetAttributeValue(row, AX.selected as CFString, kCFBooleanTrue) }
+    pump(0.02)
+    return boolAttr(row, AX.selected) == true
+}
+
 func performedAccessibilityClick(_ message: [String: Any], _ tree: ActionTree) throws -> Bool {
     guard let rawIndex = number(message["elementIndex"]) else { return false }
     let (eventFlags, keys) = combo(from: message)
     if !eventFlags.isEmpty || !keys.isEmpty { return false }
-    let element = try elementAt(tree, Int(rawIndex))
+    return try clickElement(try elementAt(tree, Int(rawIndex)), tree.pid, text(message["button"]) ?? "left", max(Int(number(message["count"]) ?? 1), 1))
+}
+
+/// The action a click means for an element with these actions. Opening takes a double click, as for the person.
+func clickAction(_ names: [String], _ button: String, _ count: Int) -> String? {
+    if button == "right" || button == "r" { return names.contains("AXShowMenu") ? "AXShowMenu" : nil }
+    guard button == "left" || button == "l" else { return nil }
+    if count > 1 && names.contains("AXOpen") { return "AXOpen" }
+    return ["AXPress", "AXConfirm"].first { names.contains($0) }
+}
+
+/// Clicks an element through accessibility. false when it does not take one that way.
+func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ count: Int) throws -> Bool {
     let names = rawActions(element)
-    let button = text(message["button"]) ?? "left"
-    let count = max(Int(number(message["count"]) ?? 1), 1)
-    if (button == "left" || button == "l") && isTextEntry(element) {
+    let left = button == "left" || button == "l"
+    let opens = count > 1 && names.contains("AXOpen")
+    // The field that was clicked is where typing goes, also when the app gives up its focus as it goes behind again.
+    lastSelectedText = nil
+    if left && !opens && isTextEntry(element) {
+        lastSelectedText = element
+        let selected = selectRowAround(element)
         let focused = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue) == .success
         var pressed = false
         if names.contains("AXPress") {
             pressed = AXUIElementPerformAction(element, "AXPress" as CFString) == .success
         }
-        if focused || pressed { return true }
-        return false
+        return focused || pressed || selected
     }
-    let action: String?
-    if button == "right" || button == "r" {
-        action = names.contains("AXShowMenu") ? "AXShowMenu" : nil
-    } else if button == "left" || button == "l" {
-        action = ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
-    } else {
-        action = nil
+    guard let action = clickAction(names, button, count) else {
+        // A mouse click does not reach the list of an app that is not in front; its row can still be selected.
+        let behind = NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+        return behind && left && count == 1 && selectRowAround(element)
     }
-    guard let action else { return false }
-    for _ in 0..<count {
+    for _ in 0..<(action == "AXOpen" ? 1 : count) {
         let error = AXUIElementPerformAction(element, action as CFString)
         if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
     }
     if roleName(element) == "AXMenuBarItem" {
-        rememberMenu(element, tree.pid)
+        rememberMenu(element, pid)
         waitForMenu(element)
     }
     return true
 }
 
-func clickAction(_ names: [String], _ button: String) -> String? {
-    if button == "right" || button == "r" {
-        return names.contains("AXShowMenu") ? "AXShowMenu" : nil
-    }
-    if button == "left" || button == "l" {
-        return ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
-    }
-    return nil
-}
-
-func elementAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String) -> (AXUIElement, String)? {
+/// The smallest element under a point that takes a click is clicked.
+func clickAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String, _ count: Int) throws -> Bool {
     var matches: [(AXUIElement, CGFloat)] = []
     for element in tree.elements {
         guard let frame = axFrame(element), frame.width > 0, frame.height > 0, frame.contains(point) else { continue }
         matches.append((element, frame.width * frame.height))
     }
     matches.sort { $0.1 < $1.1 }
-    for (element, _) in matches {
-        if let action = clickAction(rawActions(element), button) { return (element, action) }
+    for (element, _) in matches where clickAction(rawActions(element), button, count) != nil || isTextEntry(element) {
+        return try clickElement(element, tree.pid, button, count)
     }
-    return nil
+    guard let smallest = matches.first?.0 else { return false }
+    return try clickElement(smallest, tree.pid, button, count)
 }
 
 func isTypingName(_ name: String) -> Bool {
@@ -1982,24 +2151,9 @@ func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
     earlyHidden = appIsHidden(app)
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
-    var lines: [String] = []
-    var chosen: AXUIElement?
-    var chosenRead: (MinimizedRead, CGWindowID, String)?
-    for window in windows {
-        let read = shelvedRead(window, front)
-        lines.append(read.2)
-        if read.0.minimized && chosenRead?.0.minimized != true {
-            chosen = window
-            chosenRead = read
-        } else if chosen == nil && read.0.reason == "parked" {
-            chosen = window
-            chosenRead = read
-        }
-    }
-    if chosen == nil, let focused = focusedWindow(elementApp(app)) {
-        chosen = focused
-        chosenRead = shelvedRead(focused, front)
-    }
+    let lines = traceCachedOn ? windows.map { shelvedRead($0, front).2 } : []
+    let chosen = focusedWindow(elementApp(app))
+    let chosenRead = chosen.map { shelvedRead($0, front) }
     if let read = chosenRead {
         earlyMinimized = read.0.minimized
         earlyMinimizedWid = read.1
@@ -2018,14 +2172,11 @@ func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
     return chosen
 }
 
+/// The window that is read is the one that is brought back. Another window the person has put away stays away.
 func windowForRestore(_ app: NSRunningApplication) -> AXUIElement? {
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
     if earlyMinimizedWid != 0, let match = windows.first(where: { axWindowID($0) == earlyMinimizedWid }) {
         return match
-    }
-    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-    if let shelved = windows.first(where: { shelvedRead($0, front).0.reason == "parked" || shelvedRead($0, front).0.minimized }) {
-        return shelved
     }
     return focusedWindow(elementApp(app))
 }
@@ -2334,6 +2485,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
     // Raise first. On a parked window this orders it below the active app and changes nothing visible.
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
     if let button = stripButton(containing: wid) {
+        stagedWindow = window
         _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
         // Minimised into the strip: that app is already front, so this does not run and it stays front.
         // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
@@ -2381,6 +2533,23 @@ func stripButton(containing wid: CGWindowID) -> AXUIElement? {
         }
     }
     return nil
+}
+
+/// The window last brought back from Stage Manager's strip. Its pile there holds all windows of the app, and another of them
+/// can come out in front; the one that was read stays the one in hand.
+var stagedWindow: AXUIElement?
+
+func keepStagedWindow() {
+    guard let window = stagedWindow else { return }
+    let settled = Date().addingTimeInterval(0.2)
+    while undoArmed && Date() < settled { pump(0.01) }
+    stagedWindow = nil
+    let root = AXUIElementCreateApplication(elementPid(window))
+    guard axFrame(window) != nil, let now = focusedWindow(root), !CFEqual(now, window) else { return }
+    _ = AXUIElementSetAttributeValue(window, "AXMain" as CFString, kCFBooleanTrue)
+    let deadline = Date().addingTimeInterval(0.3)
+    while let now = focusedWindow(root), !CFEqual(now, window), Date() < deadline { pump(0.01) }
+    trace("keepStagedWindow", "kept=\(focusedWindow(root).map { CFEqual($0, window) } ?? false)")
 }
 
 func reactivatePrevious(_ app: NSRunningApplication) {
@@ -2630,13 +2799,7 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
     let pid = app.processIdentifier
     if eventFlags.isEmpty && codes.isEmpty {
         // A point names no element, so the window is walked to find what is under it.
-        if let (element, action) = elementAtPoint(try tree.full(), point, name) {
-            for _ in 0..<count {
-                let error = AXUIElementPerformAction(element, action as CFString)
-                if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
-            }
-            return
-        }
+        if try clickAtPoint(try tree.full(), point, name, count) { return }
     }
     if !codes.isEmpty || !eventFlags.isEmpty {
         guard mayPostKeyEvents(app) else {
@@ -2651,7 +2814,7 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
     let mapped = buttonKind(name)
     if duration > 0 {
         mouse(mapped.1, point, mapped.0, pid)
-        pump(duration)
+        hold(duration)
         mouse(mapped.2, point, mapped.0, pid)
         for _ in 1..<count {
             mouse(mapped.1, point, mapped.0, pid)
@@ -2748,7 +2911,20 @@ func valueWithInsert(_ before: String, _ location: Int, _ length: Int, _ typed: 
     return ns.replacingCharacters(in: NSRange(location: loc, length: len), with: typed)
 }
 
+let secureFieldSubrole = "AXSecureTextField"
+
+func isSecureField(_ element: AXUIElement?) -> Bool {
+    guard let element else { return false }
+    return axString(element, "AXSubrole") == secureFieldSubrole
+}
+
+/// Password fields are left to the person, whichever way the text would get there.
+func refuseSecureField(_ element: AXUIElement?) throws {
+    if isSecureField(element) { try fail("secure_field", "A password field is filled in by the person") }
+}
+
 func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool = false) throws -> Bool {
+    try refuseSecureField(element)
     guard valueIsSettable(element) else { return false }
     let rawValue = axCopy(element, AX.value)
     if !(rawValue is String || (rawValue == nil && isTextEntry(element))) { return false }
@@ -2759,9 +2935,11 @@ func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool
     let replacesAll = ns.length == 0 || (range.location == 0 && range.length >= ns.length)
     let updated = replacesAll ? value : valueWithInsert(current, range.location, range.length, value)
     let atRead = valueWithInsert(current, rawRange.location, rawRange.length, value)
+    var bySelection = false
     if replacesAll {
         if AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString) != .success { return false }
     } else if attributeSettable(element, AX.selectedText) {
+        bySelection = true
         if AXUIElementSetAttributeValue(element, AX.selectedText as CFString, value as CFString) != .success {
             if AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString) != .success { return false }
         }
@@ -2785,9 +2963,15 @@ func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool
             }
             return true
         }
+        // A page can take the text for its selection and leave the field as it was; the field's value is written then.
+        if bySelection && !changed && Date() >= deadline.addingTimeInterval(-0.35) {
+            bySelection = false
+            _ = AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString)
+        }
         if Date() >= deadline { break }
         pump(0.05)
     }
+    trace("insertText", "current=\(current.count) updated=\(updated.count) range=\(range) raw=\(rawRange) now=\((axCopy(element, AX.value) as? String)?.count ?? -1)")
     try fail("type_failed", "Typed text did not appear in the focused element")
 }
 
@@ -2891,7 +3075,12 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
 }
 
 func postChunks(_ value: String, _ app: NSRunningApplication) throws {
-    for character in value {
+    for (typed, character) in value.enumerated() {
+        if stoppedActs.now { try fail("stopped", "The call was stopped after \(typed) of \(value.count) characters were typed.") }
+        // The app is in front only for this; a person who starts to work meanwhile goes first.
+        if broughtForward && personIsActiveNow() {
+            try fail("interrupted", "The person started to use the mouse or keyboard after \(typed) of \(value.count) characters were typed. Look before typing the rest.")
+        }
         if character == "\n" || character == "\r" {
             try postKey(36, true, [], app)
             try postKey(36, false, [], app)
@@ -3114,6 +3303,7 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Act
         saved = candidate
     }
     if ownedFocusedText(app) == nil, let saved {
+        try refuseSecureField(saved)
         if webAncestor(saved) != nil {
             focusWebText(saved, app)
         } else if !elementIsFocused(saved, app) {
@@ -3121,11 +3311,23 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Act
         }
     }
     let focusedTarget = ownedFocusedText(app) ?? saved
+    try refuseSecureField(focusedTarget ?? focusedBelongsToApp(app))
     if let focused = focusedTarget, !isAddressField(focused) {
         if webAncestor(focused) != nil { focusWebText(focused, app) }
+        let beforeInsert = attributeText(axCopy(focused, AX.value)) ?? ""
         if (try? insertText(focused, value)) == true { return }
         let afterInsert = attributeText(axCopy(focused, AX.value)) ?? ""
         if !value.isEmpty && afterInsert.contains(value) { return }
+        // A field of a page that takes no value from outside, such as an editor that draws its own text, takes real keys. Its
+        // app comes forward for them. What such an editor holds can't be read back.
+        if webAncestor(focused) != nil, afterInsert == beforeInsert, !appIsFrontmost(app) {
+            try briefly(app) {
+                if !elementIsFocused(focused, app) { focusWebText(focused, app) }
+                guard elementIsFocused(focused, app) else { try fail("no_focused_element", "The field did not take the focus; nothing was typed") }
+                try postChunks(value, app)
+            }
+            return
+        }
         if webAncestor(focused) != nil, mayPostKeyEvents(app) {
             let beforeKeys = afterInsert
             try postChunks(value, app)
@@ -3542,6 +3744,7 @@ func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ f
     if !flags.intersection([.maskCommand, .maskControl]).isEmpty { return false }
     let name = keys[0].0
     guard let glyph = keyGlyph(name) else { return false }
+    try refuseSecureField(focusedBelongsToApp(app))
     let explicit = !flags.intersection([.maskShift, .maskAlternate]).isEmpty
     let produced: String
     let send: () throws -> Void
@@ -3627,6 +3830,7 @@ func waitForOwnedText(_ app: NSRunningApplication) -> AXUIElement? {
 }
 
 func deliverPaste(_ app: NSRunningApplication) throws {
+    try refuseSecureField(focusedBelongsToApp(app))
     let rich = pasteboardHTML()
     if !rich.isEmpty {
         guard let focused = waitForOwnedText(app) else {
@@ -3652,10 +3856,43 @@ func deliverPaste(_ app: NSRunningApplication) throws {
     try fail("type_failed", "Paste did not appear in the focused element")
 }
 
+/// Whether the app in front is there only for the act under way.
+var broughtForward = false
+
+/// Keys reach an app through macOS only while it is in front. For one that is not, it comes forward for this moment and the
+/// person's window is put back; not while the person is using the mouse or keyboard, or a question of macOS is open.
+func briefly(_ app: NSRunningApplication, _ act: () throws -> Void) throws {
+    if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    if systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; no key was sent.") }
+    let previous = NSWorkspace.shared.frontmostApplication
+    actBehind = nil
+    lastActHow = "brief"
+    broughtForward = true
+    defer { broughtForward = false }
+    func inFront(_ one: NSRunningApplication) -> Bool {
+        let deadline = Date().addingTimeInterval(1.5)
+        while !appIsFrontmost(one) && !one.isTerminated && Date() < deadline { pump(0.01) }
+        return appIsFrontmost(one)
+    }
+    defer {
+        if let previous, previous.processIdentifier != app.processIdentifier, !previous.isTerminated {
+            reactivatePrevious(previous)
+            if !inFront(previous) { trace("briefly", "the window in front was not put back") }
+        }
+    }
+    reactivatePrevious(app)
+    guard inFront(app) else { try fail("no_focused_element", "The app did not come forward; no key was sent") }
+    let deadline = Date().addingTimeInterval(0.5)
+    while focusedBelongsToApp(app) == nil && Date() < deadline { pump(0.01) }
+    try act()
+    pump(0.1)
+}
+
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let (eventFlags, keys) = combo(from: message)
     let names = keys.map { $0.0 }
     if names.contains(where: isNavigationKey) { clearRecentCaret() }
+    if names.contains(where: { $0.lowercased() == "tab" }) { lastSelectedText = nil }
     let (resolvedFlags, codes) = try resolvedKeys(message)
     if codes.isEmpty && eventFlags.isEmpty && !names.contains(where: isTypingName) {
         try fail("key_not_found", "keyNotFound(\"\")")
@@ -3684,17 +3921,27 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     }
     if try deliverCharacter(app, keys, eventFlags) { return }
     if codes.isEmpty && resolvedFlags.isEmpty { return }
+    let duration = number(message["duration"]) ?? 0
+    if appIsFrontmost(app) { try postChord(app, resolvedFlags, codes, duration) } else {
+        try briefly(app) { try postChord(app, resolvedFlags, codes, duration) }
+    }
+}
+
+/// How the act of this request reached its app: "background", or "brief" when the app came forward for a moment. nil for a
+/// request that is no act.
+var lastActHow: String?
+
+func postChord(_ app: NSRunningApplication, _ resolvedFlags: CGEventFlags, _ codes: [CGKeyCode], _ duration: Double) throws {
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused element in the target app")
     }
-    let duration = number(message["duration"]) ?? 0
     let pid = app.processIdentifier
     for code in codes {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
         event?.flags = resolvedFlags
         postKeyEvent(event, pid)
     }
-    if duration > 0 { pump(min(duration, 10)) }
+    if duration > 0 { hold(min(duration, 10)) }
     for code in codes.reversed() {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
         event?.flags = resolvedFlags
@@ -3712,6 +3959,7 @@ func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
+    try refuseSecureField(element)
     guard valueIsSettable(element) else {
         try fail("not_editable", "Element value is not settable")
     }
@@ -4856,6 +5104,29 @@ func runSelfTest() -> Bool {
         })
         return (ready, clock, checks)
     }
+    check("a person typing now is active", personIsActive(sinceAny: 0.2, sinceOwn: .infinity))
+    check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
+    check("the helper's own click is not the person", !personIsActive(sinceAny: 0.3, sinceOwn: 0.3))
+    check("a person who moves after the helper's click is active", personIsActive(sinceAny: 0.1, sinceOwn: 0.6))
+    stoppedActs.current = 7
+    let heldFrom = ProcessInfo.processInfo.systemUptime
+    hold(0.12)
+    check("a hold lasts as long as it was asked to", ProcessInfo.processInfo.systemUptime - heldFrom >= 0.12 && !stoppedActs.now)
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { stoppedActs.note("{\"id\":8,\"cmd\":\"stop_act\",\"acts\":[7]}") }
+    let stoppedFrom = ProcessInfo.processInfo.systemUptime
+    hold(5)
+    check("a stopped call lets go of what it holds", ProcessInfo.processInfo.systemUptime - stoppedFrom < 1 && stoppedActs.now)
+    stoppedActs.current = 9
+    check("another call's act goes on", !stoppedActs.now)
+    stoppedActs.note("{\"id\":10,\"cmd\":\"type_text\",\"text\":\"stop_act\",\"acts\":[9]}")
+    check("a text about stopping stops nothing", !stoppedActs.now)
+    stoppedActs.current = nil
+    check("command-v writes text, command-c does not", writesText(.maskCommand, [("v", 9)]) && !writesText(.maskCommand, [("c", 8)]))
+    check("a letter writes text, Return does not", writesText([], [("a", 0)]) && !writesText([], [("return", 36)]))
+    check("an app is identified without being opened", identifyApp("com.apple.TextEdit")?["id"] as? String == "com.apple.TextEdit")
+    check("name, path and case are the same app", ["TextEdit", "textedit", "/System/Applications/TextEdit.app", "/system/applications/textedit.app", "/System/Library/../Applications/TextEdit.app"].allSatisfy { identifyApp($0)?["id"] as? String == "com.apple.TextEdit" })
+    check("an app that is not there is not identified", identifyApp("com.example.missing") == nil && identifyApp("/Applications/Missing.app") == nil && identifyApp("/etc/hosts") == nil)
+
     let late = windowWait(appearsAt: 1.0)
     check("a window that appears after 1 s is waited for and read at 1 s", late.ready && abs(late.at - 1.0) < 0.000_001)
     let never = windowWait(appearsAt: nil)
@@ -5755,6 +6026,7 @@ func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: St
     }
     guard let area, let areaFrame = axFrame(area) else { return false }
     let vertical = direction == "up" || direction == "down"
+    trace("scrollArea", "frame=\(areaFrame) bar=\(scrollBar(area, vertical) != nil) value=\(String(describing: scrollBar(area, vertical).flatMap(scrollValue)))")
     guard let bar = scrollBar(area, vertical), let current = scrollValue(bar) else { return false }
     let forward = direction == "down" || direction == "right"
     let viewport = Double(max(vertical ? areaFrame.height : areaFrame.width, 1))
@@ -5794,6 +6066,83 @@ func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: St
         let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
         if atEnd { return true }
         try fail("scroll_failed", "The scroll bar did not move")
+    }
+    return true
+}
+
+/// Scrolls a web page that shows no scroll bar, by bringing the element about that many pages further into view. false when
+/// there is none or the page did not move.
+func scrollWebPage(_ tree: ActionTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+    let vertical = direction == "up" || direction == "down"
+    let forward = direction == "down" || direction == "right"
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != tree.pid, let view = try webView(tree, point) else { return false }
+    func middle(_ frame: CGRect) -> CGFloat { vertical ? frame.midY : frame.midX }
+    let span = vertical ? view.frame.height : view.frame.width
+    let goal = middle(view.frame) + (forward ? 1 : -1) * CGFloat(pages) * span * 0.9
+    var best: (element: AXUIElement, frame: CGRect)?
+    var left = 1500
+    func look(_ element: AXUIElement) {
+        for child in children(element) {
+            left -= 1
+            if left < 0 { return }
+            if let frame = axFrame(child), frame.width > 0, frame.height > 0, (vertical ? frame.height : frame.width) < span {
+                let further = forward ? middle(frame) > (vertical ? view.frame.maxY : view.frame.maxX) : middle(frame) < (vertical ? view.frame.minY : view.frame.minX)
+                if further, abs(middle(frame) - goal) < abs((best.map { middle($0.frame) } ?? .greatestFiniteMagnitude) - goal) { best = (child, frame) }
+            }
+            look(child)
+        }
+    }
+    look(view.page)
+    trace("scrollWebPage", "view=\(view.frame) goal=\(goal) best=\(String(describing: best?.frame)) looked=\(1500 - left)")
+    guard let best else { return false }
+    let status = AXUIElementPerformAction(best.element, "AXScrollToVisible" as CFString)
+    let did = status == .success && moved(best.element, from: best.frame)
+    trace("scrollWebPage", "status=\(status.rawValue) moved=\(did) now=\(String(describing: axFrame(best.element)))")
+    return did
+}
+
+/// The web page under a point and the part of the screen it is seen through.
+func webView(_ tree: ActionTree, _ point: CGPoint) throws -> (page: AXUIElement, frame: CGRect)? {
+    let window = try tree.window
+    for page in try tree.elements(role: "AXWebArea") {
+        guard let frame = axFrame(page), let seen = enclosingScrollArea(page).flatMap(axFrame) ?? Optional(frame) else { continue }
+        let visible = seen.intersection(window)
+        if visible.contains(point) { return (page, visible) }
+    }
+    return nil
+}
+
+func moved(_ element: AXUIElement, from before: CGRect) -> Bool {
+    let deadline = Date().addingTimeInterval(0.5)
+    while Date() < deadline {
+        if let now = axFrame(element), abs(now.minX - before.minX) > 1 || abs(now.minY - before.minY) > 1 { pump(0.08); return true }
+        pump(0.02)
+    }
+    return false
+}
+
+/// Some browsers take a wheel turn from the real pointer only. The app comes forward for a moment and the page is scrolled
+/// with its keys: whole pages with Page Up and Page Down, less than one with the arrows.
+func scrollWebBriefly(_ app: NSRunningApplication, _ tree: ActionTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+    guard !appIsFrontmost(app), let view = try webView(tree, point) else { return false }
+    let vertical = direction == "up" || direction == "down"
+    let byPage = vertical && pages >= 0.75
+    let span = Double(vertical ? view.frame.height : view.frame.width)
+    let code: CGKeyCode
+    switch direction {
+    case "up": code = byPage ? 116 : 126
+    case "left": code = 123
+    case "right": code = 124
+    default: code = byPage ? 121 : 125
+    }
+    let times = max(1, min(Int((byPage ? pages : pages * span / 40).rounded()), 200))
+    try briefly(app) {
+        // The keys go to the page, also when the address field had them.
+        if let focused = focusedBelongsToApp(app), webAncestor(focused) == nil, roleName(focused) != "AXWebArea" {
+            _ = AXUIElementSetAttributeValue(view.page, "AXFocused" as CFString, kCFBooleanTrue)
+        }
+        for _ in 0..<times { try postChord(app, [], [code], 0); pump(0.03) }
+        pump(0.15)
     }
     return true
 }
@@ -6128,9 +6477,282 @@ func setOverlay(_ active: Bool) {
     overlayPanel?.orderFrontRegardless()
 }
 
+// MARK: - Foreground mode: the person's own mouse and keyboard
+
+/// How long the person must have left the mouse and keyboard alone before foreground input is sent.
+let personQuietSeconds = 0.8
+/// Input this helper posts reaches the same counter as the person's; anything later than this is theirs.
+let ownInputMargin = 0.15
+var foregroundHeld: [(CGKeyCode, Bool)] = []
+
+/// Whether the last input on this Mac was the person's and is recent. `sinceAny` is seconds since any input,
+/// `sinceOwn` seconds since this helper last posted some.
+func personIsActive(sinceAny: Double, sinceOwn: Double) -> Bool {
+    sinceAny < personQuietSeconds && sinceAny < sinceOwn - ownInputMargin
+}
+
+func personIsActiveNow() -> Bool {
+    guard let any = CGEventType(rawValue: ~0) else { return false }
+    let sinceAny = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)
+    let sinceOwn = lastOwnInput < 0 ? .infinity : ProcessInfo.processInfo.systemUptime - lastOwnInput
+    return personIsActive(sinceAny: sinceAny, sinceOwn: sinceOwn)
+}
+
+/// The person may be working in the very app an act is for; then the act is not sent.
+func leaveAppToPerson(_ app: NSRunningApplication) throws {
+    if appIsFrontmost(app) && personIsActiveNow() { try fail("person_active", "The person is using this app") }
+    lastActHow = "background"
+    let front = NSWorkspace.shared.frontmostApplication
+    actBehind = front.flatMap { $0.processIdentifier == app.processIdentifier ? nil : ActBehind(pid: app.processIdentifier, front: $0) }
+}
+
+/// An act in an app that is not in front, and the app that has to stay there.
+struct ActBehind {
+    var pid: pid_t
+    var front: NSRunningApplication
+    var until = TimeInterval.infinity
+}
+var actBehind: ActBehind?
+
+/// Some apps come to the front by themselves when they are acted on; Safari does when a field of a page gets the focus. The
+/// window the person had in front goes back there, unless the person made the switch with a click or a Command key.
+func keepBehind(_ app: NSRunningApplication) {
+    guard let act = actBehind, app.processIdentifier == act.pid, ProcessInfo.processInfo.systemUptime < act.until, !act.front.isTerminated else { return }
+    func since(_ type: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type) }
+    if since(.leftMouseDown) < 0.6 || since(.flagsChanged) < 0.3 { return }
+    if act.until == .infinity { lastActHow = "brief" }
+    reactivatePrevious(act.front)
+    trace("keepBehind", "pid=\(act.pid)")
+}
+
+func postForeground(_ event: CGEvent?) {
+    event?.post(tap: .cghidEventTap)
+    noteOwnInput()
+}
+
+func rectDictionary(_ rect: CGRect) -> [String: Any] {
+    ["x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)]
+}
+
+func screenInfo() -> [String: Any] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
+    let displays = ids.prefix(Int(count)).map { id -> [String: Any] in
+        var entry = rectDictionary(CGDisplayBounds(id))
+        entry["id"] = Int(id)
+        entry["main"] = CGDisplayIsMain(id) != 0
+        return entry
+    }
+    var info: [String: Any] = ["displays": displays, "front": NSNull()]
+    if let app = NSWorkspace.shared.frontmostApplication {
+        var front = publicApp(app)
+        if let window = focusedWindow(elementApp(app)), let frame = axFrame(window) { front["window"] = rectDictionary(frame) }
+        info["front"] = front
+    }
+    return info
+}
+
+/// The app that would get a click at this point.
+func appAt(_ point: CGPoint) -> NSRunningApplication? {
+    var hit: AXUIElement?
+    let wide = AXUIElementCreateSystemWide()
+    if AXUIElementCopyElementAtPosition(wide, Float(point.x), Float(point.y), &hit) == .success, let hit {
+        if let app = NSRunningApplication(processIdentifier: elementPid(hit)) { return app }
+    }
+    for record in cgWindowList() where cgOnScreen(record) && cgLayer(record) == 0 {
+        guard let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.contains(point) else { continue }
+        if let pid = record[kCGWindowOwnerPID as String] as? pid_t { return NSRunningApplication(processIdentifier: pid) }
+    }
+    return nil
+}
+
+func screenPicture(_ message: [String: Any]) async -> [String: Any] {
+    let place = message["display"] as? [String: Any] ?? [:]
+    let path = text(message["path"]) ?? defaultScreenshotPath()
+    let width = Int(number(place["width"]) ?? 0)
+    let height = Int(number(place["height"]) ?? 0)
+    do {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let id = CGDirectDisplayID(number(place["id"]) ?? 0)
+        guard let display = content.displays.first(where: { $0.displayID == id }), width > 0, height > 0 else {
+            return ["error": "That display is no longer there."]
+        }
+        let config = SCStreamConfiguration()
+        // One pixel per point, so a place in the picture is the same place on the screen.
+        config.width = width
+        config.height = height
+        config.showsCursor = true
+        config.capturesAudio = false
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        guard let data = jpegEncoded(image) else { return ["error": "Could not encode the picture of the screen."] }
+        try data.write(to: URL(fileURLWithPath: path))
+        return ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg"]
+    } catch {
+        return ["error": captureFailure(error)]
+    }
+}
+
+func releaseForegroundKeys() {
+    for (code, _) in foregroundHeld.reversed() {
+        postForeground(CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false))
+    }
+    foregroundHeld.removeAll()
+}
+
+func modifierCodes(_ flags: CGEventFlags) -> [(CGKeyCode, CGEventFlags)] {
+    [(55, .maskCommand), (56, .maskShift), (58, .maskAlternate), (59, .maskControl)].filter { flags.contains($0.1) }
+}
+
+/// Holds the modifiers (and keys) as a person does, runs `body`, and lets them go again.
+func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws -> Void) rethrows {
+    var down = CGEventFlags()
+    defer { releaseForegroundKeys() }
+    for (code, flag) in modifierCodes(flags) {
+        down.insert(flag)
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = down
+        foregroundHeld.append((code, true))
+        postForeground(event)
+    }
+    for code in codes {
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = flags
+        foregroundHeld.append((code, false))
+        postForeground(event)
+    }
+    try body()
+}
+
+func foregroundMouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ flags: CGEventFlags = [], clicks: Int = 1) {
+    let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
+    event?.flags = flags
+    event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+    postForeground(event)
+}
+
+func foregroundType(_ value: String) {
+    for character in value {
+        if stoppedActs.now { return }
+        let code: CGKeyCode? = character == "\n" || character == "\r" ? 36 : (character == "\t" ? 48 : nil)
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: source(), virtualKey: code ?? 0, keyDown: down)
+            if code == nil {
+                var units = Array(String(character).utf16)
+                event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+            }
+            postForeground(event)
+        }
+        pump(0.008)
+    }
+}
+
+/// Whether this key chord would put a character, or the clipboard, into the focused field.
+func writesText(_ flags: CGEventFlags, _ keys: [(String, Int?)]) -> Bool {
+    if flags.contains(.maskCommand) { return keys.contains { $0.0.lowercased() == "v" } }
+    if flags.contains(.maskControl) { return false }
+    return keys.contains { keyGlyph($0.0) != nil }
+}
+
+/// The programs that show macOS's own permission and password windows (src/app-rules.mjs holds the rule).
+let systemPromptBundles: Set<String> = ["com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "com.apple.LocalAuthentication.UIAgent", "com.apple.accessibility.universalAccessAuthWarn", "com.apple.coreservices.uiagent"]
+
+/// Whether such a window is on the screen. It can take the keys without its program being the one in front.
+func systemPromptShows() -> Bool {
+    cgWindowList().contains { record in
+        guard cgOnScreen(record), let pid = record[kCGWindowOwnerPID as String] as? pid_t,
+              let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.width > 60, bounds.height > 60 else { return false }
+        return systemPromptBundles.contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
+    }
+}
+
+/// What this program is called where the person sees it: the name the host gave it, its app's own, or OpenSky Helper.
+let helperName: String = {
+    let given = [ProcessInfo.processInfo.environment["OPENSKY_HELPER_NAME"], text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName")), text(Bundle.main.object(forInfoDictionaryKey: "CFBundleName"))]
+    return given.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty && $0.count <= 60 } ?? "OpenSky Helper"
+}()
+
+func screenInput(_ message: [String: Any]) throws {
+    guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
+    let kind = text(message["kind"]) ?? ""
+    let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
+    let onKeys = kind == "typeText" || kind == "pressKey"
+    if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    if onKeys && systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; nothing was typed.") }
+    // The answer was given for the app that was there a moment ago.
+    let there = onKeys ? NSWorkspace.shared.frontmostApplication : appAt(point)
+    if let expected = text(message["expect"]), there.map(appIdentifier) != expected {
+        try fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
+    }
+    let (eventFlags, keys) = combo(from: message)
+    if kind == "typeText" || (kind == "pressKey" && writesText(eventFlags, keys)) {
+        let focused = there.flatMap(focusedBelongsToApp)
+        try refuseSecureField(focused)
+        if focused == nil && IsSecureEventInputEnabled() { try fail("secure_field", "A password field may have the focus") }
+    }
+    switch kind {
+    case "move":
+        foregroundMouse(.mouseMoved, point, .left)
+    case "click":
+        let (flags, codes) = try resolvedKeys(message)
+        let mapped = buttonKind(text(message["button"]) ?? "left")
+        let count = max(Int(number(message["count"]) ?? 1), 1)
+        let held = min(number(message["duration"]) ?? 0, 10)
+        foregroundMouse(.mouseMoved, point, .left)
+        pump(0.03)
+        holdingKeys(flags, codes) {
+            for click in 1...count where !stoppedActs.now {
+                foregroundMouse(mapped.1, point, mapped.0, flags, clicks: click)
+                hold(max(held, 0.02))
+                foregroundMouse(mapped.2, point, mapped.0, flags, clicks: click)
+                if click < count { pump(0.05) }
+            }
+        }
+    case "drag":
+        let end = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
+        foregroundMouse(.mouseMoved, point, .left)
+        pump(0.05)
+        foregroundMouse(.leftMouseDown, point, .left)
+        pump(0.1)
+        let steps = 16
+        for step in 1...steps {
+            let part = CGFloat(step) / CGFloat(steps)
+            foregroundMouse(.leftMouseDragged, CGPoint(x: point.x + (end.x - point.x) * part, y: point.y + (end.y - point.y) * part), .left)
+            pump(0.012)
+        }
+        pump(0.1)
+        foregroundMouse(.leftMouseUp, end, .left)
+    case "scroll":
+        let direction = text(message["direction"]) ?? "down"
+        let vertical = direction == "up" || direction == "down"
+        let frame = there.flatMap { focusedWindow(elementApp($0)) }.flatMap(axFrame)
+        let span = Double(vertical ? frame?.height ?? 600 : frame?.width ?? 800) * 0.8
+        let pixels = Int32(max(1, min(((number(message["pages"]) ?? 1) * span).rounded(), 100_000)))
+        let signed = direction == "up" || direction == "left" ? pixels : -pixels
+        foregroundMouse(.mouseMoved, point, .left)
+        pump(0.03)
+        let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: vertical ? signed : 0, wheel2: vertical ? 0 : signed, wheel3: 0)
+        event?.location = point
+        postForeground(event)
+    case "typeText":
+        foregroundType(text(message["text"]) ?? "")
+    case "pressKey":
+        let (flags, codes) = try resolvedKeys(message)
+        if codes.isEmpty {
+            for key in keys { foregroundType(keyGlyph(key.0) ?? key.0) }
+            return
+        }
+        holdingKeys(flags, codes) { hold(max(min(number(message["duration"]) ?? 0, 10), 0.02)) }
+    default:
+        try fail("unknown_command", "Unknown screen input \(kind)")
+    }
+}
+
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
+    if message["query"] != nil { keepStagedWindow() }
     switch cmd {
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
@@ -6172,8 +6794,30 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let runningOnly = message["runningOnly"] as? Bool ?? true
         return ["apps": await listApps(runningOnly)]
     case "ensure_app":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let query = text(message["query"]) ?? ""
+        // An act on an app that was read and has quit since says so; it does not open it again.
+        if message["launch"] as? Bool == false, firstRunning(where: { match($0, query) }) == nil {
+            try fail("app_not_running", "\(applicationURL(query)?.deletingPathExtension().lastPathComponent ?? query) is not running, so nothing was done. Reading it again opens it.")
+        }
+        let app = try resolve(query, launch: true)
         return ["app": publicApp(app)]
+    case "identify_app":
+        return ["app": identifyApp(text(message["query"]) ?? "") ?? NSNull()]
+    case "app_icon":
+        return ["png": appIcon(text(message["query"]) ?? "") ?? NSNull()]
+    case "screen_info":
+        return screenInfo()
+    case "person_idle":
+        guard let any = CGEventType(rawValue: ~0) else { return ["seconds": NSNull()] }
+        return ["seconds": CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)]
+    case "screen_app_at":
+        let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
+        return ["app": appAt(point).map(publicApp) ?? NSNull()]
+    case "screen_picture":
+        return await screenPicture(message)
+    case "screen_input":
+        try screenInput(message)
+        return ["ok": true]
     case "lookup_running":
         let query = text(message["query"]) ?? ""
         if let app = firstRunning(where: { match($0, query) }) {
@@ -6386,10 +7030,12 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try click(message, app, try ActionTree.forAction(app))
         return ["ok": true]
     case "drag":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         let pid = app.processIdentifier
         let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
         let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
@@ -6399,6 +7045,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         let tree = try ActionTree.forAction(app)
         let window = try tree.window
         var point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
@@ -6419,32 +7066,41 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                         var aimed = message
                         aimed["x"] = point.x
                         aimed["y"] = point.y
-                        try scrollWheel(aimed, app, tree)
+                        if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
+                            try scrollWheel(aimed, app, tree)
+                        }
                         return ["ok": true]
                     }
                 }
             }
         }
         if try scrollByAccessibility(tree, point, direction, pages) { return ["ok": true] }
-        try scrollWheel(message, app, tree)
+        if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
+            try scrollWheel(message, app, tree)
+        }
         return ["ok": true]
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try typeText(message, app, try ActionTree.forAction(app))
         return ["ok": true]
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try pressKey(message, app)
         return ["ok": true, "targeted": true]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try setValue(message, try ActionTree.forAction(app))
         return ["ok": true]
     case "select_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         return try selectText(message, try ActionTree.forAction(app))
     case "secondary":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
         try secondary(message, try ActionTree.forAction(app))
         return ["ok": true]
     case "clipboard_get":
@@ -6455,7 +7111,11 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "is_loading":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         return ["loading": cheapLoading(app)]
+    case "stop_act":
+        stoppedActs.forget((message["acts"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue })
+        return ["ok": true]
     case "release_keys":
+        releaseForegroundKeys()
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let pids = keyedPids
         keyedPids.removeAll()
@@ -6518,13 +7178,18 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     let handleStarted = spanNowNs()
     var result: [String: Any]? = nil
     var failure: [String: Any]? = nil
+    let asked = (message["id"] as? NSNumber)?.intValue
     do {
+        lastActHow = nil
+        stoppedActs.current = asked
         result = try await handle(message)
+        if let how = lastActHow { result?["how"] = how }
     } catch let error as DriverError {
         failure = ["code": error.code, "message": error.message]
     } catch {
         failure = ["code": "driver_error", "message": error.localizedDescription]
     }
+    if actBehind?.until == .infinity { actBehind?.until = ProcessInfo.processInfo.systemUptime + 1 }
     var timing: [String: Any]? = nil
     if timingReplies || traceCachedOn {
         let handleNs = spanNowNs() - handleStarted
@@ -6552,6 +7217,9 @@ for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTermin
     NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
         invalidateSpotlightCache()
     }
+}
+NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { note in
+    if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { keepBehind(app) }
 }
 NSWorkspace.shared.notificationCenter.addObserver(
     forName: NSWorkspace.didTerminateApplicationNotification,
@@ -6662,6 +7330,7 @@ func armExitSignal(_ sig: Int32) -> DispatchSourceSignal {
 let exitSignals = [armExitSignal(SIGTERM), armExitSignal(SIGINT), armExitSignal(SIGHUP)]
 
 func dispatchLine(_ line: String) {
+    stoppedActs.note(line)
     let receivedUptime = ProcessInfo.processInfo.systemUptime
     CFRunLoopPerformBlock(mainLoop, mainMode) {
         // The generation is read here, on the main thread in arrival order, so a reply

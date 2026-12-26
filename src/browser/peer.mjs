@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 
 const PEER_PY = `
 import ctypes, json, sys
-fd = 3
+fd = 0
 libc = ctypes.CDLL(None, use_errno=True)
 
 def linux():
@@ -44,8 +44,11 @@ json.dump(info, sys.stdout)
 export function readPeer(socket) {
   const fd = socket?._handle?.fd;
   if (typeof fd !== "number" || fd < 0) return { available: false };
+  // On a Mac without Apple's developer tools `python3` is a stand-in that puts their installer on the screen.
+  if (process.platform === "darwin" && !process.env.OPENSKY_PYTHON && spawnSync("/usr/bin/xcode-select", ["-p"], { stdio: "ignore", timeout: 2000 }).status !== 0) return { available: false };
+  // The socket is the child's standard input: under Bun a child started here with a fourth descriptor could later close others of this process.
   const result = spawnSync(process.env.OPENSKY_PYTHON ?? "python3", ["-c", PEER_PY], {
-    stdio: ["ignore", "pipe", "pipe", fd],
+    stdio: [fd, "pipe", "pipe"],
     encoding: "utf8",
     timeout: 2000,
   });

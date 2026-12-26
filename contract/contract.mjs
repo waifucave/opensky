@@ -1034,7 +1034,7 @@ export async function runContract() {
     });
     await assert.rejects(
       () => runtime.agent.browsers.get("extension"),
-      (error) => error.code === "browser_extension_missing" && /Let opensky use this browser too/.test(error.message),
+      (error) => error.code === "browser_extension_missing" && /cua\.getApp\("Google Chrome"\)/.test(error.message),
     );
   });
 

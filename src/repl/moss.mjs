@@ -4,8 +4,9 @@ import * as TEXT from "./text.mjs";
 
 /**
  * The two hosts share one kernel, one set of calls and one text module (text.mjs).
- * MOSS mode: two tools, no approval prompts of its own and no browser surfaces. The host
- * app decides who may call a tool; the confirmation categories in policy.mjs stay as they are.
+ * MOSS mode: two tools, no approval prompts of its own, and the browser attaches (MOSS's
+ * built-in browser, and the person's own through its extension) wired by the session. The host app decides who may call a tool; the
+ * confirmation categories in policy.mjs stay as they are.
  * Codex mode: the plugin's four tools, an approval prompt per app, and a Browsers section.
  */
 
@@ -27,9 +28,19 @@ export function packageVersion() {
   return cachedVersion;
 }
 
-export const MOSS_BROWSER_MESSAGE = "Web pages are not available here yet. This runtime drives native apps on this Mac only.";
+export const MOSS_BROWSER_MESSAGE = "The browser service is not available here. For web pages use another tool.";
+
+export const BROWSER_ONLY_MESSAGE = "Apps can't be used on this system. Work in a tab of MOSS's browser instead: cua.browsers.get(\"builtin\").";
+
+const BROWSER_ONLY_JS_DESCRIPTION = `Run JavaScript that operates web pages for the user through the \`cua\` object: open a browser tab, read its numbered elements, look at a picture of it, then click, type, scroll or fill in fields. There are no native apps here; browser tabs are all there is.
+
+Your code runs as an async module, so \`await\` works at the top level. State reads print on their own. Print anything else with \`nodeRepl.write(value)\`.
+
+Names declared at the top level are kept for later calls; \`js_reset\` or a timeout clears them. A call stops after \`timeout_ms\`, 30 seconds unless you set it, and a timeout restarts the runtime. The first call, and the first after a reset, also returns a guide; read it before acting.`;
 
 export const MOSS_SERVER_INSTRUCTIONS = TEXT.SERVER_INSTRUCTIONS;
+
+export const BROWSER_ONLY_SERVER_INSTRUCTIONS = TEXT.BROWSER_ONLY_SERVER_INSTRUCTIONS;
 
 export const MOSS_JS_DESCRIPTION = TEXT.JS_DESCRIPTION;
 
@@ -89,16 +100,17 @@ export function mossConfirmationFor(level) {
   return level === LEVEL_AUTOMATIC ? automaticConfirmationParagraph() : confirmationParagraph();
 }
 
-export function mossGuide(level) {
-  return TEXT.guideText({ confirmation: mossConfirmationFor(level) });
+export function mossGuide(level, browserOnly = false, access = false, modules = true, extension = true) {
+  return TEXT.guideText({ confirmation: mossConfirmationFor(level), browserOnly, access, modules, extension });
 }
 
 /**
  * The guide for a host: MOSS mode's, or Codex mode's with its own rules and the Browsers section. In MOSS mode `level` picks
- * the short confirmation section ("automatic") or the full one; Codex mode never reads it.
+ * the short confirmation section ("automatic") or the full one; Codex mode never reads it. `browserOnly` (MOSS mode on a
+ * system with no native apps) gives the browser-only guide instead of the apps one; `modules: false` says that js has none.
  */
-export function guideFor(host, { level } = {}) {
-  if (host === HOST_MOSS) return mossGuide(level);
+export function guideFor(host, { level, browserOnly, access, modules, extension } = {}) {
+  if (host === HOST_MOSS) return mossGuide(level, browserOnly === true, access === true, modules !== false, extension !== false);
   return TEXT.guideText({ confirmation: confirmationParagraph(), host: HOST_CODEX });
 }
 
@@ -174,8 +186,21 @@ export function codexTools() {
  * list has what it needs to use `js` well (one server process serves all of them, and only the first call of the day gets the
  * guide in its reply). `level` picks the short ask-first section ("automatic") or the full one.
  */
-export function mossJsDescription(level) {
-  return `${MOSS_JS_DESCRIPTION}\n\n${mossGuide(level)}`;
+export function mossJsDescription(level, browserOnly = false, access = false, modules = true, extension = true) {
+  return `${browserOnly ? BROWSER_ONLY_JS_DESCRIPTION : MOSS_JS_DESCRIPTION}\n\n${mossGuide(level, browserOnly, access, modules, extension)}`;
+}
+
+/**
+ * Whether js gets modules and fetch. A host that has nothing around this process to hold what js may do with files,
+ * programs and the network turns them off with OPENSKY_MODULES=off; js then has the `cua` calls and plain JavaScript.
+ */
+export function modulesEnv(env = process.env) {
+  return String(env.OPENSKY_MODULES ?? "").trim().toLowerCase() !== "off";
+}
+
+/** Whether this process is the browser-only MOSS mode (no native apps), as its environment says. */
+export function browserOnlyEnv(env = process.env) {
+  return env.OPENSKY_BROWSER_ONLY === "1";
 }
 
 /**
@@ -184,19 +209,19 @@ export function mossJsDescription(level) {
  * full text too, for a reader that ignores `_meta`. Each text is held under 8192 characters. Codex mode keeps the shared
  * description alone.
  */
-export function mossDescriptionByLevel() {
+export function mossDescriptionByLevel(browserOnly = browserOnlyEnv(), access = false, modules = modulesEnv(), extension = true) {
   return {
-    [LEVEL_AUTOMATIC]: mossJsDescription(LEVEL_AUTOMATIC),
-    "*": mossJsDescription(),
+    [LEVEL_AUTOMATIC]: mossJsDescription(LEVEL_AUTOMATIC, browserOnly, access, modules, extension),
+    "*": mossJsDescription(undefined, browserOnly, access, modules, extension),
   };
 }
 
-export function mossTools() {
+export function mossTools(browserOnly = browserOnlyEnv(), access = false, modules = modulesEnv(), extension = true) {
   return [
     {
       name: "js",
-      description: mossJsDescription(),
-      _meta: { [DESCRIPTION_BY_LEVEL_META]: mossDescriptionByLevel() },
+      description: mossJsDescription(undefined, browserOnly, access, modules, extension),
+      _meta: { [DESCRIPTION_BY_LEVEL_META]: mossDescriptionByLevel(browserOnly, access, modules, extension) },
       inputSchema: {
         type: "object",
         additionalProperties: false,

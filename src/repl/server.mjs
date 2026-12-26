@@ -1,8 +1,11 @@
 import { register } from "node:module";
+import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, CONNECT_REQUEST, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess, hostTakes } from "../access.mjs";
+import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
-import { HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
+import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
+import { forSystem } from "./text.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
@@ -62,18 +65,27 @@ export function createFrameParser(onMessage) {
   };
 }
 
-export function listedTools(host) {
-  return host === HOST_MOSS ? mossTools() : codexTools();
+export function listedTools(host, browserOnly, access, modules, words, extension = true) {
+  const tools = host === HOST_MOSS ? mossTools(browserOnly, access, modules, extension) : codexTools();
+  return JSON.parse(JSON.stringify(tools), (_, value) => (typeof value === "string" ? forSystem(value, words) : value));
 }
 
-export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host } = {}) {
+export async function attachMcp({ input, output, sky, outputCharLimit, elicit, host, openBrowser, browserOnly, modules, extension, extensionLink, accessWaitMs, freeWatch } = {}) {
   const moss = host === HOST_MOSS;
   let elicitSupported = false;
+  // MOSS mode only: whether the host said it asks the person for access (../access.mjs). Off, nothing is asked.
+  let accessOn = false;
+  // What else that host takes from OpenSky: a browser that can't be used, and a person who is using the app themselves.
+  let takes = {};
   let elicitSeq = 0;
   const elicitWaiters = new Map();
+  /** The calls that run or wait in line, by request id. */
+  const running = new Map();
   let ask = async () => {
     throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
   };
+  /** Whether agents are told of the way through their browser's extension: with a link, once the host said that it takes that up. */
+  const way = () => (extensionLink ? takes.connect === true : extension !== false);
   const session = await createReplSession(sky, {
     host,
     // MOSS mode does the end-of-turn work after every call: held keys go up and a
@@ -85,20 +97,47 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     outputCharLimit,
     tokenLimit: OUTPUT_TOKEN_LIMIT,
     elicit: elicit ?? ((params) => ask(params)),
+    openBrowser,
+    browserOnly: browserOnly === true,
+    modules: modules !== false,
+    askAccess: moss ? async (request) => accessAnswer(await askHost(accessElicitation(request))) : undefined,
+    accessOn: () => accessOn,
+    get extension() { return way(); },
+    extensionLink,
+    hostTakes: (kind) => takes[kind] === true,
+    whenFree: (who) => watch.start(who),
+    acted: (session, id) => watch.stop(session, id),
+    accessWaitMs,
   });
   let framing = "content-length";
   const finishedTurns = new Set();
+  const watch = createFreeWatch({
+    ...freeWatch,
+    idle: () => sky.backend.personIdle(),
+    tell: ({ id, name, session: who, through }) => send({ jsonrpc: "2.0", method: FREE_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, id, name, session: who, ...(through ? { through: true } : {}) } } } }),
+  });
+  // The person's browser connects only after the host opened the door for it, which it does once the person asked for that. The host
+  // hears of every change, and once at the beginning.
+  const connection = (hello = extensionLink.hello) => ({ version: ACCESS_VERSION, open: extensionLink.server?.listening === true, connected: Boolean(hello), extension: hello?.extensionVersion ?? null, browser: hello?.browser ?? null });
+  const noticeOf = (hello) => {
+    if (takes.connect) send({ jsonrpc: "2.0", method: CONNECTED_NOTICE, params: { _meta: { [ACCESS_META]: connection(hello) } } });
+  };
+  extensionLink?.onHello(noticeOf);
+  extensionLink?.onRelease(() => noticeOf(null));
   sky.overlay = sky.overlay ?? { active: false };
   const send = (message) => output.write(encodeMessage(message, framing));
+  function askHost(params) {
+    const id = elicitSeq++;
+    return new Promise((resolve) => {
+      elicitWaiters.set(id, resolve);
+      send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
+    });
+  }
   ask = async (params) => {
     if (!elicitSupported) {
       throw new Error("nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation");
     }
-    const id = elicitSeq++;
-    const response = await new Promise((resolve) => {
-      elicitWaiters.set(id, resolve);
-      send({ jsonrpc: "2.0", id, method: "elicitation/create", params });
-    });
+    const response = await askHost(params);
     const failure = elicitationOutcome(response, params?._meta?.tool_params_display?.[0]?.value);
     if (failure) throw failure;
     return true;
@@ -126,27 +165,52 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       resolve(message);
       return;
     }
-    if (message.method === "notifications/initialized" || message.method === "notifications/cancelled") return;
+    if (message.method === "notifications/initialized") {
+      if (extensionLink) noticeOf(extensionLink.hello);
+      return;
+    }
+    if (message.method === "notifications/cancelled") {
+      // The person pressed Stop, or the host gave the call up: it ends here, whatever its script is doing.
+      running.get(message.params?.requestId)?.abort();
+      return;
+    }
     if (message.method === "initialize") {
       elicitSupported = !moss && Boolean(message.params?.capabilities?.elicitation);
+      accessOn = moss && hostAsksForAccess(message.params?.capabilities);
+      takes = accessOn ? hostTakes(message.params?.capabilities) : {};
       send({
         jsonrpc: "2.0",
         id: message.id,
         result: {
           protocolVersion: "2025-06-18",
-          capabilities: { tools: { listChanged: true } },
+          // To a host that asks the person, OpenSky says that it will ask, and whether js has modules: so the host
+          // never takes a silent OpenSky for one that asks.
+          capabilities: { tools: { listChanged: true }, ...(accessOn ? { experimental: { [ACCESS_META]: { version: ACCESS_VERSION, modules: modules !== false } } } : {}) },
           serverInfo: { name: "opensky", version: packageVersion() },
-          instructions: moss ? MOSS_SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS,
+          instructions: forSystem(moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS, sky.backend?.words),
         },
       });
       return;
     }
+    if (message.method === CONNECT_REQUEST && extensionLink && takes.connect) {
+      if (message.params?.open === true) await extensionLink.listen();
+      else await extensionLink.close();
+      send({ jsonrpc: "2.0", id: message.id, result: connection() });
+      return;
+    }
     if (message.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host) } });
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: listedTools(host, browserOnly === true, accessOn, modules !== false, sky.backend?.words, way()) } });
       return;
     }
     if (message.method === "ping") {
       send({ jsonrpc: "2.0", id: message.id, result: {} });
+      return;
+    }
+    // The host shows an app by its own icon beside its question (../access.mjs); an icon that can't be had is none.
+    if (accessOn && message.method === ICON_REQUEST) {
+      const id = message.params?.id;
+      const png = typeof id === "string" && id !== "" && id.length <= 512 ? await sky.appIcon(id).catch(() => null) : null;
+      send({ jsonrpc: "2.0", id: message.id, result: { png } });
       return;
     }
     if (message.method === "resources/list") {
@@ -164,8 +228,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
         if (name === "js" || name === "js_reset" || (!moss && (name === "turn_ended" || name === "js_add_node_module_dir"))) {
           validateToolArgs(name, args);
         }
-        const result = await callTool(name, args, message);
-        send({ jsonrpc: "2.0", id: message.id, result });
+        const stop = new AbortController();
+        running.set(message.id, stop);
+        const result = await callTool(name, args, message, stop.signal).finally(() => running.delete(message.id));
+        // Nobody waits for the answer to a call that was given up.
+        if (!stop.signal.aborted) send({ jsonrpc: "2.0", id: message.id, result });
       } catch (error) {
         if (error instanceof InvalidParams || error?.rpcCode === -32602) {
           send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error.message } });
@@ -184,7 +251,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     }
   }
 
-  async function callTool(name, args, message) {
+  async function callTool(name, args, message, signal) {
     if (moss && name !== "js" && name !== "js_reset") {
       return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
     }
@@ -205,12 +272,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           meta: callMeta,
         }));
       }
-      sky.currentCallMeta = callMeta;
       const evaluated = await session.eval(args.code, {
         timeoutMs: args.timeout_ms,
         meta: callMeta,
+        signal,
       });
-      sky.currentCallMeta = null;
       if (!moss && (evaluated.touched.apps.length || evaluated.touched.browsers.length)) {
         await sky.setOverlay?.(true);
       }
@@ -265,6 +331,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
 
   let closing = null;
   async function shutdown() {
+    watch.close();
     // Let go of held keys and restore the clipboard, then stop the runtime.
     closing ??= (async () => {
       try {
@@ -281,19 +348,27 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     session,
     shutdown,
     close() {
+      watch.close();
       session.close();
     },
   };
 }
 
-export async function serveStdio(sky, { host } = {}) {
-  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host });
+export async function serveStdio(sky, { host, browserOnly, modules } = {}) {
+  let extensionLink;
+  if (host === HOST_MOSS) {
+    // A host may ship without these files: apps and its own browser still work.
+    const client = await import("../browser/extension-client.mjs").catch(() => null);
+    if (client) extensionLink = new client.ExtensionClient({ socketPath: process.env.OPENSKY_BROWSER_SOCKET });
+  }
+  const attached = await attachMcp({ input: process.stdin, output: process.stdout, sky, host, browserOnly, modules, extensionLink });
   if (host === HOST_MOSS) {
     let stopping = false;
     const stop = async () => {
       if (stopping) return;
       stopping = true;
       await attached.shutdown();
+      await extensionLink?.close().catch(() => {});
       try {
         await sky.backend?.close?.();
       } catch {

@@ -201,7 +201,7 @@ test("a timeout resets the kernel and the next cell shows the docs again", async
   assert.equal(timed.errorCode, "execution_timeout");
   const next = await session.eval("nodeRepl.write(String(typeof marker))");
   assert.equal(next.text, "undefined");
-  assert.match(next.intro, /## OpenSky on this Mac/);
+  assert.match(next.intro, /## Apps on this Mac/);
   } finally {
     await session.close();
   }
@@ -237,7 +237,7 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
   const session = await createReplSession(sky(), { elicit: async () => true });
   try {
     const intro = await session.eval("nodeRepl.write('ready')");
-    assert.match(intro.intro, /## OpenSky on this Mac/);
+    assert.match(intro.intro, /## Apps on this Mac/);
     assert.match(intro.intro, /### Finding apps/);
     assert.match(intro.intro, /### Acting/);
     assert.match(intro.intro, /Browsers are not available in a js call yet/);
@@ -264,10 +264,20 @@ test("cell output keeps stacks, skips truncation, and honors emit false", async 
       const hidden = await session.eval("globalThis.__sig = 1; nodeRepl.write(String(Object.getOwnPropertyNames(globalThis).includes('cua') && Object.getOwnPropertyNames(globalThis).includes('__sig') && !Object.getOwnPropertyNames(globalThis).includes('revive')))");
       assert.equal(hidden.text, "true");
     } else {
-      const placed = await session.eval("globalThis.__sig = 1; globalThis.__shape = 2; globalThis.__err = 3; globalThis.__try = 4; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write(String(names.indexOf('cua') < names.indexOf('__sig') && names.indexOf('__sig') < names.indexOf('global') && names.includes('revive') === false))");
-      assert.equal(placed.text, "true");
-      const later = await session.eval("globalThis.__later = 1; const names = Object.getOwnPropertyNames(globalThis); nodeRepl.write([names.indexOf('agent') < names.indexOf('cua'), names.indexOf('cua') < names.indexOf('__sig'), names.indexOf('__sig') < names.indexOf('__later'), names.indexOf('__later') < names.indexOf('global')].join('|'))");
-      assert.equal(later.text, "true|true|true|true");
+      // What a call adds stands together, in the order it was added, and nothing of the kernel's own is moved or added by it. Where that
+      // group stands is Node's: Node 22 lists it before `global`, Node 26 after the last of the kernel's names.
+      const kernels = names.text.split(",");
+      const added = ["__sig", "__shape", "__err", "__try", "__later"];
+      await session.eval("globalThis.__sig = 1; globalThis.__shape = 2; globalThis.__err = 3; globalThis.__try = 4;");
+      const listed = (await session.eval("globalThis.__later = 1; nodeRepl.write(Object.getOwnPropertyNames(globalThis).join(','))")).text.split(",");
+      const before = [...kernels.slice(0, kernels.indexOf("global")), ...added, ...kernels.slice(kernels.indexOf("global"))];
+      const last = [...kernels, ...added];
+      const node = Number(process.versions.node.split(".")[0]);
+      if (node <= 22) assert.deepEqual(listed, before);
+      else if (node >= 26) assert.deepEqual(listed, last);
+      else assert.deepEqual(listed, listed.at(-1) === "__later" ? last : before);
+      assert.equal(kernels.includes("revive"), false);
+      assert.ok(kernels.indexOf("agent") < kernels.indexOf("cua"));
     }
     const realm = await session.eval("const realmApp = await cua.getApp('Notes'); const state = await cua.getState(); nodeRepl.write([realmApp.click instanceof Function, state.browsers instanceof Array, state.apps instanceof Array, state.browsers[0].tabs instanceof Array, state.browsers[0].tabs.length].join('|'))");
     assert.equal(realm.text, "true|true|true|true|0");

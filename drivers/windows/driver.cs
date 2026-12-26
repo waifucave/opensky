@@ -1,0 +1,1099 @@
+// OpenSky's Windows driver. JSON lines on stdin and stdout. Loaded by driver.ps1 into Windows PowerShell,
+// so this file stays within C# 5.
+//
+// An act on an attached app goes through UI Automation, or a message to the control's own window, and leaves the
+// person's pointer, keyboard and front window alone. Only when the app offers neither does it come to the front and
+// use the real pointer and keyboard. Every reply to an act says which it was: "background", "foreground", or "brief"
+// when the app came to the front by itself for a moment and the person's window was put back.
+
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Automation.Text;
+using Forms = System.Windows.Forms;
+
+namespace OpenSky {
+  public class DriverError : Exception {
+    public readonly string Code;
+    public DriverError(string code, string message) : base(message) { Code = code; }
+  }
+
+  static class Native {
+    public delegate bool EnumProc(IntPtr hwnd, IntPtr data);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int Width, Height; }
+    [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IShellItemImageFactory { [PreserveSig] int GetImage(SIZE size, int flags, out IntPtr bitmap); }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    public static extern void SHCreateItemFromParsingName(string path, IntPtr context, ref Guid id, [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory item);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr item);
+    [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+    [StructLayout(LayoutKind.Sequential)] public struct GUITHREADINFO {
+      public int cbSize; public int flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx, dy; public int mouseData; public uint dwFlags, time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] public struct UNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public UNION u; }
+
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc, IntPtr data);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc proc, IntPtr data);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder text, int max);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr RealChildWindowFromPoint(IntPtr parent, POINT point);
+    [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+    [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+    [DllImport("user32.dll")] public static extern short VkKeyScan(char ch);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] public static extern int DwmGetWindowRect(IntPtr hwnd, int attribute, out RECT value, int size);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder id);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref uint size);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr ShellExecute(IntPtr owner, string verb, string file, string args, string folder, int show);
+  }
+
+  class AppInfo {
+    public string Id, Name, Path;
+    public uint Pid;
+    public IntPtr Window;
+    public string Title;
+  }
+
+  class Installed { public string Id, Name, Target, Launch; }
+
+  class Published {
+    public AutomationElement Element;
+    public string Role;
+    public System.Windows.Rect Bounds;
+    public bool Secure;
+    public List<string> Actions;
+  }
+
+  public static class Driver {
+    static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 200 };
+    const int MaxNodes = 2500;
+    const int PersonQuietMs = 800;
+    const int OwnInputMarginMs = 150;
+    static int lastOwnInput;
+    static bool ownInputSent;
+    static readonly List<ushort> heldKeys = new List<ushort>();
+    static readonly Dictionary<string, List<Published>> published = new Dictionary<string, List<Published>>();
+    // The field a click chose in an app that is not in front, where typing then goes.
+    static readonly Dictionary<string, AutomationElement> chosen = new Dictionary<string, AutomationElement>();
+    static List<Installed> installed;
+    static DateTime installedAt;
+
+    public static void Run() {
+      var thread = new Thread(Loop);
+      thread.SetApartmentState(ApartmentState.STA);
+      thread.Start();
+      thread.Join();
+    }
+
+    static void Loop() {
+      try { Native.SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
+      var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+      var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+      var lines = new BlockingCollection<string>();
+      new Thread(() => {
+        string read;
+        while ((read = input.ReadLine()) != null) { if (read.Trim().Length > 0) { NoteStopped(read); lines.Add(read); } }
+        lines.CompleteAdding();
+      }) { IsBackground = true }.Start();
+      foreach (var line in lines.GetConsumingEnumerable()) {
+        object id = null;
+        var reply = new Dictionary<string, object>();
+        try {
+          var message = (Dictionary<string, object>)Json.DeserializeObject(line);
+          message.TryGetValue("id", out id);
+          currentAct = id == null ? -1 : Convert.ToInt32(id);
+          reply["result"] = Handle(message);
+          reply["ok"] = true;
+        } catch (Exception raw) {
+          var error = raw is System.Reflection.TargetInvocationException && raw.InnerException != null ? raw.InnerException : raw;
+          var known = error as DriverError;
+          reply["ok"] = false;
+          if (error is ElementNotAvailableException) known = new DriverError("element_not_found", "That element is gone. Read the app's state again.");
+          reply["error"] = Map("code", known != null ? known.Code : "driver_error", "message", known != null ? known.Message : error.GetType().Name + ": " + error.Message);
+        }
+        reply["id"] = id;
+        output.WriteLine(Json.Serialize(reply));
+      }
+    }
+
+    // The acts whose call was stopped, by request id. The lines are read on a thread of their own, since a held key or a long text
+    // keeps this one busy for seconds.
+    static readonly HashSet<int> stoppedActs = new HashSet<int>();
+    static int currentAct = -1;
+
+    static IEnumerable<int> ActsOf(Dictionary<string, object> message) {
+      object acts; if (!message.TryGetValue("acts", out acts) || acts == null) yield break;
+      foreach (var act in (IEnumerable)acts) yield return Convert.ToInt32(act);
+    }
+
+    static void NoteStopped(string line) {
+      if (!line.Contains("\"stop_act\"")) return;
+      Dictionary<string, object> message;
+      try { message = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(line); } catch (ArgumentException) { return; }
+      if (Text(message, "cmd") != "stop_act") return;
+      lock (stoppedActs) stoppedActs.UnionWith(ActsOf(message));
+    }
+
+    static bool Stopped() { lock (stoppedActs) return stoppedActs.Contains(currentAct); }
+
+    /// Holds a key or a button for this long, or until its call is stopped.
+    static void Hold(int ms) {
+      int since = Environment.TickCount;
+      while (!Stopped()) { int left = ms - MsSince(since); if (left <= 0) return; Thread.Sleep(Math.Min(left, 50)); }
+    }
+
+    // ---- small helpers
+
+    static Dictionary<string, object> Map(params object[] pairs) {
+      var map = new Dictionary<string, object>();
+      for (int i = 0; i < pairs.Length; i += 2) map[(string)pairs[i]] = pairs[i + 1];
+      return map;
+    }
+    static string Text(Dictionary<string, object> message, string key) { object value; return message.TryGetValue(key, out value) && value != null ? value.ToString() : ""; }
+    static bool Has(Dictionary<string, object> message, string key) { object value; return message.TryGetValue(key, out value) && value != null; }
+    static double Number(Dictionary<string, object> message, string key, double fallback) { object value; return message.TryGetValue(key, out value) && value != null ? Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture) : fallback; }
+    static bool Same(string a, string b) { return !string.IsNullOrEmpty(a) && string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+    static string WindowText(IntPtr hwnd) { var text = new StringBuilder(512); Native.GetWindowText(hwnd, text, text.Capacity); return text.ToString(); }
+    static string WindowClass(IntPtr hwnd) { var text = new StringBuilder(256); Native.GetClassName(hwnd, text, text.Capacity); return text.ToString(); }
+    static uint PidOf(IntPtr hwnd) { uint pid; Native.GetWindowThreadProcessId(hwnd, out pid); return pid; }
+
+    // ---- which app a window belongs to
+
+    static bool Cloaked(IntPtr hwnd) { int value; return Native.DwmGetWindowAttribute(hwnd, 14, out value, 4) == 0 && value != 0; }
+
+    static bool IsAppWindow(IntPtr hwnd) {
+      if (!Native.IsWindowVisible(hwnd) || Cloaked(hwnd)) return false;
+      if ((Native.GetWindowLong(hwnd, -20) & 0x80) != 0) return false; // tool window
+      var name = WindowClass(hwnd);
+      if (name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd") return false;
+      return WindowText(hwnd).Length > 0;
+    }
+
+    static string ExePath(uint pid) {
+      var handle = Native.OpenProcess(0x1000, false, pid);
+      if (handle == IntPtr.Zero) return "";
+      try {
+        var text = new StringBuilder(1024); uint size = 1024;
+        return Native.QueryFullProcessImageName(handle, 0, text, ref size) ? text.ToString() : "";
+      } finally { Native.CloseHandle(handle); }
+    }
+
+    // One identifier per app: its app user model id when it is a packaged app, else its program's file name.
+    static string PackagedId(uint pid) {
+      var handle = Native.OpenProcess(0x1000, false, pid);
+      if (handle == IntPtr.Zero) return "";
+      try {
+        var text = new StringBuilder(256); uint length = 256;
+        return Native.GetApplicationUserModelId(handle, ref length, text) == 0 ? text.ToString() : "";
+      } catch (EntryPointNotFoundException) { return ""; } finally { Native.CloseHandle(handle); }
+    }
+
+    static AppInfo AppOf(IntPtr hwnd) {
+      uint pid = PidOf(hwnd);
+      if (WindowClass(hwnd) == "ApplicationFrameWindow") {
+        uint frame = pid;
+        Native.EnumChildWindows(hwnd, (child, data) => { uint inner = PidOf(child); if (inner != frame) { pid = inner; return false; } return true; }, IntPtr.Zero);
+      }
+      var path = ExePath(pid);
+      var packaged = PackagedId(pid);
+      var name = "";
+      if (path.Length > 0) {
+        try { name = (FileVersionInfo.GetVersionInfo(path).FileDescription ?? "").Trim(); } catch (FileNotFoundException) { }
+        if (name.Length == 0) name = Path.GetFileNameWithoutExtension(path);
+      }
+      var id = packaged.Length > 0 ? packaged : path.Length > 0 ? Path.GetFileName(path).ToLowerInvariant() : "pid:" + pid;
+      return new AppInfo { Id = id, Name = name.Length > 0 ? name : WindowText(hwnd), Path = path, Pid = pid, Window = hwnd, Title = WindowText(hwnd) };
+    }
+
+    // Front to back.
+    static List<AppInfo> Windows() {
+      var found = new List<AppInfo>();
+      Native.EnumWindows((hwnd, data) => { if (IsAppWindow(hwnd)) found.Add(AppOf(hwnd)); return true; }, IntPtr.Zero);
+      return found;
+    }
+
+    static Dictionary<string, object> Public(AppInfo app) {
+      return Map("id", app.Id, "displayName", app.Name, "path", app.Path, "isRunning", true, "pid", (int)app.Pid);
+    }
+
+    static bool Means(AppInfo app, string query) {
+      var bare = Path.GetFileNameWithoutExtension(app.Path);
+      return Same(app.Id, query) || Same(app.Name, query) || Same(app.Path, query) || Same(bare, query) || Same(app.Title, query);
+    }
+
+    static AppInfo Running(string query) {
+      var windows = Windows();
+      var front = Native.GetForegroundWindow();
+      return windows.FirstOrDefault(a => a.Window == front && Means(a, query))
+        ?? windows.FirstOrDefault(a => Means(a, query) && !Native.IsIconic(a.Window))
+        ?? windows.FirstOrDefault(a => Means(a, query));
+    }
+
+    // Everything in the Start menu's app list, by the name the person sees.
+    static List<Installed> InstalledApps() {
+      if (installed != null && (DateTime.UtcNow - installedAt).TotalSeconds < 60) return installed;
+      var found = new List<Installed>();
+      try {
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+        foreach (dynamic item in shell.NameSpace("shell:AppsFolder").Items()) {
+          string name = item.Name, path = item.Path, target = "";
+          try { target = (string)item.ExtendedProperty("System.Link.TargetParsingPath") ?? ""; } catch (Exception) { }
+          var program = target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? target : path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? path : "";
+          found.Add(new Installed { Name = name, Target = program, Launch = path, Id = program.Length > 0 ? Path.GetFileName(program).ToLowerInvariant() : path });
+        }
+      } catch (Exception) { }
+      installed = found; installedAt = DateTime.UtcNow;
+      return found;
+    }
+
+    static string Full(string path) { try { return Path.GetFullPath(path); } catch (Exception) { return ""; } }
+
+    static Installed Known(string query) {
+      if (query.IndexOf('\\') >= 0 || query.IndexOf('/') >= 0) {
+        var full = Full(query);
+        if (!full.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(full)) return null;
+        var name = "";
+        try { name = (FileVersionInfo.GetVersionInfo(full).FileDescription ?? "").Trim(); } catch (Exception) { }
+        return new Installed { Id = Path.GetFileName(full).ToLowerInvariant(), Name = name.Length > 0 ? name : Path.GetFileNameWithoutExtension(full), Target = full, Launch = full };
+      }
+      var listed = InstalledApps().FirstOrDefault(a => Same(a.Name, query) || Same(a.Id, query) || Same(a.Launch, query) || Same(Path.GetFileNameWithoutExtension(a.Target), query));
+      if (listed != null) return listed;
+      var file = query.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? query : query + ".exe";
+      foreach (var folder in new[] { Environment.SystemDirectory, Environment.GetFolderPath(Environment.SpecialFolder.Windows) }) {
+        var candidate = Path.Combine(folder, Path.GetFileName(file));
+        if (File.Exists(candidate)) return Known(candidate);
+      }
+      using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + Path.GetFileName(file))) {
+        var path = key == null ? null : key.GetValue(null) as string;
+        if (path != null && File.Exists(path.Trim('"'))) return Known(path.Trim('"'));
+      }
+      return null;
+    }
+
+    static bool IsRunning(string query) {
+      if (Running(query) != null) return true;
+      var known = Known(query);
+      return known != null && Running(known.Id) != null;
+    }
+
+    static AppInfo Resolve(string query, bool launch) {
+      var app = Running(query);
+      if (app != null) return app;
+      var known = Known(query);
+      if (known != null) { app = Running(known.Id); if (app != null) return app; }
+      if (!launch) throw new DriverError("app_not_found", "No running app matches " + query);
+      if (known == null) throw new DriverError("app_not_found", "No app matches " + query);
+      var before = Native.GetForegroundWindow();
+      var file = known.Target.Length > 0 ? known.Target : "shell:AppsFolder\\" + known.Launch;
+      // Shown without being activated; an app that comes forward by itself is put behind the person's window again.
+      if ((long)Native.ShellExecute(IntPtr.Zero, "open", file, null, null, 4) <= 32) throw new DriverError("launch_failed", known.Name + " did not start");
+      var deadline = DateTime.UtcNow.AddSeconds(10);
+      while (DateTime.UtcNow < deadline) {
+        Thread.Sleep(100);
+        app = Running(known.Id);
+        if (app == null) continue;
+        Thread.Sleep(300);
+        if (before != IntPtr.Zero && Native.GetForegroundWindow() == app.Window && before != app.Window) ToFront(before);
+        return Running(known.Id) ?? app;
+      }
+      throw new DriverError("launch_failed", "Started " + known.Name + " but no window appeared");
+    }
+
+    static object Identify(string query) {
+      var app = Running(query);
+      if (app != null) return Public(app);
+      var known = Known(query);
+      if (known == null) return null;
+      app = Running(known.Id);
+      if (app != null) return Public(app);
+      return Map("id", known.Id, "displayName", known.Name, "path", known.Target, "isRunning", false);
+    }
+
+    // The app's own icon as a small PNG in base64, as Windows shows it in the Start menu; null where there is none.
+    static string AppIcon(string query) {
+      var known = Known(query);
+      var running = known == null ? Running(query) : null;
+      if (running != null) known = Known(running.Path);
+      if (known == null) return null;
+      foreach (var place in new[] { "shell:AppsFolder\\" + known.Launch, known.Target }) {
+        if (place.Length == 0) continue;
+        var bitmap = IntPtr.Zero;
+        try {
+          var id = typeof(Native.IShellItemImageFactory).GUID;
+          Native.IShellItemImageFactory item;
+          Native.SHCreateItemFromParsingName(place, IntPtr.Zero, ref id, out item);
+          if (item.GetImage(new Native.SIZE { Width = 64, Height = 64 }, 4, out bitmap) != 0) continue; // 4: the icon alone, never a picture of a file
+          using (var flat = Image.FromHbitmap(bitmap)) {
+            var bits = flat.LockBits(new Rectangle(0, 0, flat.Width, flat.Height), ImageLockMode.ReadOnly, flat.PixelFormat);
+            try {
+              // The bitmap's fourth byte is its transparency, which FromHbitmap keeps and leaves unnamed.
+              using (var whole = Image.GetPixelFormatSize(flat.PixelFormat) == 32 ? new Bitmap(flat.Width, flat.Height, bits.Stride, PixelFormat.Format32bppPArgb, bits.Scan0) : new Bitmap(flat))
+              using (var clear = whole.Clone(new Rectangle(0, 0, whole.Width, whole.Height), PixelFormat.Format32bppArgb))
+              using (var png = new MemoryStream()) {
+                clear.Save(png, ImageFormat.Png);
+                if (png.Length <= 48 * 1024) return Convert.ToBase64String(png.ToArray());
+              }
+            } finally { flat.UnlockBits(bits); }
+          }
+        } catch (Exception) { } finally { if (bitmap != IntPtr.Zero) Native.DeleteObject(bitmap); }
+      }
+      return null;
+    }
+
+    static object ListApps() {
+      var apps = new List<object>();
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var app in Windows()) if (seen.Add(app.Id)) apps.Add(Public(app));
+      foreach (var item in InstalledApps()) if (seen.Add(item.Id)) apps.Add(Map("id", item.Id, "displayName", item.Name, "path", item.Target, "isRunning", false));
+      return apps;
+    }
+
+    // ---- reading
+
+    static System.Windows.Rect Frame(IntPtr hwnd) {
+      Native.RECT rect;
+      if (Native.DwmGetWindowRect(hwnd, 9, out rect, 16) != 0) Native.GetWindowRect(hwnd, out rect);
+      return new System.Windows.Rect(rect.Left, rect.Top, Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top));
+    }
+
+    static CacheRequest ReadRequest() {
+      var request = new CacheRequest { TreeScope = TreeScope.Element | TreeScope.Descendants, TreeFilter = Automation.ControlViewCondition, AutomationElementMode = AutomationElementMode.Full };
+      foreach (var property in new[] {
+        AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty, AutomationElement.IsEnabledProperty,
+        AutomationElement.IsPasswordProperty, AutomationElement.HasKeyboardFocusProperty, AutomationElement.AutomationIdProperty, AutomationElement.HelpTextProperty,
+        AutomationElement.IsInvokePatternAvailableProperty, AutomationElement.IsTogglePatternAvailableProperty, AutomationElement.IsSelectionItemPatternAvailableProperty,
+        AutomationElement.IsExpandCollapsePatternAvailableProperty, AutomationElement.IsScrollItemPatternAvailableProperty, AutomationElement.IsRangeValuePatternAvailableProperty,
+        AutomationElement.IsValuePatternAvailableProperty, AutomationElement.IsTextPatternAvailableProperty,
+        ValuePattern.ValueProperty, ValuePattern.IsReadOnlyProperty, TogglePattern.ToggleStateProperty, SelectionItemPattern.IsSelectedProperty,
+        ExpandCollapsePattern.ExpandCollapseStateProperty, RangeValuePattern.ValueProperty,
+      }) request.Add(property);
+      return request;
+    }
+
+    static T Cached<T>(AutomationElement element, AutomationProperty property, T fallback) {
+      var value = element.GetCachedPropertyValue(property, true);
+      return value is T ? (T)value : fallback;
+    }
+
+    static string RoleOf(AutomationElement element) {
+      var type = Cached<ControlType>(element, AutomationElement.ControlTypeProperty, null);
+      if (type == null) return "element";
+      if (type == ControlType.Edit) return "text field";
+      if (type == ControlType.Document) return "document";
+      if (type == ControlType.Hyperlink) return "link";
+      return type.ProgrammaticName.Replace("ControlType.", "");
+    }
+
+    static List<string> ActionsOf(AutomationElement element) {
+      var names = new List<string>();
+      if (Cached(element, AutomationElement.IsInvokePatternAvailableProperty, false)) names.Add("press");
+      if (Cached(element, AutomationElement.IsTogglePatternAvailableProperty, false)) names.Add("toggle");
+      if (Cached(element, AutomationElement.IsSelectionItemPatternAvailableProperty, false)) names.Add("select");
+      if (Cached(element, AutomationElement.IsExpandCollapsePatternAvailableProperty, false)) {
+        var state = Cached(element, ExpandCollapsePattern.ExpandCollapseStateProperty, ExpandCollapseState.LeafNode);
+        if (state == ExpandCollapseState.Expanded) names.Add("collapse"); else if (state != ExpandCollapseState.LeafNode) names.Add("expand");
+      }
+      if (Cached(element, AutomationElement.IsRangeValuePatternAvailableProperty, false)) { names.Add("increment"); names.Add("decrement"); }
+      if (Cached(element, AutomationElement.IsScrollItemPatternAvailableProperty, false)) names.Add("scroll to visible");
+      return names;
+    }
+
+    static string TextOf(AutomationElement element) {
+      object pattern;
+      try {
+        if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) return ((ValuePattern)pattern).Current.Value ?? "";
+        if (element.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return ((TextPattern)pattern).DocumentRange.GetText(8000) ?? "";
+      } catch (InvalidOperationException) { }
+      return null;
+    }
+
+    // Whether a web page is somewhere below an element. A browser's tabs, New Tab and address field are listed before the page, which can be
+    // longer than a list may be.
+    static bool HoldsPage(AutomationElement element) {
+      if (Cached(element, AutomationElement.AutomationIdProperty, "") == "RootWebArea") return true;
+      foreach (AutomationElement child in element.CachedChildren) if (HoldsPage(child)) return true;
+      return false;
+    }
+
+    static object Tree(AppInfo app) {
+      var frame = Frame(app.Window);
+      var root = AutomationElement.FromHandle(app.Window).GetUpdatedCache(ReadRequest());
+      var nodes = new List<object>();
+      var elements = new List<Published>();
+      int focused = -1;
+      Action<AutomationElement, int, int, bool> walk = null;
+      walk = (element, depth, parent, page) => {
+        if (nodes.Count >= MaxNodes || depth > 120) return;
+        int index = nodes.Count;
+        var bounds = Cached(element, AutomationElement.BoundingRectangleProperty, System.Windows.Rect.Empty);
+        if (bounds.IsEmpty || double.IsInfinity(bounds.X)) bounds = new System.Windows.Rect(frame.X, frame.Y, 0, 0);
+        var secure = Cached(element, AutomationElement.IsPasswordProperty, false);
+        var role = RoleOf(element);
+        var actions = ActionsOf(element);
+        var states = new List<string>();
+        if (!Cached(element, AutomationElement.IsEnabledProperty, true)) states.Add("disabled");
+        if (Cached(element, SelectionItemPattern.IsSelectedProperty, false)) states.Add("selected");
+        if (Cached(element, TogglePattern.ToggleStateProperty, ToggleState.Off) == ToggleState.On) states.Add("selected");
+        if (Cached(element, ExpandCollapsePattern.ExpandCollapseStateProperty, ExpandCollapseState.LeafNode) == ExpandCollapseState.Expanded) states.Add("expanded");
+        object value = null;
+        // What is in a password field is never read, not even as dots.
+        if (!secure) {
+          if (Cached(element, AutomationElement.IsValuePatternAvailableProperty, false)) {
+            value = Cached(element, ValuePattern.ValueProperty, "");
+            if (!Cached(element, ValuePattern.IsReadOnlyProperty, true)) states.Add("settable");
+          } else if (role == "document" || role == "text field") value = TextOf(element);
+          else if (Cached(element, AutomationElement.IsRangeValuePatternAvailableProperty, false)) value = Cached(element, RangeValuePattern.ValueProperty, 0.0).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        if (Cached(element, AutomationElement.HasKeyboardFocusProperty, false)) focused = index;
+        nodes.Add(Map("index", index, "role", role, "name", Cached(element, AutomationElement.NameProperty, ""), "value", value,
+          "description", secure ? "password field, filled in by the person" : "", "help", Cached(element, AutomationElement.HelpTextProperty, ""),
+          "identifier", Cached(element, AutomationElement.AutomationIdProperty, ""),
+          "bounds", Map("x", (int)(bounds.X - frame.X), "y", (int)(bounds.Y - frame.Y), "width", (int)bounds.Width, "height", (int)bounds.Height),
+          "actions", actions, "states", states, "depth", depth, "parentIndex", parent < 0 ? (object)null : parent));
+        elements.Add(new Published { Element = element, Role = role, Bounds = bounds, Secure = secure, Actions = actions });
+        // Within the page the order is its own.
+        bool inPage = page || Cached(element, AutomationElement.AutomationIdProperty, "") == "RootWebArea";
+        var children = element.CachedChildren.Cast<AutomationElement>();
+        foreach (var child in inPage ? children : children.OrderBy(item => HoldsPage(item) ? 1 : 0).ToList()) walk(child, depth + 1, index, inPage);
+      };
+      walk(root, 0, -1, false);
+      published[app.Id] = elements;
+      return Map("app", app.Id, "pid", (int)app.Pid, "windowTitle", app.Title, "focusedIndex", focused < 0 ? (object)null : focused,
+        "window", Map("screenX", (int)frame.X, "screenY", (int)frame.Y, "width", (int)frame.Width, "height", (int)frame.Height, "title", app.Title),
+        "minimized", Native.IsIconic(app.Window), "nodes", nodes);
+    }
+
+    static Published ElementAt(AppInfo app, int index) {
+      List<Published> elements;
+      if (!published.TryGetValue(app.Id, out elements)) { Tree(app); elements = published[app.Id]; }
+      if (index < 0 || index >= elements.Count) throw new DriverError("element_not_found", "No element_index " + index);
+      var found = elements[index];
+      // The number names the element that was read. If it is gone, or belongs to a window that is no longer the app's, say so.
+      if (found.Element.Current.ProcessId <= 0) throw new DriverError("element_not_found", "That element is gone. Read the app's state again.");
+      return found;
+    }
+
+    // The picture is of the window itself, also when others cover it.
+    static object Screenshot(AppInfo app, string path) {
+      if (Native.IsIconic(app.Window)) Native.ShowWindow(app.Window, 4);
+      Native.RECT outer; Native.GetWindowRect(app.Window, out outer);
+      var frame = Frame(app.Window);
+      int width = outer.Right - outer.Left, height = outer.Bottom - outer.Top;
+      if (width < 2 || height < 2 || frame.Width < 2 || frame.Height < 2) throw new DriverError("screenshot_failed", "The window has no visible size");
+      using (var whole = new Bitmap(width, height, PixelFormat.Format32bppRgb)) {
+        using (var graphics = Graphics.FromImage(whole)) {
+          var hdc = graphics.GetHdc();
+          bool drawn = Native.PrintWindow(app.Window, hdc, 2);
+          graphics.ReleaseHdc(hdc);
+          if (!drawn) throw new DriverError("screenshot_failed", "The window did not draw itself");
+        }
+        var area = Rectangle.Intersect(new Rectangle((int)frame.X - outer.Left, (int)frame.Y - outer.Top, (int)frame.Width, (int)frame.Height), new Rectangle(0, 0, width, height));
+        using (var part = whole.Clone(area, PixelFormat.Format24bppRgb)) part.Save(path, ImageFormat.Png);
+        return Map("path", path, "width", area.Width, "height", area.Height, "fileWritten", true);
+      }
+    }
+
+    // ---- the real pointer and keyboard
+
+    static int MsSince(int tick) { return unchecked(Environment.TickCount - tick); }
+
+    static bool PersonActive() {
+      var info = new Native.LASTINPUTINFO { cbSize = 8 };
+      if (!Native.GetLastInputInfo(ref info)) return false;
+      int any = MsSince(unchecked((int)info.dwTime));
+      return any < PersonQuietMs && (!ownInputSent || any < MsSince(lastOwnInput) - OwnInputMarginMs);
+    }
+
+    static void LeaveToPerson() { if (PersonActive()) throw new DriverError("person_active", "The person is using the mouse or keyboard"); }
+
+    static void Send(params Native.INPUT[] inputs) {
+      if (Native.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Native.INPUT))) != inputs.Length) throw new DriverError("input_failed", "Windows did not take the input");
+      ownInputSent = true; lastOwnInput = Environment.TickCount;
+    }
+
+    static Native.INPUT Mouse(uint flags, int data) { var input = new Native.INPUT { type = 0 }; input.u.mi.dwFlags = flags; input.u.mi.mouseData = data; return input; }
+    static Native.INPUT Key(ushort vk, ushort scan, uint flags) { var input = new Native.INPUT { type = 1 }; input.u.ki.wVk = vk; input.u.ki.wScan = scan; input.u.ki.dwFlags = flags; return input; }
+    static void MoveTo(double x, double y) { Native.SetCursorPos((int)x, (int)y); Send(Mouse(0x0001, 0)); }
+
+    static bool Extended(ushort vk) { return (vk >= 0x21 && vk <= 0x28) || vk == 0x2d || vk == 0x2e || vk == 0x5b; }
+    static void KeyDown(ushort vk) { heldKeys.Add(vk); Send(Key(vk, (ushort)Native.MapVirtualKey(vk, 0), Extended(vk) ? 1u : 0u)); }
+    static void ReleaseKeys() {
+      for (int i = heldKeys.Count - 1; i >= 0; i--) Send(Key(heldKeys[i], (ushort)Native.MapVirtualKey(heldKeys[i], 0), 2u | (Extended(heldKeys[i]) ? 1u : 0u)));
+      heldKeys.Clear();
+    }
+
+    static List<ushort> Codes(Dictionary<string, object> message, string part) {
+      var codes = new List<ushort>();
+      object raw; if (!message.TryGetValue("combo", out raw) || raw == null) return codes;
+      object list; if (!((Dictionary<string, object>)raw).TryGetValue(part, out list) || list == null) return codes;
+      foreach (Dictionary<string, object> item in (IEnumerable)list) {
+        var name = Text(item, "name");
+        int number;
+        if (name.Length > 1 && (name[0] == 'F' || name[0] == 'f') && int.TryParse(name.Substring(1), out number) && number >= 1 && number <= 24) { codes.Add((ushort)(0x6f + number)); continue; }
+        if (name.StartsWith("KP_") && name.Length == 4 && char.IsDigit(name[3])) { codes.Add((ushort)(0x60 + (name[3] - '0'))); continue; }
+        if (name.Length == 1 && !char.IsLetterOrDigit(name[0])) {
+          short scan = Native.VkKeyScan(name[0]);
+          if (scan == -1) throw new DriverError("key_not_found", "keyNotFound(\"" + name + "\")");
+          if ((scan & 0x100) != 0) codes.Insert(0, 0x10);
+          codes.Add((ushort)(scan & 0xff)); continue;
+        }
+        double vk = Number(item, "vk", 0);
+        if (vk <= 0) throw new DriverError("key_not_found", "keyNotFound(\"" + name + "\")");
+        codes.Add((ushort)vk);
+      }
+      return codes;
+    }
+
+    static void PressKeys(Dictionary<string, object> message, Action during) {
+      try {
+        foreach (var vk in Codes(message, "modifiers")) KeyDown(vk);
+        foreach (var vk in Codes(message, "keys")) KeyDown(vk);
+        during();
+      } finally { ReleaseKeys(); }
+    }
+
+    static void TypeUnicode(string value) {
+      foreach (char ch in value.Replace("\r\n", "\n")) {
+        if (Stopped()) return;
+        if (ch == '\n' || ch == '\r') { Send(Key(0x0d, 0x1c, 0), Key(0x0d, 0x1c, 2)); }
+        else if (ch == '\t') { Send(Key(0x09, 0x0f, 0), Key(0x09, 0x0f, 2)); }
+        else Send(Key(0, ch, 4), Key(0, ch, 6));
+        Thread.Sleep(5);
+      }
+    }
+
+    static void ToFront(IntPtr hwnd) {
+      if (Native.IsIconic(hwnd)) Native.ShowWindow(hwnd, 9);
+      var front = Native.GetForegroundWindow();
+      if (front == hwnd) return;
+      uint other, mine = Native.GetCurrentThreadId();
+      uint thread = Native.GetWindowThreadProcessId(front, out other);
+      bool joined = thread != 0 && thread != mine && Native.AttachThreadInput(mine, thread, true);
+      try { Native.BringWindowToTop(hwnd); Native.SetForegroundWindow(hwnd); } finally { if (joined) Native.AttachThreadInput(mine, thread, false); }
+      for (int i = 0; i < 20 && Native.GetForegroundWindow() != hwnd; i++) Thread.Sleep(25);
+    }
+
+    // The window the person had in front before an act needed an app there, and the app it gave way to. Typing and keys leave nothing
+    // open that closes with the focus, so after them the person's window goes back when the call is over (GiveBack); after the pointer
+    // the app stays, because a menu may be open.
+    static IntPtr personWindow, broughtForward;
+    static bool byKeys;
+
+    static bool KeepsFront(Dictionary<string, object> message) {
+      return Codes(message, "modifiers").Contains(0x12) || Codes(message, "keys").Any(key => key == 0x12 || key == 0x5d || key == 0x79 || (key >= 0x25 && key <= 0x28));
+    }
+
+    static void GiveBack() {
+      if (personWindow == IntPtr.Zero) return;
+      if (Native.GetForegroundWindow() != broughtForward || PersonActive()) { personWindow = IntPtr.Zero; return; }
+      if (!byKeys) return;
+      var window = personWindow; personWindow = IntPtr.Zero;
+      if (Native.IsWindow(window)) ToFront(window);
+    }
+
+    // Brings an attached app forward for an act it can only take there.
+    static void Foreground(AppInfo app) {
+      LeaveToPerson();
+      var before = Native.GetForegroundWindow();
+      ToFront(app.Window);
+      if (Native.GetForegroundWindow() != app.Window) throw new DriverError("not_in_front", "Windows did not let " + app.Name + " come to the front. Nothing was done.");
+      if (before != app.Window) { personWindow = before; broughtForward = app.Window; }
+      byKeys = false;
+    }
+
+    static void ClickReal(Dictionary<string, object> message, double x, double y) {
+      var button = Text(message, "button");
+      uint down = 0x0002, up = 0x0004;
+      if (button == "right" || button == "r") { down = 0x0008; up = 0x0010; } else if (button == "middle" || button == "m") { down = 0x0020; up = 0x0040; }
+      int count = (int)Math.Max(1, Number(message, "count", 1)), hold = (int)(Math.Min(10, Number(message, "duration", 0)) * 1000);
+      MoveTo(x, y); Thread.Sleep(30);
+      PressKeys(message, () => {
+        for (int i = 0; i < count && !Stopped(); i++) { Send(Mouse(down, 0)); Hold(Math.Max(15, hold)); Send(Mouse(up, 0)); if (i + 1 < count) Thread.Sleep(40); }
+      });
+    }
+
+    static void DragReal(double x, double y, double toX, double toY) {
+      MoveTo(x, y); Thread.Sleep(50); Send(Mouse(0x0002, 0)); Thread.Sleep(100);
+      for (int step = 1; step <= 16; step++) { MoveTo(x + (toX - x) * step / 16, y + (toY - y) * step / 16); Thread.Sleep(12); }
+      Thread.Sleep(100); Send(Mouse(0x0004, 0));
+    }
+
+    static void WheelReal(double x, double y, string direction, double pages) {
+      MoveTo(x, y); Thread.Sleep(20);
+      bool sideways = direction == "left" || direction == "right";
+      int notches = (int)Math.Max(1, Math.Min(200, Math.Round(pages * 5))), delta = direction == "up" || direction == "right" ? 120 : -120;
+      for (int i = 0; i < notches; i++) { Send(Mouse(sideways ? 0x1000u : 0x0800u, delta)); Thread.Sleep(8); }
+    }
+
+    // ---- acts on an attached app
+
+    static bool IsTextTarget(Published item) { return item.Role == "text field" || item.Role == "document"; }
+
+    static void RefuseSecure(AutomationElement element) {
+      if (element != null && element.Current.IsPassword) throw new DriverError("secure_field", "A password field is filled in by the person");
+    }
+
+    static bool PressPattern(AutomationElement element) {
+      object pattern;
+      // In a list, a click selects; opening is an action of its own.
+      var type = element.Current.ControlType;
+      if ((type == ControlType.ListItem || type == ControlType.DataItem || type == ControlType.TreeItem) && element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)) { ((SelectionItemPattern)pattern).Select(); return true; }
+      if (element.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) { ((InvokePattern)pattern).Invoke(); return true; }
+      if (element.TryGetCurrentPattern(TogglePattern.Pattern, out pattern)) { ((TogglePattern)pattern).Toggle(); return true; }
+      if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)) { ((SelectionItemPattern)pattern).Select(); return true; }
+      if (element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern)) {
+        var expand = (ExpandCollapsePattern)pattern;
+        if (expand.Current.ExpandCollapseState == ExpandCollapseState.LeafNode) return false;
+        if (expand.Current.ExpandCollapseState == ExpandCollapseState.Expanded) expand.Collapse(); else expand.Expand();
+        return true;
+      }
+      return false;
+    }
+
+    static string Click(Dictionary<string, object> message, AppInfo app) {
+      double x = Number(message, "x", 0), y = Number(message, "y", 0);
+      bool plain = (Text(message, "button") == "" || Text(message, "button") == "left" || Text(message, "button") == "l") && Number(message, "count", 1) == 1 && Number(message, "duration", 0) == 0 && !Has(message, "combo");
+      Published item = null;
+      if (Has(message, "elementIndex")) item = ElementAt(app, (int)Number(message, "elementIndex", -1));
+      else if (plain) {
+        List<Published> elements;
+        if (!published.TryGetValue(app.Id, out elements)) { Tree(app); elements = published[app.Id]; }
+        // The smallest thing at that point that can be pressed or typed into.
+        item = elements.Where(e => e.Bounds.Width > 0 && e.Bounds.Contains(x, y) && (IsTextTarget(e) || e.Actions.Any(a => a == "press" || a == "toggle" || a == "select" || a == "expand" || a == "collapse")))
+          .OrderBy(e => e.Bounds.Width * e.Bounds.Height).FirstOrDefault();
+      }
+      if (item != null && plain) {
+        if (IsTextTarget(item)) { chosen[app.Id] = item.Element; if (Native.GetForegroundWindow() != app.Window) return "background"; }
+        else if (PressPattern(item.Element)) { chosen.Remove(app.Id); return "background"; }
+      }
+      if (item != null && Has(message, "elementIndex")) {
+        var bounds = item.Element.Current.BoundingRectangle;
+        if (!bounds.IsEmpty && bounds.Width > 0) { x = bounds.X + bounds.Width / 2; y = bounds.Y + bounds.Height / 2; }
+      }
+      Foreground(app);
+      ClickReal(message, x, y);
+      return "foreground";
+    }
+
+    // The field typing goes to: the one a click chose, else the one the app itself has focused.
+    static AutomationElement TypingTarget(AppInfo app) {
+      AutomationElement element;
+      if (chosen.TryGetValue(app.Id, out element)) {
+        try { if (element.Current.ProcessId > 0) return element; } catch (ElementNotAvailableException) { }
+        chosen.Remove(app.Id);
+      }
+      if (Native.GetForegroundWindow() == app.Window) {
+        var focused = AutomationElement.FocusedElement;
+        if (focused != null && focused.Current.ProcessId == app.Pid) return focused;
+      }
+      var hwnd = FocusWindow(app);
+      return hwnd == IntPtr.Zero ? null : AutomationElement.FromHandle(hwnd);
+    }
+
+    static IntPtr FocusWindow(AppInfo app) {
+      uint pid; uint thread = Native.GetWindowThreadProcessId(app.Window, out pid);
+      var info = new Native.GUITHREADINFO(); info.cbSize = Marshal.SizeOf(info);
+      return Native.GetGUIThreadInfo(thread, ref info) ? info.hwndFocus : IntPtr.Zero;
+    }
+
+    // Controls that take characters by message whether or not their window is in front.
+    static bool TakesCharacters(IntPtr hwnd) {
+      if (hwnd == IntPtr.Zero) return false;
+      var name = WindowClass(hwnd);
+      return name == "Edit" || name.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) || name.StartsWith("RICHEDIT", StringComparison.OrdinalIgnoreCase) || name == "Scintilla" || name.StartsWith("WindowsForms10.EDIT", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool Until(Func<bool> done, int ms) {
+      var deadline = DateTime.UtcNow.AddMilliseconds(ms);
+      while (true) { if (done()) return true; if (DateTime.UtcNow >= deadline) return false; Thread.Sleep(20); }
+    }
+
+    // The field's text with `value` put where its caret or selection is. null when that place is not known; the text is
+    // then typed in front, where the app itself knows it.
+    static string Inserted(AutomationElement element, string before, string value) {
+      if (before.Length == 0) return value;
+      object pattern;
+      if (!element.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return null;
+      try {
+        var text = (TextPattern)pattern;
+        var selection = text.GetSelection();
+        if (selection.Length != 1) return null;
+        var lead = text.DocumentRange.Clone();
+        lead.MoveEndpointByRange(TextPatternRangeEndpoint.End, selection[0], TextPatternRangeEndpoint.Start);
+        int start = (lead.GetText(-1) ?? "").Length, length = (selection[0].GetText(-1) ?? "").Length;
+        if (start + length > before.Length || before.Substring(start, length) != (selection[0].GetText(-1) ?? "")) return null;
+        return before.Substring(0, start) + value + before.Substring(start + length);
+      } catch (InvalidOperationException) { return null; }
+    }
+
+    static string TypeText(AppInfo app, string value) {
+      if (value.Length == 0) return "background";
+      var target = TypingTarget(app);
+      RefuseSecure(target);
+      if (target != null) {
+        var hwnd = new IntPtr(target.Current.NativeWindowHandle);
+        var before = TextOf(target);
+        if (TakesCharacters(hwnd)) {
+          foreach (char ch in value.Replace("\r\n", "\n")) { Native.PostMessage(hwnd, 0x0102, new IntPtr(ch == '\n' ? '\r' : ch), new IntPtr(1)); }
+          if (before == null || Until(() => TextOf(target) != before, 1500)) return "background";
+        }
+        object pattern;
+        var wanted = before == null ? null : Inserted(target, before, value);
+        if (wanted != null && target.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && !((ValuePattern)pattern).Current.IsReadOnly) {
+          ((ValuePattern)pattern).SetValue(wanted);
+          if (Until(() => TextOf(target) == wanted, 800)) return "background";
+        }
+      }
+      Foreground(app);
+      if (target != null) { try { target.SetFocus(); } catch (InvalidOperationException) { } Thread.Sleep(50); }
+      var focused = AutomationElement.FocusedElement;
+      RefuseSecure(focused);
+      TypeUnicode(value);
+      byKeys = true;
+      return "foreground";
+    }
+
+    static bool Writes(Dictionary<string, object> message) {
+      var modifiers = Codes(message, "modifiers"); var keys = Codes(message, "keys");
+      if (modifiers.Contains(0x11)) return keys.Contains(0x56);
+      if (modifiers.Contains(0x12) || modifiers.Contains(0x5b)) return false;
+      return keys.Any(vk => (vk >= 0x30 && vk <= 0x5a) || (vk >= 0x60 && vk <= 0x6f) || vk >= 0xba || vk == 0x20);
+    }
+
+    static string PressKey(Dictionary<string, object> message, AppInfo app) {
+      var target = TypingTarget(app);
+      if (Writes(message)) RefuseSecure(target);
+      var modifiers = Codes(message, "modifiers"); var keys = Codes(message, "keys");
+      if (target != null && modifiers.Count == 0 && keys.Count == 1 && Number(message, "duration", 0) == 0) {
+        var hwnd = new IntPtr(target.Current.NativeWindowHandle);
+        if (TakesCharacters(hwnd)) {
+          uint scan = Native.MapVirtualKey(keys[0], 0) << 16 | (Extended(keys[0]) ? 1u << 24 : 0u) | 1u;
+          Native.PostMessage(hwnd, 0x0100, new IntPtr(keys[0]), new IntPtr(unchecked((int)scan)));
+          Native.PostMessage(hwnd, 0x0101, new IntPtr(keys[0]), new IntPtr(unchecked((int)(scan | 0xC0000000u))));
+          Thread.Sleep(30);
+          return "background";
+        }
+      }
+      // The clipboard chords and select-all are messages of their own to a text control.
+      if (target != null && modifiers.Count == 1 && modifiers[0] == 0x11 && keys.Count == 1) {
+        var hwnd = new IntPtr(target.Current.NativeWindowHandle);
+        uint chord = keys[0] == 0x56 ? 0x0302u : keys[0] == 0x43 ? 0x0301u : keys[0] == 0x58 ? 0x0300u : 0u;
+        bool all = keys[0] == 0x41;
+        if (TakesCharacters(hwnd) && (chord != 0 || all)) {
+          IntPtr result;
+          if (chord != 0) Native.SendMessageTimeout(hwnd, chord, IntPtr.Zero, IntPtr.Zero, 2, 2000, out result);
+          else if (WindowClass(hwnd) == "Scintilla") Native.SendMessageTimeout(hwnd, 2013, IntPtr.Zero, IntPtr.Zero, 2, 2000, out result);
+          else Native.SendMessageTimeout(hwnd, 0x00B1, IntPtr.Zero, new IntPtr(-1), 2, 2000, out result);
+          return "background";
+        }
+      }
+      Foreground(app);
+      if (chosen.ContainsKey(app.Id) && target != null) { try { target.SetFocus(); } catch (InvalidOperationException) { } Thread.Sleep(50); }
+      if (Writes(message)) RefuseSecure(AutomationElement.FocusedElement);
+      PressKeys(message, () => Hold((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
+      byKeys = !KeepsFront(message);
+      return "foreground";
+    }
+
+    static string Scroll(Dictionary<string, object> message, AppInfo app) {
+      double x = Number(message, "x", 0), y = Number(message, "y", 0), pages = Number(message, "pages", 1);
+      var direction = Text(message, "direction");
+      bool sideways = direction == "left" || direction == "right", back = direction == "up" || direction == "left";
+      List<Published> elements;
+      if (!published.TryGetValue(app.Id, out elements)) { Tree(app); elements = published[app.Id]; }
+      AutomationElement start = Has(message, "elementIndex") ? ElementAt(app, (int)Number(message, "elementIndex", -1)).Element : null;
+      var candidates = new List<AutomationElement>();
+      for (var element = start; element != null; element = TreeWalker.ControlViewWalker.GetParent(element)) { candidates.Add(element); if (element.Current.NativeWindowHandle == app.Window.ToInt32()) break; }
+      if (start == null) candidates.AddRange(elements.Where(e => e.Bounds.Width > 0 && e.Bounds.Contains(x, y)).OrderBy(e => e.Bounds.Width * e.Bounds.Height).Select(e => e.Element));
+      foreach (var element in candidates) {
+        object raw;
+        if (!element.TryGetCurrentPattern(ScrollPattern.Pattern, out raw)) continue;
+        var scroll = (ScrollPattern)raw;
+        if (sideways ? !scroll.Current.HorizontallyScrollable : !scroll.Current.VerticallyScrollable) continue;
+        double percent = sideways ? scroll.Current.HorizontalScrollPercent : scroll.Current.VerticalScrollPercent, view = sideways ? scroll.Current.HorizontalViewSize : scroll.Current.VerticalViewSize;
+        double step = view >= 100 ? 100 : pages * view / (100 - view) * 100, next = Math.Max(0, Math.Min(100, percent + (back ? -step : step)));
+        if (sideways) scroll.SetScrollPercent(next, ScrollPattern.NoScroll); else scroll.SetScrollPercent(ScrollPattern.NoScroll, next);
+        return "background";
+      }
+      Foreground(app);
+      WheelReal(x, y, direction, pages);
+      return "foreground";
+    }
+
+    static string SetValue(AppInfo app, int index, string value) {
+      var item = ElementAt(app, index);
+      RefuseSecure(item.Element);
+      object pattern;
+      if (item.Element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && !((ValuePattern)pattern).Current.IsReadOnly) {
+        ((ValuePattern)pattern).SetValue(value);
+        if (!Until(() => (TextOf(item.Element) ?? "").Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n') == value.Replace("\r\n", "\n").TrimEnd('\n'), 1000)) throw new DriverError("not_editable", "Element value did not change");
+        return "background";
+      }
+      if (item.Element.TryGetCurrentPattern(RangeValuePattern.Pattern, out pattern) && !((RangeValuePattern)pattern).Current.IsReadOnly) {
+        double number;
+        if (!double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out number)) throw new DriverError("invalid_argument", "This element takes a number");
+        ((RangeValuePattern)pattern).SetValue(number);
+        return "background";
+      }
+      var hwnd = new IntPtr(item.Element.Current.NativeWindowHandle);
+      if (TakesCharacters(hwnd)) {
+        IntPtr result;
+        Native.SendMessageTimeout(hwnd, 0x00B1, IntPtr.Zero, new IntPtr(-1), 2, 1000, out result); // select all
+        chosen[app.Id] = item.Element;
+        return TypeText(app, value);
+      }
+      throw new DriverError("not_editable", "Element value is not settable");
+    }
+
+    static object SelectText(Dictionary<string, object> message, AppInfo app) {
+      var item = ElementAt(app, (int)Number(message, "elementIndex", -1));
+      RefuseSecure(item.Element);
+      object pattern;
+      if (!item.Element.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) throw new DriverError("not_editable", "This element's text cannot be selected");
+      var all = ((TextPattern)pattern).DocumentRange;
+      var hay = all.GetText(-1) ?? "";
+      string needle = Text(message, "text"), prefix = Text(message, "prefix"), suffix = Text(message, "suffix");
+      var hits = new List<int>(); int ordinal = 0, wanted = -1;
+      for (int at = hay.IndexOf(needle, StringComparison.Ordinal); at >= 0; at = hay.IndexOf(needle, at + 1, StringComparison.Ordinal), ordinal++) {
+        if ((prefix.Length == 0 || hay.Substring(0, at).EndsWith(prefix, StringComparison.Ordinal)) && (suffix.Length == 0 || hay.Substring(at + needle.Length).StartsWith(suffix, StringComparison.Ordinal))) { hits.Add(at); wanted = ordinal; }
+      }
+      if (hits.Count == 0) throw new DriverError("text_not_found", "No match for \"" + needle + "\"");
+      if (hits.Count > 1) throw new DriverError("ambiguous_match", "More than one match for \"" + needle + "\"");
+      int start = hits[0], end = start + needle.Length, caret = end;
+      var mode = Text(message, "selectionType");
+      if (mode == "cursor_before") caret = start;
+      var hwnd = new IntPtr(item.Element.Current.NativeWindowHandle);
+      if (WindowClass(hwnd) == "Edit" || WindowClass(hwnd).StartsWith("WindowsForms10.EDIT", StringComparison.OrdinalIgnoreCase)) {
+        // A plain edit control takes the selection as a message, and stays where it is.
+        IntPtr result;
+        Native.SendMessageTimeout(hwnd, 0x00B1, new IntPtr(mode == "cursor_after" ? end : start), new IntPtr(mode == "cursor_before" ? start : end), 2, 1000, out result);
+        chosen[app.Id] = item.Element;
+        return Map("start", start, "end", end, "caret", caret, "how", "background");
+      }
+      var rest = all.Clone(); TextPatternRange found = null;
+      for (int i = 0; i <= wanted; i++) {
+        found = rest.FindText(needle, false, false);
+        if (found == null) throw new DriverError("text_not_found", "No match for \"" + needle + "\"");
+        rest.MoveEndpointByRange(TextPatternRangeEndpoint.Start, found, TextPatternRangeEndpoint.Start);
+        rest.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, 1);
+      }
+      if (mode == "cursor_before") found.MoveEndpointByRange(TextPatternRangeEndpoint.End, found, TextPatternRangeEndpoint.Start);
+      if (mode == "cursor_after") found.MoveEndpointByRange(TextPatternRangeEndpoint.Start, found, TextPatternRangeEndpoint.End);
+      found.Select();
+      chosen[app.Id] = item.Element;
+      return Map("start", start, "end", end, "caret", caret, "how", "background");
+    }
+
+    static string Secondary(AppInfo app, int index, string action) {
+      var element = ElementAt(app, index).Element;
+      object pattern;
+      if (action == "press" && element.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) { ((InvokePattern)pattern).Invoke(); return "background"; }
+      if (action == "toggle" && element.TryGetCurrentPattern(TogglePattern.Pattern, out pattern)) { ((TogglePattern)pattern).Toggle(); return "background"; }
+      if (action == "select" && element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)) { ((SelectionItemPattern)pattern).Select(); return "background"; }
+      if ((action == "expand" || action == "collapse") && element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern)) { if (action == "expand") ((ExpandCollapsePattern)pattern).Expand(); else ((ExpandCollapsePattern)pattern).Collapse(); return "background"; }
+      if (action == "scroll to visible" && element.TryGetCurrentPattern(ScrollItemPattern.Pattern, out pattern)) { ((ScrollItemPattern)pattern).ScrollIntoView(); return "background"; }
+      if ((action == "increment" || action == "decrement") && element.TryGetCurrentPattern(RangeValuePattern.Pattern, out pattern)) {
+        var range = (RangeValuePattern)pattern; double step = range.Current.SmallChange > 0 ? range.Current.SmallChange : 1;
+        range.SetValue(Math.Max(range.Current.Minimum, Math.Min(range.Current.Maximum, range.Current.Value + (action == "increment" ? step : -step))));
+        return "background";
+      }
+      throw new DriverError("unknown_action", "Element " + index + " does not offer " + action);
+    }
+
+    // ---- clipboard
+
+    static object ClipboardGet() {
+      return Retry(() => Map("text", Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "", "html", Forms.Clipboard.ContainsText(Forms.TextDataFormat.Html) ? Fragment(Forms.Clipboard.GetText(Forms.TextDataFormat.Html)) : "", "markdown", "", "format", "text"));
+    }
+
+    static string Fragment(string html) {
+      int start = html.IndexOf("<!--StartFragment-->", StringComparison.Ordinal), end = html.IndexOf("<!--EndFragment-->", StringComparison.Ordinal);
+      return start >= 0 && end > start ? html.Substring(start + 20, end - start - 20) : "";
+    }
+
+    static object ClipboardSet(string text, string html) {
+      return Retry(() => {
+        if (text.Length == 0 && html.Length == 0) { Forms.Clipboard.Clear(); return Map("ok", true); }
+        var data = new Forms.DataObject();
+        if (text.Length > 0) data.SetText(text, Forms.TextDataFormat.UnicodeText);
+        if (html.Length > 0) data.SetData(Forms.DataFormats.Html, new MemoryStream(Encoding.UTF8.GetBytes(HtmlFormat(html))));
+        Forms.Clipboard.SetDataObject(data, true);
+        return Map("ok", true);
+      });
+    }
+
+    static string HtmlFormat(string html) {
+      const string head = "Version:0.9\r\nStartHTML:{0:D10}\r\nEndHTML:{1:D10}\r\nStartFragment:{2:D10}\r\nEndFragment:{3:D10}\r\n";
+      const string open = "<html><body><!--StartFragment-->", close = "<!--EndFragment--></body></html>";
+      int size = string.Format(head, 0, 0, 0, 0).Length, from = size + open.Length, to = from + Encoding.UTF8.GetByteCount(html);
+      return string.Format(head, size, to + close.Length, from, to) + open + html + close;
+    }
+
+    static object Retry(Func<object> body) {
+      for (int turn = 0; ; turn++) {
+        try { return body(); } catch (ExternalException) { if (turn >= 10) throw new DriverError("clipboard_unavailable", "Another app holds the clipboard"); Thread.Sleep(50); }
+      }
+    }
+
+    // ---- foreground mode: no app attached
+
+    static object Rect(System.Windows.Rect rect) { return Map("x", (int)rect.X, "y", (int)rect.Y, "width", (int)rect.Width, "height", (int)rect.Height); }
+
+    static AppInfo Front() { var hwnd = Native.GetForegroundWindow(); return hwnd == IntPtr.Zero ? null : AppOf(hwnd); }
+
+    static AppInfo AppAt(double x, double y) {
+      var hwnd = Native.WindowFromPoint(new Native.POINT { X = (int)x, Y = (int)y });
+      return hwnd == IntPtr.Zero ? null : AppOf(Native.GetAncestor(hwnd, 2));
+    }
+
+    static object ScreenInfo() {
+      var displays = new List<object>();
+      foreach (var screen in Forms.Screen.AllScreens) displays.Add(Map("x", screen.Bounds.X, "y", screen.Bounds.Y, "width", screen.Bounds.Width, "height", screen.Bounds.Height, "main", screen.Primary));
+      var front = Front();
+      Dictionary<string, object> shown = null;
+      if (front != null) { shown = Public(front); shown["window"] = Rect(Frame(front.Window)); }
+      return Map("displays", displays, "front", shown);
+    }
+
+    static object ScreenPicture(Dictionary<string, object> message) {
+      var place = (Dictionary<string, object>)message["display"]; var path = Text(message, "path");
+      int width = (int)Number(place, "width", 0), height = (int)Number(place, "height", 0);
+      using (var picture = new Bitmap(width, height, PixelFormat.Format24bppRgb)) {
+        using (var graphics = Graphics.FromImage(picture)) graphics.CopyFromScreen((int)Number(place, "x", 0), (int)Number(place, "y", 0), 0, 0, new Size(width, height));
+        picture.Save(path, ImageFormat.Png);
+      }
+      return Map("path", path, "width", width, "height", height, "fileWritten", true);
+    }
+
+    static object ScreenInput(Dictionary<string, object> message) {
+      var kind = Text(message, "kind");
+      double x = Number(message, "x", 0), y = Number(message, "y", 0);
+      bool onKeys = kind == "typeText" || kind == "pressKey";
+      LeaveToPerson();
+      var there = onKeys ? Front() : AppAt(x, y);
+      if (Has(message, "expect") && (there == null || !Same(there.Id, Text(message, "expect")))) throw new DriverError("front_changed", "Another app is there now. Nothing was done; look at the screen again.");
+      if (kind == "typeText" || (kind == "pressKey" && Writes(message))) RefuseSecure(AutomationElement.FocusedElement);
+      if (kind == "move") MoveTo(x, y);
+      else if (kind == "click") ClickReal(message, x, y);
+      else if (kind == "drag") DragReal(x, y, Number(message, "toX", 0), Number(message, "toY", 0));
+      else if (kind == "scroll") WheelReal(x, y, Text(message, "direction"), Number(message, "pages", 1));
+      else if (kind == "typeText") TypeUnicode(Text(message, "text"));
+      else if (kind == "pressKey") PressKeys(message, () => Hold((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
+      else throw new DriverError("unknown_command", "Unknown screen input " + kind);
+      return Map("ok", true, "how", "foreground");
+    }
+
+    static bool Loading(AppInfo app) {
+      List<Published> elements;
+      return published.TryGetValue(app.Id, out elements) && elements.Any(e => { try { return e.Role == "ProgressBar" && !e.Element.Current.IsOffscreen; } catch (ElementNotAvailableException) { return false; } });
+    }
+
+    static object Done(string how) { return Map("ok", true, "how", how); }
+
+    // Some apps come to the front by themselves when their accessibility interface is used. The person's window goes
+    // straight back in front, and the reply says it happened.
+    static object Act(AppInfo app, Func<string> body) {
+      var before = Native.GetForegroundWindow();
+      if (before == app.Window) LeaveToPerson(); // the person may be working in this very app
+      var how = body();
+      if (how != "background" || before == app.Window || before == IntPtr.Zero || PidOf(before) == app.Pid) return Done(how);
+      if (!Until(() => PidOf(Native.GetForegroundWindow()) == app.Pid, 200)) return Done(how);
+      ToFront(before);
+      return Done("brief");
+    }
+
+    static object Handle(Dictionary<string, object> message) {
+      var cmd = Text(message, "cmd"); var query = Text(message, "query");
+      int index = (int)Number(message, "elementIndex", -1);
+      switch (cmd) {
+        case "ping": return Map("platform", "windows");
+        case "list_apps": return Map("apps", ListApps());
+        case "identify_app": return Map("app", Identify(query));
+        case "app_icon": return Map("png", AppIcon(query));
+        case "lookup_running": { var app = Running(query); return Map("app", app == null ? null : Public(app)); }
+        case "app_terminated": return Map("terminated", Running(query) == null);
+        case "ensure_app": {
+          // An act on an app that was read and has quit since says so; it does not open it again.
+          object launch;
+          if (message.TryGetValue("launch", out launch) && launch is bool && !(bool)launch && !IsRunning(query)) {
+            var known = Known(query);
+            throw new DriverError("app_not_running", (known == null ? query : known.Name) + " is not running, so nothing was done. Reading it again opens it.");
+          }
+          return Map("app", Public(Resolve(query, true)));
+        }
+        case "tree": return Map("snapshot", Tree(Resolve(query, true)));
+        case "screenshot": return Screenshot(Resolve(query, true), Text(message, "path"));
+        case "click": { var app = Resolve(query, true); return Act(app, () => Click(message, app)); }
+        case "drag": { var app = Resolve(query, true); Foreground(app); DragReal(Number(message, "fromX", 0), Number(message, "fromY", 0), Number(message, "toX", 0), Number(message, "toY", 0)); return Done("foreground"); }
+        case "scroll": { var app = Resolve(query, true); return Act(app, () => Scroll(message, app)); }
+        case "type_text": { var app = Resolve(query, true); return Act(app, () => TypeText(app, Text(message, "text"))); }
+        case "press_key": { var app = Resolve(query, true); return Act(app, () => PressKey(message, app)); }
+        case "set_value": { var app = Resolve(query, true); return Act(app, () => SetValue(app, index, Text(message, "value"))); }
+        case "select_text": {
+          var app = Resolve(query, true); Dictionary<string, object> selected = null;
+          var done = (Dictionary<string, object>)Act(app, () => { selected = (Dictionary<string, object>)SelectText(message, app); return "background"; });
+          selected["how"] = done["how"];
+          return selected;
+        }
+        case "secondary": { var app = Resolve(query, true); return Act(app, () => Secondary(app, index, Text(message, "action"))); }
+        case "clipboard_get": return ClipboardGet();
+        case "clipboard_set": return ClipboardSet(Text(message, "text"), Text(message, "html"));
+        case "is_loading": { var app = Running(query); return Map("loading", app != null && Loading(app)); }
+        case "stop_act": lock (stoppedActs) stoppedActs.ExceptWith(ActsOf(message)); return Map("ok", true);
+        case "release_keys": ReleaseKeys(); GiveBack(); return Map("ok", true);
+        case "person_idle": {
+          var info = new Native.LASTINPUTINFO { cbSize = 8 };
+          return Map("seconds", Native.GetLastInputInfo(ref info) ? (object)(MsSince(unchecked((int)info.dwTime)) / 1000.0) : null);
+        }
+        case "cursor": { Native.POINT point; Native.GetCursorPos(out point); return Map("X", point.X, "Y", point.Y); }
+        case "screen_info": return ScreenInfo();
+        case "screen_app_at": { var app = AppAt(Number(message, "x", 0), Number(message, "y", 0)); return Map("app", app == null ? null : Public(app)); }
+        case "screen_picture": return ScreenPicture(message);
+        case "screen_input": return ScreenInput(message);
+        default: throw new DriverError("unknown_command", "Unknown command " + cmd);
+      }
+    }
+  }
+}

@@ -1,11 +1,26 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_BLOCKED, KIND_BUSY, KIND_FOREGROUND, blockedText, busyText } from "./access.mjs";
+import { EXTENSION_BROWSER_APPS, isBrowser, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
+import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
-import { HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
+import { BROWSER_ONLY_MESSAGE, HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
+
+const FOREGROUND_UNAVAILABLE = "Foreground mode is not available here: this host cannot ask the person for it. Attach to an app with cua.getApp(name) instead.";
+const SCREEN_ACTS = new Map([
+  ["click", "click"], ["move", "move"], ["drag", "drag"], ["scroll", "scroll"],
+  ["typeText", "type_text"], ["pressKey", "press_key"], ["paste", "paste"],
+]);
+
+// Why a browser of the person's can't be used now, for the host's card.
+const BLOCKED_WHY = new Map([
+  ["access_refused", "refused"], ["permission_missing", "permissions"], ["driver_unavailable", "permissions"],
+  ["apps_unavailable", "unavailable"], ["wayland_session", "unavailable"], ["no_display", "unavailable"], ["input_unavailable", "unavailable"], ["app_unreadable", "reopen"],
+]);
 
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
@@ -32,11 +47,38 @@ export function createDispatch(sky, hooks = {}) {
   let tabSeq = 0;
   const browsers = new Map();
   const moss = hooks.host === HOST_MOSS;
+  // MOSS mode reaches the browser only through the host's attach (session.mjs wires `openBrowser` to the
+  // browser runtime's extension attach). Without a provider the old refusal stands, unchanged.
+  const mossBrowser = moss && typeof hooks.openBrowser === "function";
+  // The way through the browser's extension, where the host has it. Without it the person's browser is an app like any other.
+  const extensionWay = hooks.extension !== false;
+  /** Whether it is connected now; a host that doesn't watch the connection finds out by using it. */
+  const connected = () => typeof hooks.extensionConnected !== "function" || hooks.extensionConnected();
+  const browserSessions = new Map();
+  /** What an app was called, by the name a caller used for it. */
+  const met = new Map();
+
+  async function openBrowserSession(name) {
+    if (!browserSessions.has(name)) browserSessions.set(name, await hooks.openBrowser(name));
+    return browserSessions.get(name);
+  }
 
   async function approve(query, action, options = {}) {
+    const access = accessNow();
+    if (access) {
+      // One identifier per app, however the caller spelled it, and nothing is opened before the answer.
+      const known = await sky.identifyApp(query);
+      if (!known) throw new Error(`Invalid app: ${query}`);
+      refuseOffLimits(known);
+      for (const name of [query, known.id, known.path]) if (name) met.set(String(name), known);
+      await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known), also: otherWays(known) });
+      sky.refuseStopped();
+      return known;
+    }
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
     if (!found) throw new Error(`Invalid app: ${query}`);
-    // The host app decides before the call arrives; this runtime asks nothing itself.
+    refuseOffLimits(found);
+    // A MOSS host that does not ask for access decides before the call arrives; nothing is asked here.
     if (moss) return found;
     const params = appElicitation({
       action,
@@ -54,6 +96,46 @@ export function createDispatch(sky, hooks = {}) {
     return found;
   }
 
+  // The host's permission interface (access.mjs), or null when this host does not ask for access.
+  function accessNow() {
+    return typeof hooks.access === "function" ? hooks.access() : null;
+  }
+
+  // The person's own browser asks like an app does. MOSS's built-in browser has its own rules and is not asked for.
+  async function askBrowser(browserId, action) {
+    const access = accessNow();
+    if (access && browserId === "extension") await access.need({ kind: KIND_APP, id: EXTENSION_BROWSER_ID, name: EXTENSION_BROWSER_NAME, system: sky.target, action, session: callerKey(), also: EXTENSION_BROWSER_APPS });
+    sky.refuseStopped();
+  }
+
+  /**
+   * The words for an act that did not go through because of the person or this computer, with the host told of it where it
+   * takes that: they are using the app now, or their browser can't be used here. Any other error is passed on as it is.
+   */
+  async function told(error, query) {
+    const access = accessNow();
+    if (!access) return error;
+    const known = query === FOREGROUND_ID ? { id: FOREGROUND_ID, displayName: "their mouse and keyboard" } : met.get(String(query ?? "")) ?? { displayName: String(query ?? "") };
+    const fields = { id: known.id ?? known.displayName, name: known.displayName, system: sky.target, action: "", session: callerKey() };
+    const said = (text) => Object.assign(new Error(text), { code: error.code });
+    if (error?.code === "person_active" && fields.session && hooks.hostTakes?.(KIND_BUSY) && typeof sky.backend.personIdle === "function") {
+      if (await access.say({ ...fields, kind: KIND_BUSY }) !== "allow") return error;
+      hooks.whenFree?.(fields);
+      return said(busyText(known.displayName));
+    }
+    const why = BLOCKED_WHY.get(error?.code);
+    if (!why || !isBrowser(known) || !hooks.hostTakes?.(KIND_BLOCKED)) return error;
+    const answer = await access.say({ ...fields, kind: KIND_BLOCKED, why });
+    return answer === "refuse" ? error : said(blockedText(answer, known.displayName));
+  }
+
+  // The app the person answered about is the app the call goes to: a path keeps naming that copy, and any other
+  // spelling becomes the identifier the answer was given for.
+  function answered(found, query) {
+    if (!accessNow()) return query;
+    return String(query).startsWith("/") && found.path ? found.path : found.id;
+  }
+
   function noteApp(appId) {
     hooks.noteApp?.(appId);
   }
@@ -62,7 +144,23 @@ export function createDispatch(sky, hooks = {}) {
     hooks.noteBrowser?.(browserId);
   }
 
+  // MOSS serves every session from this one process (one channel per plugin server, the caller per
+  // request): the calling session rides each js call as `_meta["moss/session"]`, and a tab belongs to
+  // the session that opened it. Another session's tab is answered exactly as a tab that does not exist.
+  // A call with no session key (a library caller, Codex mode) owns nothing and is refused nothing.
+  function callerKey() {
+    const meta = sky.currentCallMeta;
+    const value = meta && typeof meta === "object" ? meta["moss/session"] : undefined;
+    return typeof value === "string" && value ? value : null;
+  }
+
+  function ownsTab(tab) {
+    const caller = callerKey();
+    return tab.owner == null || caller == null || tab.owner === caller;
+  }
+
   async function listApps() {
+    if (hooks.browserOnly === true) return [];
     const apps = await sky.list_apps();
     return apps.map((app) => ({
       displayName: app.displayName,
@@ -74,8 +172,8 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function listBrowsers() {
-    if (moss) return [];
-    return [...browsers.values()].map(publicBrowser);
+    if (moss && !mossBrowser) return [];
+    return [...browsers.values()].filter((browser) => browser.id !== "extension" || connected()).map((browser) => publicBrowser(browser));
   }
 
   function publicBrowser(browser, withTabs = false) {
@@ -87,25 +185,45 @@ export function createDispatch(sky, hooks = {}) {
       profileName: browser.profileName || discoveredProfile,
       type: browser.type,
     };
-    if (withTabs) row.tabs = [];
+    if (withTabs) row.tabs = mossBrowser
+      ? [...tabs.values()].filter((tab) => tab.browserId === browser.id && ownsTab(tab)).map(publicTab)
+      : [];
     return row;
   }
 
   function publicTab(tab) {
     if (!tab) return null;
-    return { id: tab.id, url: tab.url, title: tab.title };
+    return { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title };
   }
 
   function refuseBrowser() {
-    if (moss) throw new Error(MOSS_BROWSER_MESSAGE);
+    if (moss && !mossBrowser) throw new Error(MOSS_BROWSER_MESSAGE);
   }
 
   async function ensureBrowser(id) {
+    if (mossBrowser) {
+      let wanted = id == null || id === "" ? "builtin" : String(id);
+      // "1" was the stub browser's id; in MOSS mode it names the default attach, MOSS's built-in browser.
+      if (wanted === "1") wanted = "builtin";
+      const browser = browsers.get(wanted);
+      if (!browser || (wanted === "extension" && !connected())) throw new Error(`There is no browser "${id}" here. ${OWN_BROWSER_AS_APP}`);
+      noteBrowser(browser.id);
+      return browser;
+    }
     refuseBrowser();
     const browser = browsers.get(String(id));
     if (!browser) throw new Error(`Browser is not available: ${id}`);
     noteBrowser(browser.id);
     return browser;
+  }
+
+  function refreshTab(tab) {
+    const info = tab.page?.info?.();
+    if (info) {
+      if (typeof info.url === "string") tab.url = info.url;
+      if (typeof info.title === "string") tab.title = info.title;
+    }
+    return tab;
   }
 
   function attachExtensionBrowser(pageFactory, info = {}) {
@@ -124,6 +242,29 @@ export function createDispatch(sky, hooks = {}) {
     return browser;
   }
 
+  if (mossBrowser && !browsers.has("builtin")) {
+    if (extensionWay) browsers.set("extension", {
+      id: "extension",
+      family: "chrome",
+      name: "The person's own browser",
+      profileName: discoveredProfile,
+      type: "extension",
+      metadata: { extensionInstanceId },
+      tabIds: [],
+      pageFactory: null,
+    });
+    browsers.set("builtin", {
+      id: "builtin",
+      family: "moss",
+      name: "MOSS browser",
+      profileName: "",
+      type: "builtin",
+      metadata: { extensionInstanceId },
+      tabIds: [],
+      pageFactory: null,
+    });
+  }
+
   if (!moss && !browsers.has("1")) {
     browsers.set("1", {
       id: "1",
@@ -139,36 +280,78 @@ export function createDispatch(sky, hooks = {}) {
 
   async function createTab(browserId, url) {
     const browser = await ensureBrowser(browserId);
+    // Whether it is connected is known before the person is asked: a card for a browser that can't be reached helps nobody.
+    if (mossBrowser && browser.id === "extension") await openBrowserSession(browser.id);
+    await askBrowser(browser.id, "open_tab");
     const id = `tab-${++tabSeq}`;
     let page = null;
-    if (typeof browser.pageFactory === "function") {
+    if (mossBrowser && (browser.id === "extension" || browser.id === "builtin")) {
+      const session = await openBrowserSession(browser.id);
+      page = await session.tabs.new();
+      if (url && url !== "about:blank" && typeof page.goto === "function") {
+        await page.goto(url);
+      }
+    } else if (typeof browser.pageFactory === "function") {
       page = await browser.pageFactory(url);
     }
     const tab = {
       id,
       browserId: browser.id,
-      url: url ?? page?.url ?? "about:blank",
-      title: page?.title ?? "",
+      owner: callerKey(),
+      url: typeof page?.url === "string" ? page.url : (url ?? "about:blank"),
+      title: typeof page?.title === "string" ? page.title : "",
       page,
       deliverable: false,
       handoff: false,
     };
+    refreshTab(tab);
     tabs.set(id, tab);
     browser.tabIds.push(id);
     noteBrowser(browser.id);
     return tab;
   }
 
+  // Tabs the builtin attach still holds from before a js_reset or a restart of this process are
+  // adopted into this session's list on first ask, so a half-done form can be come back to.
+  async function ensureBuiltinTabs() {
+    if (!mossBrowser || !browserSessions.has("builtin")) return;
+    const sess = browserSessions.get("builtin");
+    if (typeof sess?.tabById !== "function" || typeof sess?.tabs?.list !== "function") return;
+    let infos;
+    try { infos = await sess.tabs.list(); } catch { return; }
+    for (const info of infos ?? []) {
+      const key = String(info.tabKey ?? info.id ?? "");
+      if (!key) continue;
+      const wrapper = sess.tabById(key);
+      if (!wrapper || [...tabs.values()].some((tab) => tab.page === wrapper)) continue;
+      const id = `tab-${++tabSeq}`;
+      const tab = {
+        id,
+        browserId: "builtin",
+        owner: callerKey(),
+        url: typeof info.url === "string" ? info.url : "about:blank",
+        title: typeof info.title === "string" ? info.title : "",
+        page: wrapper,
+        deliverable: false,
+        handoff: false,
+      };
+      refreshTab(tab);
+      tabs.set(id, tab);
+      browsers.get("builtin")?.tabIds.push(id);
+    }
+  }
+
   function requireTab(ref) {
     const id = typeof ref === "string" ? ref : ref?.id ?? ref?.tabId;
-    const tab = id ? tabs.get(String(id)) : null;
-    if (!tab) throw new Error("Tab not found in browser 1.");
+    const found = id ? tabs.get(String(id)) : null;
+    const tab = found && ownsTab(found) ? found : null;
+    if (!tab) throw new Error(mossBrowser ? `Tab not found: ${id}. cua.listTabs() lists this session's tabs.` : "Tab not found in browser 1.");
     noteBrowser(tab.browserId);
     return tab;
   }
 
   async function appState(app, options = {}) {
-    if (options.approve !== false) await approve(app, options.action || "get_app_state");
+    if (options.approve !== false) app = answered(await approve(app, options.action || "get_app_state"), app);
     sky.touchAppId = null;
     try {
       const state = await sky.get_app_state({
@@ -194,10 +377,12 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   async function callSky(method, args, query, approved = false) {
-    if (args?.app && !approved) await approve(args.app, method);
+    // With a host that asks, every call asks: the host answers at once when it already knows.
+    if (args?.app && (!approved || accessNow())) args = { ...args, app: answered(await approve(args.app, method), args.app) };
     sky.touchAppId = null;
     try {
       const value = await sky[method](args);
+      if (args?.app) hooks.acted?.(callerKey(), met.get(String(args.app))?.id ?? args.app);
       if (args?.app) noteApp(sky.touchAppId || sky.lastResolvedAppId || args.app);
       return value;
     } catch (error) {
@@ -212,63 +397,89 @@ export function createDispatch(sky, hooks = {}) {
       return attachExtensionBrowser(...rest);
     },
     async dispatch(name, args = {}) {
-      if (name === "listApps" || name === "list_apps") return { value: await listApps() };
-      if (name === "getState") {
-        const apps = await listApps();
-        const listed = moss ? [] : [...browsers.values()].map((browser) => publicBrowser(browser, true));
-        for (const browser of listed) noteBrowser(browser.id);
-        return { value: { apps, browsers: listed } };
+      try {
+        return await run(name, args);
+      } catch (error) {
+        const app = { getApp: args.target, app: args.appId, computer: args.payload?.app, screen: FOREGROUND_ID }[name];
+        if (app == null) throw error;
+        throw await told(error, app);
       }
-      if (name === "getApp") {
-        const state = await appState(args.target, { capture: false, hold: true });
-      noteApp(sky.lastResolvedAppId || args.target);
-      return {
-          value: { appId: args.target, path: state.app, text: state.text },
-          emits: [{ type: "text", text: state.text }],
-        };
-      }
-      if (name === "app") return appCall(args);
-      if (name === "computer") return computerCall(args);
-      if (name === "listBrowsers") return { value: await listBrowsers() };
-      if (name === "getBrowser") {
-        const browser = await ensureBrowser(args.id);
-        return { value: publicBrowser(browser) };
-      }
-      if (name === "createBrowserTab") {
-        const tab = await createTab(args.browserId, args.url);
-        return { value: { id: tab.id, browserId: tab.browserId, url: tab.url } };
-      }
-      if (name === "getTab") {
-        refuseBrowser();
-        const tab = requireTab(args.ref);
-        return { value: { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title } };
-      }
-      if (name === "listTabs") {
-        if (moss) return { value: [] };
-        return { value: [...tabs.values()].map(publicTab) };
-      }
-      if (name === "tab") {
-        refuseBrowser();
-        return tabCall(args);
-      }
-      if (name === "rpc") {
-        if (moss && args.service === "browser") throw new Error(MOSS_BROWSER_MESSAGE);
-        try {
-          const value = await handleTrustedRpc(sky, args.service, args.request);
-          return { value: value ?? null };
-        } catch (error) {
-          throw plainError(error);
-        }
-      }
-      throw new Error(`Unknown cua call ${name}`);
     },
   };
 
+  async function run(name, args) {
+    if (hooks.browserOnly === true && (name === "app" || name === "computer" || name === "getApp" || name === "screen")) {
+      throw new Error(BROWSER_ONLY_MESSAGE);
+    }
+    if (name === "listApps" || name === "list_apps") return { value: await listApps() };
+    if (name === "getState") {
+      const apps = await listApps();
+      await ensureBuiltinTabs();
+      const listed = moss && !mossBrowser ? [] : [...browsers.values()].map((browser) => publicBrowser(browser, true));
+      for (const browser of listed) noteBrowser(browser.id);
+      return { value: { apps, browsers: listed } };
+    }
+    if (name === "getApp") {
+      const state = await appState(args.target, { capture: false, hold: true });
+      noteApp(sky.lastResolvedAppId || args.target);
+      return {
+        value: { appId: args.target, path: state.app, text: state.text },
+        emits: [{ type: "text", text: state.text }],
+      };
+    }
+    if (name === "app") return appCall(args);
+    if (name === "computer") return computerCall(args);
+    if (name === "screen") return screenCall(args);
+    if (name === "listBrowsers") return { value: await listBrowsers() };
+    if (name === "getBrowser") {
+      const browser = await ensureBrowser(args.id);
+      return { value: publicBrowser(browser) };
+    }
+    if (name === "createBrowserTab") {
+      const tab = await createTab(args.browserId, args.url);
+      refreshTab(tab);
+      const emits = [];
+      if (typeof tab.page?.snapshot === "function") {
+        try {
+          const snapshot = await tab.page.snapshot();
+          if (typeof snapshot === "string" && snapshot) emits.push({ type: "text", text: snapshot });
+        } catch { /* the tab still opened; the model can snapshot it itself */ }
+      }
+      return { value: { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title }, emits };
+    }
+    if (name === "getTab") {
+      refuseBrowser();
+      const tab = refreshTab(requireTab(args.ref));
+      return { value: { id: tab.id, browserId: tab.browserId, url: tab.url, title: tab.title } };
+    }
+    if (name === "listTabs") {
+      if (moss && !mossBrowser) return { value: [] };
+      await ensureBuiltinTabs();
+      return { value: [...tabs.values()].filter(ownsTab).map((tab) => publicTab(refreshTab(tab))) };
+    }
+    if (name === "tab") {
+      refuseBrowser();
+      return tabCall(args);
+    }
+    if (name === "rpc") {
+      if (moss && args.service === "browser") throw new Error(MOSS_BROWSER_MESSAGE);
+      try {
+        const value = await handleTrustedRpc(sky, args.service, args.request);
+        return { value: value ?? null };
+      } catch (error) {
+        throw plainError(error);
+      }
+    }
+    throw new Error(`Unknown cua call ${name}`);
+  }
+
   async function appCall(args) {
-    const app = args.appId;
+    let app = args.appId;
     const method = args.method;
     const payload = args.payload ?? {};
     if (method === "approve") {
+      // The act that follows asks for itself, once its arguments are known to be good.
+      if (accessNow()) return { value: null };
       const found = await approve(app, payload.action || "click");
       noteApp(found.id);
       return { value: null };
@@ -279,7 +490,7 @@ export function createDispatch(sky, hooks = {}) {
       return { value: state.text, emits };
     }
     if (method === "getScreenshot") {
-      await approve(app, "get_app_state", { allowCache: true });
+      app = answered(await approve(app, "get_app_state", { allowCache: true }), app);
       const shot = await sky.captureFresh(app, { count: false });
       if (shot?.skip) return { value: null, emits: [] };
       noteApp(sky.lastResolvedAppId || app);
@@ -288,7 +499,7 @@ export function createDispatch(sky, hooks = {}) {
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
-      await approve(app, "get_app_state");
+      app = answered(await approve(app, "get_app_state"), app);
       const shot = await sky.captureFresh(app);
       if (shot?.skip) {
         const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
@@ -342,6 +553,53 @@ export function createDispatch(sky, hooks = {}) {
     throw new Error(`Unknown app method ${method}`);
   }
 
+  // Foreground mode: the person's own mouse and keyboard, in whatever is on the screen, with no app attached.
+  async function askForeground(action, app) {
+    const access = accessNow();
+    if (access) {
+      await access.need({
+        kind: KIND_FOREGROUND, id: FOREGROUND_ID, name: FOREGROUND_NAME, system: sky.target, action, session: callerKey(),
+        app: app ? { id: app.id, name: app.displayName } : null, note: app ? noteFor(app) : null, also: app ? otherWays(app) : null,
+      });
+      return;
+    }
+    if (moss || typeof hooks.elicit !== "function") throw new Error(FOREGROUND_UNAVAILABLE);
+    const allowed = await hooks.elicit(appElicitation({ action, appId: FOREGROUND_ID, appName: FOREGROUND_NAME, meta: sky.currentCallMeta }));
+    if (allowed === false) throw new Error("The user declined foreground use.");
+  }
+
+  async function screenCall(args) {
+    const method = args.method;
+    const payload = args.payload ?? {};
+    if (typeof sky.backend.screenInfo !== "function") throw new Error(`Foreground mode is not available on this system (${sky.target}).`);
+    try {
+      if (method === "getState") {
+        const front = await sky.screenFront();
+        if (front) refuseOffLimits(front);
+        await askForeground("get_screen_state", front);
+        const state = await sky.screen_state(front);
+        return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
+      }
+      if (method === "getScreenshot") {
+        // Where the screen can't be used at all, that is said before the person is asked.
+        await sky.backend.screenInfo();
+        // The picture shows everything on that display, so one app's answer is not enough for it.
+        await askForeground("get_screenshot", null);
+        const image = await readShot(await sky.screen_picture({ display: payload.display }));
+        return { value: image, emits: payload.emit === false ? [] : [{ type: "image", ...image }] };
+      }
+      if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown screen method ${method}`);
+      const act = await sky.screenAct(method, payload);
+      for (const app of act.landsIn) refuseOffLimits(app);
+      await askForeground(SCREEN_ACTS.get(method), act.app);
+      await sky.screen_input(act);
+      hooks.acted?.(callerKey(), FOREGROUND_ID);
+      return { value: null };
+    } catch (error) {
+      throw plainError(error);
+    }
+  }
+
   async function computerCall(args) {
     const method = args.method;
     const payload = args.payload ?? {};
@@ -375,26 +633,68 @@ export function createDispatch(sky, hooks = {}) {
     const method = args.method;
     const payload = args.payload ?? {};
     const page = tab.page;
-    if (method === "goto" && page?.goto) {
-      await page.goto(payload.url);
-      tab.url = payload.url;
-    } else if (method === "back" && page?.back) await page.back();
-    else if (method === "forward" && page?.forward) await page.forward();
-    else if (method === "reload" && page?.reload) await page.reload();
-    else if (method === "close") {
+    const known = ["paste", "pressKey", "typeText", "goto", "back", "forward", "reload", "close", "markDeliverable", "markHandoff",
+      "click", "type", "press", "scroll", "screenshot", "snapshot", "content", "wait", "url", "title", "select"];
+    if (!known.includes(method)) throw new Error(`Unknown tab method ${method}`);
+    if (method !== "close" && method !== "markDeliverable" && method !== "markHandoff") await askBrowser(tab.browserId, method);
+    if (method === "markDeliverable") { tab.deliverable = true; return { value: null }; }
+    if (method === "markHandoff") { tab.handoff = true; return { value: null }; }
+    if (method === "close") {
       await page?.close?.();
       tabs.delete(tab.id);
-    } else if (method === "paste") {
-      if (page?.type) await page.type(payload.text ?? "");
-    } else if (method === "pressKey") {
-      if (page?.press) await page.press(payload.key);
-    } else if (method === "typeText") {
-      if (page?.type) await page.type(payload.text ?? "");
-    } else if (method === "markDeliverable") tab.deliverable = true;
-    else if (method === "markHandoff") tab.handoff = true;
-    else if (!["paste", "pressKey", "typeText", "goto", "back", "forward", "reload", "close", "markDeliverable", "markHandoff"].includes(method)) {
-      throw new Error(`Unknown tab method ${method}`);
+      const browser = browsers.get(tab.browserId);
+      if (browser) browser.tabIds = browser.tabIds.filter((item) => item !== tab.id);
+      return { value: null };
     }
+    if (!page) throw new Error("This tab has no page behind it; open a tab with browser.tabs.new(url) first.");
+    if (method === "goto") {
+      if (typeof page.goto !== "function") throw new Error("This tab cannot navigate; goto(url) is not available on it.");
+      const landed = await page.goto(payload.url);
+      tab.url = typeof landed === "string" ? landed : payload.url;
+    } else if (method === "back" || method === "forward" || method === "reload") {
+      if (typeof page[method] !== "function") throw new Error(method === "reload" ? "This tab cannot reload; navigate with goto(url) instead." : `This tab cannot go ${method}; navigate with goto(url) instead.`);
+      await page[method]();
+    } else if (method === "paste" || method === "typeText") {
+      if (page.type) await page.type(payload.text ?? "");
+    } else if (method === "type") {
+      if (typeof page.type !== "function") throw new Error("This tab cannot be typed into.");
+      await page.type(payload.text ?? "", payload.selector ? { selector: payload.selector } : {});
+    } else if (method === "pressKey" || method === "press") {
+      if (page.press) await page.press(payload.key);
+    } else if (method === "click") {
+      if (typeof page.click !== "function") throw new Error("This tab cannot be clicked; read its snapshot and act on what it lists.");
+      await page.click(payload.target ?? {});
+    } else if (method === "select") {
+      if (typeof page.select !== "function") throw new Error("This tab can't choose in drop-downs; open the page in the builtin or extension browser.");
+      await page.select(payload.target ?? {}, payload.value);
+    } else if (method === "scroll") {
+      if (typeof page.scroll !== "function") throw new Error("This tab cannot be scrolled.");
+      await page.scroll(payload);
+    } else if (method === "wait") {
+      if (typeof page.wait !== "function") throw new Error("This tab cannot wait.");
+      await page.wait(payload);
+    } else if (method === "screenshot") {
+      if (typeof page.screenshot !== "function") throw new Error("This tab cannot be pictured.");
+      const shot = await page.screenshot();
+      const bytes = shot?.bytes instanceof Uint8Array ? shot.bytes : new Uint8Array(shot?.bytes ?? []);
+      const value = { width: shot?.width, height: shot?.height, mimeType: shot?.mimeType ?? "image/png", bytes };
+      return { value, emits: payload.emit === false ? [] : [{ type: "image", bytes, mimeType: value.mimeType }] };
+    } else if (method === "snapshot") {
+      if (typeof page.snapshot !== "function") throw new Error("This tab has no snapshot; read it with content().");
+      return { value: await page.snapshot() };
+    } else if (method === "content") {
+      if (typeof page.content !== "function") throw new Error("This tab has no page text to read.");
+      return { value: await page.content() };
+    } else if (method === "url") {
+      const value = typeof page.url === "function" ? await page.url() : refreshTab(tab).url;
+      tab.url = value;
+      return { value };
+    } else if (method === "title") {
+      const value = typeof page.title === "function" ? await page.title() : refreshTab(tab).title;
+      tab.title = value;
+      return { value };
+    }
+    refreshTab(tab);
     return { value: null };
   }
 }

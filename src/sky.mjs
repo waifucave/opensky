@@ -51,6 +51,15 @@ const DIRECTIONS = new Map([
   ["right", "right"], ["r", "right"],
 ]);
 
+const PERSON_WAIT_MS = 400;
+const PERSON_WAIT_TURNS = 8;
+
+function clipboardPayload(text, format) {
+  if (format === "md") return { text: markdownToPlain(text), format, markdown: text, html: preserveEdgeSpaces(markdownToHtml(text)) };
+  if (format === "html") return { text: htmlToPlain(text), format, html: preserveEdgeSpaces(text) };
+  return { text, format };
+}
+
 function required(value, name) {
   if (value == null || value === "") throw new SkyError("missing_argument", `${name} is required`);
   return value;
@@ -78,6 +87,7 @@ export class Sky {
     this.trees = new Map();
     this.idTables = new Map();
     this.previousTextRead = new Map();
+    this.readApps = new Map();
     this.captureFailures = 0;
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
@@ -85,6 +95,9 @@ export class Sky {
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
+    /** Whether the call that asks was stopped (session.mjs knows). */
+    this.stopped = () => false;
+    this.acting = new Set();
   }
 
   setPolicyHook(hook) {
@@ -117,6 +130,8 @@ export class Sky {
     this.clickedFocus?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
+    this.screenPlace = null;
+    this.screenTree = null;
   }
 
   remembersApp(query) {
@@ -177,9 +192,24 @@ export class Sky {
       return found;
     }
     if (needle.startsWith("/") || /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(needle)) {
-      return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false };
+      return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false, guessed: true };
     }
     return null;
+  }
+
+  // The one installed or running app a name, path or identifier means, without opening it; null when there is none.
+  async identifyApp(query) {
+    if (typeof this.backend.identifyApp === "function") {
+      const app = await this.backend.identifyApp(query);
+      return app?.id ? app : null;
+    }
+    const found = await this.lookupApp(query);
+    return found && !found.guessed ? found : null;
+  }
+
+  // An app's own icon as a small PNG in base64, or null where the system gives none.
+  async appIcon(id) {
+    return typeof this.backend.appIcon === "function" ? (await this.backend.appIcon(id)) || null : null;
   }
 
   async setOverlay(active) {
@@ -218,13 +248,14 @@ export class Sky {
     // and, after the unpark, wait for a frame that shows the window has moved.
     // Front-app getApp still warms after the unpark. Plain get_app_state does not unpark.
     const restoreTail = args?.capture === false ? (args?.hold === true ? "auto" : "list") : "";
-    let app = this.remembersApp(query);
-    if (!app || app.isRunning === false) {
+    let app = await this.forgetIfQuit(query);
+    if (!app) {
       app = await this.backend.ensureApp(query, { background: true });
     }
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
+    this.readApps.set(app.id, { id: app.id, path: app.path, displayName: app.displayName });
     await this.#settle(app.id);
     // Only this restoring read omits the focus line, and only when AXMain was false
     // before the restore. A later getAXState keeps the line. getScreenshot does not
@@ -346,7 +377,7 @@ export class Sky {
     const node = args.element_index == null ? null : this.#node(app, args.element_index);
     const accessibilityOnly = node != null && (menuRole(node.role) || !this.#insideWindow(app, node));
     const point = accessibilityOnly ? { screenX: 0, screenY: 0 } : this.#point(app, args, true);
-    await this.backend.click({
+    await this.#unlessPerson(() => this.backend.click({
       app,
       x: point.screenX,
       y: point.screenY,
@@ -356,7 +387,7 @@ export class Sky {
       accessibilityOnly,
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
-    });
+    }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
   }
@@ -366,13 +397,13 @@ export class Sky {
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
-    await this.backend.drag({
+    await this.#unlessPerson(() => this.backend.drag({
       app,
       fromX: from.screenX,
       fromY: from.screenY,
       toX: to.screenX,
       toY: to.screenY,
-    });
+    }));
     this.#markAction(app.id);
   }
 
@@ -386,19 +417,11 @@ export class Sky {
     required(args.text, "text");
     const saved = await this.backend.clipboardGet();
     this.clipboardDirty = saved;
-    const payload = { text: args.text, format };
-    if (format === "md") {
-      payload.markdown = args.text;
-      payload.html = preserveEdgeSpaces(markdownToHtml(args.text));
-      payload.text = markdownToPlain(args.text);
-    } else if (format === "html") {
-      payload.html = preserveEdgeSpaces(args.text);
-      payload.text = htmlToPlain(args.text);
-    }
+    const payload = clipboardPayload(args.text, format);
     try {
       await this.backend.clipboardSet(payload);
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
-      await this.backend.pressKey({ app, key: combo, duration: 0 });
+      await this.#unlessPerson(() => this.backend.pressKey({ app, key: combo, duration: 0 }));
     } finally {
       await this.backend.clipboardSet(saved);
       this.clipboardDirty = null;
@@ -420,7 +443,7 @@ export class Sky {
         { actions: available },
       );
     }
-    await this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted });
+    await this.#unlessPerson(() => this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted }));
     this.#markAction(app.id);
   }
 
@@ -433,7 +456,7 @@ export class Sky {
     const duration = durationSeconds(args.duration);
     this.heldKeys.push({ app: app.id, key });
     try {
-      await this.backend.pressKey({ app, key, duration });
+      await this.#unlessPerson(() => this.backend.pressKey({ app, key, duration }));
     } finally {
       this.heldKeys = this.heldKeys.filter((item) => item.key !== key || item.app !== app.id);
     }
@@ -453,7 +476,7 @@ export class Sky {
       ? (node?.bounds?.height || app.window?.height || 400)
       : (node?.bounds?.width || app.window?.width || 400);
     const clicks = Math.max(1, Math.round((pages * span) / 100));
-    await this.backend.scroll({
+    await this.#unlessPerson(() => this.backend.scroll({
       app,
       x: point.screenX,
       y: point.screenY,
@@ -461,7 +484,7 @@ export class Sky {
       clicks,
       pages,
       elementIndex: node == null ? undefined : driverIndex(node),
-    });
+    }));
     this.#markAction(app.id);
   }
 
@@ -474,14 +497,14 @@ export class Sky {
     if (!["text", "cursor_before", "cursor_after"].includes(selectionType)) {
       throw new SkyError("invalid_argument", "selection_type must be text, cursor_before, or cursor_after");
     }
-    const selected = await this.backend.selectText({
+    const selected = await this.#unlessPerson(() => this.backend.selectText({
       app,
       elementIndex: driverIndex(node),
       text,
       prefix: args.prefix,
       suffix: args.suffix,
       selectionType,
-    });
+    }));
     this.#markAction(app.id);
     if (!selected) return null;
     return { caret: selected.caret, end: selected.end, start: selected.start };
@@ -492,7 +515,7 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
-    await this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value) });
+    await this.#unlessPerson(() => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value) }));
     this.#markAction(app.id);
   }
 
@@ -500,8 +523,191 @@ export class Sky {
     const app = await this.#app(args?.app);
     await this.#guard("type_text", args);
     if (typeof args.text !== "string") throw new SkyError("missing_argument", "text is required");
-    await this.backend.typeText({ app, text: args.text });
+    await this.#unlessPerson(() => this.backend.typeText({ app, text: args.text }));
     this.#markAction(app.id);
+  }
+
+  // Foreground mode. Points are pixels of the last screen picture or read, whose place on the desktop is kept here.
+  async screenFront() {
+    return (await this.backend.screenInfo()).front ?? null;
+  }
+
+  #display(info, wanted) {
+    const displays = info.displays ?? [];
+    if (wanted != null) {
+      const found = displays[wanted];
+      if (!Number.isInteger(wanted) || !found) throw new SkyError("invalid_argument", `There is no display ${wanted}; there are ${displays.length}, counted from 0`);
+      return found;
+    }
+    const window = info.front?.window;
+    const holds = (display) => window && window.x + window.width / 2 >= display.x && window.x + window.width / 2 < display.x + display.width
+      && window.y + window.height / 2 >= display.y && window.y + window.height / 2 < display.y + display.height;
+    return displays.find(holds) ?? displays.find((display) => display.main) ?? displays[0];
+  }
+
+  async screen_state(front) {
+    const info = await this.backend.screenInfo();
+    if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
+    const display = this.#display(info);
+    if (!display) throw new SkyError("no_display", "There is no display to work on.");
+    this.screenPlace = display;
+    this.screenTree = null;
+    const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.`];
+    if (!info.front) return { text: `${lines[0]} No app is in front.` };
+    lines.push(`In front: ${info.front.displayName} (${info.front.id}).`);
+    let raw = null;
+    try {
+      raw = await this.backend.tree(info.front);
+    } catch (error) {
+      lines.push(`Its window could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (raw) {
+      const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
+      this.screenTree = { appId: info.front.id, snapshot };
+      lines.push(formatTree(snapshot, {}));
+    }
+    return { text: lines.join("\n") };
+  }
+
+  async screen_picture({ display: wanted } = {}) {
+    const info = await this.backend.screenInfo();
+    const display = this.#display(info, wanted);
+    if (!display) throw new SkyError("no_display", "There is no display to work on.");
+    const shotDir = this.#captureDir();
+    await mkdir(shotDir, { recursive: true });
+    const ext = this.target === "mac" ? "jpeg" : "png";
+    const file = path.join(shotDir, `Screen ${screenshotStamp(this.now())} ${this.now()}.${ext}`);
+    const image = await this.backend.screenPicture({ display, path: file });
+    if (image?.error) return { url: null, error: image.error };
+    if (image?.bytes) await writeFile(file, image.bytes);
+    this.screenPlace = display;
+    return { url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height };
+  }
+
+  #screenPoint(target) {
+    if (Number.isInteger(target)) {
+      const tree = this.screenTree;
+      if (!tree) throw new SkyError("missing_argument", "Read the screen with cua.screen.getState() before using element numbers");
+      const node = findNode(tree.snapshot, target);
+      if (!node) throw new SkyError("element_not_found", `No element_index ${target} in the latest tree for the screen`);
+      const window = tree.snapshot.window;
+      return {
+        x: window.screenX + node.bounds.x + Math.floor(node.bounds.width / 2),
+        y: window.screenY + node.bounds.y + Math.floor(node.bounds.height / 2),
+        appId: tree.appId,
+      };
+    }
+    if (!Array.isArray(target) || !Number.isFinite(target[0]) || !Number.isFinite(target[1])) {
+      throw new SkyError("invalid_argument", "A target on the screen is an element number or a point [x, y]");
+    }
+    const place = this.screenPlace;
+    if (!place) throw new SkyError("missing_argument", "Look at the screen first, with cua.screen.getScreenshot() or getState()");
+    if (target[0] < 0 || target[1] < 0 || target[0] >= place.width || target[1] >= place.height) {
+      throw new SkyError("out_of_bounds", `Coordinate ${target[0]},${target[1]} is outside ${place.width}x${place.height}`);
+    }
+    return { x: place.x + target[0], y: place.y + target[1] };
+  }
+
+  // Works out an act and the app it lands in, before anything is asked or sent.
+  async screenAct(method, payload) {
+    const act = { kind: method };
+    if (method === "click" || method === "move" || method === "scroll") {
+      const at = this.#screenPoint(payload.target);
+      act.x = at.x;
+      act.y = at.y;
+      if (at.appId) act.elementApp = at.appId;
+    }
+    if (method === "click") {
+      act.button = payload.mouseButton ?? "left";
+      act.count = payload.clickCount ?? 1;
+      if (!BUTTONS.has(act.button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${act.button}`);
+      if (!Number.isInteger(act.count) || act.count < 1 || act.count > 10) throw new SkyError("invalid_argument", "clickCount must be an integer from 1 to 10");
+      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+      if (payload.key) act.modifiers = payload.key;
+    } else if (method === "drag") {
+      const from = this.#screenPoint(payload.from);
+      const to = this.#screenPoint(payload.to);
+      Object.assign(act, { x: from.x, y: from.y, toX: to.x, toY: to.y });
+    } else if (method === "scroll") {
+      act.direction = DIRECTIONS.get(payload.direction);
+      act.pages = payload.pages == null ? 1 : Number(payload.pages);
+      if (!act.direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
+      if (!Number.isFinite(act.pages) || act.pages <= 0) throw new SkyError("invalid_argument", "pages must be a positive number");
+    } else if (method === "typeText" || method === "paste") {
+      if (typeof payload.text !== "string" || !payload.text) throw new SkyError("missing_argument", "text is required");
+      act.text = payload.text;
+      if (method === "paste") {
+        act.format = payload.format;
+        if (!["text", "md", "html"].includes(act.format)) throw new SkyError("invalid_argument", "format must be text, md, or html");
+      }
+    } else if (method === "pressKey") {
+      act.key = this.target === "mac" ? required(payload.key, "key") : normalizeKeySpec(required(payload.key, "key"));
+      toMacCombo(act.key);
+      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+    }
+    const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
+    act.app = onKeys ? await this.screenFront() : await this.backend.screenAppAt({ x: act.x, y: act.y });
+    if (act.elementApp && act.app?.id !== act.elementApp) {
+      throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.");
+    }
+    // Every app the act touches, for the rules about particular apps.
+    const landsIn = [act.app];
+    if (method === "drag") {
+      const end = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
+      landsIn.push(end);
+      // A drag into another app touches both, so neither app's own answer is enough.
+      if (end?.id !== act.app?.id) act.app = null;
+    }
+    // Kept off the act itself, which is what the driver is sent.
+    Object.defineProperty(act, "landsIn", { value: landsIn.filter(Boolean), enumerable: false });
+    return act;
+  }
+
+  // Sends an act with the person's own mouse and keyboard. The person comes first: while they are using them the
+  // act waits a little and then gives up, with nothing done.
+  async screen_input(act) {
+    const send = async () => {
+      if (act.kind !== "paste") return this.backend.screenInput(act);
+      const saved = await this.backend.clipboardGet();
+      this.clipboardDirty = saved;
+      try {
+        await this.backend.clipboardSet(clipboardPayload(act.text, act.format));
+        await this.backend.screenInput({ kind: "pressKey", key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, app: act.app });
+      } finally {
+        await this.backend.clipboardSet(saved);
+        this.clipboardDirty = null;
+      }
+    };
+    await this.#unlessPerson(send);
+    this.screenTree = null;
+  }
+
+  // The person at the keyboard comes first: a driver refuses an act (`person_active`, with nothing sent) while they are
+  // using the app it is for. The act waits a little for them to stop and then gives up.
+  async #unlessPerson(send) {
+    for (let turn = 0; ; turn += 1) {
+      this.refuseStopped();
+      const act = send();
+      this.acting.add(act);
+      try {
+        return await act;
+      } catch (error) {
+        if (error?.code !== "person_active" || turn >= PERSON_WAIT_TURNS) throw error;
+        await this.sleep(PERSON_WAIT_MS);
+      } finally {
+        this.acting.delete(act);
+      }
+    }
+  }
+
+  // Every act passes here, also the next step of one that takes several: a call that was stopped sends nothing more.
+  refuseStopped() {
+    if (this.stopped()) throw new SkyError("stopped", "This call was stopped. Nothing more was done.");
+  }
+
+  /** Once what was already sent when the call was stopped has ended. */
+  async actsEnded() {
+    await Promise.allSettled([...this.acting]);
   }
 
   async turnEnded(payload = {}) {
@@ -521,7 +727,9 @@ export class Sky {
   }
 
   async #app(query) {
-    const app = await this.backend.ensureApp(required(query, "app"), { background: true });
+    // An app that was read and has quit since is not opened again by an act: what the act was meant for is gone.
+    const wasRead = this.#wasRead(required(query, "app"));
+    const app = await this.backend.ensureApp(query, { background: true, launch: !wasRead });
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
     if (!this.trees.has(app.id)) {
@@ -529,6 +737,11 @@ export class Sky {
     }
     app.window = this.trees.get(app.id).window;
     return app;
+  }
+
+  #wasRead(query) {
+    const name = String(query).toLowerCase();
+    return [...this.readApps.values()].some((app) => this.trees.has(app.id) && [app.id, app.path, app.displayName].some((known) => String(known ?? "").toLowerCase() === name));
   }
 
   #node(app, index) {

@@ -15,6 +15,14 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+      # Node lists the global names a call adds in another place since then; the row about them holds on both.
+      - uses: actions/setup-node@v5
+        if: always()
+        with:
+          node-version: 26
+      - name: The js surface on a newer Node
+        if: always()
+        run: node --version && node --test test/surface.test.mjs
   swiftc:
     name: macOS driver
     runs-on: macos-latest
@@ -54,6 +62,8 @@ jobs:
           node scripts/helper-socket-check.mjs "$SOCK" --probe | tee "$RUNNER_TEMP/probe.txt"
           grep -q "first connection: list_apps count>0=true" "$RUNNER_TEMP/probe.txt"
           grep -q "second connection: list_apps count>0=true" "$RUNNER_TEMP/probe.txt"
+          grep -q "first connection: app_icon png=true side=64 small=true" "$RUNNER_TEMP/probe.txt"
+          grep -q "first connection: app_icon of no app=null" "$RUNNER_TEMP/probe.txt"
           kill -TERM "$PID"
           for i in $(seq 1 50); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
           if kill -0 "$PID" 2>/dev/null; then echo "helper did not exit on SIGTERM"; kill -KILL "$PID"; exit 1; fi

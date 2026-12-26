@@ -704,6 +704,7 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   if (states.includes("disabled")) flags.push("disabled");
   if (states.includes("settable") || states.includes("editable") || ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric)) flags.push("settable");
   if (states.includes("expanded")) flags.push("expanded");
+  if (node.showsSelected === true) flags.push("selected");
   if ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
   const described = ["checkbox", "color well", "combo box"].includes(role);
@@ -791,6 +792,8 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
 }
 
 const TREE_CHAR_BUDGET = 15000;
+/** At most this much of it is kept for what is around a web page. */
+const AROUND_PAGE = 6000;
 
 export function formatTree(snapshot, options = {}) {
   return withLookups(() => formatTreeAt(snapshot, options));
@@ -815,12 +818,14 @@ function formatTreeAt(snapshot, options = {}) {
       && node.name === parent.name
       && humanRole(node.role) === "text";
     const line = formatLine(node, depth, showBounds, parent, nodes);
-    if (!duplicateText && line) into.push(line);
+    if (!duplicateText && line) { if (inWeb) ofPage.add(into.length); into.push(line); options.seen?.set(node.index, line); }
     const childDepth = line ? depth + 1 : depth;
     for (const child of orderedChildren(nodes, node, frame, web, title)) collect(child, childDepth, into, web);
   };
   const windowLines = [];
   const menuLines = [];
+  /** The window's lines that are inside a web page. */
+  const ofPage = new Set();
   for (const node of roots(nodes)) {
     const into = humanRole(node.role) === "menu bar" ? menuLines : windowLines;
     collect(node, 0, into);
@@ -850,7 +855,23 @@ function formatTreeAt(snapshot, options = {}) {
     used += line.length + 1;
     return true;
   };
-  for (const line of windowLines) {
+  // A page that is too long gives up its own lines first, so the browser's tabs, buttons and address field stay in the list.
+  const lengthOf = (lines) => lines.reduce((sum, line) => sum + line.length + 1, 0);
+  const around = Math.min(lengthOf(windowLines.filter((_, at) => !ofPage.has(at))), AROUND_PAGE);
+  const pageLimit = used + lengthOf(windowLines) > bodyLimit ? bodyLimit - around - 2 : Infinity;
+  let ofPageUsed = used;
+  let pageCut = false;
+  for (const [at, line] of windowLines.entries()) {
+    if (ofPage.has(at)) {
+      if (pageCut) continue;
+      ofPageUsed += line.length + 1;
+      if (ofPageUsed > pageLimit) {
+        pageCut = true;
+        if (windowLines.slice(at).some((_, rest) => !ofPage.has(at + rest))) push("…", bodyLimit);
+        else bodyCut = true;
+        continue;
+      }
+    }
     if (!push(line, bodyLimit)) {
       bodyCut = true;
       break;
@@ -967,7 +988,28 @@ function diffTreesAt(previous, next, options = {}) {
     if (focus) lines.push(focus);
     return { kind: "diff", text: lines.join("\n") };
   }
-  return { kind: "full", text: formatTree(next, options) };
+  return changesOnly(previous, next, title, focus, options);
+}
+
+// What changed between two lists of one window, line by line as they are printed; the whole list again when that is not
+// clearly shorter. An element keeps its number, so the numbers of what is not repeated still hold.
+function changesOnly(previous, next, title, focus, options) {
+  const was = new Map();
+  const now = new Map();
+  formatTree(previous, { ...options, seen: was });
+  const full = { kind: "full", text: formatTree(next, { ...options, seen: now }) };
+  if (windowTitle(previous) !== title) return full;
+  const lines = [
+    `The following is a diff from the previous accessibility tree for Window: ${JSON.stringify(title)} with ~ and + representing changed and added elements, respectively. Removed elements are summarized by ID range.`,
+  ];
+  for (const [index, line] of now) {
+    if (was.get(index) !== line) lines.push(`${was.has(index) ? "~" : "+"}${line}`);
+  }
+  const gone = [...was.keys()].filter((index) => !now.has(index));
+  if (gone.length) lines.push(`Removed: ${idRanges(gone)}`);
+  if (focus) lines.push(focus);
+  const text = lines.join("\n");
+  return text.length * 2 < full.text.length ? { kind: "diff", text } : full;
 }
 
 export function findNode(snapshot, index) {

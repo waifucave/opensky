@@ -53,6 +53,15 @@ export class DriverClient {
     this.child.stderr.on("data", (chunk) => {
       this.stderr = (this.stderr + chunk.toString()).slice(-4000);
     });
+    // The program itself is missing or can't be run: every waiting request hears it, and the next one tries again.
+    const child = this.child;
+    child.on("error", (error) => {
+      const pending = [...this.pending.values()];
+      this.pending.clear();
+      if (this.child === child) this.child = null;
+      for (const one of pending) one.reject(new SkyError("driver_missing", `${this.command} could not be started: ${error.message}`));
+    });
+    child.stdin.on("error", () => {});
     const lines = readline.createInterface({ input: this.child.stdout });
     lines.on("line", (line) => {
       let message;
@@ -76,6 +85,11 @@ export class DriverClient {
       this.pending.clear();
       this.child = null;
     });
+  }
+
+  /** The requests without an answer yet, by id. */
+  waiting() {
+    return this.pending;
   }
 
   request(cmd, params = {}, timeoutMs = 20000) {
@@ -109,6 +123,14 @@ export class DriverClient {
     this.child.kill();
     this.child = null;
   }
+}
+
+const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input"]);
+
+/** The acts a driver still works on let go: a held key or button goes up, and the rest of a long text is not typed. */
+export async function stopActs(client) {
+  const acts = [...client.waiting()].filter(([, one]) => ACTS.has(one.cmd)).map(([id]) => id);
+  if (acts.length) await client.request("stop_act", { acts });
 }
 
 // Starts an app bundle through Launch Services. Resolves as soon as `open` is running, not
@@ -292,6 +314,11 @@ export class SocketClient {
         socket.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
       });
     });
+  }
+
+  /** The requests without an answer yet, by id. */
+  waiting() {
+    return this.socket?.pendingOwn ?? new Map();
   }
 
   async request(cmd, params = {}, timeoutMs = 20000) {

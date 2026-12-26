@@ -94,6 +94,15 @@ test("manifest install writes only existing browsers and never deletes", async (
   assert.deepEqual(again.unchanged, installed.wrote);
   assert.deepEqual(again.wrote, []);
 
+  // A client listening away from the default socket (MOSS's plugin listens in its data folder) bakes that
+  // socket into the launcher, so the host Chrome starts finds the same one.
+  const socketHome = await mkdtemp(path.join(tmpdir(), "osky-socket-"));
+  await mkdir(path.join(socketHome, ".config", "google-chrome"), { recursive: true });
+  const socketPath = path.join(socketHome, "plugin-data", "browser.sock");
+  const withSocket = await installBrowserHost({ home: socketHome, platform: "linux", execPath, scriptPath, socketPath });
+  assert.match(await readFile(withSocket.launcherPath, "utf8"), new RegExp(`OPENSKY_BROWSER_SOCKET='${socketPath.replaceAll("/", "\\/")}'`));
+  assert.match(launcherSource({ execPath, scriptPath, dev: false, platform: "win32", socketPath: "C:\\data\\browser.sock" }), /set OPENSKY_BROWSER_SOCKET="C:\\data\\browser\.sock"/);
+
   const devHome = await mkdtemp(path.join(tmpdir(), "osky-dev-"));
   await mkdir(path.join(devHome, ".config", "chromium"), { recursive: true });
   const dev = await installBrowserHost({ home: devHome, platform: "linux", dev: true, execPath, scriptPath });
@@ -219,10 +228,10 @@ test("shifted keys send the shifted character", () => {
   assert.equal(bang.code, "Digit1");
 });
 
-test("linux peer credentials name this process", async () => {
+test("the peer's credentials name this process, and the connection goes on", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "osky-peer-"));
   const sock = path.join(dir, "s.sock");
-  const server = net.createServer();
+  const server = net.createServer((other) => other.pipe(other));
   await new Promise((resolve) => server.listen(sock, resolve));
   try {
     const client = net.connect(sock);
@@ -231,6 +240,10 @@ test("linux peer credentials name this process", async () => {
       client.once("error", reject);
     });
     const peer = readPeer(client);
+    // The connection the child was shown is still this one's, and works both ways.
+    const said = new Promise((resolve) => client.once("data", (data) => resolve(String(data))));
+    client.write("still here");
+    assert.equal(await said, "still here");
     client.destroy();
     assert.equal(peer.available, true);
     assert.equal(peer.pid, process.pid);
@@ -286,6 +299,8 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
   const messages = [];
   let hold = false;
   let badShot = false;
+  let secureFocus = false;
+  let setterVerdict = "ok";
   let child;
   t.after(() => {
     child?.kill();
@@ -318,7 +333,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     if (message.method === "tabs.list") {
       return reply({
         tabs: [
-          { tabKey: "41", url: "https://example.com/", title: "Example", active: false, agent: true, group: "opensky · work" },
+          { tabKey: "41", url: "https://example.com/", title: "Example", active: false, agent: true, group: "OpenSky · work" },
           { tabKey: "99", url: "https://user.example/", title: "Mine", active: true, agent: false, group: "Personal" },
         ],
       });
@@ -363,7 +378,10 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       assert.equal(params.contextId, 3);
       const expression = params.expression;
       let value = null;
-      if (expression.includes("outerHTML") || expression.includes("serialize")) value = "<html><body>ok</body></html>";
+      if (expression.includes("setFieldBySelector") || expression.includes("setFieldAtPoint")) value = setterVerdict;
+      else if (expression.includes("fieldFactsBySelector")) value = { secure: false, select: false, file: false, picker: false, editable: false };
+      else if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
+      else if (expression.includes("outerHTML") || expression.includes("serialize")) value = "<html><body>ok</body></html>";
       else if (expression.includes("document.readyState")) value = "complete";
       else if (expression.includes("document.title")) value = "Example";
       else if (expression.includes("location.href")) value = "https://example.com/";
@@ -499,6 +517,24 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     badShot = true;
     await assert.rejects(() => tab.screenshot(), (error) => error.code === "screenshot_size");
     badShot = false;
+    secureFocus = true;
+    await assert.rejects(
+      () => tab.type("hunter2"),
+      (error) => error.code === "not_allowed" && /password or payment field/.test(error.message) && /fill it in themselves/.test(error.message),
+    );
+    await assert.rejects(
+      () => tab.press("Enter"),
+      (error) => error.code === "not_allowed" && /password or payment field/.test(error.message),
+    );
+    secureFocus = false;
+    await tab.type("ordinary words");
+    await tab.select({ selector: "#country" }, "Canada");
+    setterVerdict = "secure";
+    await assert.rejects(
+      () => tab.select({ selector: "#pw" }, "x"),
+      (error) => error.code === "not_allowed" && /password or payment field/.test(error.message),
+    );
+    setterVerdict = "ok";
     const listed = await browser.tabs.list();
     assert.deepEqual(listed.map((item) => item.tabKey), ["41"]);
 
@@ -532,7 +568,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
     await new Promise((resolve) => setTimeout(resolve, 30));
     await assert.rejects(
       () => tab.click({ x: 1, y: 1 }),
-      (error) => error.code === "not_allowed" && /stopped opensky/.test(error.message),
+      (error) => error.code === "not_allowed" && /stopped the work in this tab/.test(error.message),
     );
 
     hold = true;

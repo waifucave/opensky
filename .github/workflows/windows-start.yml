@@ -9,8 +9,47 @@ permissions:
 
 # Each job is a machine on which OpenSky never ran: only its first start is a first start.
 jobs:
-  before:
-    name: Before, machine ${{ matrix.machine }}
+  first:
+    name: ${{ matrix.version }}, ${{ matrix.after }} ms after the tools, machine ${{ matrix.machine }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, now]
+        after: [0, 20000]
+        machine: [1, 2, 3]
+        exclude:
+          - { version: before, after: 20000 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Only Windows' own PowerShell modules
+        shell: pwsh
+        run: ./scripts/windows-start/modules.ps1
+      - name: The first call that needs an app
+        shell: bash
+        run: |
+          root=.
+          if [ "${{ matrix.version }}" = before ]; then
+            root=../before
+            mkdir $root
+            git archive 50df3c005e7bae7f60559851f9376f0d9f2776bd src package.json drivers/windows | (cd $root && tar -x)
+          fi
+          node scripts/windows-start/first-call.mjs --root $root --after ${{ matrix.after }} --home kept ${{ matrix.version == 'before' && '--measure-only' || '' }}
+      - if: matrix.version == 'now' && matrix.after == 0
+        uses: actions/upload-artifact@v4
+        with:
+          name: kept-${{ matrix.machine }}
+          path: kept/data
+  # The kept driver on a machine that has not run it: a cold disk, as after a restart of the computer.
+  restarted:
+    name: a kept driver after a restart, machine ${{ matrix.machine }}
+    needs: first
     runs-on: windows-latest
     timeout-minutes: 10
     strategy:
@@ -19,29 +58,16 @@ jobs:
         machine: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - name: Only Windows' own PowerShell modules
+        shell: pwsh
+        run: ./scripts/windows-start/modules.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: kept-${{ matrix.machine }}
+          path: kept/data
       - name: The first call that needs an app
         shell: bash
-        run: |
-          mkdir ../before
-          git archive 50df3c005e7bae7f60559851f9376f0d9f2776bd src package.json drivers/windows | (cd ../before && tar -x)
-          node scripts/windows-start/first-call.mjs --root ../before --measure-only
-  split:
-    name: Where it goes, machine ${{ matrix.machine }}
-    runs-on: windows-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [1, 2]
-    steps:
-      - uses: actions/checkout@v5
-      - name: The driver's start in its parts, first and again
-        shell: cmd
-        run: |
-          echo {"id":1,"cmd":"ping"}| powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows-start\split.ps1 -Drivers drivers\windows
-          echo {"id":1,"cmd":"ping"}| powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows-start\split.ps1 -Drivers drivers\windows
+        run: node scripts/windows-start/first-call.mjs --home kept

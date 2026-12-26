@@ -10,6 +10,22 @@ import { createMacosClient } from "../src/backends/macos.mjs";
 
 const fake = fileURLToPath(new URL("./fixtures/fake-helper.mjs", import.meta.url));
 
+test("a lost reply never repeats an input, but a dropped read still reconnects", async () => {
+  const client = new SocketClient({ socketPath: "/unused" });
+  const attempts = [];
+  client.attempt = async (cmd) => {
+    attempts.push(cmd);
+    if (attempts.at(-2) !== cmd) throw Object.assign(new Error("reply lost"), { code: "driver_dropped" });
+    return "read";
+  };
+  for (const cmd of ["click", "drag", "scroll", "press_key", "type_text", "screen_input"]) {
+    await assert.rejects(client.request(cmd), { code: "driver_dropped" });
+    assert.equal(attempts.filter((c) => c === cmd).length, 1);
+  }
+  assert.equal(await client.request("tree"), "read");
+  assert.deepEqual(attempts.slice(-2), ["tree", "tree"]);
+});
+
 function scratch() {
   // Unix socket paths are short; stay under the system temp folder.
   const dir = mkdtempSync(path.join(tmpdir(), "osk-"));

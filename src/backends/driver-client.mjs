@@ -326,6 +326,8 @@ export class SocketClient {
       return await this.attempt(cmd, params, timeoutMs);
     } catch (error) {
       if (error?.code !== "driver_dropped") throw error;
+      // The helper may have acted before its reply was lost.
+      if (ACTS.has(cmd)) throw new SkyError("driver_dropped", "The helper disconnected. The action may have happened. Look again before retrying.");
       return this.attempt(cmd, params, timeoutMs);
     }
   }

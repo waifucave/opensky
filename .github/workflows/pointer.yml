@@ -8,6 +8,33 @@ permissions:
   contents: read
 
 jobs:
+  chrome:
+    name: Chrome before, pointer off and pointer on
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          ref: 117bb3c0f80e801e5b8ed43389f0280776102cfc
+          path: before
+      - uses: actions/checkout@v5
+        with:
+          ref: 90af2a084ac6c566982dd7b2a0666990a52a1b23
+          path: pointer-head
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb openbox xdotool xclip x11-utils libxss1 libxcomposite1 dbus-x11 at-spi2-core python3-gi python3-gi-cairo python3-xlib gir1.2-atspi-2.0 gir1.2-gtk-3.0 >/dev/null
+      - name: Alternate both versions on the same desktop
+        run: |
+          google-chrome --version
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash -c 'openbox >/dev/null 2>&1 & sleep 2; node scripts/pointer/chrome.mjs comparison'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chrome-comparison
+          path: comparison/*.jsonl
   pill:
     if: github.event_name == 'push'
     uses: ./.github/workflows/pill.yml

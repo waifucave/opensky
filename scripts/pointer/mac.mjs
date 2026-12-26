@@ -31,6 +31,7 @@ execFileSync("swiftc", ["scripts/pointer/stage.swift", "-o", file("Maple")], { s
 copyFileSync(file("Maple"), file("Fig"));
 execFileSync("swiftc", ["scripts/pill/person.swift", "-o", file("person")], { stdio: "inherit" });
 execFileSync("swiftc", ["scripts/pointer/press.swift", "-o", file("press")], { stdio: "inherit" });
+execFileSync("swiftc", ["scripts/pointer/type.swift", "-o", file("type")], { stdio: "inherit" });
 const children = [];
 async function stage(name) {
   const program = file(name);
@@ -64,6 +65,73 @@ const session = (sky, appId, color, dispatch = createDispatch, context = calls) 
     end: () => sky.turnEnded(),
   };
 };
+
+async function field(fig, command) {
+  const from = fig.events.length;
+  fig.send(command);
+  const event = () => fig.events.slice(from).find((e) => e[command]);
+  if (!await until(event)) throw new Error("Missing editor response to " + command);
+  return event();
+}
+
+function gaps(events) {
+  const spans = [];
+  let start;
+  for (const e of events) {
+    if (e.event === "NSWindowDidResignKeyNotification") start = e.uptime;
+    if (e.event === "NSWindowDidBecomeKeyNotification" && start != null) {
+      spans.push([start, e.uptime]);
+      start = undefined;
+    }
+  }
+  return spans;
+}
+
+const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+
+async function typing(label, agent, maple, fig) {
+  const seq = "asdfjklksaldfjak".repeat(6);
+  for (const command of ["select", "caret"]) {
+    const initial = await field(fig, command);
+    const start = maple.events.length, front = fig.events.length;
+    await agent.click(112, 128);
+    if (!await until(() => maple.events.slice(start).some((e) => e.up))) throw new Error("No background mouse-up");
+    const result = await field(fig, "keys");
+    const kept = (e) => e.value === initial.value && same(e.selection, initial.selection) && e.editing;
+    check(label + " leaves the " + (command === "select" ? "selection" : "caret") + " alone",
+      kept(result) && fig.events.slice(front).filter((e) => e.event).every(kept), result);
+  }
+
+  await field(fig, "select");
+  const from = maple.events.length, front = fig.events.length;
+  const times = [];
+  const hands = spawn(file("type"), [seq], { stdio: ["ignore", "pipe", "inherit"] });
+  const finished = new Promise((resolve) => hands.on("close", resolve));
+  createInterface({ input: hands.stdout }).on("line", (line) => times.push(Number(line)));
+  if (!await until(() => times.length > 0)) throw new Error("No typing was sent");
+  let clicks = 0;
+  while (times.length < seq.length && hands.exitCode == null) {
+    await agent.click(clicks % 2 ? 110 : 224, 120);
+    clicks++;
+    await pause(40);
+  }
+  if (await finished !== 0 || times.length !== seq.length) throw new Error("Incomplete keyboard input");
+  const delivered = await until(() => maple.events.slice(from).filter((e) => e.up).length === clicks);
+  const final = await field(fig, "keys");
+  const events = fig.events.slice(front), periods = gaps(events);
+  const durations = periods.map(([a, b]) => Math.round((b-a)*1000*100)/100);
+  const during = times.filter((t) => periods.some(([a,b]) => a <= t && t < b)).length;
+  const typed = events.filter((e) => e.typed != null);
+  const elsewhere = maple.events.slice(from).filter((e) => e.typed != null);
+  const matches = (e, n) => e.editing && e.value === "left " + seq.slice(0, n) + " right" && same(e.selection, [5+n, 0]);
+  const summary = { label, clicks, delivered, sent: times.length, during, received: typed.length, elsewhere: elsewhere.length,
+    keyChanges: periods.length, msNotKey: durations, final, firstMismatch: typed.findIndex((e, i) => !matches(e, i+1)) };
+  console.log("Typing through clicks", JSON.stringify(summary));
+  writeFileSync(file(label + "-typing.json"), JSON.stringify({ ...summary, times, periods }));
+  check(label + " actually clicked behind the editor during typing", delivered && clicks > 0 &&
+    (periods.length === 0 || during > 0) && events.every((e) => e.front === fig.pid && e.active !== false));
+  return final.key && matches(final, seq.length) && typed.length === seq.length && summary.firstMismatch === -1 && !elsewhere.length;
+}
 
 let earlier;
 try {
@@ -112,7 +180,11 @@ try {
   }));
   fig.send("keys");
   if (!await until(() => fig.events.slice(frontAt).some((e) => e.keys))) throw new Error("Missing focus report after mouse up");
-  check("the window in front kept the keys", fig.last().key && fig.events.slice(frontAt).every((e) => e.key !== false), fig.events);
+  const frontStayed = fig.events.slice(frontAt).every((e) => e.active !== false && e.front === fig.pid);
+  const baseline = await typing("before", base, maple, fig);
+  const current = await typing("pointer", first, maple, fig);
+  check("the window in front kept the keys", frontStayed && current, { baseline, current });
+  await first.click(x, y);
   const still = await backend.cursor();
   check("the person's pointer did not move", still.X === mouse.X && still.Y === mouse.Y);
   for (const way of ["private", "session", "default", "number", "hit", "appkit"]) {

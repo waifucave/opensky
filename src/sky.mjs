@@ -379,9 +379,9 @@ export class Sky {
     const old = last?.snapshot?.windowRef;
     const previous = old && (!raw.windowRef || !sameWindow(old, raw.windowRef)) ? null : last;
     if (raw.windowRef) this.pointWindows.set(app.id, raw.windowRef);
-    const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus };
+    const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus, offset: args?.offset };
     const shelved = raw.minimized || raw.parked;
-    if (deferFocus && previous?.snapshot && !args?.disableDiff) {
+    if (deferFocus && previous?.snapshot && !args?.disableDiff && args?.offset === undefined) {
       const rendered = diffTrees(
         { ...previous.snapshot, focusedIndex: null },
         { ...previous.snapshot, focusedIndex: null },
@@ -681,7 +681,7 @@ export class Sky {
     return displays.find(holds) ?? displays.find((display) => display.main) ?? displays[0];
   }
 
-  async screen_state(front, view = this.screenView()) {
+  async screen_state(front, view = this.screenView(), offset) {
     const info = await this.backend.screenInfo();
     if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
     const display = this.#display(info);
@@ -701,7 +701,7 @@ export class Sky {
     if (raw) {
       const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
       this.screenTree = { appId: info.front.id, snapshot, view, display: display.id };
-      lines.push(formatTree(snapshot, {}));
+      lines.push(formatTree(snapshot, { screen: true, offset }));
     }
     return { text: lines.join("\n") };
   }

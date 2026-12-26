@@ -183,7 +183,7 @@ export function codexTools() {
 
 /**
  * MOSS mode's `js` description: the shared description followed by the whole guide, so every session that is given the tool
- * list has what it needs before its own first call. Each fresh runtime also returns the guide.
+ * list has what it needs before its own first call. The first reply repeats it unless the host confirms this exact description and level.
  * `level` picks the short ask-first section ("automatic") or the full one.
  */
 export function mossJsDescription(level, browserOnly = false, access = false, modules = true, extension = true) {

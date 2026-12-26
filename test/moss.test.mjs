@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { spawn } from "node:child_process";
 import { PassThrough } from "node:stream";
@@ -18,7 +19,7 @@ function makeSky() {
   return { backend, sky: new Sky(backend, { sleep: async () => {}, now: () => 0 }) };
 }
 
-async function connect({ host = "moss", capabilities = {}, sky, openBrowser, browserOnly, modules } = {}) {
+async function connect({ host = "moss", capabilities = {}, sky, openBrowser, browserOnly, modules, outputCharLimit } = {}) {
   const local = sky ? { sky, backend: sky.backend } : makeSky();
   const input = new PassThrough();
   const output = new PassThrough();
@@ -29,7 +30,7 @@ async function connect({ host = "moss", capabilities = {}, sky, openBrowser, bro
     raw.push(Buffer.from(chunk).toString("utf8"));
     parser(chunk);
   });
-  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined, openBrowser, browserOnly, modules });
+  const attached = await attachMcp({ input, output, sky: local.sky, host: host ?? undefined, openBrowser, browserOnly, modules, outputCharLimit });
   let seq = 0;
   async function request(method, params) {
     const id = ++seq;
@@ -622,6 +623,68 @@ test("the first reply follows the call's moss/level: automatic is short, anythin
   }
 });
 
+test("only the exact description and level shorten the first reply of a named session", async () => {
+  const mcp = await connect();
+  try {
+    const listed = (await mcp.request("tools/list")).result.tools[0]._meta[LEVEL_KEY];
+    const meta = (id, level, text = listed[level] ?? listed["*"]) => ({
+      "moss/session": id, "moss/level": level,
+      "moss/descriptionShown": createHash("sha256").update(JSON.stringify([level, text])).digest("hex"),
+    });
+    const run = (_meta, code = "nodeRepl.write('one')", options = {}) =>
+      mcp.request("tools/call", { name: "js", arguments: { code, ...options }, _meta });
+    const ask = meta("one", "ask"), auto = meta("two", "automatic");
+    const cue = "Use the guide in the js tool description.";
+    assert.equal(textOf(await run(ask)), cue + "\none");
+    assert.equal(textOf(await run(ask)), "one");
+    assert.equal(textOf(await run(auto)), cue + "\none");
+    assert.equal(firstReply(await run(meta("one", "ask-risky"))), mossGuide());
+    assert.equal(firstReply(await run(meta("one", "automatic"))), mossGuide("automatic"));
+    assert.equal(firstReply(await run(meta("three", "ask", listed["*"] + " old"))), mossGuide());
+    assert.equal(firstReply(await run({ ...ask, "moss/session": "four", "moss/level": "ask-risky" })), mossGuide());
+    assert.equal(firstReply(await run(meta("", "ask"))), mossGuide());
+    await mcp.request("tools/call", { name: "js_reset", arguments: {}, _meta: auto });
+    assert.equal(firstReply(await run(auto)), mossGuide("automatic"));
+    await run(auto, "cua.rewriteDocumentation()");
+    assert.equal(firstReply(await run(auto)), mossGuide("automatic"));
+    const timed = await run(ask, "await new Promise(() => {})", { timeout_ms: 50 });
+    assert.equal(timed.result.isError, true);
+    assert.match(textOf(timed), /Check the current state before repeating/);
+    assert.equal(firstReply(await run(ask)), mossGuide());
+  } finally { mcp.close(); }
+});
+
+test("a write limit applies once across pieces and keeps the separate state read", async () => {
+  const mcp = await connect({ outputCharLimit: 5 });
+  try {
+    const r = await mcp.js("nodeRepl.write('123'); const app = await cua.getApp('Notes'); nodeRepl.write('456789')");
+    assert.match(textOf(r), /Window: "Notes"/);
+    assert.equal(r.result.content.at(-1).text, "12345\n[output truncated: 4 of 9 characters omitted. Print a smaller part with nodeRepl.write(value.slice(5, 10)).]");
+    assert.equal(textOf(await mcp.js("nodeRepl.write('12345')")), "12345");
+    assert.match(textOf(await mcp.js("nodeRepl.write('1234😀x')")), /^1234\n\[output truncated: 3 of 7 characters omitted/);
+  } finally { mcp.close(); }
+});
+
+test("a fresh read from the advertised offset reaches text after a single oversized row", async () => {
+  const mcp = await connect();
+  try {
+    const nodes = mcp.backend.snapshot("Notes").nodes;
+    nodes[1].value = "x".repeat(17000) + "here is the end";
+    mcp.backend.configure("Notes", { nodes, focusedIndex: 1 });
+    const first = textOf(await mcp.js("const app = await cua.getApp('Notes')"));
+    const at = /lines omitted\. app\.getAXState\(\{offset:(\d+)\}\)/.exec(first);
+    assert.ok(at);
+    assert.ok(!first.includes("here is the end"));
+    assert.match(first, /The focused UI element is 1/);
+    const second = textOf(await mcp.js(`await app.getAXState({offset:${at[1]}})`));
+    const next = /characters left\. app\.getAXState\(\{offset:(\d+)\}\)/.exec(second);
+    assert.ok(next && Number(next[1]) > Number(at[1]));
+    const last = textOf(await mcp.js(`await app.getAXState({offset:${next[1]}})`));
+    assert.match(last, /here is the end/);
+    assert.match(last, /button Save/);
+  } finally { mcp.close(); }
+});
+
 test("after js_reset the next reply repeats the guide for that call's level", async () => {
   const mcp = await connect();
   try {
@@ -641,7 +704,8 @@ test("the guide a js call reads from agent.documentation follows the call's leve
     const short = await mcp.request("tools/call", { name: "js", arguments: { code: "nodeRepl.write(agent.documentation.get('confirmation'))" }, _meta: { "moss/level": "automatic" } });
     assert.equal(textOf(short).endsWith(automaticConfirmationParagraph()), true);
     const full = await mcp.request("tools/call", { name: "js", arguments: { code: "nodeRepl.write(agent.documentation.get('confirmation'))" } });
-    assert.equal(textOf(full), confirmationParagraph());
+    assert.equal(firstReply(full), mossGuide());
+    assert.equal(full.result.content.at(-1).text, confirmationParagraph());
   } finally {
     mcp.close();
   }

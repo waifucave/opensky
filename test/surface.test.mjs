@@ -45,9 +45,9 @@ test("js schema rejects unknown fields, bad types, and an empty title", () => {
   assert.throws(() => validateToolArgs("js", {}), /js: missing field `code`/);
   assert.throws(() => validateToolArgs("js", { code: 123 }), /js: invalid type: integer `123`, expected a string/);
   assert.throws(() => validateToolArgs("js", { code: "1", title: "" }), /js: title must be non-empty/);
-  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: 0 }), /js: invalid value: integer `0`, expected a nonzero u64/);
-  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: 1.5 }), /js: invalid type: floating point `1.5`, expected a nonzero u64/);
-  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: "100" }), /js: invalid type: string "100", expected a nonzero u64/);
+  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: 0 }), /js: timeout_ms takes a positive whole number of milliseconds\./);
+  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: 1.5 }), /js: timeout_ms takes a positive whole number of milliseconds\./);
+  assert.throws(() => validateToolArgs("js", { code: "1", timeout_ms: "100" }), /js: timeout_ms takes a positive whole number of milliseconds\./);
   assert.equal(validateToolArgs("js", { code: "1", title: "t".repeat(81) }).title.length, 81);
   assert.throws(() => validateToolArgs("js_reset", { x: 1 }), /js_reset: unknown field `x`, there are no fields/);
   assert.throws(() => validateToolArgs("turn_ended", {}), /turn_ended: missing field `hook_event_name`/);
@@ -197,7 +197,7 @@ test("a timeout resets the kernel and the next cell shows the docs again", async
   try {
   await session.eval("const marker = 4");
   const timed = await session.eval("while (true) {}", { timeoutMs: 200 });
-  assert.equal(timed.text, "js execution timed out; kernel reset, rerun your request");
+  assert.equal(timed.text, "js execution timed out after 0.2 s. The script stopped and its JavaScript names were cleared. Check the current state before repeating any action.");
   assert.equal(timed.errorCode, "execution_timeout");
   const next = await session.eval("nodeRepl.write(String(typeof marker))");
   assert.equal(next.text, "undefined");
@@ -217,7 +217,15 @@ test("cua errors are plain messages and a bad getApp is in realm", async () => {
   const missing = await session.eval("try { await cua.getApp('NoSuchApp12345') } catch (e) { nodeRepl.write([e instanceof Error, e.message].join('|')) }");
   assert.equal(missing.text, "false|Invalid app: NoSuchApp12345");
   const clicked = await session.eval("try { const app = await cua.getApp('Notes'); await app.click(99999) } catch (e) { nodeRepl.write([e instanceof Error, e.message].join('|')) }");
-  assert.equal(clicked.text, "false|99999 is not an element number in the latest list");
+  assert.equal(clicked.text, "false|99999 is not an element number in the latest list. Refresh with app.getAXState({ disableDiffing: true }) and choose a current number.");
+  for (const [call, expected] of [
+    ["app.paste(3, {format:'text'})", "Pass the text to paste as a string."],
+    ["app.paste('abc')", 'Pass format as "text", "md" or "html".'],
+    ["app.selectText(1, '')", "Pass non-empty text to selectText after the element number."],
+  ]) {
+    const result = await session.eval(`try { const app = await cua.getApp('Notes'); await ${call} } catch (e) { nodeRepl.write(e.message) }`);
+    assert.equal(result.text, expected);
+  }
   const rpc = await session.eval("try { await nodeRepl.rpc('nope', {}) } catch (e) { nodeRepl.write(e.message) }");
   assert.equal(rpc.text, "Trusted RPC service is not configured: nope");
   const listed = await session.eval("const apps = await cua.listApps(); nodeRepl.write(String(typeof apps[0].lastUsedDate))");

@@ -234,7 +234,8 @@ function makeApp(info) {
     },
     paste(text, opts) {
       return gate("paste").then(() => {
-        if (typeof text !== "string" || !["text", "md", "html"].includes(opts?.format)) throw hostError("Invalid params");
+        if (typeof text !== "string") throw hostError("Pass the text to paste as a string.");
+        if (!["text", "md", "html"].includes(opts?.format)) throw hostError('Pass format as "text", "md" or "html".');
         return callHost("app", { appId, method: "paste", payload: { text, format: opts.format } });
       });
     },
@@ -274,7 +275,7 @@ function makeApp(info) {
     },
     selectText(elementIndex, text, opts) {
       return gate("select_text").then(() => {
-      if (typeof text !== "string" || text.length === 0) throw hostError("Invalid params");
+      if (typeof text !== "string" || text.length === 0) throw hostError("Pass non-empty text to selectText after the element number.");
       return callHost("app", {
         appId,
         method: "selectText",

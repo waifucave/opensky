@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { calls } from "../call-context.mjs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { createAccess } from "../access.mjs";
 import { createDispatch } from "../cua.mjs";
-import { HOST_CODEX, HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
+import { HOST_CODEX, HOST_MOSS, guideFor, levelOfMeta, LEVEL_META, mossJsDescription } from "./moss.mjs";
 import { forSystem } from "./text.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -71,12 +72,38 @@ function timestampMicros(date = new Date()) {
   return date.toISOString().replace(/(\.\d{3})Z$/, `$1${extra}Z`);
 }
 
-function capOutput(text, { charLimit } = {}) {
-  const value = String(text ?? "");
-  if (charLimit != null && value.length > charLimit) {
-    return `${value.slice(0, charLimit)}\n[output truncated at ${charLimit} characters]`;
+// The text view is the concatenation of writes. MCP consumes the individual pieces instead.
+function capOutput(value, pieces, limit) {
+  if (limit == null || value.length <= limit) return { text: value, output: pieces };
+  let shown = value.slice(0, limit);
+  if (/[\uD800-\uDBFF]$/.test(shown)) shown = shown.slice(0, -1);
+  const note = `\n[output truncated: ${value.length - shown.length} of ${value.length} characters omitted. Print a smaller part with nodeRepl.write(value.slice(${shown.length}, ${shown.length + limit})).]`;
+  // Preserve all state reads and pictures, and the original order of the surviving writes.
+  let left = shown.length, ended = false;
+  const output = [];
+  for (const part of pieces) {
+    if (part.kind !== "write") output.push(part);
+    else if (!ended) {
+      const text = part.text.slice(0, left);
+      left -= text.length;
+      ended = left === 0;
+      output.push({ ...part, text: ended ? text + note : text });
+    }
   }
-  return value;
+  return { text: shown + note, output };
+}
+
+// MOSS identifies the exact preloaded description, including the operating system, capabilities
+// and level. An older host, a different guide or an unknown session gets the guide in full.
+function firstGuideShown(meta, options, system) {
+  const level = meta?.[LEVEL_META];
+  const shown = meta?.["moss/descriptionShown"];
+  const session = meta?.["moss/session"];
+  if (typeof session !== "string" || !session || typeof shown !== "string") return false;
+  if (!["read-only", "ask", "ask-risky", "accept-edits", "automatic"].includes(level)) return false;
+  const description = forSystem(mossJsDescription(level, options.browserOnly === true, options.accessOn?.() === true,
+    options.modules !== false, options.extension !== false), system);
+  return createHash("sha256").update(JSON.stringify([level, description])).digest("hex") === shown;
 }
 
 /** A timer that can be held: `hold()` stops it and returns the call that lets it run on. */
@@ -158,6 +185,7 @@ export async function createReplSession(sky, options = {}) {
   const moduleDirs = [];
   const moss = options.host === HOST_MOSS;
   let needsDocs = true;
+  let previousLevel;
   let worker = null;
   let seq = 0;
   let readyResolve = null;
@@ -270,7 +298,7 @@ export async function createReplSession(sky, options = {}) {
       };
       spawned.on("message", (msg) => { if (worker === spawned) onMessage(msg); });
       spawned.on("error", failed);
-      spawned.on("exit", () => failed(new Error("The script runtime exited. Run the call again.")));
+      spawned.on("exit", () => failed(new Error("The script runtime exited. Check the current state before repeating any action.")));
     });
     worker.postMessage({ op: "init", target: sky.target, words: sky.backend?.words ?? null, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true, modules: options.modules !== false, extension: options.extension !== false });
     return ready;
@@ -413,11 +441,12 @@ export async function createReplSession(sky, options = {}) {
     const durationMs = Date.now() - started;
     if (timeout.stopped) return stoppedResult(durationMs, evalOptions.signal);
     if (timeout.timeout) {
+      const text = `js execution timed out after ${timeoutMs / 1000} s. The script stopped and its JavaScript names were cleared. Check the current state before repeating any action.`;
       return {
-        text: "js execution timed out; kernel reset, rerun your request",
+        text,
         images: [],
         emits: [],
-        output: [{ type: "text", text: "js execution timed out; kernel reset, rerun your request", kind: "write" }],
+        output: [{ type: "text", text, kind: "write" }],
         isError: true,
         errorCode: "execution_timeout",
         intro: null,
@@ -425,17 +454,23 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? forSystem(guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true, extension: options.extension !== false, access: options.accessOn?.() === true, modules: options.modules !== false }), sky.backend?.words) : null;
+    const level = moss ? evalOptions.meta?.[LEVEL_META] : undefined;
+    let intro = null;
+    if (needsDocs || level !== previousLevel) {
+      // A reset or a timed-out first call has already advanced the session sequence.
+      intro = moss && id === 1 && firstGuideShown(evalOptions.meta, options, sky.backend?.words)
+        ? "Use the guide in the js tool description."
+        : forSystem(guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true,
+          extension: options.extension !== false, access: options.accessOn?.() === true, modules: options.modules !== false }), sky.backend?.words);
+    }
+    previousLevel = level;
     needsDocs = Boolean(timeout.rewrite);
-    const text = capOutput(timeout.text ?? "", {
-      charLimit: options.outputCharLimit,
-      tokenLimit: options.tokenLimit ?? TOKEN_LIMIT,
-    });
+    const { text, output } = capOutput(timeout.text ?? "", timeout.output ?? [], options.outputCharLimit);
     return {
       text,
       images: timeout.images ?? [],
       emits: timeout.emits ?? [],
-      output: timeout.output ?? [],
+      output,
       isError: Boolean(timeout.isError),
         errorCode: timeout.isError ? (timeout.errorKind === "syntax_error" ? "unknown" : "unknown") : null,
         errorKind: timeout.errorKind ?? (timeout.isError ? "unknown" : null),

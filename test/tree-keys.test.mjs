@@ -768,4 +768,10 @@ test("a page too long for the list gives up its own lines: the browser's tabs, a
   for (const part of ["line 1 of a long page", "New Tab", "Address and search bar", "File", "…"]) assert.ok(text.includes(part), part);
   assert.ok(!text.includes("line 900 of a long page"));
   assert.ok(text.indexOf("…") < text.indexOf("New Tab"), "the cut is marked where the page ends");
+  const cut = /(\d+) of (\d+) lines omitted\. app\.getAXState\(\{offset:(\d+)\}\)/.exec(text);
+  assert.ok(cut);
+  assert.equal(Number(cut[1]), 900 - (text.match(/of a long page/g) ?? []).length);
+  assert.equal(Number(cut[2]), text.split("\n").filter((line) => /^\s*\d+ /.test(line)).length + Number(cut[1]));
+  const screen = formatTree({ appName: "Browser", windowTitle: "Page", nodes }, { screen: true });
+  assert.match(screen, /cua\.screen\.getState\(\{offset:\d+\}\)/);
 });

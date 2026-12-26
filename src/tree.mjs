@@ -794,6 +794,30 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
 const TREE_CHAR_BUDGET = 15000;
 /** At most this much of it is kept for what is around a web page. */
 const AROUND_PAGE = 6000;
+const CUT_SPACE = 96; // room for the omission count and the next call
+const lengthOf = (lines) => lines.reduce((sum, line) => sum + line.length + 1, 0);
+
+// Continue in ordinary window/menu order, even when one element alone fills a page.
+// Offsets are in the rendered body, never element numbers. Every call reads the app anew.
+function treePage(lines, offset, budget, read) {
+  const size = Math.max(0, lengthOf(lines) - 1);
+  if (offset >= size) return "[End of the current list. Read again without offset if the window changed.]";
+  const room = budget - (offset + budget < size ? CUT_SPACE : 0);
+  if (room < 2) return "[No room for the list. Read the window again after changing focus.]";
+  let start = 0, text = "";
+  for (const line of lines) {
+    const end = start + line.length + 1;
+    if (end > offset) {
+      text += line.slice(Math.max(0, offset - start), offset + room - start);
+      if (end <= offset + room && end <= size) text += "\n";
+      if (end >= offset + room) break;
+    }
+    start = end;
+  }
+  if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+  const next = offset + text.length;
+  return next < size ? `${text}\n[… ${size - next} characters left. ${read}({offset:${next}})]` : text;
+}
 
 export function formatTree(snapshot, options = {}) {
   return withLookups(() => formatTreeAt(snapshot, options));
@@ -831,8 +855,12 @@ function formatTreeAt(snapshot, options = {}) {
     collect(node, 0, into);
   }
   const hasFocus = !options.omitFocus && Number.isInteger(snapshot?.focusedIndex);
-  const focus = hasFocus ? focusLine(snapshot) : "";
   const budget = options.budget ?? TREE_CHAR_BUDGET;
+  let focus = hasFocus ? focusLine(snapshot) : "";
+  // A focused field can itself fill the whole budget. Its value belongs to the paged row too.
+  if (hasFocus && header.length + focus.length + CUT_SPACE + 4 >= budget) {
+    focus = `The focused UI element is ${snapshot.focusedIndex}`;
+  }
   const fixed = hasFocus ? [header, focus] : [header];
   let used = fixed.reduce((sum, line) => sum + line.length + 1, 0);
   const keptMenu = [];
@@ -842,52 +870,47 @@ function formatTreeAt(snapshot, options = {}) {
     keptMenu.push(line);
     reserved += line.length + 1;
   }
-  const bodyLimit = Math.max(used, budget - reserved);
+  const read = options.screen ? "cua.screen.getState" : "app.getAXState";
+  if (Number.isSafeInteger(options.offset) && options.offset >= 0) {
+    const part = treePage([...windowLines, ...menuLines], options.offset, budget - used - 1, read);
+    const page = hasFocus ? [header, part, "", focus].join("\n") : [header, part, ""].join("\n");
+    if (!options.onPage) return page;
+    options.onPage(page);
+  }
+  const total = windowLines.length + menuLines.length;
+  const windowSize = lengthOf(windowLines);
+  const cut = used + windowSize + reserved > budget || keptMenu.length < menuLines.length;
+  const available = cut ? budget - CUT_SPACE : budget;
+  const bodyLimit = Math.max(used, available - reserved);
   const body = [];
-  let bodyCut = false;
-  let truncated = false;
-  const push = (line, limit) => {
-    if (used + line.length + 1 > limit) {
-      truncated = true;
-      return false;
-    }
-    body.push(line);
-    used += line.length + 1;
-    return true;
-  };
-  // A page that is too long gives up its own lines first, so the browser's tabs, buttons and address field stay in the list.
-  const lengthOf = (lines) => lines.reduce((sum, line) => sum + line.length + 1, 0);
+  let firstMissing, offset;
+  function missing() {
+    if (firstMissing !== undefined) return;
+    firstMissing = body.length;
+    offset = lengthOf(body);
+  }
+  // Give up page lines before the browser's own tabs and address field.
   const around = Math.min(lengthOf(windowLines.filter((_, at) => !ofPage.has(at))), AROUND_PAGE);
-  const pageLimit = used + lengthOf(windowLines) > bodyLimit ? bodyLimit - around - 2 : Infinity;
+  const pageLimit = used + windowSize > bodyLimit ? bodyLimit - around : Infinity;
   let ofPageUsed = used;
-  let pageCut = false;
   for (const [at, line] of windowLines.entries()) {
     if (ofPage.has(at)) {
-      if (pageCut) continue;
       ofPageUsed += line.length + 1;
-      if (ofPageUsed > pageLimit) {
-        pageCut = true;
-        if (windowLines.slice(at).some((_, rest) => !ofPage.has(at + rest))) push("…", bodyLimit);
-        else bodyCut = true;
-        continue;
-      }
+      if (ofPageUsed > pageLimit) { missing(); continue; }
     }
-    if (!push(line, bodyLimit)) {
-      bodyCut = true;
-      break;
-    }
+    if (used + line.length + 1 > bodyLimit) { missing(); break; }
+    body.push(line);
+    used += line.length + 1;
   }
-  truncated = false;
   for (const line of keptMenu) {
-    if (!push(line, budget)) break;
+    if (used + line.length + 1 > available) { missing(); break; }
+    body.push(line);
+    used += line.length + 1;
   }
-  if (bodyCut || truncated) {
-    const note = "…";
-    if (body.length && used + note.length + 1 > budget) {
-      used -= body[body.length - 1].length + 1;
-      body.pop();
-    }
-    body.push(note);
+  if (body.length < total) {
+    missing();
+    const left = total - body.length;
+    body.splice(firstMissing, 0, `[… ${left} of ${total} lines omitted. ${read}({offset:${offset}})]`);
   }
   if (!hasFocus) return `${[header, ...body].join("\n")}\n`;
   return [header, ...body, "", focus].join("\n");
@@ -949,13 +972,14 @@ function normalizeTree(text) {
 // budget) only for the duration of this read. No lookup or rendered row survives it.
 export function renderTreeRead(previous, next, options = {}) {
   return withLookups(() => {
-    const compare = previous?.read && !options.disableDiff;
+    const compare = previous?.read && !options.disableDiff && options.offset === undefined;
+    let page;
     const seen = compare ? new Map() : null;
-    const full = formatTreeAt(next, { ...options, seen });
+    const full = formatTreeAt(next, { ...options, seen, onPage: (part) => { page = part; } });
     const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
     const rendered = compare
       ? diffTreesAt(same ? next : previous.snapshot, next, options, { full, seen })
-      : { kind: "full", text: full };
+      : { kind: "full", text: page ?? full };
     return { full, same, rendered };
   });
 }

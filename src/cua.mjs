@@ -405,6 +405,7 @@ export function createDispatch(sky, hooks = {}) {
       const state = await sky.get_app_state({
         app,
         disableDiff: Boolean(options.disableDiffing),
+        offset: options.offset,
         showBounds: Boolean(options.showBounds),
         capture: options.capture,
         unpark: options.unpark,
@@ -544,7 +545,11 @@ export function createDispatch(sky, hooks = {}) {
 
   // The app made something else of the text: said once, with what the field holds, so that nobody types it again.
   function typed(done) {
-    return done?.holds == null ? { value: null } : { value: null, emits: [{ type: "text", text: `The app changed the text. The field holds ${JSON.stringify(done.holds.length > 300 ? `${done.holds.slice(0, 300)}…` : done.holds)} now.` }] };
+    if (done?.holds == null) return { value: null };
+    const value = done.holds;
+    const shown = value.slice(0, 300).replace(/[\uD800-\uDBFF]$/, "");
+    const note = value.length > shown.length ? ` [${value.length - shown.length} of ${value.length} characters omitted. Read the field again.]` : "";
+    return { value: null, emits: [{ type: "text", text: `The app changed the text. The field holds ${JSON.stringify(shown)} now.${note}` }] };
   }
 
   async function appCall(args) {
@@ -559,7 +564,7 @@ export function createDispatch(sky, hooks = {}) {
       return { value: null };
     }
     if (method === "getAXState") {
-      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, action: "get_app_state", hold: false });
+      const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, offset: payload.offset, action: "get_app_state", hold: false });
       const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }];
       return { value: state.text, emits };
     }
@@ -687,7 +692,7 @@ export function createDispatch(sky, hooks = {}) {
         await askForeground("get_screen_state", front);
         if (front) await hooks.useApps?.([front.id], "read");
         sky.refuseStopped();
-        const state = await sky.screen_state(front, view);
+        const state = await sky.screen_state(front, view, payload.offset);
         await looked();
         return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
       }
@@ -753,7 +758,7 @@ export function createDispatch(sky, hooks = {}) {
       if (payload == null || typeof payload !== "object" || typeof payload.app !== "string") {
         throw new Error("get_app_state needs app as a plain string property");
       }
-      const state = await appState(payload.app, { disableDiffing: payload.disableDiff });
+      const state = await appState(payload.app, { disableDiffing: payload.disableDiff, offset: payload.offset });
       let image = null;
       if (state.screenshot?.url) image = await readShot(state.screenshot);
       else if (state.screenshot?.error) throw new Error(state.screenshot.error);

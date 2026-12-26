@@ -2197,51 +2197,117 @@ func windowLook(_ wid: CGWindowID) -> WindowLook? {
     return drawn ? WindowLook(width: image.width, height: image.height, grey: grey) : nil
 }
 
-/// What differs between two looks: how much of the window, and the box around it. nil when nothing does.
-func lookChange(_ before: WindowLook, _ after: WindowLook) -> (share: Double, box: CGRect)? {
+// A bounding box around two distant changes may include the target even when
+// nothing near it moved. Check the actual tiles. Large unrelated motion is inconclusive.
+enum LookChange: Equatable { case still, local, uncertain }
+
+func lookChange(_ before: WindowLook, _ after: WindowLook, at point: CGPoint, ignoring moving: inout Set<Int>) -> LookChange {
     let whole = CGRect(x: 0, y: 0, width: after.width, height: after.height)
-    guard before.width == after.width, before.height == after.height else { return (1, whole) }
-    let side = 8
-    var changed = 0, box = CGRect.null
-    for top in stride(from: 0, to: after.height, by: side) {
-        for left in stride(from: 0, to: after.width, by: side) {
-            let right = min(left + side, after.width), bottom = min(top + side, after.height)
-            var differs = false
-            search: for y in top..<bottom {
-                for i in (y * after.width + left)..<(y * after.width + right) where abs(Int(before.grey[i]) - Int(after.grey[i])) > 6 { differs = true; break search }
-            }
-            if differs {
-                changed += (right - left) * (bottom - top)
-                box = box.union(CGRect(x: left, y: top, width: right - left, height: bottom - top))
+    guard before.width == after.width, before.height == after.height else { return .uncertain }
+    // In squares of eight points. Rows that are the same, which is nearly all of them, are passed over whole.
+    let side = 8, columns = (after.width + side - 1) / side, rows = (after.height + side - 1) / side
+    var differs = [Bool](repeating: false, count: columns * rows)
+    before.grey.withUnsafeBufferPointer { old in
+        after.grey.withUnsafeBufferPointer { new in
+            for y in 0..<after.height {
+                let row = y * after.width
+                if memcmp(old.baseAddress! + row, new.baseAddress! + row, after.width) == 0 { continue }
+                for x in 0..<after.width where abs(Int(old[row + x]) - Int(new[row + x])) > 6 { differs[y / side * columns + x / side] = true }
             }
         }
     }
-    return changed == 0 ? nil : (Double(changed) / Double(after.width * after.height), box)
+    var changed = 0, local = false
+    var distant = Set<Int>()
+    for index in differs.indices where differs[index] {
+        let square = CGRect(x: index % columns * side, y: index / columns * side, width: side, height: side).intersection(whole)
+        changed += Int(square.width * square.height)
+        if square.insetBy(dx: -40, dy: -40).contains(point) { local = true }
+        else { distant.insert(index) }
+        if changed * 100 >= after.width * after.height { return .uncertain }
+    }
+    if local { return .local }
+    moving.formUnion(distant)
+    return .still
 }
 
-/// Whether a change can come from the click: it reaches the place that was clicked, or it is more than a corner of the window, such as a
-/// clock that goes on by itself.
-func answersClick(_ change: (share: Double, box: CGRect), _ at: CGPoint) -> Bool {
-    change.share >= 0.01 || change.box.insetBy(dx: -40, dy: -40).contains(at)
+// Keep a small opaque comparison token per unanswered target. Exclude only the
+// distant tiles already seen moving (a clock, for example). No images survive the act.
+struct QuietWindow {
+    let wid: CGWindowID
+    let moving: Set<Int>
+    let digest: Int
+    func matches(_ id: CGWindowID, _ look: WindowLook) -> Bool {
+        wid == id && digest == quietDigest(look, moving)
+    }
 }
 
-/// How long a window has to show that it took a mouse event.
+func quietDigest(_ look: WindowLook, _ moving: Set<Int>) -> Int {
+    var hash = Hasher()
+    hash.combine(look.width)
+    hash.combine(look.height)
+    let columns = (look.width + 7) / 8
+    look.grey.withUnsafeBytes { bytes in
+        if moving.isEmpty { hash.combine(bytes: bytes); return }
+        // Hash each stable run in bulk rather than comparing the pixels one at a time.
+        let skip = Dictionary(grouping: moving.sorted(), by: { $0 / columns })
+        var start = 0
+        for row in skip.keys.sorted() {
+            let tiles = skip[row]!
+            for y in row * 8..<min(look.height, row * 8 + 8) {
+                for tile in tiles {
+                    let x = tile % columns * 8
+                    let end = y * look.width + x
+                    if start < end { hash.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[start..<end])) }
+                    start = y * look.width + min(x + 8, look.width)
+                }
+            }
+        }
+        if start < bytes.count { hash.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[start...])) }
+    }
+    return hash.finalize()
+}
+
+var quietWindows: [String: QuietWindow] = [:]
+var quietOrder: [String] = []
 let clickAnswerWait = 1.0
 
-/// Sends an act that goes out as bare mouse events, which nothing confirms, and looks whether the window changed. The answer goes back to the
-/// caller, who tells the agent: `false` when it did not. nil when the window can't be looked at, or was not to be.
-func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, _ act: () throws -> Void) rethrows -> Bool? {
-    guard message["look"] as? Bool == true, let window, let wid = axWindowID(window), let before = windowLook(wid),
+func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, _ act: () throws -> Void) rethrows -> [String: Any]? {
+    let began = ProcessInfo.processInfo.systemUptime
+    let prior = text(message["quiet"])
+    guard message["look"] as? Bool == true || prior != nil, let window, let wid = axWindowID(window), let before = windowLook(wid),
           let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) else { try act(); return nil }
+    if let prior, quietWindows[prior]?.matches(wid, before) == true {
+        try act()
+        trace("lookedFor", "unchanged target wid=\(wid) looks=0")
+        return nil
+    }
+    let sent = ProcessInfo.processInfo.systemUptime
     try act()
+    let acted = ProcessInfo.processInfo.systemUptime
+    var firstLook = acted, looks = 0
+    var moving = Set<Int>()
+    var change = LookChange.still
+    func ms(_ from: Double, _ to: Double) -> Int { Int(((to - from) * 1000).rounded()) }
     let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
-    let answered = waitUntil(bound: clickAnswerWait, poll: 0.06, now: { ProcessInfo.processInfo.systemUptime }, done: {
-        if stoppedActs.now { return true }
-        guard let after = windowLook(wid) else { return true }
-        return lookChange(before, after).map { answersClick($0, at) } ?? false
-    }, idle: { pump($0) })
-    trace("lookedFor", "changed=\(answered) wid=\(wid)")
-    return answered
+    pump(0.016)
+    _ = waitUntil(bound: clickAnswerWait, poll: 0.06, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        guard !stoppedActs.now, let after = windowLook(wid) else { change = .uncertain; return true }
+        looks += 1
+        if looks == 1 { firstLook = ProcessInfo.processInfo.systemUptime }
+        change = lookChange(before, after, at: at, ignoring: &moving)
+        return change != .still
+    }, idle: { pump(min($0, looks < 4 ? 0.016 : 0.06)) })
+    trace("lookedFor", "result=\(change) wid=\(wid) before=\(ms(began, sent)) afterFirst=\(ms(acted, firstLook)) looks=\(looks) all=\(ms(began, ProcessInfo.processInfo.systemUptime)) size=\(before.width)x\(before.height)")
+    switch change {
+    case .uncertain: return ["ok": true, "repainted": true]
+    case .local: return ["ok": true, "changed": true]
+    case .still:
+        let token = UUID().uuidString
+        quietWindows[token] = QuietWindow(wid: wid, moving: moving, digest: quietDigest(before, moving))
+        quietOrder.append(token)
+        if quietOrder.count > 128 { quietWindows.removeValue(forKey: quietOrder.removeFirst()) }
+        return ["ok": true, "changed": false, "quiet": token, "repainted": prior != nil]
+    }
 }
 
 /// Each route uses its own event sender. A stopped drag releases at its last step.
@@ -3002,8 +3068,8 @@ func raiseMinimized(_ window: AXUIElement) {
     }
 }
 
-/// false when the click went out as mouse events and nothing in the window changed after it.
-func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws -> Bool? {
+/// Raw mouse events can also return an observation of the window.
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws -> [String: Any]? {
     let window = try tree.keyWindow().element
     let address = try tree.pointerAddress()
     clearRecentCaret()
@@ -5357,10 +5423,19 @@ func runSelfTest() -> Bool {
         for row in y..<(y + h) { for column in x..<(x + w) { look.grey[row * 400 + column] = 200 } }
         return look
     }
-    check("the same picture twice is no change", lookChange(blank, blank) == nil)
-    check("a clock far from the click is no answer to it", !answersClick(lookChange(blank, painted(360, 4, 24, 10))!, CGPoint(x: 60, y: 200)))
-    check("a small change where it was clicked is one", answersClick(lookChange(blank, painted(56, 196, 8, 8))!, CGPoint(x: 60, y: 200)))
-    check("a large change anywhere is one", answersClick(lookChange(blank, painted(200, 0, 200, 60))!, CGPoint(x: 20, y: 280)))
+    var movingTiles = Set<Int>()
+    let hit = CGPoint(x: 60, y: 200)
+    let clock = painted(360, 4, 24, 10)
+    check("the same picture twice is no change", lookChange(blank, blank, at: hit, ignoring: &movingTiles) == .still)
+    check("a clock far from the click is no answer to it", lookChange(blank, clock, at: hit, ignoring: &movingTiles) == .still)
+    let quiet = QuietWindow(wid: 11, moving: movingTiles, digest: quietDigest(blank, movingTiles))
+    check("an unchanged target skips the wait through clock ticks", quiet.matches(11, clock) && !quiet.matches(12, blank))
+    let small = painted(56, 196, 8, 8)
+    check("a change near the click ends the quiet period", !quiet.matches(11, small) && lookChange(blank, small, at: hit, ignoring: &movingTiles) == .local)
+    check("a video far from the click is inconclusive", lookChange(blank, painted(200, 0, 200, 60), at: hit, ignoring: &movingTiles) == .uncertain)
+    var sides = painted(0, 0, 40, 80)
+    for i in 119_200..<120_000 { sides.grey[i] = 200 }
+    check("two far changes around a still target are inconclusive", lookChange(blank, sides, at: hit, ignoring: &movingTiles) == .uncertain)
     check("the place in a window can be given to an event", setWindowLocation != nil)
     check("a person typing now is active", personIsActive(sinceAny: 0.2, sinceOwn: .infinity))
     check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
@@ -7346,7 +7421,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "click":
         let (app, tree, aimed) = try pointerTarget(message)
         let changed = try click(aimed, app, tree)
-        return changed == nil ? ["ok": true] : ["ok": true, "changed": changed!]
+        return changed ?? ["ok": true]
     case "drag":
         let (_, tree, aimed) = try pointerTarget(message)
         let address = try tree.pointerAddress()
@@ -7356,7 +7431,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             try address.checkBeforePress()
             dragInApp(from, to, address)
         }
-        return changed == nil ? ["ok": true] : ["ok": true, "changed": changed!]
+        return changed ?? ["ok": true]
     case "scroll":
         let (app, tree, input) = try pointerTarget(message)
         let window = try tree.window

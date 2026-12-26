@@ -7832,8 +7832,6 @@ if let folder = ProcessInfo.processInfo.environment["OPENSKY_PILL_PICTURES"] {
     exit(drawPillPictures(into: folder) ? 0 : 1)
 }
 
-// TEMPORARY
-atexit { fputs("EXIT " + Thread.callStackSymbols.joined(separator: "\n") + "\n", stderr); fflush(stderr); usleep(300_000) }
 let mainLoop = CFRunLoopGetMain()
 let mainMode = CFRunLoopMode.commonModes.rawValue
 dataDirectory = argumentValue("--data")
@@ -8079,4 +8077,7 @@ if let path = socketPath {
     }
 }
 traceBoot("ready")
-CFRunLoopRun()
+// AppKit stops this loop now and then while it handles an event of the pill's; the helper goes on.
+while true {
+    if CFRunLoopRunInMode(.defaultMode, 1e9, false) == .finished { usleep(10_000) }
+}

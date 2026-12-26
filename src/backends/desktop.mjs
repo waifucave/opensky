@@ -7,14 +7,18 @@ import { pillOf, stopActs } from "./driver-client.mjs";
 
 // Before the first request that needs apps, and again until it says yes, the driver is asked whether it can work here at all. When it
 // can't, the answer is one plain line (`why` makes it from the driver's ping, or from its failing to start); browser tabs never come this way.
+// A driver's start is this computer's work and not the script's: it has a limit of its own, and the call's clock stands still meanwhile. The first
+// one on a Windows computer compiles the driver and can take most of the time a call has.
 export function guardReady(client, why) {
   const request = client.request.bind(client);
   let ready = false;
   client.request = async (cmd, params, timeoutMs) => {
-    if (ready || cmd === "ping") return request(cmd, params, timeoutMs);
+    // (One that ended since then starts anew with this request.)
+    if ((ready && client.connected !== false) || cmd === "ping") return request(cmd, params, timeoutMs);
     let state;
     let failed;
-    try { state = await request("ping", {}, 60000); } catch (error) { failed = error; }
+    const goOn = calls.getStore()?.clock?.hold();
+    try { state = await request("ping", {}, 60000); } catch (error) { failed = error; } finally { goOn?.(); }
     const line = why(state, failed);
     if (line) throw new SkyError("apps_unavailable", `${line} Nothing was done. Browser tabs work.`);
     ready = true;

@@ -438,6 +438,8 @@ namespace OpenSky {
       }
     }
     static StreamWriter output;
+    /// "kept" or "source": whether this start took the compiled driver from the disk or compiled it (driver.ps1).
+    public static string From;
 
     // Whose act runs, where it works with the person's own mouse or keyboard: the number of the sign that names them (src/pill.mjs), else 0. The newest word
     // about the sign, and the last owner the person stopped: nothing older is taken up, and nothing more is done or shown for that one.
@@ -1661,7 +1663,7 @@ namespace OpenSky {
       var cmd = Text(message, "cmd"); var query = Text(message, "query");
       int index = (int)Number(message, "elementIndex", -1);
       switch (cmd) {
-        case "ping": return Map("platform", "windows");
+        case "ping": return Map("platform", "windows", "driver", From);
         case "list_apps": return Map("apps", ListApps());
         case "identify_app": return Map("app", Identify(query));
         case "app_icon": return Map("png", AppIcon(query));

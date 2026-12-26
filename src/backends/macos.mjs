@@ -173,8 +173,8 @@ export function createMacosBackend(options = {}) {
     async screenAppAt({ x, y }) {
       return (await client.request("screen_app_at", { x, y })).app || null;
     },
-    async screenPicture({ display, path: file }) {
-      return client.request("screen_picture", { display, path: file }, 20000);
+    async screenPicture({ display, path: file, leaveOut = [] }) {
+      return client.request("screen_picture", { display, path: file, ...(leaveOut.length ? { leaveOut } : {}) }, 20000);
     },
     async screenInput({ app, key, modifiers, ...act }) {
       const chord = key ?? modifiers;

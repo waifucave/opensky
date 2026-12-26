@@ -604,7 +604,7 @@ export class Sky {
     await mkdir(shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpeg" : "png";
     const file = path.join(shotDir, `Screen ${screenshotStamp(this.now())} ${this.now()}.${ext}`);
-    const image = await this.backend.screenPicture({ display, path: file });
+    const image = await this.backend.screenPicture({ display, path: file, leaveOut: options.leaveOut ?? [] });
     if (image?.error) return { url: null, error: image.error };
     if (image?.bytes) await writeFile(file, image.bytes);
     return {

@@ -540,6 +540,70 @@ test("nothing an agent reads names a command, a host, or a product it doesn't kn
   assert.doesNotMatch(said.join("\n"), /opensky|winter|browser-host|native messaging|terminal|npm |popup/i);
 }));
 
+// The host's own small window over the screen while it is used (`aside`).
+const ASIDE = { experimental: { [ACCESS_META]: { version: 1, aside: true } } };
+/** A host whose small window lies over the screen's lower right corner until it is asked to step aside; `steps`: whether it can. */
+const withSmall = (steps, run, capabilities = ASIDE) => {
+  let mcp;
+  const asides = [];
+  return using({
+    capabilities,
+    reply: async (params) => {
+      const request = params._meta[ACCESS_META];
+      if (request.kind !== "aside") return "allow";
+      asides.push(request);
+      if (request.points && steps) mcp.backend.configure("Notes", { window: { ...SMALL_AT, screenX: 0, screenY: 0 } });
+      return { action: "accept", content: { window: 4711 } };
+    },
+  }, async (made) => {
+    mcp = made;
+    mcp.backend.configure("Notes", { id: "com.waifucave.moss.code", isRunning: true, window: SMALL_AT });
+    const pictures = [];
+    const take = mcp.backend.screenPicture;
+    mcp.backend.screenPicture = async (args) => { pictures.push(args.leaveOut); return take(args); };
+    await run(mcp, { asides, pictures });
+  });
+};
+const SMALL_AT = { screenX: 400, screenY: 300, width: 380, height: 280 };
+
+test("the host's small window is left out of a picture of the screen, by its number", () => withSmall(true, async (mcp, { asides, pictures }) => {
+  assert.equal((await mcp.js("await cua.screen.getScreenshot()")).error, false);
+  assert.deepEqual(pictures, [[4711]]);
+  assert.deepEqual(asides.map((asked) => [asked.action, asked.session, asked.points]), [["get_screenshot", "s1", undefined]]);
+}));
+
+test("it steps aside for a click that would land on it, and the click goes to what lies there then", () => withSmall(true, async (mcp, { asides }) => {
+  await mcp.js("await cua.screen.getScreenshot()");
+  const clicked = await mcp.js("await cua.screen.click([500, 400])");
+  assert.equal(clicked.error, false, clicked.text);
+  assert.deepEqual(asides.at(-1).points, [[500, 400]]);
+  assert.deepEqual(mcp.events("screen").map((event) => [event.kind, event.x, event.y, event.app]), [["click", 500, 400, null]]);
+  assert.equal((await mcp.js("await cua.screen.click([600, 50])")).error, false);
+  assert.equal(asides.length, 2, "an act beside it asks nothing");
+}));
+
+test("both hold for an area cut out of the display: its picture leaves the small window out, and the window is asked about the place on the screen", () => withSmall(true, async (mcp, { asides, pictures }) => {
+  mcp.backend.screen.displays[0].scale = 2;
+  const shot = await screenPicture(mcp, "{ area: [300,200,200,200], lock: true }");
+  assert.deepEqual([shot.size, pictures], [{ width: 400, height: 400 }, [[4711]]]);
+  const clicked = await mcp.js(`await cua.screen.click([390, 380, ${shot.id}])`);
+  assert.equal(clicked.error, false, clicked.text);
+  assert.deepEqual(asides.at(-1).points, [[495, 390]]);
+  assert.deepEqual(mcp.events("screen").map((event) => [event.x, event.y, event.app]), [[495, 390, null]]);
+}));
+
+test("a window of the host's that stays where it is remains off limits, and so it does for a host that takes no such word", async () => {
+  await withSmall(false, async (mcp) => {
+    await mcp.js("await cua.screen.getScreenshot()");
+    assert.match((await mcp.js("await cua.screen.click([500, 400])")).text, /off limits/);
+    assert.equal(mcp.events("screen").length, 0);
+  });
+  await withSmall(true, async (mcp, { asides, pictures }) => {
+    await mcp.js("await cua.screen.getScreenshot()");
+    assert.match((await mcp.js("await cua.screen.click([500, 400])")).text, /off limits/);
+    assert.deepEqual([asides, pictures], [[], [[]]]);
+  }, { experimental: { [ACCESS_META]: { version: 1 } } });
+});
 
 // Points in two pictures can be numerically identical even though they are on different displays.
 async function screenPicture(mcp, options = "{}", session = "s1") {

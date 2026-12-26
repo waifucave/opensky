@@ -21,7 +21,7 @@
 //     app      foreground only: { id, name } of the app the act would land in, or null when it is unknown
 //     also     only for a browser: the ids of the other ways to the same browser. The person's own browser is one thing to
 //              them, so a refusal of any of these is a refusal of this one too. An "always" of one is not a yes to another.
-// - A host that can do more says so where it declares the interface, and is only then sent these two, in the same way:
+// - A host that can do more says so where it declares the interface, and is only then sent these, in the same way:
 //     blocked: true  `kind: "blocked"`: a browser of the person's that can't be used now. `why` is "refused", "permissions",
 //                    "reopen" (it has to be closed and opened once before it can be read) or "unavailable". The host shows what the person can do about it, MOSS's own browser among it, and answers
 //                    `accept` (they chose MOSS's browser), `decline` (nothing is shown, or they want none of it) or `cancel`
@@ -29,6 +29,11 @@
 //     busy: true     `kind: "busy"`: the person is using this app themselves. The host answers `accept` when it will tell the
 //                    session. When they have stopped, OpenSky sends the notification `notifications/opensky/free` with
 //                    { version, id, name, session } under the same name in `_meta`.
+//     aside: true    `kind: "aside"`: the host may keep a small window of its own above the others while the screen is used, and is asked about it before a
+//                    picture of the whole screen, and before an act whose place on the screen belongs to the host's own windows: `points` holds that place
+//                    then ([x, y] on the desktop, two for a drag). The host moves the small window off those points and answers `accept`, with its window
+//                    number as `content.window` where a picture leaves it out by that (a Mac); `decline` when it has none. What is off limits stays so:
+//                    an act that would still land in a window of the host's is refused.
 // - The host may ask back for the app's icon with the request `opensky/icon` { id }: { png } is a small PNG in base64,
 //   or null where the system gives none (the mouse and keyboard, the person's own browser, an app that is gone).
 // - The host answers `accept`, `decline`, or `cancel` for "no answer yet" (its card stays open).
@@ -49,6 +54,7 @@ export const KIND_APP = "app";
 export const KIND_FOREGROUND = "foreground";
 export const KIND_BLOCKED = "blocked";
 export const KIND_BUSY = "busy";
+export const KIND_ASIDE = "aside";
 export const FREE_NOTICE = "notifications/opensky/free";
 export const FOREGROUND_ID = "foreground";
 export const FOREGROUND_NAME = "your mouse and keyboard";
@@ -78,13 +84,13 @@ export const CONNECTED_NOTICE = "notifications/opensky/browser";
 /** The host's request that opens the door for that extension, once the person connected their browser, or closes it: { open }. */
 export const CONNECT_REQUEST = "opensky/browser";
 
-/** Which of the two further kinds this host takes, and whether it hears of the connection to the person's browser. */
+/** Which of the further kinds this host takes, and whether it hears of the connection to the person's browser. */
 export function hostTakes(capabilities) {
   const declared = hostAsksForAccess(capabilities) ? capabilities.experimental[ACCESS_META] : {};
-  return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true, connect: declared.connect === true };
+  return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true, [KIND_ASIDE]: declared.aside === true, connect: declared.connect === true };
 }
 
-export function accessRequest({ kind, id, name, system, action, session, app, note, also, why }) {
+export function accessRequest({ kind, id, name, system, action, session, app, note, also, why, points }) {
   const request = {
     version: ACCESS_VERSION,
     kind,
@@ -97,6 +103,7 @@ export function accessRequest({ kind, id, name, system, action, session, app, no
   if (note) request.note = short(note);
   if (also?.length) request.also = also.map(short);
   if (why) request.why = short(why);
+  if (points?.length) request.points = points.map(([x, y]) => [Math.round(x), Math.round(y)]);
   if (kind === KIND_FOREGROUND) request.app = app?.id ? { id: short(app.id), name: short(app.name || app.id) } : null;
   return request;
 }
@@ -106,6 +113,7 @@ export function accessElicitation(request) {
     mode: "form",
     message: request.kind === KIND_BLOCKED ? `"${request.name}" can't be used right now.`
       : request.kind === KIND_BUSY ? `You are using "${request.name}".`
+        : request.kind === KIND_ASIDE ? "Is a small window of yours on the screen?"
         : request.kind === KIND_FOREGROUND ? "Allow your mouse and keyboard to be used?" : `Allow "${request.name}" to be used?`,
     requestedSchema: { type: "object", properties: {} },
     _meta: { [ACCESS_META]: request },
@@ -118,6 +126,13 @@ export function accessAnswer(response) {
   if (action === "accept") return "allow";
   if (action === "decline") return "refuse";
   return "later";
+}
+
+/** The host's reply about its small window: whether it has one, now off the points asked about, and the number a picture leaves it out by. */
+export function asideAnswer(response) {
+  if (response?.result?.action !== "accept") return { there: false, window: null };
+  const window = response.result.content?.window;
+  return { there: true, window: Number.isSafeInteger(window) && window > 0 ? window : null };
 }
 
 function subject(request) {

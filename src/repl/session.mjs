@@ -4,7 +4,7 @@ import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { createAccess } from "../access.mjs";
 import { createDispatch } from "../cua.mjs";
-import { HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
+import { HOST_CODEX, HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
 import { forSystem } from "./text.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -169,7 +169,7 @@ export async function createReplSession(sky, options = {}) {
     })
     : null;
   const dispatch = createDispatch(sky, {
-    host: options.host,
+    host: options.host ?? HOST_CODEX,
     async elicit(query) {
       if (typeof options.elicit === "function") return options.elicit(query);
       throw new Error(ELICIT_UNAVAILABLE);

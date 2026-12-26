@@ -360,7 +360,7 @@ export class Sky {
     return state;
   }
 
-  async click(args) {
+  async click(args, { look = true } = {}) {
     const app = await this.#app(args?.app);
     await this.backend.unminimize?.(app);
     await this.#guard("click", args);
@@ -383,14 +383,14 @@ export class Sky {
       accessibilityOnly,
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
-      look: !this.unanswered.has(app.id),
+      look: look && !this.unanswered.has(app.id),
     }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
-    return this.#answered(app, seen);
+    if (look) return this.#answered(app, seen);
   }
 
-  async drag(args) {
+  async drag(args, { look = true } = {}) {
     const app = await this.#app(args?.app);
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
@@ -401,10 +401,10 @@ export class Sky {
       fromY: from.screenY,
       toX: to.screenX,
       toY: to.screenY,
-      look: !this.unanswered.has(app.id),
+      look: look && !this.unanswered.has(app.id),
     }));
     this.#markAction(app.id);
-    return this.#answered(app, seen);
+    if (look) return this.#answered(app, seen);
   }
 
   // Looking costs up to a second when nothing happens: once that was said, the app is read before it is looked at again.

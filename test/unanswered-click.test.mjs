@@ -17,6 +17,19 @@ async function using(changed, hooks, run) {
 }
 const said = (result) => (result.emits ?? []).map((item) => item.text);
 
+test("Codex keeps clicks and drags silent without inspecting window changes", async () => {
+  const backend = createMemoryBackend();
+  const looks = [];
+  backend.click = backend.drag = async ({ look }) => { looks.push(look); return { changed: false }; };
+  const cua = createDispatch(new Sky(backend), { host: "codex", elicit: async () => true });
+  const act = (method, payload) => cua.dispatch("app", { appId: "Notes", method, payload });
+  await act("getAXState");
+  assert.deepEqual(await act("click", { x: 20, y: 30 }), { value: null });
+  await act("getAXState");
+  assert.deepEqual(await act("drag", { from_x: 20, from_y: 30, to_x: 40, to_y: 50 }), { value: null });
+  assert.deepEqual(looks, [false, false]);
+});
+
 test("nothing changed: the click is no error, and the agent reads that nothing changed and what is left", async () => {
   await using(false, {}, async ({ click }) => {
     const [text, ...more] = said(await click());

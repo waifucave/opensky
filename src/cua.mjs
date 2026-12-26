@@ -8,7 +8,7 @@ import { readChromeProfileName } from "./chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
-import { BROWSER_ONLY_MESSAGE, HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
+import { BROWSER_ONLY_MESSAGE, HOST_CODEX, HOST_MOSS, MOSS_BROWSER_MESSAGE } from "./repl/moss.mjs";
 
 const FOREGROUND_UNAVAILABLE = "Foreground mode is not available here: this host cannot ask the person for it. Attach to an app with cua.getApp(name) instead.";
 const SCREEN_ACTS = new Map([
@@ -389,7 +389,7 @@ export function createDispatch(sky, hooks = {}) {
     if (args?.app && (!approved || accessNow())) args = { ...args, app: answered(await approve(args.app, method), args.app) };
     sky.touchAppId = null;
     try {
-      const value = await sky[method](args);
+      const value = await sky[method](args, { look: hooks.host !== HOST_CODEX });
       if (args?.app) hooks.acted?.(callerKey(), met.get(String(args.app))?.id ?? args.app);
       if (args?.app) noteApp(sky.touchAppId || sky.lastResolvedAppId || args.app);
       return value;
@@ -482,7 +482,7 @@ export function createDispatch(sky, hooks = {}) {
   }
 
   function answeredAct(what, seen) {
-    return seen?.changed === false ? { value: null, emits: [{ type: "text", text: unansweredAct(what, accessNow() != null) }] } : { value: null };
+    return hooks.host !== HOST_CODEX && seen?.changed === false ? { value: null, emits: [{ type: "text", text: unansweredAct(what, accessNow() != null) }] } : { value: null };
   }
 
   async function appCall(args) {

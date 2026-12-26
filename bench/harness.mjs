@@ -11,6 +11,7 @@
 //   (a) JS     total − backendMs, plus the Node parse of helper replies
 //   helper     from the helper's own `timing` when it runs with OPENSKY_TIMING=1
 import { PassThrough } from "node:stream";
+import { ACCESS_META } from "../src/access.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { createMacosBackend } from "../src/backends/macos.mjs";
 import { HOST_MOSS } from "../src/repl/moss.mjs";
@@ -73,8 +74,10 @@ export function countingBackend(backend, log) {
 export async function createHarness(options = {}) {
   const calls = [];
   const replies = [];
+  const access = options.memoryAccess;
   let raw;
   if (options.backend === "helper") {
+    if (access) throw new Error("The simulated host is for the memory backend only");
     raw = createMacosBackend({ socket: options.socket, app: options.app ?? null, onReply: (record) => replies.push(record) });
   } else {
     raw = memoryMacBackend({ screenshotBytes: options.screenshotBytes ?? null });
@@ -84,7 +87,7 @@ export async function createHarness(options = {}) {
   const sky = new Sky(backend, { captureRoot: options.captureRoot });
   const input = new PassThrough();
   const output = new PassThrough();
-  const attached = await attachMcp({ input, output, sky, host: HOST_MOSS });
+  const attached = await attachMcp({ input, output, sky, host: HOST_MOSS, openBrowser: options.openBrowser, modules: options.modules });
   let buffer = "";
   const waiting = new Map();
   output.on("data", (chunk) => {
@@ -95,6 +98,13 @@ export async function createHarness(options = {}) {
       buffer = buffer.slice(at + 1);
       if (!line.trim()) continue;
       const message = JSON.parse(line);
+      if (access && message.method === "elicitation/create") {
+        access.ask(message.params._meta[ACCESS_META]).then((answer) => {
+          const action = { allow: "accept", refuse: "decline", later: "cancel" }[answer];
+          input.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { action } })}\n`);
+        });
+        continue;
+      }
       const done = waiting.get(message.id);
       if (done) {
         waiting.delete(message.id);
@@ -110,7 +120,8 @@ export async function createHarness(options = {}) {
       input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
   }
-  await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bench", version: "0" } });
+  const capabilities = access ? { experimental: { [ACCESS_META]: { version: 1 } } } : {};
+  await request("initialize", { protocolVersion: "2025-06-18", capabilities, clientInfo: { name: "bench", version: "0" } });
 
   async function timed(method, params) {
     calls.length = 0;
@@ -136,7 +147,7 @@ export async function createHarness(options = {}) {
   return {
     sky,
     backend: raw,
-    js: (code, extra = {}) => timed("tools/call", { name: "js", arguments: { code, ...extra } }),
+    js: (code, extra = {}, meta) => timed("tools/call", { name: "js", arguments: { code, ...extra }, _meta: meta }),
     reset: () => timed("tools/call", { name: "js_reset", arguments: {} }),
     async close() {
       await attached.shutdown();

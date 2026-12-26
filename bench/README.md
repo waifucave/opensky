@@ -10,6 +10,10 @@ Nothing here installs anything. Fixtures and builds go under `OPENSKY_BENCH_DIR`
 
 ## Phase A: no screen
 
+For the December 26 task comparison see [RESULTS-tasks.md](RESULTS-tasks.md).
+`node bench/flows.mjs` or `bun bench/flows.mjs` runs the access host, screen, app, tab and queue
+replays entirely in memory with synthetic data. Use a throwaway HOME and TMPDIR. No browser is started.
+
 | File | What it measures | Touches the screen? |
 |---|---|---|
 | `helper-start.mjs --app <OpenSky Helper.app> [--cold-label x]` | Launch Services start to the first `ping` reply (cold: the first start of a fresh build; warm: later starts), at the product's 100 ms connect poll and at 2 ms; a stdio spawn to its first reply and to its start-up line; the helper's own `boot` trace (exec → first statement → ready) | no: `ping` with `prompt:false` only; the helper idle-exits by itself |

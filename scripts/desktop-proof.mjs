@@ -365,7 +365,7 @@ const words = [
 ];
 const says = (what, code, words) => [what, "background", async () => {
   const { text } = await js(`${FIND} ${code} let now = ""; for (let n = 0; n < 6 && !${words}.test(now); n += 1) { await new Promise((done) => setTimeout(done, 500)); now = await list(); } nodeRepl.write(now);`);
-  must(words.test(text), `the page did not hear of it: ${text.split("\n").filter((line) => /menu|clicked|clicks yet|scrolled|at the top|Save/i.test(line)).slice(0, 12).join(" / ")}`);
+  must(words.test(text), `the page did not hear of it; the agent was ${/nothing in its window changed/.test(text) ? "" : "not "}told: ${text.split("\n").filter((line) => /menu|clicked|clicks yet|scrolled|at the top|Save/i.test(line)).slice(0, 12).join(" / ")}`);
   return "the page says so";
 }];
 const onPage = [

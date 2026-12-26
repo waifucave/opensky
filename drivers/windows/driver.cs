@@ -771,6 +771,7 @@ namespace OpenSky {
       var before = message.TryGetValue("look", out look) && look is bool && (bool)look ? LookOf(app.Window, out width) : null;
       if (before == null) { act(); return; }
       int windows = WindowsOf(app.Pid);
+      bool behind = Native.GetForegroundWindow() != app.Window;
       Native.RECT box; Native.GetWindowRect(app.Window, out box);
       int atX = (int)x - box.Left, atY = (int)y - box.Top;
       act();
@@ -779,7 +780,9 @@ namespace OpenSky {
         var after = LookOf(app.Window, out later);
         if (after == null || later != width || after.Length != before.Length) return true;
         int changed = 0, left = int.MaxValue, top = int.MaxValue, right = -1, bottom = -1;
-        for (int i = 0; i < after.Length; i++) {
+        // An app that came to the front by itself draws its title bar anew; that is no answer to the click.
+        int caption = behind && Native.GetForegroundWindow() == app.Window && atY > 48 ? 48 * width : 0;
+        for (int i = caption; i < after.Length; i++) {
           if (((after[i] ^ before[i]) & 0xffffff) == 0) continue;
           int px = i % width, py = i / width; changed++;
           if (px < left) left = px; if (px > right) right = px; if (py < top) top = py; if (py > bottom) bottom = py;

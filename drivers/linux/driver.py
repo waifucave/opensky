@@ -414,7 +414,12 @@ def launch_entry(entry):
 def windows_of(pid):
     if not pid or not display() or not which("xdotool"):
         return []
-    return [line for line in run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)], check=False).stdout.split() if line]
+    # The search walks every window on the screen. When any of them closes meanwhile, whoever's it is, xdotool ends with an X error and names none.
+    for _ in range(5):
+        done = run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)], check=False)
+        if done.returncode == 0 or "X Error" not in done.stderr:
+            break
+    return [line for line in done.stdout.split() if line]
 
 
 def window_of(app, title=None):

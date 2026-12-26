@@ -105,6 +105,7 @@ func fail(_ code: String, _ message: String) throws -> Never {
 struct DriverError: Error {
     let code: String
     let message: String
+    var typing: (pid: pid_t, ms: Int)?
 }
 
 // MARK: - Request timing (measurement only)
@@ -1754,19 +1755,22 @@ func source() -> CGEventSource? {
 private let attachedMouse = CGEventSource(stateID: .privateState)
 
 // An inactive AppKit window can briefly be the destination of keyboard
-// events when it gets a mouse-down, even though its app stays behind. Give
-// typing the same quiet period as foreground work. Ask only how long since
-// a key event, never which key. AX presses need no posted mouse event.
-func typingInFront(_ pid: pid_t) -> Bool {
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else { return false }
-    return [CGEventType.keyDown, .keyUp, .flagsChanged].contains {
-        CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) < personQuietSeconds
-    }
+// events when it gets a mouse-down, even though its app stays behind.
+// Measure a pause from the last keyboard event, independent of mouse
+// activity. No key contents. Foreground input has its own longer rule.
+let backgroundTypingGap = 0.30
+func typingPauseMs(_ pid: pid_t) -> Int {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else { return 0 }
+    let since = [CGEventType.keyDown, .keyUp, .flagsChanged].map {
+        CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0)
+    }.min() ?? .infinity
+    return Int(ceil(max(0, backgroundTypingGap - since) * 1000))
 }
 
 func beforeMouseDown(_ address: WindowAddress) throws {
     try address.checkBeforePress()
-    if typingInFront(address.pid) { try fail("person_active", "The person is typing in another window.") }
+    let ms = typingPauseMs(address.pid)
+    if ms > 0 { throw DriverError(code: "person_active", message: "The person is typing in another window.", typing: (address.pid, ms)) }
 }
 
 func flags(from names: [String]) -> CGEventFlags {
@@ -3564,7 +3568,7 @@ func focusWebText(_ element: AXUIElement, _ app: NSRunningApplication) {
     if let frame = axFrame(element), frame.width > 2, frame.height > 2 {
         let point = CGPoint(x: frame.midX, y: frame.midY)
         guard let window = attachedWindow(elementApp(app)), let address = WindowAddress(app.processIdentifier, window),
-              address.frame.contains(point), !stoppedActs.now, !typingInFront(address.pid) else { return }
+              address.frame.contains(point), !stoppedActs.now, typingPauseMs(address.pid) == 0 else { return }
         mouse(.leftMouseDown, point, .left, address)
         mouse(.leftMouseUp, point, .left, address)
         pump(0.05)
@@ -7331,6 +7335,11 @@ private final class AppPointer {
         let appear = !shown
         panel.alphaValue = kind == "done" ? 1 : appear ? 0.45 : 1
         if journey == nil { place() }
+        if kind == "wait" && event["hold"] as? Bool == true {
+            panel.alphaValue = 1
+            tick = nil
+            return
+        }
         draw(appear, placed: journey == nil)
     }
 
@@ -8736,7 +8745,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let address = try tree.pointerAddress()
         // While typing, show the press only if the app actually took it
         // through accessibility. The initial move can still start at once.
-        let deferMark = message["pointer"] != nil && typingInFront(address.pid)
+        let deferMark = message["pointer"] != nil && typingPauseMs(address.pid) > 0
         if !deferMark { pointers.show(aimed, address.element, aimed["windowRef"]) }
         let changed = try click(aimed, app, tree)
         if deferMark { pointers.show(aimed, address.element, aimed["windowRef"]) }
@@ -8837,6 +8846,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
         }
         return ["ok": true]
+    case "typing_pause":
+        guard let pid = (message["pid"] as? NSNumber)?.int32Value, pid > 0 else { try fail("invalid_argument", "A target app is required.") }
+        return ["ms": typingPauseMs(pid)]
     case "cursor":
         let point = CGEvent(source: nil)?.location ?? .zero
         return ["X": Int(point.x), "Y": Int(point.y)]
@@ -8902,6 +8914,9 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
         if let how = lastActHow { result?["how"] = how }
     } catch let error as DriverError {
         failure = ["code": error.code, "message": error.message]
+        if let typing = error.typing {
+            failure?["typingInFront"] = ["pid": Int(typing.pid), "ms": typing.ms]
+        }
     } catch {
         failure = ["code": "driver_error", "message": error.localizedDescription]
     }

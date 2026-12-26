@@ -306,6 +306,9 @@ export function createMacosBackend(options = {}) {
     async personIdle() {
       return (await client.request("person_idle")).seconds ?? null;
     },
+    async typingPause(pid) {
+      return (await unlocked("typing_pause", { pid })).ms;
+    },
     async cursor() {
       return client.request("cursor");
     },

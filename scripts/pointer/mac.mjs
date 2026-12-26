@@ -58,10 +58,10 @@ const orange = ([r,g,b]) => r > 165 && g < 145 && b < 105;
 const green = ([r,g,b]) => g > 120 && g > r + 60 && b < 150;
 const session = (sky, appId, color, dispatch = createDispatch, context = calls) => {
   const cua = dispatch(sky, { host: "codex", elicit: async () => true });
-  const run = (name, args, pointer = true) => context.run({ meta: { "opensky/who": { color, darkColor: color, pointer } } }, () => cua.dispatch(name, args));
+  const run = (name, args, pointer = true, abort) => context.run({ abort, get stopped() { return abort?.signal.aborted; }, meta: { "opensky/who": { color, darkColor: color, pointer } } }, () => cua.dispatch(name, args));
   return {
     read: (on) => run("getApp", { target: appId }, on),
-    click: (x, y, on) => run("app", { appId, method: "click", payload: { x, y } }, on),
+    click: (x, y, on, abort) => run("app", { appId, method: "click", payload: { x, y } }, on, abort),
     end: () => sky.turnEnded(),
   };
 };
@@ -90,7 +90,8 @@ function gaps(events) {
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
 async function typing(label, agent, maple, fig) {
-  const seq = "asdfjklksaldfjak".repeat(6);
+  const prose = label === "prose";
+  const seq = prose ? "the morning light came through the window, and the room felt warm. i made some tea and sat down to write a note. there was a pause, then the words came easily." : "asdfjklksaldfjak".repeat(6);
   for (const command of ["select", "caret"]) {
     const initial = await field(fig, command);
     const start = maple.events.length, front = fig.events.length;
@@ -104,19 +105,39 @@ async function typing(label, agent, maple, fig) {
 
   await field(fig, "select");
   const from = maple.events.length, front = fig.events.length;
-  const times = [];
-  const hands = spawn(file("type"), [seq], { stdio: ["ignore", "pipe", "inherit"] });
+  const times = [], releases = [], waits = [];
+  const hands = spawn(file("type"), [seq, prose ? "prose" : "steady"], { stdio: ["ignore", "pipe", "inherit"] });
   const finished = new Promise((resolve) => hands.on("close", resolve));
-  createInterface({ input: hands.stdout }).on("line", (line) => times.push(Number(line)));
+  createInterface({ input: hands.stdout }).on("line", (line) => {
+    const [down, up] = line.split(" ").map(Number);
+    times.push(down);
+    releases.push(up);
+  });
   if (!await until(() => times.length > 0)) throw new Error("No typing was sent");
+  if (prose) {
+    const abort = new AbortController();
+    const signal = backend.pointer;
+    let waiting = false;
+    backend.pointer = (e) => { if (e.kind === "wait" && e.hold) waiting = true; return signal(e); };
+    const stopped = agent.click(93, 120, true, abort).then(() => "sent", (e) => e.code);
+    const sawWait = await until(() => waiting);
+    backend.pointer = signal;
+    const began = now();
+    abort.abort();
+    const result = await stopped;
+    const elapsed = now() - began;
+    check("Stop ends the background wait immediately", sawWait && result === "stopped" && elapsed < 100, { result, elapsed });
+  }
   let clicks = 0, busy = 0, buttons = 0;
   while (times.length < seq.length && hands.exitCode == null) {
     // Both routes in the same window: an accessible button that works
     // during typing, then the part that only accepts posted mouse events.
     await agent.click(308, maple.last().height - 41);
     buttons++;
+    const request = now();
     try {
       await agent.click((clicks + busy) % 2 ? 110 : 224, 120);
+      waits.push(Math.round(now() - request));
       clicks++;
     } catch (error) {
       if (error.code !== "person_active") throw error;
@@ -130,6 +151,11 @@ async function typing(label, agent, maple, fig) {
   const concurrent = (e) => e.uptime >= times[0] && e.uptime <= times.at(-1);
   const buttonsDuring = maple.events.slice(from).filter((e) => e.saved && concurrent(e)).length;
   const rawDuring = maple.events.slice(from).filter((e) => e.press && concurrent(e)).length;
+  const gapsMs = releases.slice(0, -1).map((up, i) => Math.round((times[i+1] - up)*1000));
+  const landings = maple.events.slice(from).filter((e) => e.press).map((e) => ({
+    quiet: Math.round(1000 * (e.uptime - releases.findLast((up) => up <= e.uptime))),
+    next: Math.round(1000 * (times.find((down) => down > e.uptime) - e.uptime)),
+  }));
   const final = await field(fig, "keys");
   const events = fig.events.slice(front), periods = gaps(events);
   const durations = periods.map(([a, b]) => Math.round((b-a)*1000*100)/100);
@@ -139,13 +165,16 @@ async function typing(label, agent, maple, fig) {
   const elsewhere = maple.events.slice(from).filter((e) => e.typed != null);
   const matches = (e, n) => e.editing && e.value === "left " + seq.slice(0, n) + " right" && same(e.selection, [5+n, 0]);
   const summary = { label, clicks, busy, buttons, buttonsDuring, rawDuring, delivered, sent: times.length, during, received: typed.length, elsewhere: elsewhere.length,
-    keyChanges: periods.length, msDuringTyping: Number(msDuringTyping.toFixed(2)), msNotKey: durations, final,
+    waits, landings, keyChanges: periods.length, msDuringTyping: Number(msDuringTyping.toFixed(2)), msNotKey: durations, final,
     firstMismatch: typed.findIndex((e, i) => !matches(e, i+1)) };
   console.log("Typing through clicks", JSON.stringify(summary));
-  writeFileSync(file(label + "-typing.json"), JSON.stringify({ ...summary, times, periods }));
+  writeFileSync(file(label + "-typing.json"), JSON.stringify({ ...summary, times, releases, gapsMs, periods }));
   check(label + " actually clicked behind the editor during typing", delivered && buttonsDuring > 0 && clicks + busy > 0 &&
     events.every((e) => e.front === fig.pid && e.active !== false));
-  if (label === "pointer") check("posted clicks give typing priority", rawDuring === 0 && during === 0);
+  if (prose) {
+    check("posted clicks land in natural pauses and none are refused", rawDuring > 0 && busy === 0 && during === 0, { rawDuring, busy, during, waits });
+    check("the stopped click never arrives", !maple.events.slice(from).some((e) => e.press?.[0] === 93));
+  } else if (label === "pointer") check("posted clicks give typing priority", rawDuring === 0 && during === 0);
   else check("the original helper sent raw presses during typing", rawDuring > 0);
   return final.key && matches(final, seq.length) && typed.length === seq.length && summary.firstMismatch === -1 && !elsewhere.length;
 }
@@ -201,6 +230,7 @@ try {
   const baseline = await typing("before", base, maple, fig);
   const current = await typing("pointer", first, maple, fig);
   check("the window in front kept the keys", frontStayed && current, { baseline, current });
+  check("all the words, spaces, punctuation and caret positions arrive in order", await typing("prose", first, maple, fig));
   await second.read();
   await first.click(x, y);
   const still = await backend.cursor();

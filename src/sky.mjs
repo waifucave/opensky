@@ -58,6 +58,34 @@ const DIRECTIONS = new Map([
 
 const PERSON_WAIT_MS = 400;
 const PERSON_WAIT_TURNS = 8;
+const BACKGROUND_WAIT_MS = 15_000;
+
+// Only an unsent Mac mouse-down can ask for this. Wait outside the
+// driver so unrelated apps can proceed. A Stop cancels even a quiet-time
+// query whose reply hasn't arrived; only the original action can post.
+export async function waitForTyping({ error, deadline, signal, pause, now = () => performance.now() }) {
+  const { pid, ms } = error.details.typingInFront;
+  let timer, limit, abort;
+  const stopped = new Promise((_, reject) => {
+    abort = () => reject(new SkyError("stopped", "This call was stopped."));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+    limit = setTimeout(() => reject(error), Math.max(0, deadline - now()));
+  });
+  try {
+    let remaining = ms;
+    while (remaining > 0) {
+      await Promise.race([stopped, new Promise((resolve) => { timer = setTimeout(resolve, remaining); })]);
+      if (now() >= deadline) throw error;
+      remaining = await Promise.race([stopped, pause(pid)]);
+    }
+    if (now() >= deadline) throw error;
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(limit);
+    signal?.removeEventListener("abort", abort);
+  }
+}
 
 function clipboardPayload(text, format) {
   if (format === "md") return { text: markdownToPlain(text), format, markdown: text, html: preserveEdgeSpaces(markdownToHtml(text)) };
@@ -888,12 +916,20 @@ export class Sky {
   // The person at the keyboard comes first: a driver refuses an act (`person_active`, with nothing sent) while they are
   // using the app it is for. The act waits a little for them to stop and then gives up.
   async #unlessPerson(send) {
-    for (let turn = 0; ; turn += 1) {
+    let deadline, turn = 0;
+    for (;;) {
       this.refuseStopped();
       try {
         return await this.#track(send());
       } catch (error) {
-        if (error?.code !== "person_active" || turn >= PERSON_WAIT_TURNS) throw error;
+        if (error?.code !== "person_active") throw error;
+        if (error.details?.typingInFront && this.backend.typingPause) {
+          deadline ??= performance.now() + BACKGROUND_WAIT_MS;
+          this.pointer.signal("wait", { hold: true });
+          await waitForTyping({ error, deadline, signal: calls.getStore()?.abort?.signal, pause: this.backend.typingPause });
+          continue;
+        }
+        if (turn++ >= PERSON_WAIT_TURNS) throw error;
         this.pointer.signal("wait");
         await this.sleep(PERSON_WAIT_MS);
       }

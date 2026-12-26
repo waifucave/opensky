@@ -74,8 +74,8 @@ export class AttachedPointer {
 
   // Only for state changes without an input or a read. Never start a driver
   // just to take down a drawing, or make an app depend on presentation.
-  signal(kind) {
-    if (this.#sent) void this.backend.pointer({ id: this.#id, kind, mark: mark(kind) }).catch(() => {});
+  signal(kind, options) {
+    if (this.#sent) void this.backend.pointer({ id: this.#id, kind, mark: mark(kind), ...options }).catch(() => {});
   }
 
   end(kind = "hide") {

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { calls } from "../src/call-context.mjs";
-import { Sky } from "../src/sky.mjs";
+import { Sky, waitForTyping } from "../src/sky.mjs";
+import { SkyError } from "../src/errors.mjs";
 import { createDispatch } from "../src/cua.mjs";
 import { createMacosBackend } from "../src/backends/macos.mjs";
 import { createDesktopBackend } from "../src/backends/desktop.mjs";
@@ -102,6 +103,49 @@ test("a read that finishes after the session ends can't put the arrow back", asy
     sky.endScreen(null);
     assert.equal(withPointer("tree", {}).pointer, undefined);
   });
+});
+
+test("the wait mark stays through a typing pause and only the ready click is sent", async () => {
+  const { backend, session, events } = setup();
+  const a = session();
+  await a.read();
+  const click = backend.click;
+  let busy = true;
+  backend.click = (input) => {
+    if (busy) throw new SkyError("person_active", "typing", { typingInFront: { pid: 44, ms: 1 } });
+    return click(input);
+  };
+  backend.typingPause = async (pid) => {
+    assert.equal(pid, 44);
+    assert.equal(events.at(-1).pointer.kind, "wait");
+    assert.equal(events.at(-1).pointer.hold, true);
+    busy = false;
+    return 0;
+  };
+  await a.act("click", { x: 5, y: 10 });
+  assert.equal(events.filter((e) => e.cmd === "click").length, 1);
+});
+
+test("Stop cancels a typing wait, including one with a pending helper reply", async () => {
+  const error = new SkyError("person_active", "typing", { typingInFront: { pid: 44, ms: 1 } });
+  const abort = new AbortController();
+  const pause = async () => {
+    abort.abort();
+    return new Promise(() => {});
+  };
+  await assert.rejects(waitForTyping({ error, signal: abort.signal, pause, deadline: performance.now() + 15000 }), { code: "stopped" });
+  await assert.rejects(waitForTyping({ error, deadline: performance.now() + 20, pause: () => new Promise(() => {}) }), { code: "person_active" });
+});
+
+test("ordinary person activity keeps the original eight waits", async () => {
+  const { backend, session } = setup();
+  const a = session();
+  await a.read();
+  const delays = [];
+  a.sky.sleep = async (ms) => delays.push(ms);
+  backend.click = async () => { throw new SkyError("person_active", "in front"); };
+  await assert.rejects(a.act("click", { x: 5, y: 10 }), { code: "person_active" });
+  assert.deepEqual(delays, Array(8).fill(400));
 });
 
 test("the host ends one of two attached sessions and switches off the other on its next call", async () => {

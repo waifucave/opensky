@@ -423,18 +423,26 @@ export class Sky {
       throw new SkyError("invalid_argument", "format must be text, md, or html");
     }
     required(args.text, "text");
-    const saved = await this.backend.clipboardGet();
-    this.clipboardDirty = saved;
-    const payload = clipboardPayload(args.text, format);
-    try {
-      await this.backend.clipboardSet(payload);
+    await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
       await this.#unlessPerson(() => this.backend.pressKey({ app, key: combo, duration: 0 }));
+    }));
+    this.#markAction(app.id);
+  }
+
+  async #withClipboard(text, format, paste) {
+    this.refuseStopped();
+    const saved = await this.backend.clipboardGet();
+    this.refuseStopped();
+    this.clipboardDirty = saved;
+    try {
+      await this.backend.clipboardSet(clipboardPayload(text, format));
+      this.refuseStopped();
+      await paste();
     } finally {
       await this.backend.clipboardSet(saved);
       this.clipboardDirty = null;
     }
-    this.#markAction(app.id);
   }
 
   async perform_secondary_action(args) {
@@ -713,15 +721,8 @@ export class Sky {
       }
       act.checkView?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
-      const saved = await this.backend.clipboardGet();
-      this.clipboardDirty = saved;
-      try {
-        await this.backend.clipboardSet(clipboardPayload(act.text, act.format));
-        await this.backend.screenInput({ kind: "pressKey", key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, app: act.app });
-      } finally {
-        await this.backend.clipboardSet(saved);
-        this.clipboardDirty = null;
-      }
+      return this.#withClipboard(act.text, act.format, () =>
+        this.backend.screenInput({ kind: "pressKey", key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, app: act.app }));
     };
     await this.#unlessPerson(send);
     this.screenTree = null;
@@ -732,16 +733,21 @@ export class Sky {
   async #unlessPerson(send) {
     for (let turn = 0; ; turn += 1) {
       this.refuseStopped();
-      const act = send();
-      this.acting.add(act);
       try {
-        return await act;
+        return await this.#track(send());
       } catch (error) {
         if (error?.code !== "person_active" || turn >= PERSON_WAIT_TURNS) throw error;
         await this.sleep(PERSON_WAIT_MS);
-      } finally {
-        this.acting.delete(act);
       }
+    }
+  }
+
+  async #track(act) {
+    this.acting.add(act);
+    try {
+      return await act;
+    } finally {
+      this.acting.delete(act);
     }
   }
 

@@ -117,6 +117,29 @@ test("a paste that is cut off puts the clipboard back", () => using({}, async (m
   assert.equal((await mcp.backend.clipboardGet()).text, "original-clipboard");
 }));
 
+for (const target of ["cua.screen", "app"]) {
+  test("Stop during " + target + ".paste preparation sends no shortcut and restores once", () => using({ asks: true, answer: async () => "accept" }, async (mcp) => {
+    const set = mcp.backend.clipboardSet;
+    let finish;
+    mcp.backend.clipboardSet = async (data) => {
+      await set(data);
+      if (data.text === "draft") await new Promise((resolve) => { finish = resolve; });
+    };
+    let stopping = false;
+    mcp.backend.stopActs = async () => { stopping = true; };
+    const id = mcp.start("const app = await cua.getApp('Notes'); await " + target + ".paste('draft', {format:'text'})");
+    await until(() => finish, "paste preparation");
+    mcp.stop(id);
+    await until(() => stopping, "Stop");
+    const tracked = mcp.sky.acting.size;
+    finish();
+    await endsHere(mcp, id);
+    assert.ok(tracked > 0, "the paste is tracked until the clipboard is back");
+    assert.deepEqual(mcp.acts(), []);
+    assert.deepEqual(mcp.backend.events.filter((e) => e.type === "clipboard").map((e) => e.text), ["draft", "original-clipboard"]);
+  }));
+}
+
 test("a card answered after Stop does nothing", () => {
   let allow;
   return using({ asks: true, answer: () => new Promise((resolve) => { allow = () => resolve("accept"); }) }, async (mcp) => {

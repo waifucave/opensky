@@ -1115,20 +1115,21 @@ def replace_selection(app, node, value):
     def put(text):
         return safe(lambda: Atspi.EditableText.insert_text(node, start, text, len(text.encode("utf-8"))))
 
-    def put_back():
-        """What was deleted here for a text that didn't come, in one step."""
+    def failed_edit():
+        """Restore once. Stop may arrive during the last check or the restoration itself."""
         if full_text(node) == cut != before:
             put(marked)
             until(lambda: full_text(node) == before, 0.4)
-        return full_text(node) == before
+        now = full_text(node)
+        code, why = ("stopped", "The call was stopped.") if stopped() else ("not_editable", "The app didn't take the text.")
+        if now == before:
+            fail(code, f"{why} The field is as it was.")
+        fail(code, f"{why} The field holds {json.dumps(now[:300], ensure_ascii=False)} now.", holds=now[:2000])
 
     def go_on():
         """Before each write: none begins after a Stop."""
-        if not stopped():
-            return
-        if put_back():
-            fail("stopped", "The call was stopped. Nothing in the field changed.")
-        fail("stopped", f"The call was stopped. {what_holds(node)}", holds=full_text(node)[:2000])
+        if stopped():
+            failed_edit()
 
     def taken():
         if until(lambda: full_text(node) == wanted, 0.4):
@@ -1157,13 +1158,9 @@ def replace_selection(app, node, value):
     if taken():
         return True
     if left != before:
-        fail("not_editable", f"The app didn't take the text. {'The field is as it was.' if put_back() else what_holds(node)}")
+        failed_edit()
     tried[app["id"]] = (node, before)
     return False
-
-
-def what_holds(node):
-    return f"The field holds {json.dumps(full_text(node)[:300], ensure_ascii=False)} now."
 
 
 # What the app made of a text it took in the background, where that isn't what was put there; and by app the field a try changed nothing in, with what it held.

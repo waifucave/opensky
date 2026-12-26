@@ -902,7 +902,8 @@ export class Sky {
     } catch (error) {
       // Stopped with a part of it done: its caller reads what the field was left with.
       const call = calls.getStore();
-      if (call && error?.code === "stopped" && typeof error.details?.holds === "string") call.left = error.message;
+      if (call && typeof error?.details?.holds === "string" &&
+          (error.code === "stopped" || (call.stopped && error.code === "not_editable"))) call.left = error.message;
       throw error;
     } finally {
       this.acting.delete(act);

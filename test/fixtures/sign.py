@@ -205,6 +205,31 @@ for cmd, when, owner in [("type_text", "delete", 15), ("press_key", "insert", 16
     state["begin_act"]({"id": 32, "cmd": cmd, "keys": "ask"})
     assert type_into(Marked(("delete", "insert")), "new", "ask")[0] == "background"
 
+# Stop in the final check or attempted restoration. The empty field must be
+# reported for both paths, with no second attempt to put the selection back.
+for paste, when in [(False, "whole"), (True, "back")]:
+    field = Marked(("delete",))
+    state["begin_act"]({"id": 33, "cmd": "press_key" if paste else "type_text", "keys": "ask"})
+    state["typing_target"] = lambda _: field
+    verify = state["until"]
+    def checking(done, seconds):
+        if field.writes[-1] == when:
+            state["stopped_acts"].add(33)
+        return verify(done, seconds)
+    state["until"] = checking
+    try:
+        if paste:
+            state["press_key"](stage, "ctrl+v", 0, "ask")
+        else:
+            state["type_text"](stage, "new", "ask")
+        raise AssertionError("no warning")
+    except state["DriverError"] as error:
+        assert error.error["code"] == "stopped" and error.error["holds"] == "" and 'The field holds "" now.' in error.error["message"]
+        assert field.writes == ["delete", "insert", "whole", "back"]
+    finally:
+        state["until"] = verify
+        state["stopped_acts"].discard(33)
+
 # With nothing marked, and with a paste.
 atspi.Text = type("Text", (), {"get_caret_offset": lambda _: 3, "get_n_selections": lambda _: 0})
 assert over(Marked(("whole",), stop_at("insert")))[:3] == ("stopped", "old", ["insert"])

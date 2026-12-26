@@ -415,6 +415,18 @@ test("a Stop in the middle of an edit: the caller reads what the field was left 
   assert.match((await mcp.answer(id)).text, /pressed Stop.*The field holds "" now/s);
 }));
 
+test("a failed restoration reported as the call stops still reaches the agent", () => using(async (mcp) => {
+  let end;
+  mcp.backend.pressKey = () => new Promise((_, reject) => {
+    end = () => reject(new SkyError("not_editable", 'The app didn’t take the text. The field holds "" now.', { holds: "" }));
+  });
+  mcp.backend.stopActs = async () => end();
+  const id = mcp.start("const app = await cua.getApp('Notes'); await cua.screen.getScreenshot(); await app.paste('new', {format:'text'})");
+  await until(() => end, "the paste");
+  mcp.backend.pressStop();
+  assert.match((await mcp.answer(id)).text, /pressed Stop.*The field holds "" now/s);
+}));
+
 test("two acts of one call at once: neither has the claim before the sign is there", async () => {
   let drawn;
   const pill = createPill({ pill: () => new Promise((resolve) => { drawn = () => resolve({ applied: true }); }) });

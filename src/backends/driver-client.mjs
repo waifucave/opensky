@@ -96,11 +96,13 @@ export class DriverClient {
   request(cmd, params = {}, timeoutMs = 20000) {
     if (ACTS.has(cmd)) refuseStopped();
     this.start();
+    const input = this.child.stdin;
     const id = this.nextId;
     this.nextId += 1;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        stopTimedOut(this, input, cmd, id);
         reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
       }, timeoutMs);
       this.pending.set(id, {
@@ -115,7 +117,7 @@ export class DriverClient {
           reject(error);
         },
       });
-      this.child.stdin.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
+      input.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
     });
   }
 
@@ -128,6 +130,13 @@ export class DriverClient {
 }
 
 const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input"]);
+
+// The driver's deadline can precede the script's. Stop on the same connection
+// without waiting for a second deadline or sending an old id to a new helper.
+function stopTimedOut(client, stream, cmd, id) {
+  if (!ACTS.has(cmd) || stream.destroyed || stream.writableEnded) return;
+  stream.write(`${JSON.stringify({ id: client.nextId++, cmd: "stop_act", acts: [id] })}\n`);
+}
 
 /** The acts a driver still works on let go: a held key or button goes up, and the rest of a long text is not typed. */
 export async function stopActs(client) {
@@ -295,6 +304,7 @@ export class SocketClient {
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           socket.pendingOwn.delete(id);
+          stopTimedOut(this, socket, cmd, id);
           reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
         }, timeoutMs);
         socket.pendingOwn.set(id, {

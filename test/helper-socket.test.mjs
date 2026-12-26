@@ -5,11 +5,25 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { SocketClient } from "../src/backends/driver-client.mjs";
+import { DriverClient, SocketClient } from "../src/backends/driver-client.mjs";
 import { createMacosClient } from "../src/backends/macos.mjs";
 import { calls } from "../src/call-context.mjs";
 
 const fake = fileURLToPath(new URL("./fixtures/fake-helper.mjs", import.meta.url));
+
+test("the driver's shorter timeout stops the long input it is about to forget", async () => {
+  for (const client of [new SocketClient({ socketPath: "/unused" }), new DriverClient("/unused", [])]) {
+    const sent = [];
+    const wire = { pendingOwn: new Map(), write: (line) => sent.push(JSON.parse(line)) };
+    if (client instanceof SocketClient) client.ensure = async () => wire;
+    else client.child = { stdin: wire };
+    await assert.rejects(client.request("type_text", { text: "long" }, 10), { code: "driver_timeout" });
+    await assert.rejects(client.request("tree", {}, 10), { code: "driver_timeout" });
+    assert.deepEqual(sent.map((line) => line.cmd), ["type_text", "stop_act", "tree"]);
+    assert.deepEqual(sent[1].acts, [sent[0].id]);
+    assert.equal(new Set(sent.map((line) => line.id)).size, 3);
+  }
+});
 
 test("Stop during reconnect discards the input before writing to the new socket", async () => {
   const client = new SocketClient({ socketPath: "/unused" });

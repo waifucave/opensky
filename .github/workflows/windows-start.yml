@@ -27,9 +27,9 @@ jobs:
       - name: The first call that needs an app
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/before"
-          git archive 50df3c005e7bae7f60559851f9376f0d9f2776bd src package.json drivers/windows | tar -x -C "$RUNNER_TEMP/before"
-          node scripts/windows-start/first-call.mjs --root "$RUNNER_TEMP/before" --measure-only
+          mkdir ../before
+          git archive 50df3c005e7bae7f60559851f9376f0d9f2776bd src package.json drivers/windows | (cd ../before && tar -x)
+          node scripts/windows-start/first-call.mjs --root ../before --measure-only
   split:
     name: Where it goes, machine ${{ matrix.machine }}
     runs-on: windows-latest

@@ -1,7 +1,7 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed"]
+    branches: ["lane/a-runtime-per-session"]
 
 permissions:
   contents: read

@@ -182,7 +182,7 @@ const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without 
 export const ACCESS_SECTION = `### Foreground
 - First use shows a card. If refused, go on without it. If unanswered, try later.
 - \`cua.screen\` uses their mouse and keyboard with its own card. Only when an attached app cannot do it. Use \`getState()\`, \`getScreenshot()\`, then \`click(target, opts)\`, \`move\`, \`drag(from, to)\`, \`scroll(target, direction, pages)\`, \`typeText\`, \`paste\`, \`pressKey\`. Use picture pixels. It waits while the person is using them. Passwords are theirs.
-- \`getScreenshot({area:[x,y,w,h]})\` crops once in whole-display pixels. Add \`lock:true\` to keep it. Use the latest picture's \`[x,y,view]\` points. \`getScreenshot({area:null})\` clears the lock and shows any dialogs outside.
+- \`getScreenshot({area:[x,y,w,h]})\` crops once in whole-display pixels. Add \`lock:true\` to keep it. \`getScreenshot({area:null})\` clears it to check outside. After a crop or display change use \`[x,y,view]\` from any of the last 50 pictures. Look again if things may have changed there.
 `;
 
 /** The same for a system where only the person's own browser is asked about. */

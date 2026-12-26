@@ -1,0 +1,54 @@
+// A click that went to the app as a mouse event and changed nothing in its window: the agent reads so, once until it looks at the app again.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createMemoryBackend } from "../src/backends/memory.mjs";
+import { createDispatch, unansweredAct } from "../src/cua.mjs";
+import { Sky } from "../src/sky.mjs";
+
+async function using(changed, hooks, run) {
+  const backend = createMemoryBackend();
+  const looks = [];
+  const click = backend.click;
+  backend.click = async (args) => { looks.push(args.look); await click(args); return changed === undefined ? { ok: true } : args.look ? { ok: true, changed } : { ok: true }; };
+  const cua = createDispatch(new Sky(backend), { elicit: async () => true, ...hooks });
+  const act = (method, payload = {}) => cua.dispatch("app", { appId: "Notes", method, payload });
+  await act("getAXState", { emit: false });
+  await run({ click: () => act("click", { x: 200, y: 20 }), read: () => act("getAXState", { emit: false }), looks });
+}
+const said = (result) => (result.emits ?? []).map((item) => item.text);
+
+test("nothing changed: the click is no error, and the agent reads that nothing changed and what is left", async () => {
+  await using(false, {}, async ({ click }) => {
+    const [text, ...more] = said(await click());
+    assert.equal(more.length, 0);
+    assert.equal(text, unansweredAct("click", false));
+    assert.match(text, /nothing in its window changed/);
+    assert.doesNotMatch(text, /cua\.screen/);
+  });
+});
+
+test("where the whole screen can be asked for, it is named as the other way, with whose mouse it is", () => {
+  assert.match(unansweredAct("click", true), /`cua\.screen` works on the whole screen with the person's own mouse/);
+});
+
+test("said once: the next clicks don't wait for it, until the app is read again", async () => {
+  await using(false, {}, async ({ click, read, looks }) => {
+    assert.equal(said(await click()).length, 1);
+    assert.equal(said(await click()).length, 0);
+    await read();
+    assert.equal(said(await click()).length, 1);
+    assert.deepEqual(looks, [true, false, true]);
+  });
+});
+
+test("a click that changed the window, or one the app took through accessibility, says nothing", async () => {
+  for (const changed of [true, undefined]) await using(changed, {}, async ({ click }) => assert.deepEqual(await click(), { value: null }));
+});
+
+test("a drag says the same", async () => {
+  const backend = createMemoryBackend();
+  backend.drag = async () => ({ ok: true, changed: false });
+  const cua = createDispatch(new Sky(backend), { elicit: async () => true });
+  await cua.dispatch("app", { appId: "Notes", method: "getAXState", payload: { emit: false } });
+  assert.deepEqual(said(await cua.dispatch("app", { appId: "Notes", method: "drag", payload: { from_x: 20, from_y: 20, to_x: 60, to_y: 60 } })), [unansweredAct("drag", false)]);
+});

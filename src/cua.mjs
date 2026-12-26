@@ -27,6 +27,12 @@ const ASIDE_WAIT_MS = 3_000;
 
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
+/** What the agent reads after a click or a drag that went to the app as mouse events and changed nothing in its window. */
+export function unansweredAct(what, screen) {
+  return `The ${what} was sent to the app, which stays behind, and nothing in its window changed within a second (a clock or the like aside). If that was to be expected, go on. `
+    + `If not, this app does not take a ${what} while it is attached: don't send more of them.${screen ? " `cua.screen` works on the whole screen with the person's own mouse, with its own card; use it knowingly, if the task needs this ${what}." : ""}`;
+}
+
 function finitePair(value, label) {
   if (!Array.isArray(value) || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) {
     throw new Error(`${label} must include finite x and y coordinates`);
@@ -476,6 +482,10 @@ export function createDispatch(sky, hooks = {}) {
     throw new Error(`Unknown cua call ${name}`);
   }
 
+  function answeredAct(what, seen) {
+    return seen?.changed === false ? { value: null, emits: [{ type: "text", text: unansweredAct(what, accessNow() != null) }] } : { value: null };
+  }
+
   async function appCall(args) {
     let app = args.appId;
     const method = args.method;
@@ -517,12 +527,10 @@ export function createDispatch(sky, hooks = {}) {
       return { value: { state: state.text, screenshot: image }, emits };
     }
     if (method === "click") {
-      await callSky("click", { app, ...payload }, app, true);
-      return { value: null };
+      return answeredAct("click", await callSky("click", { app, ...payload }, app, true));
     }
     if (method === "drag") {
-      await callSky("drag", { app, ...payload }, app, true);
-      return { value: null };
+      return answeredAct("drag", await callSky("drag", { app, ...payload }, app, true));
     }
     if (method === "scroll") {
       await callSky("scroll", { app, ...payload }, app, true);
@@ -629,7 +637,11 @@ export function createDispatch(sky, hooks = {}) {
       hooks.acted?.(callerKey(), FOREGROUND_ID);
       return { value: null };
     } catch (error) {
-      if (error?.code === "display_changed") view.clear("display changed");
+      if (error?.code === "display_changed") {
+        // An older picture can be on a different display from the current lock.
+        const info = await sky.backend.screenInfo().catch(() => null);
+        view.checkLayout(info?.displays ?? []);
+      }
       if (method === "getScreenshot" && (error?.code === "access_refused" || error?.code === "access_pending")) {
         sky.endScreen(session, "access ended");
       }

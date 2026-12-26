@@ -147,6 +147,9 @@ try {
   owner = 8;
   const older = await helper.request("pill", { number: 1, owner, ...MAPLE, seconds: 60 });
   check("an older word changes nothing", older.applied === false && JSON.parse(person("windows", ...numbers)).length === 0, older);
+  const unsigned = await helper.request("screen_input", { owner, kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 }).catch((error) => error);
+  check("no input goes out for one whose sign isn't there", unsigned?.code === "sign_lost" && now().presses === before, unsigned?.code);
+  await shows({ ...MAPLE, seconds: 60 });
   await helper.request("screen_input", { owner, kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1 });
   check("the next one works", await until(() => now().presses === before + 1));
 

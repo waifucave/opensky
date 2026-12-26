@@ -613,6 +613,7 @@ export class Sky {
     if (image?.bytes) await writeFile(file, image.bytes);
     return {
       url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height,
+      ...(Array.isArray(image.sign) ? { sign: image.sign } : {}),
       publish: () => { this.refuseStopped(); return plan.publish(image); },
     };
   }

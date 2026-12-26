@@ -1196,6 +1196,7 @@ class Pill:
         self.missing = False
         self.shown = False
         self.answers = queue.Queue()
+        self.window = 0
 
     def start(self):
         if self.missing or wayland():
@@ -1224,6 +1225,17 @@ class Pill:
         except queue.Empty:
             return ""
 
+    def place(self):
+        """Where its window is on the screen, its shadow with it, while it is there."""
+        if not self.shown or not self.window:
+            return None
+        Gdk, GdkX11 = gdk()
+        window = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), self.window)
+        if window is None or not window.is_viewable():
+            return None
+        _, x, y = window.get_origin()
+        return x, y, window.get_width(), window.get_height()
+
     def tell(self, **message):
         """Returns what the drawing process says once it has done it, on the screen itself too."""
         try:
@@ -1237,7 +1249,9 @@ class Pill:
         if self.start():
             self.shown = True
             said = self.tell(show={key: message.get(key) for key in ("name", "color", "darkColor", "display", "seconds", "card")})
-            return json.loads(said) if said.startswith("{") else {"windows": []}
+            answer = json.loads(said) if said.startswith("{") else {"windows": []}
+            self.window = answer["windows"][0] if answer["windows"] else 0
+            return answer
         return {"windows": []}
 
     def hide(self):
@@ -1559,6 +1573,80 @@ def screen_input(message):
     return {"ok": True, "how": "foreground"}
 
 
+def below_the_pill(image, left, top):
+    """The pill's place in a picture of the screen, filled with what lies under it. A compositor keeps every window whole, also where another covers it; without
+    one nobody has that part. Returns where the pill is still to be seen, in GDK's units on the screen."""
+    seen = pill.place()
+    if seen is None:
+        return None
+    Gdk, GdkX11 = gdk()
+    from gi.repository import GdkPixbuf
+    x, y = max(seen[0], left), max(seen[1], top)
+    root = Gdk.get_default_root_window()
+    scale = root.get_scale_factor()
+    wide = min(seen[0] + seen[2], left + image.get_width() // scale) - x
+    high = min(seen[1] + seen[3], top + image.get_height() // scale) - y
+    if wide <= 0 or high <= 0:
+        return None
+    if not Gdk.Screen.get_default().is_composited():
+        return x, y, wide, high
+    x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.POINTER(ctypes.c_ulong)] * 2 + [ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint)]
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    link = x11.XOpenDisplay(None)
+    children, count, none, parent = ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint(), ctypes.c_ulong(), ctypes.c_ulong()
+    x11.XQueryTree(link, root.get_xid(), ctypes.byref(none), ctypes.byref(parent), ctypes.byref(children), ctypes.byref(count))
+    # The windows with their frames, menus among them, the lowest first.
+    stack = [children[index] for index in range(count.value)]
+    x11.XFree(children)
+    x11.XCloseDisplay(link)
+    under = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, wide * scale, high * scale)
+    under.fill(0x808080FF)
+    covered = [[x, y, wide, high]]
+    for xid in stack:
+        if xid == pill.window:
+            continue
+        window = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), xid)
+        if window is None or not window.is_viewable():
+            continue
+        _, wx, wy = window.get_origin()
+        sx, sy = max(wx, x), max(wy, y)
+        sw, sh = min(wx + window.get_width(), x + wide) - sx, min(wy + window.get_height(), y + high) - sy
+        if sw <= 0 or sh <= 0:
+            continue
+        part = Gdk.pixbuf_get_from_window(window, sx - wx, sy - wy, sw, sh)
+        if part is None:
+            continue
+        part.composite(under, (sx - x) * scale, (sy - y) * scale, sw * scale, sh * scale, (sx - x) * scale, (sy - y) * scale, 1, 1, GdkPixbuf.InterpType.NEAREST, 255)
+        # What an opaque window covers whole is known.
+        if not part.get_has_alpha():
+            covered = [rest for rest in covered if not (sx <= rest[0] and sy <= rest[1] and sx + sw >= rest[0] + rest[2] and sy + sh >= rest[1] + rest[3])]
+            covered = [cut for rest in covered for cut in without(rest, (sx, sy, sw, sh))]
+    # Where no window lies under it there is only the desktop's own ground: the picture's edge beside the pill goes on there.
+    for rx, ry, rw, rh in covered:
+        beside = x - 1 if x > left else x + wide if x + wide < left + image.get_width() // scale else None
+        if beside is None:
+            return x, y, wide, high
+        for line in range(rh * scale):
+            strip = image.new_subpixbuf((beside - left) * scale, (ry - top) * scale + line, 1, 1)
+            strip.scale(under, (rx - x) * scale, (ry - y) * scale + line, rw * scale, 1, (rx - x) * scale, (ry - y) * scale + line, rw * scale, 1, GdkPixbuf.InterpType.NEAREST)
+    under.copy_area(0, 0, wide * scale, high * scale, image, (x - left) * scale, (y - top) * scale)
+    return None
+
+
+def without(area, hole):
+    """The parts of an area that lie outside of another one."""
+    x, y, wide, high = area
+    left, top = max(x, hole[0]), max(y, hole[1])
+    right, bottom = min(x + wide, hole[0] + hole[2]), min(y + high, hole[1] + hole[3])
+    if left >= right or top >= bottom:
+        return [area]
+    parts = [[x, y, wide, top - y], [x, bottom, wide, y + high - bottom], [x, top, left - x, bottom - top], [right, top, x + wide - right, bottom - top]]
+    return [part for part in parts if part[2] > 0 and part[3] > 0]
+
+
 def screen_picture(message):
     Gdk, _ = gdk()
     place = message["display"]
@@ -1574,8 +1662,12 @@ def screen_picture(message):
     image = Gdk.pixbuf_get_from_window(root, left, top, wide, high)
     if image is None:
         fail("screenshot_failed", "The display could not be pictured")
+    shown = below_the_pill(image, left, top)
     image.new_subpixbuf(x % scale, y % scale, width, height).savev(message["path"], "png", [], [])
-    return {"path": message["path"], "width": width, "height": height, "fileWritten": True, "area": bool(area)}
+    answer = {"path": message["path"], "width": width, "height": height, "fileWritten": True, "area": bool(area)}
+    if shown:
+        answer["sign"] = [shown[0] * scale - x, shown[1] * scale - y, shown[2] * scale, shown[3] * scale]
+    return answer
 
 
 def public_app(app):

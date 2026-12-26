@@ -63,9 +63,13 @@ try {
   // (Windows leaves it out of every picture, a photograph's too.)
   if (windows) await helper.request("pill_picture", { path: path.join(out, "drawn.png") });
   else check("a photograph of the screen shows it", orange(JSON.parse(person("pixel", seen, ...onWords, display.width))), person("pixel", seen, ...onWords, display.width));
-  if (!mac && !windows) console.log("pill: under X11 the agent's picture has it");
-  else for (const [name, place, at] of [["the agent's picture leaves it out", display, onWords], ["and so does a cut-out area of it", { ...display, area: { x: 0, y: 0, width: display.width, height: 200 }, output: { width: display.width, height: 200 } }, onWords]]) {
-    const picture = await helper.request("screen_picture", { display: place, path: path.join(out, `agent-${name.length}.jpeg`) });
+  // Without a compositor X11 can't leave it out: the reply says where it is.
+  const seenThere = process.env.COMPOSITOR === "without";
+  if (seenThere) {
+    const { sign } = await helper.request("screen_picture", { display, path: path.join(out, "agent.png") });
+    check("the reply says where it is in the picture", sign?.[0] === home.words.x && sign[1] === home.words.y && sign[2] === home.words.width && sign[3] === home.words.height, sign);
+  } else for (const [name, place, at] of [["the agent's picture leaves it out", display, onWords], ["and so does a cut-out area of it", { ...display, area: { x: 0, y: 0, width: display.width, height: 200 }, output: { width: display.width, height: 200 } }, onWords]]) {
+    const picture = await helper.request("screen_picture", { display: place, path: path.join(out, `agent-${name.length}.${mac ? "jpeg" : "png"}`) });
     const rgb = picture.path ? JSON.parse(person("pixel", picture.path, ...at, display.width)) : [];
     check(name, picture.path !== undefined && !orange(rgb), picture.error ?? rgb);
   }
@@ -101,8 +105,7 @@ try {
 
   await sleep(1000);
   const began = Date.now();
-  // (On Windows a held button keeps the pointer's presses with the window it went down on, the person's too: there it is a long text.)
-  const act8 = windows ? { kind: "typeText", text: "a".repeat(20_000) } : { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 };
+  const act8 = { kind: "click", x: 300, y: Math.round(display.height / 2) - 60, button: "left", count: 1, duration: 8 };
   const long = helper.request("screen_input", act8).then(() => Date.now(), () => Date.now());
   await sleep(900);
   person("click", ...onStop);

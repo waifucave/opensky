@@ -633,10 +633,12 @@ test("a sharp area uses picture pixels on a secondary display, including both en
   const next = await screenPicture(mcp);
   assert.match(next.text, /locked on display 1/);
   assert.notEqual(next.id, p);
-  for (const point of ["[100,20]", "[100,20," + p + "]", "[400,0," + next.id + "]"]) {
+  for (const point of ["[100,20]", "[100,20,-999]", "[400,0," + next.id + "]"]) {
     assert.equal((await mcp.js("await cua.screen.click(" + point + ")")).error, true);
   }
   assert.equal(mcp.events("screen").length, 4);
+  assert.equal((await mcp.js("await cua.screen.click([100,20," + p + "])")).error, false);
+  assert.deepEqual(mcp.events("screen").slice(4).map((e) => [e.x, e.y]), [[-530, -80]]);
   assert.equal(mcp.store.cards.length, 1);
   assert.equal(mcp.store.cards[0].app, null);
 }));
@@ -656,9 +658,9 @@ test("one shot, a lock, an override and reset keep their coordinates separate ac
   const replacement = await screenPicture(mcp, "{area:[100,110,45,55],lock:true}");
   const reset = await screenPicture(mcp, "{area:null}");
   assert.match(reset.text, /Area unlocked \(reset\).*Whole display/);
-  assert.equal((await mcp.js("await cua.screen.click([1,1," + replacement.id + "])")).error, true);
+  assert.equal((await mcp.js("await cua.screen.click([1,1," + replacement.id + "])")).error, false);
   assert.equal((await mcp.js("await cua.screen.click([1,1," + reset.id + "])")).error, false);
-  assert.deepEqual(mcp.events("screen").map((e) => [e.x,e.y]), [[51,61], [1,1]]);
+  assert.deepEqual(mcp.events("screen").map((e) => [e.x,e.y]), [[51,61], [101,111], [1,1]]);
   assert.deepEqual((await screenPicture(mcp)).size, other.size);
 }));
 
@@ -771,7 +773,52 @@ test("rounded picture dimensions map each axis separately, and switching display
   const b = await screenPicture(mcp, "{display:1}");
   assert.match(b.text, /unlocked \(display changed\).*Whole display 1/);
   assert.deepEqual(b.size, { width: 640, height: 480 });
-  assert.equal((await mcp.js("await cua.screen.click([10,20," + a.id + "])")).error, true);
+  assert.equal((await mcp.js("await cua.screen.click([10,20," + a.id + "])")).error, false);
+  assert.equal(mcp.events("screen").at(-1).x, 27.5);
   assert.equal((await mcp.js("await cua.screen.click([10,20," + b.id + "])")).error, false);
   assert.equal(mcp.events("screen").at(-1).x, 810);
+}));
+
+test("an earlier whole picture still reaches the menu bar through two crops and a reset", () => using({ person: () => "always" }, async (mcp) => {
+  const full = await screenPicture(mcp);
+  assert.ok(Number.isInteger(full.id));
+  const click = (id) => mcp.js("await cua.screen.click([40,8," + id + "])");
+  const area = await screenPicture(mcp, "{area:[200,150,300,180],lock:true}");
+  const bare = await mcp.js("await cua.screen.click([40,8])");
+  assert.equal(bare.error, true);
+  assert.match(bare.text, /Use \[x,y,view\]/);
+  assert.ok(bare.text.includes(area.id + " area [200,150,300,180] on display 0"));
+  assert.ok(bare.text.indexOf(area.id + " area") < bare.text.indexOf(full.id + " whole display 0"));
+  assert.doesNotMatch(bare.text, /\n/);
+  assert.equal(mcp.events("screen").length, 0);
+  assert.equal((await click(full.id)).error, false);
+  assert.equal((await click(area.id)).error, false);
+  await screenPicture(mcp, "{area:[400,350,120,100],lock:true}");
+  assert.equal((await click(full.id)).error, false);
+  await screenPicture(mcp, "{area:null}");
+  assert.equal((await mcp.js("await cua.screen.click([40,8])")).error, true);
+  assert.equal((await click(full.id)).error, false);
+  assert.equal((await click(area.id)).error, false);
+  assert.deepEqual(mcp.events("screen").map((e) => [e.x, e.y]), [[40,8], [240,158], [40,8], [40,8], [240,158]]);
+  mcp.backend.screen.displays[0].scale = 2;
+  assert.equal((await click(full.id)).error, true);
+  assert.equal((await click(area.id)).error, true);
+  assert.equal(mcp.events("screen").length, 5);
+}));
+
+test("the last fifty picture maps are session-local and a changed old display leaves the current one alone", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.screen.displays = [{id:1, x:0, y:0, width:64, height:48, main:true}, {id:2, x:-80, y:0, width:80, height:60}];
+  const oldest = await screenPicture(mcp);
+  const other = await screenPicture(mcp, "{display:1}");
+  for (let i = 0; i < 49; i++) await screenPicture(mcp, "{display:0, area:[0,0,20,20],lock:true}");
+  const current = mcp.sky.screenView("s1");
+  assert.equal(current.frames.size, 50);
+  assert.ok([...current.frames.values()].every((frame) => !("bytes" in frame)));
+  assert.match((await mcp.js("await cua.screen.click([1,2," + oldest.id + "])")).text, /Unknown/);
+  assert.equal((await mcp.js("await cua.screen.drag([3,5," + other.id + "],[8,7," + current.frame.id + "])")).error, false);
+  assert.deepEqual(mcp.events("screen").map((e) => [e.x, e.y, e.toX, e.toY]), [[-77,5,8,7]]);
+  mcp.backend.screen.displays[1].x = -81;
+  assert.match((await mcp.js("await cua.screen.click([1,2," + other.id + "])")).text, /Display changed/);
+  assert.match((await screenPicture(mcp)).text, /locked on display 0/);
+  assert.equal(mcp.events("screen").length, 1);
 }));

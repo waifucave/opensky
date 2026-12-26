@@ -1,10 +1,10 @@
 import { SkyError } from "./errors.mjs";
 
-// A picture is the unit of pointing. Once two different coordinate systems are possible,
-// bare pairs are ambiguous, including after returning to the whole display. Each new picture
-// then names its own points. The counter is shared, the maps and locks are per session.
+// The counter is shared so a number from another session can never refer to a local
+// picture. Only geometry is kept, for at most 50 pictures per session.
+const HISTORY = 50;
 let serial = 0;
-const stale = () => new SkyError("screen_changed", "That point belongs to another view. Look again with cua.screen.getScreenshot() and use the points it shows.");
+const stale = () => new SkyError("screen_changed", "Unknown or changed view. Use [x,y,view] from a picture of the current display or take a new one.");
 
 export function sameDisplay(a, b) {
   return Boolean(a && b && ["id", "x", "y", "width", "height", "scale"].every((key) => a[key] === b[key]));
@@ -32,6 +32,7 @@ export function pictureSize(display, area) {
 
 export class ScreenView {
   frame = null;
+  frames = new Map();
   lock = null;
   notice = "";
   numbered = false;
@@ -45,6 +46,12 @@ export class ScreenView {
     this.revision++;
   }
 
+  end(reason) {
+    this.clear(reason);
+    this.frames.clear();
+    this.numbered = false;
+  }
+
   // A state read can supply the initial display. It must never silently turn a crop point
   // back into a full-display point. Numbered elements use the tree, independently of this.
   state(displays, display) {
@@ -53,9 +60,11 @@ export class ScreenView {
   }
 
   checkLayout(displays) {
-    if (this.frame && !sameDisplay(this.frame.display, displays[this.frame.index])) {
-      this.clear("display changed");
+    const present = (frame) => displays.some((display) => sameDisplay(display, frame.display));
+    for (const [id, frame] of this.frames) {
+      if (!present(frame)) this.frames.delete(id);
     }
+    if (this.frame && !sameDisplay(this.frame.display, displays[this.frame.index])) this.clear("display changed");
   }
 
   plan(displays, fallback, { display: wanted, area, lock, legacy } = {}) {
@@ -81,12 +90,16 @@ export class ScreenView {
         }
         if (area === null) this.clear("reset");
         if (lock) this.lock = { area: crop, pinned: wanted };
+        // Even when a crop falls out of the history, we cannot tell whether an
+        // unlabelled pair was copied from it. Only a new use of the screen starts clean.
         this.numbered = !legacy && (this.numbered || Boolean(crop));
-        const id = this.numbered ? ++serial : undefined;
+        const id = legacy ? undefined : ++serial;
         this.frame = { id, display: { ...display }, index, crop, ...size };
         const notice = this.notice;
         this.notice = "";
         if (!id) return {};
+        this.frames.set(id, this.frame);
+        if (this.frames.size > HISTORY) this.frames.delete(this.frames.keys().next().value);
         const region = crop ? "Area [" + [crop.x, crop.y, crop.width, crop.height] + "] " +
           (this.lock?.area === crop ? "locked" : "once") + " on " : "Whole ";
         const outside = crop ? " For dialogs outside, getScreenshot({area:null})." : "";
@@ -98,21 +111,31 @@ export class ScreenView {
   }
 
   point(target) {
-    const frame = this.frame;
+    const bare = target.length === 2;
+    if (bare && this.numbered) {
+      const choices = [...this.frames.values()].reverse().map(({ id, crop, index, width, height }) => {
+        const area = crop ? "area [" + [crop.x, crop.y, crop.width, crop.height] + "] on " : "whole ";
+        return id + " " + area + "display " + index + " (" + width + "x" + height + ")";
+      });
+      if (!choices.length) throw stale();
+      throw new SkyError("missing_argument", "Use [x,y,view] with the picture's number. Newest first: " + choices.join(", ") + ".");
+    }
+    const frame = bare ? this.frame : this.frames.get(target[2]);
+    if (!bare && (target.length !== 3 || !frame)) throw stale();
     if (!frame) throw new SkyError("missing_argument", "Look at the screen first, with cua.screen.getScreenshot() or getState()");
-    if (frame.id !== target[2] || target.length !== (frame.id ? 3 : 2)) throw stale();
     const [x, y] = target;
     if (x < 0 || y < 0 || x >= frame.width || y >= frame.height) {
       throw new SkyError("out_of_bounds", "Coordinate " + x + "," + y + " is outside " + frame.width + "x" + frame.height);
     }
     const { display, crop } = frame;
     return {
+      frame,
       x: display.x + (crop ? crop.x + x * crop.width / frame.width : x),
       y: display.y + (crop ? crop.y + y * crop.height / frame.height : y),
     };
   }
 
   check(frame) {
-    if (!frame || this.frame !== frame) throw stale();
+    if (frame.id ? this.frames.get(frame.id) !== frame : this.frame !== frame) throw stale();
   }
 }

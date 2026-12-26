@@ -96,7 +96,9 @@ await cua.screen.getScreenshot({area: null})                             // unlo
 
 Each is a separate example. A one-off area overrides a lock for one picture. A crop can miss a dialog or a card outside. Look at the whole display when in doubt. No action takes a picture.
 
-Use the pixels of the picture you saw. When its caption says `Points [x,y,7]`, click with `await cua.screen.click([120,80,7])`. Use the latest number for move, scroll and both ends of a drag too. After a crop or display change, even whole pictures have numbers. An old or missing number is refused. Ordinary whole pictures without a caption still use `[x,y]`. A state read does not replace a picture's point map. With `emit:false`, the returned buffer carries the number in `.view`. Showing that buffer with `nodeRepl.emitImage` includes the caption.
+Use the pixels of the picture you saw. When its caption says `Points [x,y,7]`, click with `await cua.screen.click([120,80,7])`. Move, scroll and each end of a drag work the same way. Plain `[x,y]` works while all pictures cover the same whole display. After a crop or display change, include the number even for the newest picture. A plain pair then lists the choices without acting. A new use of the screen starts clean.
+
+The session remembers geometry for its last 50 pictures through changes or resets of the area. A picture is forgotten if its display moves, resizes, changes scale or goes away. A place can still be valid after its contents change. Look again when that may have happened. Element numbers still need the latest list. With `emit:false`, the returned buffer carries the number in `.view`. Showing that buffer with `nodeRepl.emitImage` includes the caption.
 
 Locks require a named `_meta["moss/session"]`. A changed display, runtime reset (including Stop or timeout), lost screen permission or end of screen use drops the lock. The next picture reports that. A host ending screen use should send the MCP notification `notifications/opensky/screen-ended` with `params: { "_meta": { "moss/session": "<session>" } }`. OpenSky cannot observe a host-only end of use without that signal. A new session never inherits a lock.
 

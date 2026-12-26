@@ -1,6 +1,7 @@
 // Asking the person through the host before an app, their own browser, or their mouse and keyboard is used,
 // and foreground mode. The host here is the memory one in src/access.mjs, behind a real MCP connection.
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { ACCESS_META, accessAnswer, accessRequest, createMemoryAccessHost } from "../src/access.mjs";
@@ -15,8 +16,7 @@ const DECLARED = { experimental: { [ACCESS_META]: { version: 1 } } };
 const NOTES = "com.opensky.Notes";
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function connect({ person = () => "later", readOnly, capabilities = DECLARED, host = "moss", openBrowser, accessWaitMs, reply, extension, freeWatch } = {}) {
-  const backend = createMemoryBackend();
+async function connect({ person = () => "later", readOnly, capabilities = DECLARED, host = "moss", openBrowser, accessWaitMs, reply, extension, freeWatch, backend = createMemoryBackend() } = {}) {
   const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
   const store = createMemoryAccessHost(person, { readOnly });
   const input = new PassThrough();
@@ -59,6 +59,150 @@ async function using(options, run) {
   const mcp = await connect(options);
   try { await run(mcp); } finally { mcp.close(); }
 }
+
+function lockedMac() {
+  const backend = createMemoryBackend();
+  backend.platform = "macos";
+  backend.login = { locked: true, stamp: "one" };
+  backend.lockState = async () => ({ ...backend.login });
+  backend.lockedState = async (query, expected, stamp, file, pictureOnly) => {
+    const app = await backend.identifyApp(query);
+    assert.equal(app.id, expected.id);
+    assert.deepEqual(backend.login, { locked: true, stamp });
+    backend.configure(app.id, { isRunning: true });
+    backend.events.push({ type: "locked_read", picture: Boolean(file), pictureOnly });
+    if (file) await writeFile(file, Buffer.from([255, 216, 255, 217]));
+    const menus = [{ names: ["File", "New"], path: [2, 0, 0], enabled: true },
+      { names: ["Edit", "Undo"], path: [3, 0, 0], enabled: false }];
+    return { stamp, app, menus, title: "Test", fileWritten: Boolean(file), width: 40, height: 20 };
+  };
+  backend.pressLockedMenu = async (id, menu) => backend.events.push({ type: "menu", id, menu });
+  return backend;
+}
+
+const latestQuestion = (mcp) => mcp.asked.at(-1)._meta[ACCESS_META];
+const menuNumber = (reply) => {
+  assert.equal(reply.error, false, reply.text);
+  const match = /^(\d+) menu item "File > New"$/m.exec(reply.text);
+  assert.ok(match, reply.text);
+  return Number(match[1]);
+};
+
+test("a locked Mac lists only menus, takes pictures on request and presses a fresh menu item", () =>
+  using({ backend: lockedMac(), person: () => "session" }, async (mcp) => {
+    assert.deepEqual(mcp.hello.result.capabilities.experimental[ACCESS_META], { version: 1, modules: true, locked: true });
+    const opened = await mcp.js("const a = await cua.getApp('Notes')");
+    const old = menuNumber(opened);
+    assert.equal(opened.images, 0);
+    assert.doesNotMatch(opened.text, /alpha beta/);
+    assert.deepEqual(latestQuestion(mcp), { version: 1, kind: "app", id: NOTES, name: "Notes", system: "mac", action: "get_app_state", session: "s1", locked: true });
+    const both = await mcp.js("await a.getAXStateAndScreenshot()");
+    const current = menuNumber(both);
+    assert.notEqual(current, old);
+    assert.match(both.text, /Mac is locked.*window picture.*menus.*cannot read.*click or type/);
+    assert.equal(both.images, 1);
+    assert.equal((await mcp.js("await a.getScreenshot()")).images, 1);
+    assert.match((await mcp.js("await a.click(" + old + ")")).text, /Mac is locked/);
+    assert.equal("locked" in latestQuestion(mcp), false);
+    const pressed = await mcp.js("await a.click(" + current + ")");
+    assert.equal(pressed.error, false, pressed.text);
+    assert.equal(pressed.images, 0);
+    assert.equal(latestQuestion(mcp).action, "click");
+    assert.equal(latestQuestion(mcp).locked, true);
+    assert.deepEqual(mcp.events("menu").map(({ id, menu }) => [id, menu.pid, menu.item.names]), [[NOTES, 400, ["File", "New"]]]);
+    assert.deepEqual(mcp.events("locked_read").map((r) => [r.picture, r.pictureOnly]), [[false, false], [true, false], [true, true]]);
+    assert.equal(mcp.events("release_keys").length, 0);
+    const state = await mcp.js("const s = await cua.computer.get_app_state({ app:'Notes' }); nodeRepl.write([s.text, !!s.screenshot.url])");
+    assert.equal(state.error, false, state.text);
+    assert.match(state.text, /Mac is locked/);
+    assert.match(state.text, /true/);
+    assert.equal(latestQuestion(mcp).locked, true);
+  }));
+
+test("other acts are asked unmarked and refused while locked, including a point, a key and the whole screen", () =>
+  using({ backend: lockedMac(), person: () => "always" }, async (mcp) => {
+    const n = menuNumber(await mcp.js("const a = await cua.getApp('Notes')"));
+    for (const code of [
+      "a.click([10,12])", "a.click(" + (n + 1) + ")", "a.click(" + n + ",{mouseButton:'right'})",
+      "a.click(" + n + ",{clickCount:2})", "a.drag([1,1],[3,4])", "a.typeText('abc'," + n + ")",
+      "a.typeText('a')", "a.paste('a',{format:'text'})", "a.pressKey('x')", "a.scroll([4,8],'down',1)",
+      "a.setValue(2,'a')", "a.selectText(2,'a')", "a.performSecondaryAction(2,'show menu')",
+      "cua.computer.click({app:'Notes',x:10,y:12})", "cua.screen.getScreenshot()", "cua.screen.pressKey('a')",
+    ]) {
+      const before = mcp.asked.length;
+      const row = await mcp.js("await " + code);
+      assert.equal(row.error, true, code);
+      assert.match(row.text, /Mac is locked/, code + " " + row.text);
+      assert.equal(mcp.asked.length, before + 1, code);
+      assert.equal("locked" in latestQuestion(mcp), false, code);
+    }
+    assert.deepEqual(mcp.backend.events.map((e) => e.type), ["locked_read"]);
+  }));
+
+test("refusal, read-only, off-limits and hosts without app access still decide before any locked operation", async () => {
+  await using({ backend: lockedMac(), person: () => "refuse" }, async (mcp) => {
+    assert.match((await mcp.js("await cua.getApp('Notes')")).text, /host did not allow.*Mac is locked.*Nothing was done/);
+    assert.equal(mcp.backend.events.length, 0);
+    mcp.backend.configure("Notes", { id: "com.waifucave.moss" });
+    assert.match((await mcp.js("await cua.getApp('Notes')")).text, /off limits/);
+    assert.equal(mcp.asked.length, 1);
+  });
+  await using({ backend: lockedMac(), person: () => "always", readOnly: () => true }, async (mcp) => {
+    const n = menuNumber(await mcp.js("const a = await cua.getApp('Notes')"));
+    assert.match((await mcp.js("await a.click(" + n + ")")).text, /host did not allow/);
+    assert.equal(mcp.events("menu").length, 0);
+  });
+  await using({ backend: lockedMac(), capabilities: {} }, async (mcp) => {
+    assert.equal(mcp.hello.result.capabilities.experimental, undefined);
+    assert.match((await mcp.js("await cua.getApp('Notes')")).text, /host must allow/);
+    assert.equal(mcp.backend.events.length, 0);
+  });
+});
+
+test("a change during a card or between calls invalidates window and menu numbers, even after a second lock", async () => {
+  const backend = lockedMac();
+  backend.login = { locked: false, stamp: "open" };
+  let change;
+  await using({ backend, reply: () => {
+    if (change) { backend.login = change; change = null; }
+    return "allow";
+  } }, async (mcp) => {
+    const open = await mcp.js("const a = await cua.getApp('Notes')");
+    assert.match(open.text, /alpha beta/);
+    assert.equal("locked" in latestQuestion(mcp), false);
+    change = { locked: true, stamp: "locked" };
+    assert.match((await mcp.js("await a.click(2)")).text, /lock state changed/);
+    assert.equal(mcp.events("click").length, 0);
+    const n = menuNumber(await mcp.js("await a.getAXState()"));
+    assert.ok(n > 2);
+    assert.match((await mcp.js("await a.click(2)")).text, /Mac is locked/);
+    backend.login = { locked: true, stamp: "again" };
+    assert.match((await mcp.js("await a.click(" + n + ")")).text, /Mac is locked/);
+    assert.equal("locked" in latestQuestion(mcp), false);
+    const latest = menuNumber(await mcp.js("await a.getAXState()"));
+    change = { locked: false, stamp: "back" };
+    assert.match((await mcp.js("await a.click(" + latest + ")")).text, /lock state changed/);
+    assert.equal(mcp.events("menu").length, 0);
+    assert.match((await mcp.js("await a.click(2)")).text, /Read the app again/);
+    assert.match((await mcp.js("await a.getAXState()")).text, /alpha beta/);
+    assert.equal((await mcp.js("await a.click(2)")).error, true);
+    assert.equal(mcp.events("click").length, 0);
+  });
+});
+
+test("Codex keeps its ordinary app path and does not ask about the lock", async () => {
+  const backend = lockedMac();
+  let probes = 0;
+  backend.lockState = () => { probes++; return backend.login; };
+  await using({ host: "codex", capabilities: { ...DECLARED, elicitation: { form: {} } }, backend, reply: () => "allow" }, async (mcp) => {
+    assert.equal(mcp.hello.result.capabilities.experimental, undefined);
+    const open = await mcp.js("await cua.getApp('Notes')");
+    assert.equal(open.error, false, open.text);
+    assert.match(open.text, /alpha beta/);
+    assert.equal(probes, 0);
+    assert.deepEqual(mcp.asked.map((q) => q._meta.tool_name), ["js", "get_app_state"]);
+  });
+});
 
 test("attaching to an app asks once, and later calls in the session go through without a card", () => using({ person: () => "session" }, async (mcp) => {
   const first = await mcp.js("const app = await cua.getApp('Notes'); await app.click(2);");

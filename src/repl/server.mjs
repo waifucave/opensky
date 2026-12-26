@@ -197,7 +197,10 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           protocolVersion: "2025-06-18",
           // To a host that asks the person, OpenSky says that it will ask, and whether js has modules: so the host
           // never takes a silent OpenSky for one that asks.
-          capabilities: { tools: { listChanged: true }, ...(accessOn ? { experimental: { [ACCESS_META]: { version: ACCESS_VERSION, modules: modules !== false } } } : {}) },
+          capabilities: { tools: { listChanged: true }, ...(accessOn ? { experimental: { [ACCESS_META]: {
+            version: ACCESS_VERSION, modules: modules !== false,
+            ...(sky.target === "mac" && !browserOnly && sky.backend.lockState && sky.backend.lockedState && sky.backend.pressLockedMenu ? { locked: true } : {}),
+          } } } : {}) },
           serverInfo: { name: "opensky", version: packageVersion() },
           instructions: forSystem(moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS, sky.backend?.words),
         },

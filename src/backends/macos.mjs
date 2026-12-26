@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SkyError } from "../errors.mjs";
+import { desktopOperation } from "../locked-apps.mjs";
 import { toMacCombo } from "../keys.mjs";
 import { DriverClient, SocketClient, stopActs } from "./driver-client.mjs";
 
@@ -139,14 +140,27 @@ export function createMacosBackend(options = {}) {
   }
   // Measurement only: see onReply in driver-client.mjs.
   if (typeof options.onReply === "function") client.onReply = options.onReply;
+  // The host may have taken time to answer. Bind ordinary MOSS app work to
+  // the unlocked login in which it was requested, including after connecting.
+  const unlocked = (cmd, params, timeoutMs) => {
+    const op = desktopOperation();
+    return client.request(cmd, op ? { ...params, openStamp: op.stamp } : params, timeoutMs);
+  };
   // How the last act reached its app: "background", or "brief" when the app came forward for a moment.
   const act = async (cmd, params) => {
-    const result = await client.request(cmd, params);
+    const result = await unlocked(cmd, params);
     if (result?.how) backend.lastHow = result.how;
     return result;
   };
   const backend = {
     platform: "macos",
+    lockState() { return client.request("app_lock"); },
+    lockedState(query, app, stamp, file, pictureOnly) {
+      return client.request("locked_app_state", { query, appId: app.id, pid: app.pid, stamp, path: file, pictureOnly }, 20000);
+    },
+    pressLockedMenu(query, { pid, stamp, item }) {
+      return client.request("locked_menu", { query, pid, stamp, item });
+    },
     lastHow: null,
     async close() {
       await client.close();
@@ -174,17 +188,17 @@ export function createMacosBackend(options = {}) {
       return (await client.request("screen_app_at", { x, y })).app || null;
     },
     async screenPicture({ display, path: file }) {
-      return client.request("screen_picture", { display, path: file }, 20000);
+      return unlocked("screen_picture", { display, path: file }, 20000);
     },
     async screenInput({ app, key, modifiers, ...act }) {
       const chord = key ?? modifiers;
-      return client.request("screen_input", { ...act, expect: app?.id, combo: chord ? toMacCombo(chord) : undefined }, 60000);
+      return unlocked("screen_input", { ...act, expect: app?.id, combo: chord ? toMacCombo(chord) : undefined }, 60000);
     },
     async setOverlay(active) {
       return client.request("overlay", { active: Boolean(active) });
     },
     async ensureApp(query, options = {}) {
-      const result = await client.request("ensure_app", { query, launch: options.launch !== false });
+      const result = await unlocked("ensure_app", { query, launch: options.launch !== false });
       return result.app;
     },
     async appTerminated(app) {
@@ -199,7 +213,7 @@ export function createMacosBackend(options = {}) {
       return result.app || null;
     },
     async tree(app, options = {}) {
-      const result = await client.request("tree", {
+      const result = await unlocked("tree", {
         query: app.id,
         stage: options.stage === true,
         warm: options.warm === true,
@@ -209,7 +223,7 @@ export function createMacosBackend(options = {}) {
       return result.snapshot;
     },
     async restoreMinimized(app, options = {}) {
-      return client.request("unminimize", {
+      return unlocked("unminimize", {
         query: app.id,
         settle: options.settle !== false,
         early: options.early === true,
@@ -217,10 +231,10 @@ export function createMacosBackend(options = {}) {
       });
     },
     async settleRestored(app) {
-      return client.request("settle_window", { query: app.id });
+      return unlocked("settle_window", { query: app.id });
     },
     async screenshot({ app, path: file, restore = true }) {
-      return client.request("screenshot", {
+      return unlocked("screenshot", {
         query: app.id,
         path: file,
         restore,
@@ -270,13 +284,13 @@ export function createMacosBackend(options = {}) {
       return act("secondary", { query: app.id, elementIndex, action });
     },
     async clipboardGet() {
-      return client.request("clipboard_get");
+      return unlocked("clipboard_get");
     },
-    async clipboardSet(data) {
-      return client.request("clipboard_set", data);
+    async clipboardSet(data, { initial = false } = {}) {
+      return initial ? unlocked("clipboard_set", data) : client.request("clipboard_set", data);
     },
     async isLoading(appId) {
-      const result = await client.request("is_loading", { query: appId });
+      const result = await unlocked("is_loading", { query: appId });
       return Boolean(result.loading);
     },
     async stopActs() {

@@ -5,6 +5,7 @@ import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND
 import { EXTENSION_BROWSER_APPS, isBrowser, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
 import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
+import { checkLogin, desktopCall, desktopOperation, lockedMenu, lockedRefusal } from "./locked-apps.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
@@ -77,8 +78,23 @@ export function createDispatch(sky, hooks = {}) {
       if (!known) throw new Error(`Invalid app: ${query}`);
       refuseOffLimits(known);
       for (const name of [query, known.id, known.path]) if (name) met.set(String(name), known);
-      await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known), also: otherWays(known) });
+      const op = desktopOperation();
+      const menu = lockedMenu(sky, known, action);
+      const locked = op?.locked && (action === "get_app_state" || Boolean(menu));
+      try {
+        await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known), also: otherWays(known), locked });
+      } catch (error) {
+        if (op?.locked && error.code === "access_refused") {
+          throw new Error("The host did not allow this action while the Mac is locked. Nothing was done.");
+        }
+        throw error;
+      }
       sky.refuseStopped();
+      if (op?.locked) {
+        if (!locked) throw lockedRefusal();
+        op.app = known;
+        op.menu = menu;
+      }
       return known;
     }
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
@@ -86,7 +102,10 @@ export function createDispatch(sky, hooks = {}) {
     refuseOffLimits(found);
     if (moss) met.set(String(query), found);
     // A MOSS host that does not ask for access decides before the call arrives; nothing is asked here.
-    if (moss) return found;
+    if (moss) {
+      if (desktopOperation()?.locked) throw new Error("The host must allow access before an app can be used while the Mac is locked.");
+      return found;
+    }
     const params = appElicitation({
       action,
       appId: found.id,
@@ -393,7 +412,13 @@ export function createDispatch(sky, hooks = {}) {
     // With a host that asks, every call asks: the host answers at once when it already knows.
     if (args?.app) {
       const found = !approved || accessNow() ? await approve(args.app, method) : met.get(String(args.app));
-      await hooks.useApps?.([found?.id ?? args.app], "act");
+      const op = desktopOperation();
+      await hooks.useApps?.([found?.id ?? args.app], op?.menu ? "menu" : "act");
+      if (op) {
+        await checkLogin(sky);
+        if (op.locked && !op.menu) throw lockedRefusal();
+        if (!op.locked && sky.needsFreshRead.has(found?.id ?? args.app)) throw new Error("The lock state changed. Read the app again before acting.");
+      }
       if (found) args = { ...args, app: answered(found, args.app) };
     }
     sky.touchAppId = null;
@@ -415,6 +440,7 @@ export function createDispatch(sky, hooks = {}) {
     },
     async dispatch(name, args = {}) {
       try {
+        if (moss && !hooks.browserOnly) return await desktopCall(sky, name, args, () => run(name, args));
         return await run(name, args);
       } catch (error) {
         const app = { getApp: args.target, app: args.appId, computer: args.payload?.app, screen: FOREGROUND_ID }[name];
@@ -522,6 +548,12 @@ export function createDispatch(sky, hooks = {}) {
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
+      if (desktopOperation()?.locked) {
+        const state = await appState(app, { capture: true });
+        const image = await readShot(state.screenshot);
+        const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
+        return { value: { state: state.text, screenshot: image }, emits };
+      }
       const found = await approve(app, "get_app_state");
       await hooks.useApps?.([found.id], "read");
       app = answered(found, app);
@@ -583,6 +615,8 @@ export function createDispatch(sky, hooks = {}) {
         kind: KIND_FOREGROUND, id: FOREGROUND_ID, name: FOREGROUND_NAME, system: sky.target, action, session: callerKey(),
         app: app ? { id: app.id, name: app.displayName } : null, note: app ? noteFor(app) : null, also: app ? otherWays(app) : null,
       });
+      if (desktopOperation()?.locked) throw lockedRefusal();
+      await checkLogin(sky);
       return;
     }
     if (moss || typeof hooks.elicit !== "function") throw new Error(FOREGROUND_UNAVAILABLE);

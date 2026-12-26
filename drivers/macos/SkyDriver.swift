@@ -510,7 +510,7 @@ func appIcon(_ query: String) -> String? {
     return bitmap.representation(using: .png, properties: [:])?.base64EncodedString()
 }
 
-func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
+func resolve(_ query: String, launch: Bool, lockedStamp: String? = nil) throws -> NSRunningApplication {
     let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     if let app = firstRunning(where: { match($0, query, folded) }) { return app }
     guard launch else { try fail("app_not_found", "No running app matches \(query)") }
@@ -520,6 +520,7 @@ func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
     config.addsToRecentItems = false
     let box = LaunchBox()
     let deadline = Date().addingTimeInterval(5)
+    if let lockedStamp { try requireLogin(true, lockedStamp) }
     NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
         box.app = app
         box.error = error
@@ -529,7 +530,7 @@ func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
     waitForCallback(box, deadline)
     if let openError = box.error { try fail("launch_failed", openError.localizedDescription) }
     guard let opened = box.app else { try fail("launch_failed", "\(query) did not launch") }
-    return waitUntilReady(opened, query, deadline)
+    return lockedStamp == nil ? waitUntilReady(opened, query, deadline) : opened
 }
 
 // The open callback is delivered on the main queue. A semaphore wait on this
@@ -7169,10 +7170,211 @@ func screenInput(_ message: [String: Any]) throws {
     }
 }
 
+// MOSS asks on each operation. Notifications only invalidate previous reads
+// (including a lock and unlock between calls). The dictionary decides every time.
+private final class LoginChanges {
+    private let mutex = NSLock()
+    private var last: Bool?
+    private var stamp = UUID().uuidString
+    private var observers: [NSObjectProtocol] = []
+
+    init() {
+        for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            observers.append(DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name(name), object: nil, queue: nil
+            ) { [weak self] _ in _ = self?.observe(locked) })
+        }
+    }
+
+    func observe(_ locked: Bool) -> String {
+        mutex.lock(); defer { mutex.unlock() }
+        if last != locked { last = locked; stamp = UUID().uuidString }
+        return stamp
+    }
+}
+
+private let loginChanges = LoginChanges()
+private var lastLoginStamp: String?
+
+private func currentLogin() throws -> (locked: Bool, stamp: String) {
+    guard let info = CGSessionCopyCurrentDictionary() as? [String: Any],
+          (info["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue != false else {
+        try fail("no_session", "This Mac session is not on the screen. Nothing was done.")
+    }
+    let locked = (info["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+    let stamp = loginChanges.observe(locked)
+    if lastLoginStamp != stamp {
+        lastLoginStamp = stamp
+        publishedByPid.removeAll()
+        publishedWindowByPid.removeAll()
+        lastSheet.removeAll()
+        recentMenus.removeAll()
+        stagedWindow = nil
+        stagedCapture = nil
+        stageWindowPending = false
+        warmFrontRestore = false
+        preStreamMain = nil
+        earlyMinimized = nil
+        stageFetch = nil
+        captureWarm = nil
+        retireLiveCapture()
+    }
+    return (locked, stamp)
+}
+
+private func requireLogin(_ locked: Bool, _ stamp: String) throws {
+    let now = try currentLogin()
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
+    guard now.locked == locked, now.stamp == stamp else {
+        try fail("lock_changed", "The Mac's lock state changed. Read the app again before acting.")
+    }
+}
+
+// Only descend from the app's own menu bar. AXWindows/AXChildren on the
+// application itself can lead back to the application while locked.
+private func visitAppMenus(_ app: NSRunningApplication, path: [Int]? = nil,
+                           visit: ([Int], [String], Bool, AXUIElement) throws -> Void) rethrows {
+    guard let bar = axElement(elementApp(app), AX.menuBar), roleName(bar) == "AXMenuBar" else { return }
+    let deadline = Date().addingTimeInterval(3)
+    var left = 900
+    func walk(_ parent: AXUIElement, _ at: [Int], _ names: [String]) throws {
+        guard at.count < 12 else { return }
+        for (index, child) in children(parent).enumerated() {
+            guard left > 0, !stoppedActs.now, Date() < deadline else { return }
+            let next = at + [index]
+            if let path, !path.starts(with: next) { continue }
+            left -= 1
+            guard elementPid(child) == app.processIdentifier else { continue }
+            let role = roleName(child)
+            if role == "AXMenu" { try walk(child, next, names); continue }
+            guard role == "AXMenuBarItem" || role == "AXMenuItem" else { continue }
+            let name = axString(child, AX.title)
+            guard !name.isEmpty, !(role == "AXMenuBarItem" && name == "Apple") else { continue }
+            let labels = names + [name]
+            if role == "AXMenuItem" && children(child).isEmpty {
+                try visit(next, labels, boolAttr(child, AX.enabled) == true, child)
+            } else {
+                try walk(child, next, labels)
+            }
+        }
+    }
+    try walk(bar, [], [])
+}
+
+private func pressLockedMenu(_ message: [String: Any], _ stamp: String) throws -> [String: Any] {
+    guard let id = text(message["query"]), let pid = message["pid"] as? Int,
+          let app = firstRunning(where: { $0.processIdentifier == pid_t(pid) && appIdentifier($0) == id }),
+          let item = message["item"] as? [String: Any], let path = item["path"] as? [Int],
+          let names = item["names"] as? [String] else { try fail("menu_changed", "Read the app's menus again.") }
+    var pressed = false
+    try visitAppMenus(app, path: path) { at, labels, enabled, element in
+        guard enabled, at == path, labels == names else { return }
+        try leaveAppToPerson(app)
+        try requireLogin(true, stamp)
+        guard AXUIElementPerformAction(element, "AXPress" as CFString) == .success else {
+            try fail("menu_refused", "The app did not accept the menu press.")
+        }
+        pressed = true
+    }
+    guard pressed else { try fail("menu_changed", "The menu changed. Read the app's menus again.") }
+    return ["ok": true]
+}
+
+private func lockedWindow(_ pid: pid_t) -> [String: Any]? {
+    var largest: [String: Any]?
+    var area: CGFloat = 0
+    for row in cgWindowList() where cgLayer(row) == 0 && cgWindowID(row) != 0 {
+        guard (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              let frame = cgBounds(row[kCGWindowBounds as String]), frame.width * frame.height > area else { continue }
+        area = frame.width * frame.height
+        largest = row
+    }
+    return largest
+}
+
+// Some sleeping displays never answer. Don't await cancellation of a stuck
+// ScreenCaptureKit request. Only the caller, while still current, may write.
+@MainActor
+private func lockedPicture(_ pid: pid_t, _ wid: CGWindowID, _ stamp: String) async throws -> CapturedShot {
+    guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else {
+        try fail("display_asleep", "No window picture while the display is asleep. The app's menus are still available.")
+    }
+    let box = CapturedShot()
+    let task = Task { @MainActor in
+        defer { box.done = true }
+        guard let content = await prefetchShareableWindows(), !Task.isCancelled,
+              let window = content.windows.first(where: { $0.windowID == wid && $0.windowLayer == 0 && $0.owningApplication?.processID == pid }),
+              (try? requireLogin(true, stamp)) != nil else { return }
+        let w = Int(window.frame.width.rounded()), h = Int(window.frame.height.rounded())
+        guard let image = try? await captureConfigured(window, w, h, nil, false),
+              !Task.isCancelled, !imageIsBlank(image) else { return }
+        box.width = image.width
+        box.height = image.height
+        box.data = jpegEncoded(image)
+    }
+    defer { task.cancel() }
+    let deadline = Date().addingTimeInterval(5)
+    while !box.done && !stoppedActs.now && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+    try requireLogin(true, stamp)
+    guard box.done else { try fail("capture_timeout", "Window picture timed out. The display may be asleep. The app's menus are still available.") }
+    return box
+}
+
+@MainActor
+private func lockedAppState(_ message: [String: Any], _ stamp: String) async throws -> [String: Any] {
+    guard let query = text(message["query"]), let id = text(message["appId"]),
+          let known = identifyApp(query), known["id"] as? String == id,
+          message["pid"] == nil || known["pid"] as? Int == message["pid"] as? Int else {
+        try fail("app_changed", "The app changed. Read it again.")
+    }
+    let app = try resolve(query, launch: true, lockedStamp: stamp)
+    guard appIdentifier(app) == id, !backgroundBundles.contains(id) else { try fail("app_changed", "The app changed. Read it again.") }
+    let pid = app.processIdentifier
+    let start = Date()
+    var window = lockedWindow(pid)
+    while window == nil && known["isRunning"] as? Bool == false && Date().timeIntervalSince(start) < 4 {
+        try requireLogin(true, stamp)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        window = lockedWindow(pid)
+    }
+    try requireLogin(true, stamp)
+    var menus: [[String: Any]] = []
+    if message["pictureOnly"] as? Bool != true {
+        visitAppMenus(app) { path, names, enabled, _ in menus.append(["path": path, "names": names, "enabled": enabled]) }
+    }
+    var result: [String: Any] = ["app": publicApp(app), "stamp": stamp, "menus": menus, "title": window.map(cgWindowTitle) ?? ""]
+    try requireLogin(true, stamp)
+    if let file = text(message["path"]) {
+        guard let window else { try fail("no_window", "The app has no window to show. Its menus are still available.") }
+        let wid = cgWindowID(window)
+        let picture = try await lockedPicture(pid, wid, stamp)
+        guard let data = picture.data, !app.isTerminated,
+              (cgWindowRecord(wid)?[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else {
+            try fail("capture_failed", "Could not capture this app's window. The display may be asleep. The app's menus are still available.")
+        }
+        try data.write(to: URL(fileURLWithPath: file))
+        result["fileWritten"] = true
+        result["width"] = picture.width
+        result["height"] = picture.height
+    }
+    return result
+}
+
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
     if stoppedActs.now { try fail("stopped", "The call was stopped.") }
+    if cmd == "app_lock" {
+        let state = try currentLogin()
+        return ["locked": state.locked, "stamp": state.stamp]
+    }
+    if cmd == "locked_app_state" || cmd == "locked_menu" {
+        let stamp = text(message["stamp"]) ?? ""
+        try requireLogin(true, stamp)
+        if cmd == "locked_menu" { return try pressLockedMenu(message, stamp) }
+        return try await lockedAppState(message, stamp)
+    }
+    if let stamp = text(message["openStamp"]) { try requireLogin(false, stamp) }
     if message["query"] != nil { keepStagedWindow() }
     switch cmd {
     case "overlay":

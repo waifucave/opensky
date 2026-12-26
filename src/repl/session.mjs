@@ -344,7 +344,7 @@ export async function createReplSession(sky, options = {}) {
         },
       });
       evalOptions.signal?.addEventListener("abort", stop, { once: true });
-      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {}, extension: options.extension !== false });
+      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {}, extension: options.extension !== false, access: options.accessOn?.() === true });
     });
     const durationMs = Date.now() - started;
     if (timeout.stopped) return stoppedResult(durationMs);

@@ -542,6 +542,16 @@ test("nothing an agent reads names a command, a host, or a product it doesn't kn
 
 
 // Points in two pictures can be numerically identical even though they are on different displays.
+test("the guide inside a call includes the same screen instructions as its first answer", () => using({}, async (mcp) => {
+  const first = await mcp.js("1");
+  const again = await mcp.js("nodeRepl.write(agent.documentation.get('api'))");
+  assert.equal(again.error, false);
+  assert.ok(again.text.includes("cua.screen"));
+  assert.ok(again.text.includes("display:0"));
+  assert.ok(again.text.includes(".view"));
+  assert.equal(again.text, first.text);
+}));
+
 test("a runtime reset keeps a whole picture distinct from the next display", () => using({ person: () => "always" }, async (mcp) => {
   mcp.backend.screen.displays.push({ id: 2, x: -600, y: 0, width: 600, height: 500 });
   const first = await screenPicture(mcp);

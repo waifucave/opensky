@@ -29,4 +29,6 @@ jobs:
         if: always()
         with:
           name: drawn-apps
-          path: ${{ runner.temp }}/drawn/*.json*
+          path: |
+            ${{ runner.temp }}/drawn/*.json*
+            ${{ runner.temp }}/drawn/*.png

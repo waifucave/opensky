@@ -1,5 +1,5 @@
 import { register } from "node:module";
-import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, CONNECT_REQUEST, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, hostAsksForAccess, hostTakes } from "../access.mjs";
+import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, CONNECT_REQUEST, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, asideAnswer, hostAsksForAccess, hostTakes } from "../access.mjs";
 import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
@@ -99,6 +99,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     browserOnly: browserOnly === true,
     modules: modules !== false,
     askAccess: moss ? async (request) => accessAnswer(await askHost(accessElicitation(request))) : undefined,
+    askAside: moss ? async (request) => asideAnswer(await askHost(accessElicitation(request))) : undefined,
     accessOn: () => accessOn,
     get extension() { return way(); },
     extensionLink,

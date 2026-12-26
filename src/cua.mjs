@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_BLOCKED, KIND_BUSY, KIND_FOREGROUND, blockedText, busyText } from "./access.mjs";
-import { EXTENSION_BROWSER_APPS, isBrowser, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
+import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_ASIDE, KIND_BLOCKED, KIND_BUSY, KIND_FOREGROUND, accessRequest, blockedText, busyText } from "./access.mjs";
+import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
 import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
@@ -21,6 +21,9 @@ const BLOCKED_WHY = new Map([
   ["access_refused", "refused"], ["permission_missing", "permissions"], ["driver_unavailable", "permissions"],
   ["apps_unavailable", "unavailable"], ["wayland_session", "unavailable"], ["no_display", "unavailable"], ["input_unavailable", "unavailable"], ["app_unreadable", "reopen"],
 ]);
+
+/** How long an act or a picture waits for the host's word about its own small window. */
+const ASIDE_WAIT_MS = 3_000;
 
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
@@ -567,6 +570,18 @@ export function createDispatch(sky, hooks = {}) {
     if (allowed === false) throw new Error("The user declined foreground use.");
   }
 
+  // The host's own small window over the screen, where it says that it may have one: moved off the points an act is for, and left out of a picture. A
+  // host that doesn't answer has none.
+  async function hostWindow(action, points) {
+    if (!accessNow() || !hooks.hostTakes?.(KIND_ASIDE)) return { there: false, window: null };
+    const asked = accessRequest({ kind: KIND_ASIDE, id: FOREGROUND_ID, name: FOREGROUND_NAME, system: sky.target, action, session: callerKey(), points });
+    let timer = null;
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ASIDE_WAIT_MS); });
+    const answer = await Promise.race([Promise.resolve(hooks.askAside?.(asked)).catch(() => null), late]);
+    clearTimeout(timer);
+    return answer ?? { there: false, window: null };
+  }
+
   async function screenCall(args) {
     const method = args.method;
     const payload = args.payload ?? {};
@@ -584,11 +599,17 @@ export function createDispatch(sky, hooks = {}) {
         await sky.backend.screenInfo();
         // The picture shows everything on that display, so one app's answer is not enough for it.
         await askForeground("get_screenshot", null);
-        const image = await readShot(await sky.screen_picture({ display: payload.display }));
+        const own = await hostWindow("get_screenshot");
+        const image = await readShot(await sky.screen_picture({ display: payload.display, leaveOut: own.window ? [own.window] : [] }));
         return { value: image, emits: payload.emit === false ? [] : [{ type: "image", ...image }] };
       }
       if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown screen method ${method}`);
-      const act = await sky.screenAct(method, payload);
+      let act = await sky.screenAct(method, payload);
+      // The host's small window may stand there: it steps aside, and what lies there then is looked up anew.
+      if (Number.isFinite(act.x) && act.landsIn.some(isOffLimits)) {
+        const points = [[act.x, act.y], ...(Number.isFinite(act.toX) ? [[act.toX, act.toY]] : [])];
+        if ((await hostWindow(SCREEN_ACTS.get(method), points)).there) act = await sky.screenAct(method, payload);
+      }
       for (const app of act.landsIn) refuseOffLimits(app);
       await askForeground(SCREEN_ACTS.get(method), act.app);
       await sky.screen_input(act);

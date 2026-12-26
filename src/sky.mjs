@@ -566,7 +566,7 @@ export class Sky {
     return { text: lines.join("\n") };
   }
 
-  async screen_picture({ display: wanted } = {}) {
+  async screen_picture({ display: wanted, leaveOut = [] } = {}) {
     const info = await this.backend.screenInfo();
     const display = this.#display(info, wanted);
     if (!display) throw new SkyError("no_display", "There is no display to work on.");
@@ -574,7 +574,7 @@ export class Sky {
     await mkdir(shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpeg" : "png";
     const file = path.join(shotDir, `Screen ${screenshotStamp(this.now())} ${this.now()}.${ext}`);
-    const image = await this.backend.screenPicture({ display, path: file });
+    const image = await this.backend.screenPicture({ display, path: file, leaveOut });
     if (image?.error) return { url: null, error: image.error };
     if (image?.bytes) await writeFile(file, image.bytes);
     this.screenPlace = display;

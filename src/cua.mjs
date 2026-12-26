@@ -75,6 +75,7 @@ export function createDispatch(sky, hooks = {}) {
       refuseOffLimits(known);
       for (const name of [query, known.id, known.path]) if (name) met.set(String(name), known);
       await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known), also: otherWays(known) });
+      sky.refuseStopped();
       return known;
     }
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
@@ -106,8 +107,8 @@ export function createDispatch(sky, hooks = {}) {
   // The person's own browser asks like an app does. MOSS's built-in browser has its own rules and is not asked for.
   async function askBrowser(browserId, action) {
     const access = accessNow();
-    if (!access || browserId !== "extension") return;
-    await access.need({ kind: KIND_APP, id: EXTENSION_BROWSER_ID, name: EXTENSION_BROWSER_NAME, system: sky.target, action, session: callerKey(), also: EXTENSION_BROWSER_APPS });
+    if (access && browserId === "extension") await access.need({ kind: KIND_APP, id: EXTENSION_BROWSER_ID, name: EXTENSION_BROWSER_NAME, system: sky.target, action, session: callerKey(), also: EXTENSION_BROWSER_APPS });
+    sky.refuseStopped();
   }
 
   /**
@@ -586,22 +587,33 @@ export function createDispatch(sky, hooks = {}) {
     const method = args.method;
     const payload = args.payload ?? {};
     if (typeof sky.backend.screenInfo !== "function") throw new Error(`Foreground mode is not available on this system (${sky.target}).`);
+    const session = callerKey();
+    const view = sky.screenView(session);
+    const revision = view.revision;
     try {
       if (method === "getState") {
         const front = await sky.screenFront();
         if (front) refuseOffLimits(front);
         await askForeground("get_screen_state", front);
-        const state = await sky.screen_state(front);
+        sky.refuseStopped();
+        const state = await sky.screen_state(front, view);
         return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
       }
       if (method === "getScreenshot") {
+        const { area, lock } = moss ? payload : {};
+        if (lock && !session) throw new Error("Locking an area needs a named MOSS session.");
         // Where the screen can't be used at all, that is said before the person is asked.
         await sky.backend.screenInfo();
-        // The picture shows everything on that display, so one app's answer is not enough for it.
+        // Even a small area can show several apps. Always ask for the screen itself.
         await askForeground("get_screenshot", null);
         const own = await hostWindow("get_screenshot");
-        const image = await readShot(await sky.screen_picture({ display: payload.display, leaveOut: own.window ? [own.window] : [] }));
-        return { value: image, emits: payload.emit === false ? [] : [{ type: "image", ...image }] };
+        sky.refuseStopped();
+        if (view.revision !== revision) throw new Error("The view changed. Look again.");
+        const shot = await sky.screen_picture({ display: payload.display, area, lock, legacy: !moss, leaveOut: own.window ? [own.window] : [] }, view);
+        const image = await readShot(shot);
+        const { id, caption } = shot.publish();
+        const emits = caption ? [{ type: "text", text: caption }, { type: "image", ...image }] : [{ type: "image", ...image }];
+        return { value: caption ? { ...image, view: id, caption } : image, emits: payload.emit === false ? [] : emits };
       }
       if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown screen method ${method}`);
       let act = await sky.screenAct(method, payload);
@@ -612,10 +624,15 @@ export function createDispatch(sky, hooks = {}) {
       }
       for (const app of act.landsIn) refuseOffLimits(app);
       await askForeground(SCREEN_ACTS.get(method), act.app);
+      if (view.revision !== revision) throw new Error("The view changed. Look again.");
       await sky.screen_input(act);
       hooks.acted?.(callerKey(), FOREGROUND_ID);
       return { value: null };
     } catch (error) {
+      if (error?.code === "display_changed") view.clear("display changed");
+      if (method === "getScreenshot" && (error?.code === "access_refused" || error?.code === "access_pending")) {
+        sky.endScreen(session, "access ended");
+      }
       throw plainError(error);
     }
   }

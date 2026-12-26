@@ -154,3 +154,32 @@ test("with no broker connected, opening a tab says so in a plain sentence", asyn
     await client.close().catch(() => {});
   }
 });
+
+test("each numbered click uses one live lookup for the check and the coordinates", async () => {
+  const moves = [];
+  let reads = 0;
+  let kind;
+  const browser = new BuiltinBrowser({
+    onRelease() {},
+    async request(method, args) {
+      if (method === "create") return { tab: 1 };
+      if (method === "eval") {
+        reads++;
+        return { value: [{ index: 3, inputType: kind, picker: kind === "date", bounds: { x: reads * 10, y: 0, width: 4, height: 6 } }] };
+      }
+      if (args.params.type === "mouseMoved") moves.push([args.params.x, args.params.y]);
+      return {};
+    },
+  });
+  const tab = await browser.tabs.new();
+  await tab.click({ element_index: 3 });
+  await tab.click({ element_index: 3 });
+  assert.equal(reads, 2);
+  assert.deepEqual(moves, [[12, 3], [22, 3]]);
+  kind = "date";
+  await assert.rejects(() => tab.click({ element_index: 3 }), /native menu or picker/);
+  kind = "file";
+  await assert.rejects(() => tab.click({ element_index: 3 }), /file chooser/);
+  await assert.rejects(() => tab.click({ element_index: 4 }), /No element_index/);
+  assert.equal(moves.length, 2);
+});

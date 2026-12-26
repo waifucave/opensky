@@ -693,3 +693,18 @@ test("Codex mode's js description is still the shared description alone", async 
     mcp.close();
   }
 });
+
+test("every MOSS description fits with the host's enabled features and explains how to check the result", () => {
+  for (const browserOnly of [false, true]) for (const access of [false, true]) {
+    for (const modules of [false, true]) for (const extension of [false, true]) {
+      for (const text of Object.values(mossDescriptionByLevel(browserOnly, access, modules, extension))) {
+        assert.ok(text.length <= 8192, `${text.length} characters`);
+        assert.match(text, /nodeRepl\.write\(await tab\.snapshot\(\)\)/);
+        assert.match(text, /await tab\.wait\(\{ selector \}\)/);
+        assert.equal(text.includes("await app.getAXState()"), !browserOnly);
+        assert.equal(text.includes('const chrome = await cua.getApp("Google Chrome")'), !browserOnly);
+        assert.equal(text.includes("@@"), false);
+      }
+    }
+  }
+});

@@ -81,7 +81,24 @@ OpenSky draws no window and keeps no answers. A host that wants to be asked decl
 
 `cua.screen` works with the person's own mouse and keyboard in what is on the screen, with no app attached: `getState()` (the app in front and its elements), `getScreenshot({ display })`, `click`, `move`, `drag`, `scroll`, `typeText`, `paste` and `pressKey`. Targets are element numbers from its `getState()` or points of its picture.
 
-It is asked for once, as "your mouse and keyboard". An app that is already allowed needs no second card when the act lands in it; an app the person refused stays refused. The picture shows the whole display, so it always needs the foreground answer itself. An act waits up to about three seconds for the person to stop using the mouse or keyboard and then gives up, with nothing done, and it is not sent when another app has come to that place in the meantime.
+It is asked for once, as "your mouse and keyboard". An app that is already allowed needs no second card when the act lands in it. An app the person refused stays refused. A screen picture of any size always needs the foreground answer itself. An act waits up to about three seconds for the person to stop using the mouse or keyboard and then gives up, with nothing done, and it is not sent when another app has come to that place in the meantime.
+
+### Looking closer in MOSS
+
+Ask for an area in pixels of the **whole display**, from its top left. The four integers are x, y, width and height. The area must fit one display and be at least 2 by 2. `display` is a zero-based index. These work on Mac, Windows and X11.
+
+```js
+await cua.screen.getScreenshot({area: [100, 50, 500, 300]})              // just this picture
+await cua.screen.getScreenshot({area: [100, 50, 500, 300], lock: true})  // keep it for this session
+await cua.screen.getScreenshot()                                         // the same area, freshly taken
+await cua.screen.getScreenshot({area: null})                             // unlock and look at the whole display
+```
+
+Each is a separate example. A one-off area overrides a lock for one picture. A crop can miss a dialog or a card outside. Look at the whole display when in doubt. No action takes a picture.
+
+Use the pixels of the picture you saw. When its caption says `Points [x,y,7]`, click with `await cua.screen.click([120,80,7])`. Use the latest number for move, scroll and both ends of a drag too. After a crop or display change, even whole pictures have numbers. An old or missing number is refused. Ordinary whole pictures without a caption still use `[x,y]`. A state read does not replace a picture's point map. With `emit:false`, the returned buffer carries the number in `.view`. Showing that buffer with `nodeRepl.emitImage` includes the caption.
+
+Locks require a named `_meta["moss/session"]`. A changed display, runtime reset (including Stop or timeout), lost screen permission or end of screen use drops the lock. The next picture reports that. A host ending screen use should send the MCP notification `notifications/opensky/screen-ended` with `params: { "_meta": { "moss/session": "<session>" } }`. OpenSky cannot observe a host-only end of use without that signal. A new session never inherits a lock.
 
 In an attached app too, an act waits and then gives up while the person is using the mouse or keyboard in that same app. Reading goes on.
 

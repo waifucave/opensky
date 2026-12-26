@@ -38,6 +38,7 @@ let prevModule = null;
 let generation = 0;
 let hostSeq = 0;
 const hostPending = new Map();
+const screenCaptions = new WeakMap();
 const nativeCache = new Map();
 
 const sandbox = {};
@@ -198,6 +199,8 @@ function installNodeRepl() {
     requestMeta: freezeMeta(state.meta),
     write(value, _itemId) { writeValue(value); },
     emitImage(image) {
+      const caption = screenCaptions.get(image?.bytes);
+      if (caption) pushEmits([{ type: "text", text: caption }]);
       const entry = {
         type: "image",
         bytes: image?.bytes ?? new Uint8Array(),
@@ -350,7 +353,14 @@ function makeScreen() {
   return publish({
     getState(opts) { return callHost("screen", { method: "getState", payload: opts ?? {} }); },
     getScreenshot(opts) {
-      return callHost("screen", { method: "getScreenshot", payload: opts ?? {} }).then((image) => bufferFrom(image?.bytes ?? []));
+      return callHost("screen", { method: "getScreenshot", payload: opts ?? {} }).then((image) => {
+        const bytes = bufferFrom(image?.bytes ?? []);
+        if (image?.caption) {
+          screenCaptions.set(bytes, image.caption);
+          Object.defineProperty(bytes, "view", { value: image.view });
+        }
+        return bytes;
+      });
     },
     click(target, opts) { return act("click", { ...(opts ?? {}), target }); },
     move(target) { return act("move", { target }); },

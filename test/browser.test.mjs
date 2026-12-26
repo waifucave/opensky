@@ -27,6 +27,16 @@ test("browser engines keep screenshots at the viewport size", { timeout: 120000 
     await tab.type("ñ", { selector: "input" });
     const value = await tab.playwright.locator("input").inputValue();
     assert.match(value, /ñ/);
+    await tab.playwright.setContent(`<button onclick="this.textContent='Done'">Check</button>
+      <select aria-label="Size"><option>Small</option><option>Large</option></select>`);
+    const choice = (await tab.snapshot()).match(/\[(\d+)\] select "Size"/);
+    assert.ok(choice);
+    await tab.select({ element_index: Number(choice[1]) }, "Large");
+    assert.equal(await tab.playwright.locator("select").inputValue(), "Large");
+    const button = (await tab.snapshot()).match(/\[(\d+)\] button "Check"/);
+    assert.ok(button);
+    await tab.click({ element_index: Number(button[1]) });
+    assert.match(await tab.snapshot(), /button "Done"/);
     const firefox = await runtime.agent.browsers.get("firefox").catch((error) => error);
     const webkit = await runtime.agent.browsers.get("webkit").catch((error) => error);
     if (firefox instanceof Error) t.diagnostic(`firefox skipped: ${firefox.message}`);

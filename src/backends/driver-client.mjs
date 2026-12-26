@@ -87,6 +87,11 @@ export class DriverClient {
     });
   }
 
+  /** The requests without an answer yet, by id. */
+  waiting() {
+    return this.pending;
+  }
+
   request(cmd, params = {}, timeoutMs = 20000) {
     this.start();
     const id = this.nextId;
@@ -118,6 +123,14 @@ export class DriverClient {
     this.child.kill();
     this.child = null;
   }
+}
+
+const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input"]);
+
+/** The acts a driver still works on let go: a held key or button goes up, and the rest of a long text is not typed. */
+export async function stopActs(client) {
+  const acts = [...client.waiting()].filter(([, one]) => ACTS.has(one.cmd)).map(([id]) => id);
+  if (acts.length) await client.request("stop_act", { acts });
 }
 
 // Starts an app bundle through Launch Services. Resolves as soon as `open` is running, not
@@ -301,6 +314,11 @@ export class SocketClient {
         socket.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
       });
     });
+  }
+
+  /** The requests without an answer yet, by id. */
+  waiting() {
+    return this.socket?.pendingOwn ?? new Map();
   }
 
   async request(cmd, params = {}, timeoutMs = 20000) {

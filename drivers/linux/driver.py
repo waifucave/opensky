@@ -18,9 +18,11 @@ import ctypes.util
 import glob
 import json
 import os
+import queue
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from configparser import ConfigParser
 from shutil import which
@@ -762,6 +764,26 @@ def bring_forward(app, title=None):
     gave_way["keys"] = False
 
 
+# The acts whose call was stopped, by request id. The lines are read on a thread of their own, since a held key or a long text keeps this
+# one busy for seconds.
+stopped_acts = set()
+current_act = {"id": None}
+
+
+def stopped():
+    return current_act["id"] in stopped_acts
+
+
+def hold(seconds):
+    """Holds a key or a button for this long, or until its call is stopped."""
+    end = time.monotonic() + seconds
+    while not stopped():
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(left, 0.05))
+
+
 def release_keys():
     while held_keys:
         send("keyup", held_keys.pop())
@@ -785,8 +807,10 @@ def click_real(x, y, button, count, combo, duration):
 
     def press():
         for _ in range(max(1, int(count))):
+            if stopped():
+                return
             send("mousedown", number)
-            time.sleep(max(0.015, min(float(duration or 0), 10)))
+            hold(max(0.015, min(float(duration or 0), 10)))
             send("mouseup", number)
             time.sleep(0.03)
 
@@ -816,14 +840,17 @@ def wheel_real(x, y, direction, pages):
 def type_real(text):
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     for index, line in enumerate(lines):
-        if index:
+        if index and not stopped():
             send("key", "Return")
-        if line:
-            send("type", "--delay", 12, "--", line)
+        # A piece at a time, so that a long text ends soon after its call is stopped.
+        for start in range(0, len(line), 40):
+            if stopped():
+                return
+            send("type", "--delay", 12, "--", line[start:start + 40])
 
 
 def press_real(combo, duration):
-    holding(combo, lambda: time.sleep(max(0.02, min(float(duration or 0), 10))))
+    holding(combo, lambda: hold(max(0.02, min(float(duration or 0), 10))))
 
 
 def writes_text(combo):
@@ -1145,15 +1172,28 @@ def app_for_window(window):
     return app or {"id": identity(int(pid), ""), "displayName": run(["xdotool", "getwindowname", window], check=False).stdout.strip() or os.path.basename(command[0] if command else ""), "path": " ".join(command), "isRunning": True, "pid": int(pid)}
 
 
-def screen_info():
-    need_pointer()
-    Gdk, _ = gdk()
+def screen_displays():
+    Gdk, GdkX11 = gdk()
     shown = Gdk.Display.get_default()
+    # xdotool and the root pixbuf use device pixels. GDK geometry uses application pixels.
+    scale = Gdk.get_default_root_window().get_scale_factor()
     displays = []
     for index in range(shown.get_n_monitors()):
         monitor = shown.get_monitor(index)
         place = monitor.get_geometry()
-        displays.append({"x": place.x, "y": place.y, "width": place.width, "height": place.height, "main": monitor.is_primary() or shown.get_n_monitors() == 1})
+        displays.append({"id": GdkX11.X11Monitor.get_output(monitor), "x": place.x * scale, "y": place.y * scale,
+                         "width": place.width * scale, "height": place.height * scale, "main": monitor.is_primary() or shown.get_n_monitors() == 1})
+    return displays
+
+
+def check_display(place):
+    if not any(all(place[key] == d[key] for key in ("id", "x", "y", "width", "height")) for d in screen_displays()):
+        fail("display_changed", "Display changed. Look at the screen again.")
+
+
+def screen_info():
+    need_pointer()
+    displays = screen_displays()
     window = active_window()
     app = app_for_window(window)
     front = None
@@ -1168,6 +1208,8 @@ def screen_info():
 def app_at(x, y):
     need_pointer()
     Gdk, _ = gdk()
+    scale = Gdk.get_default_root_window().get_scale_factor()
+    x, y = x / scale, y / scale
     for window in reversed(Gdk.Screen.get_default().get_window_stack() or []):
         place = window.get_frame_extents()
         if place.x <= x < place.x + place.width and place.y <= y < place.y + place.height and window.is_viewable():
@@ -1180,6 +1222,8 @@ def screen_input(message):
     x, y = message.get("x") or 0, message.get("y") or 0
     need_pointer()
     leave_to_person()
+    if message.get("display"):
+        check_display(message["display"])
     there = app_for_window(active_window()) if kind in ("typeText", "pressKey") else app_at(x, y)
     if message.get("expect") and (there is None or there["id"] != message["expect"]):
         fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
@@ -1207,7 +1251,20 @@ def screen_input(message):
 def screen_picture(message):
     Gdk, _ = gdk()
     place = message["display"]
-    return save_picture(Gdk.get_default_root_window(), (int(place["x"]), int(place["y"]), int(place["width"]), int(place["height"])), message["path"])
+    check_display(place)
+    area = place.get("area", {})
+    x, y = place["x"] + area.get("x", 0), place["y"] + area.get("y", 0)
+    width, height = area.get("width", place["width"]), area.get("height", place["height"])
+    root = Gdk.get_default_root_window()
+    scale = root.get_scale_factor()
+    # Round out to GDK units first, then trim any partial unit at the edges.
+    left, top = x // scale, y // scale
+    wide, high = (x + width + scale - 1) // scale - left, (y + height + scale - 1) // scale - top
+    image = Gdk.pixbuf_get_from_window(root, left, top, wide, high)
+    if image is None:
+        fail("screenshot_failed", "The display could not be pictured")
+    image.new_subpixbuf(x % scale, y % scale, width, height).savev(message["path"], "png", [], [])
+    return {"path": message["path"], "width": width, "height": height, "fileWritten": True, "area": bool(area)}
 
 
 def public_app(app):
@@ -1232,6 +1289,9 @@ def identify(query):
 def handle(message):
     cmd = message.get("cmd")
     query = message.get("query")
+    if cmd == "stop_act":
+        stopped_acts.difference_update(message.get("acts") or [])
+        return {"ok": True}
     if cmd == "ping":
         ready()
         return {"platform": "linux", "display": display(), "wayland": wayland(), "atspi": Atspi is not None}
@@ -1331,8 +1391,7 @@ def ready():
         enable_accessibility()
 
 
-def main():
-    ready()
+def read_lines(lines):
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -1340,8 +1399,26 @@ def main():
         try:
             message = json.loads(line)
         except json.JSONDecodeError as exc:
-            reply(None, False, error={"code": "bad_json", "message": str(exc)})
+            lines.put(exc)
             continue
+        if message.get("cmd") == "stop_act":
+            stopped_acts.update(message.get("acts") or [])
+        lines.put(message)
+    lines.put(None)
+
+
+def main():
+    ready()
+    lines = queue.Queue()
+    threading.Thread(target=read_lines, args=(lines,), daemon=True).start()
+    while True:
+        message = lines.get()
+        if message is None:
+            return
+        if isinstance(message, json.JSONDecodeError):
+            reply(None, False, error={"code": "bad_json", "message": str(message)})
+            continue
+        current_act["id"] = message.get("id")
         try:
             reply(message.get("id"), True, handle(message))
         except DriverError as exc:

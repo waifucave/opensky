@@ -10,6 +10,10 @@ Nothing here installs anything. Fixtures and builds go under `OPENSKY_BENCH_DIR`
 
 ## Phase A: no screen
 
+For the December 26 task comparison see [RESULTS-tasks.md](RESULTS-tasks.md).
+`node bench/flows.mjs` or `bun bench/flows.mjs` runs the access host, screen, app, tab and queue
+replays entirely in memory with synthetic data. Use a throwaway HOME and TMPDIR. No browser is started.
+
 | File | What it measures | Touches the screen? |
 |---|---|---|
 | `helper-start.mjs --app <OpenSky Helper.app> [--cold-label x]` | Launch Services start to the first `ping` reply (cold: the first start of a fresh build; warm: later starts), at the product's 100 ms connect poll and at 2 ms; a stdio spawn to its first reply and to its start-up line; the helper's own `boot` trace (exec → first statement → ready) | no: `ping` with `prompt:false` only; the helper idle-exits by itself |
@@ -58,4 +62,7 @@ Each per-call number splits into:
 
 The split is exact while one request is in flight (sky sends one at a time). A reply that overlapped another is marked `overlapped`. Without the flag, replies are unchanged. `OPENSKY_TRACE` adds `req`, `treeWalk` and `boot` lines. On the Node side, `createMacosBackend({ onReply })` reports each reply's round trip, parse time and size.
 
-`WAITS.md` is the inventory of every fixed wait. `BROWSER.md` is the browser measurement plan.
+`WAITS.md` is the original inventory of fixed waits. `BROWSER.md` is the browser measurement plan.
+On a dedicated runner, `node bench/cdp-direct.mjs --builtin --shell <chrome> --page <big.html>`
+also measures BuiltinBrowser snapshots and numbered clicks on the phase B table (first button labelled
+`go 0`). This launches Chrome headless and verifies the page received every click.

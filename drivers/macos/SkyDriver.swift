@@ -1753,6 +1753,22 @@ func source() -> CGEventSource? {
 // private event state table, independent of the person's hardware state.
 private let attachedMouse = CGEventSource(stateID: .privateState)
 
+// An inactive AppKit window can briefly be the destination of keyboard
+// events when it gets a mouse-down, even though its app stays behind. Give
+// typing the same quiet period as foreground work. Ask only how long since
+// a key event, never which key. AX presses need no posted mouse event.
+func typingInFront(_ pid: pid_t) -> Bool {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else { return false }
+    return [CGEventType.keyDown, .keyUp, .flagsChanged].contains {
+        CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) < personQuietSeconds
+    }
+}
+
+func beforeMouseDown(_ address: WindowAddress) throws {
+    try address.checkBeforePress()
+    if typingInFront(address.pid) { try fail("person_active", "The person is typing in another window.") }
+}
+
 func flags(from names: [String]) -> CGEventFlags {
     var flags = CGEventFlags()
     for name in names {
@@ -3205,7 +3221,7 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
         }
     }
     return try lookingFor(message, window, point, page: tree.observedPage()) {
-        try address.checkBeforePress()
+        try beforeMouseDown(address)
         if stoppedActs.now { return }
         for code in codes {
             let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
@@ -3548,7 +3564,7 @@ func focusWebText(_ element: AXUIElement, _ app: NSRunningApplication) {
     if let frame = axFrame(element), frame.width > 2, frame.height > 2 {
         let point = CGPoint(x: frame.midX, y: frame.midY)
         guard let window = attachedWindow(elementApp(app)), let address = WindowAddress(app.processIdentifier, window),
-              address.frame.contains(point), !stoppedActs.now else { return }
+              address.frame.contains(point), !stoppedActs.now, !typingInFront(address.pid) else { return }
         mouse(.leftMouseDown, point, .left, address)
         mouse(.leftMouseUp, point, .left, address)
         pump(0.05)
@@ -8717,17 +8733,22 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "click":
         let (app, tree, aimed) = try pointerTarget(message)
-        pointers.show(aimed, try tree.pointerAddress().element, aimed["windowRef"])
+        let address = try tree.pointerAddress()
+        // While typing, show the press only if the app actually took it
+        // through accessibility. The initial move can still start at once.
+        let deferMark = message["pointer"] != nil && typingInFront(address.pid)
+        if !deferMark { pointers.show(aimed, address.element, aimed["windowRef"]) }
         let changed = try click(aimed, app, tree)
+        if deferMark { pointers.show(aimed, address.element, aimed["windowRef"]) }
         return changed ?? ["ok": true]
     case "drag":
         let (_, tree, aimed) = try pointerTarget(message)
         let address = try tree.pointerAddress()
         let from = CGPoint(x: number(aimed["fromX"]) ?? 0, y: number(aimed["fromY"]) ?? 0)
         let to = CGPoint(x: number(aimed["toX"]) ?? 0, y: number(aimed["toY"]) ?? 0)
-        let pointer = pointers.show(aimed, address.element, aimed["windowRef"])
         let changed = try lookingFor(aimed, address.element, to, page: tree.observedPage()) {
-            try address.checkBeforePress()
+            try beforeMouseDown(address)
+            let pointer = pointers.show(aimed, address.element, aimed["windowRef"])
             dragInApp(from, to, address, pointer)
         }
         return changed ?? ["ok": true]

@@ -109,14 +109,27 @@ async function typing(label, agent, maple, fig) {
   const finished = new Promise((resolve) => hands.on("close", resolve));
   createInterface({ input: hands.stdout }).on("line", (line) => times.push(Number(line)));
   if (!await until(() => times.length > 0)) throw new Error("No typing was sent");
-  let clicks = 0;
+  let clicks = 0, busy = 0, buttons = 0;
   while (times.length < seq.length && hands.exitCode == null) {
-    await agent.click(clicks % 2 ? 110 : 224, 120);
-    clicks++;
+    // Both routes in the same window: an accessible button that works
+    // during typing, then the part that only accepts posted mouse events.
+    await agent.click(308, maple.last().height - 41);
+    buttons++;
+    try {
+      await agent.click((clicks + busy) % 2 ? 110 : 224, 120);
+      clicks++;
+    } catch (error) {
+      if (error.code !== "person_active") throw error;
+      busy++;
+    }
     await pause(40);
   }
   if (await finished !== 0 || times.length !== seq.length) throw new Error("Incomplete keyboard input");
-  const delivered = await until(() => maple.events.slice(from).filter((e) => e.up).length === clicks);
+  const delivered = await until(() => maple.events.slice(from).filter((e) => e.up).length === clicks &&
+    maple.events.slice(from).filter((e) => e.saved).length === buttons);
+  const concurrent = (e) => e.uptime >= times[0] && e.uptime <= times.at(-1);
+  const buttonsDuring = maple.events.slice(from).filter((e) => e.saved && concurrent(e)).length;
+  const rawDuring = maple.events.slice(from).filter((e) => e.press && concurrent(e)).length;
   const final = await field(fig, "keys");
   const events = fig.events.slice(front), periods = gaps(events);
   const durations = periods.map(([a, b]) => Math.round((b-a)*1000*100)/100);
@@ -124,12 +137,14 @@ async function typing(label, agent, maple, fig) {
   const typed = events.filter((e) => e.typed != null);
   const elsewhere = maple.events.slice(from).filter((e) => e.typed != null);
   const matches = (e, n) => e.editing && e.value === "left " + seq.slice(0, n) + " right" && same(e.selection, [5+n, 0]);
-  const summary = { label, clicks, delivered, sent: times.length, during, received: typed.length, elsewhere: elsewhere.length,
+  const summary = { label, clicks, busy, buttons, buttonsDuring, rawDuring, delivered, sent: times.length, during, received: typed.length, elsewhere: elsewhere.length,
     keyChanges: periods.length, msNotKey: durations, final, firstMismatch: typed.findIndex((e, i) => !matches(e, i+1)) };
   console.log("Typing through clicks", JSON.stringify(summary));
   writeFileSync(file(label + "-typing.json"), JSON.stringify({ ...summary, times, periods }));
-  check(label + " actually clicked behind the editor during typing", delivered && clicks > 0 &&
-    (periods.length === 0 || during > 0) && events.every((e) => e.front === fig.pid && e.active !== false));
+  check(label + " actually clicked behind the editor during typing", delivered && buttonsDuring > 0 && clicks + busy > 0 &&
+    events.every((e) => e.front === fig.pid && e.active !== false));
+  if (label === "pointer") check("posted clicks give typing priority", rawDuring === 0 && during === 0);
+  else check("the original helper sent raw presses during typing", rawDuring > 0);
   return final.key && matches(final, seq.length) && typed.length === seq.length && summary.firstMismatch === -1 && !elsewhere.length;
 }
 
@@ -184,6 +199,7 @@ try {
   const baseline = await typing("before", base, maple, fig);
   const current = await typing("pointer", first, maple, fig);
   check("the window in front kept the keys", frontStayed && current, { baseline, current });
+  await second.read();
   await first.click(x, y);
   const still = await backend.cursor();
   check("the person's pointer did not move", still.X === mouse.X && still.Y === mouse.Y);

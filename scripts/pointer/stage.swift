@@ -43,7 +43,17 @@ final class Stage: NSWindow {
 let window = Stage(contentRect: CGRect(x: left, y: top - 430, width: 360, height: 260),
                    styleMask: [.titled, .miniaturizable, .resizable], backing: .buffered, defer: false)
 window.title = name
-if name == "Fig" { window.contentView?.addSubview(editor) }
+final class Save: NSObject {
+    @objc func pressed() { report(["saved": true]) }
+}
+let save = Save()
+if name == "Fig" {
+    window.contentView?.addSubview(editor)
+} else {
+    let button = NSButton(title: "Save", target: save, action: #selector(Save.pressed))
+    button.frame = NSRect(x: 264, y: 24, width: 88, height: 34)
+    window.contentView?.addSubview(button)
+}
 window.backgroundColor = NSColor(white: name == "Maple" ? 0.95 : 0.22, alpha: 1)
 for note in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
     NotificationCenter.default.addObserver(forName: note, object: window, queue: nil) { change in
@@ -64,7 +74,7 @@ Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { _ in
     if current == previous { return }
     previous = current
     report(["key": window.isKeyWindow && app.isActive, "active": app.isActive, "left": window.frame.minX, "top": top - window.frame.maxY,
-            "mini": window.isMiniaturized, "number": window.windowNumber])
+            "mini": window.isMiniaturized, "height": window.frame.height, "number": window.windowNumber])
 }
 DispatchQueue.global().async {
     while let line = readLine() {

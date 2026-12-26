@@ -894,6 +894,7 @@ export class Sky {
         return await this.#track(send());
       } catch (error) {
         if (error?.code !== "person_active" || turn >= PERSON_WAIT_TURNS) throw error;
+        this.pointer.signal("wait");
         await this.sleep(PERSON_WAIT_MS);
       }
     }

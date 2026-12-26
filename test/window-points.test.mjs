@@ -101,3 +101,18 @@ test("a combined read refuses a list from a different window than its picture", 
 test("Linux translates the recorded frame only once and rejects changed identity or size", { skip: process.platform === "win32" }, () => {
   execFileSync("python3", ["test/fixtures/window-points.py"]);
 });
+
+test("a staged picture from the wrong process never reaches the caller or replaces a good point map", async () => {
+  const {sky,b} = await read(false);
+  b.platform = "macos";
+  const capture = b.screenshot;
+  b.screenshot = async (args) => {
+    const image = await capture(args);
+    image.windowRef.pid++;
+    return image;
+  };
+  const cua = createDispatch(sky, {host:"moss"});
+  await assert.rejects(cua.dispatch("app", {appId:app, method:"getScreenshot"}), /look again/i);
+  await click(sky);
+  assert.equal(acts(b).length,1);
+});

@@ -1027,6 +1027,8 @@ export class Sky {
         error: freshScreenshotError(image.error),
       };
     }
+    this.refuseStopped();
+    if (image?.windowRef && app.pid != null && image.windowRef.pid !== app.pid) throw windowChanged();
     if (image?.bytes && !image.fileWritten) await writeFile(file, image.bytes);
     this.refuseStopped();
     if (image.windowRef) {

@@ -17,7 +17,7 @@ mkdirSync(out, { recursive: true });
 if (windows) execFileSync(path.join(process.env.WINDIR, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"),
   ["/nologo", "/target:winexe", "/out:" + file("tools.exe"), "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", tool("tools.cs")], { stdio: "inherit" });
 const log = file("stage.jsonl");
-const stage = windows ? spawn(file("tools.exe"), ["stage", log, "button"]) : spawn("python3", [tool("stage.py"), log, "button"], { stdio: "inherit" });
+let stage;
 const person = (...args) => execFileSync(windows ? file("tools.exe") : "python3", [...(windows ? [] : [tool("person.py")]), ...args.map(String)], { encoding: "utf8" }).trim();
 const last = () => existsSync(log) && JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1));
 const client = windows ? new DriverClient("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.resolve("drivers/windows/driver.ps1")])
@@ -36,6 +36,8 @@ const pixel = (picture, x, y) => JSON.parse(person("pixel", picture, x + 6, y + 
 const orange = ([r,g,b]) => r > 165 && g < 145 && b < 100;
 try {
   await client.request("ping", {}, 60000);
+  // The driver starts AT-SPI. Give the fixture that desktop from launch.
+  stage = windows ? spawn(file("tools.exe"), ["stage", log, "button"]) : spawn("python3", [tool("stage.py"), log, "button"], { stdio: "inherit" });
   if (!await until(() => last()?.key)) throw new Error("The stage did not open");
   const { displays: [display] } = await client.request("screen_info");
   const query = windows ? "tools" : tool("stage.py");
@@ -112,5 +114,5 @@ try {
   if (problems.length) throw new Error(problems.join(", "));
 } finally {
   await client.close();
-  stage.kill();
+  stage?.kill();
 }

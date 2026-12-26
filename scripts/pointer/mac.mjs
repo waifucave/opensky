@@ -30,6 +30,7 @@ execFileSync(binary, [], { env: { ...process.env, OPENSKY_POINTER_PICTURES: out 
 execFileSync("swiftc", ["scripts/pointer/stage.swift", "-o", file("Maple")], { stdio: "inherit" });
 copyFileSync(file("Maple"), file("Fig"));
 execFileSync("swiftc", ["scripts/pill/person.swift", "-o", file("person")], { stdio: "inherit" });
+execFileSync("swiftc", ["scripts/pointer/press.swift", "-o", file("press")], { stdio: "inherit" });
 const children = [];
 async function stage(name) {
   const program = file(name);
@@ -42,7 +43,7 @@ async function stage(name) {
   });
   const last = () => events.findLast((event) => event.number);
   if (!await until(() => last()?.key)) throw new Error(name + " did not open");
-  return { program, events, last, send: (cmd) => child.stdin.write(cmd + "\n") };
+  return { program, pid: child.pid, events, last, send: (cmd) => child.stdin.write(cmd + "\n") };
 }
 const backend = createMacosBackend({ binary });
 const times = createRun("pointer");
@@ -114,6 +115,15 @@ try {
   check("the window in front kept the keys", fig.last().key && fig.events.slice(frontAt).every((e) => e.key !== false), fig.events);
   const still = await backend.cursor();
   check("the person's pointer did not move", still.X === mouse.X && still.Y === mouse.Y);
+  for (const way of ["private", "session", "default", "number", "hit", "appkit"]) {
+    const start = maple.events.length, front = fig.events.length;
+    execFileSync(file("press"), [maple.pid, maple.last().number, ...tip(), way].map(String));
+    maple.send("keys");
+    fig.send("keys");
+    await until(() => maple.events.slice(start).some((e) => e.keys) && fig.events.slice(front).some((e) => e.keys));
+    console.log("Background event", way, "presses", JSON.stringify(maple.events.slice(start).filter((e) => e.press).map((e) => e.press)),
+      "key changes", fig.events.slice(front).filter((e) => e.event).length);
+  }
   fig.send("menu");
   if (await until(() => fig.events.some((e) => e.menu))) {
     const menu = photo("menu");

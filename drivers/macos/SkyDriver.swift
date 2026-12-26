@@ -1759,12 +1759,18 @@ private let attachedMouse = CGEventSource(stateID: .privateState)
 // Measure a pause from the last keyboard event, independent of mouse
 // activity. No key contents. Foreground input has its own longer rule.
 let backgroundTypingGap = 0.30
+private var lastBackgroundPress: TimeInterval?
 func typingPauseMs(_ pid: pid_t) -> Int {
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else { return 0 }
     let since = [CGEventType.keyDown, .keyUp, .flagsChanged].map {
         CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0)
     }.min() ?? .infinity
-    return Int(ceil(max(0, backgroundTypingGap - since) * 1000))
+    // A word boundary can fit one press, but another one late in the same
+    // pause can coincide with the next word. Let fresh typing start a new
+    // gap. After a full quiet period ordinary clicks can run back to back.
+    let used = lastBackgroundPress.map { ProcessInfo.processInfo.systemUptime - $0 <= since } ?? false
+    let required = used ? personQuietSeconds : backgroundTypingGap
+    return Int(ceil(max(0, required - since) * 1000))
 }
 
 func beforeMouseDown(_ address: WindowAddress) throws {
@@ -1916,6 +1922,9 @@ func postUnicode(_ text: String, _ app: NSRunningApplication) throws {
 /// `clicks`: which click of a row it is, 2 for the second of a double click.
 func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ address: WindowAddress, clicks: Int = 1) {
     let mouseSource = actBehind?.pid == address.pid ? attachedMouse : source()
+    if actBehind?.pid == address.pid && (kind == .leftMouseDown || kind == .rightMouseDown || kind == .otherMouseDown) {
+        lastBackgroundPress = ProcessInfo.processInfo.systemUptime
+    }
     let event = CGEvent(mouseEventSource: mouseSource, mouseType: kind, mouseCursorPosition: point, mouseButton: button)
     event?.location = point
     event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))

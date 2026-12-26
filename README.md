@@ -128,7 +128,7 @@ On macOS this uses the existing helper and permissions. Windows requires display
 
 In an attached app too, an act waits and then gives up while the person is using the mouse or keyboard in that same app. Reading goes on.
 
-On a Mac, pressing a control through accessibility can continue while you type in another window. If the background app needs a posted mouse-down for a click or drag, OpenSky waits for a pause in typing. If you keep typing, it reports that you are busy and leaves the press unsent.
+On a Mac, pressing a control through accessibility can continue while you type in another window. A background click or drag that needs a posted mouse-down can use a 300 ms pause in typing. A second press in that same pause waits for 800 ms of quiet. The arrow shows an hourglass during the wait. Stop cancels it immediately. After 15 seconds without a suitable pause OpenSky reports that you're busy and leaves the press unsent. Foreground input keeps its own timing.
 
 Password fields are never read or typed into, in an attached app or in the foreground, on any system.
 

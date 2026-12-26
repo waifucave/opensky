@@ -180,8 +180,10 @@ try {
       const there = () => JSON.parse(person("windows", ...over)).length;
       check("over a socket it stands too", await until(() => there() === over.length, 3000), over);
       const again = client.request("pill", { number: 2, owner: 9, ...MAPLE, seconds: 86400 }).then(() => "answered", (error) => error.code);
-      await until(() => client.waiting().size > 0);
-      client.socket?.destroy();
+      // (Cut as soon as it is written: an answer takes the helper no 20 ms.)
+      while (client.waiting().size === 0) await null;
+      client.socket.destroy();
+      await until(() => !client.connected);
       check("the word that was lost is not said again", await again === "driver_dropped", await again);
       check("it goes with its connection", await until(() => there() === 0, 3000));
       await client.request("release_keys");

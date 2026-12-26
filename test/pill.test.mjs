@@ -94,6 +94,18 @@ test("the person's Stop ends the running call at once, the agent reads why, and 
   assert.equal((await mcp.js("await cua.screen.getScreenshot()")).error, false);
 }));
 
+test("a step the script didn't wait for is still the call's: the Stop ends it, and the agent reads why", () => using(async (mcp) => {
+  let letGo;
+  mcp.backend.pressKey = () => new Promise((resolve) => { mcp.backend.events.push({ type: "key" }); letGo = resolve; });
+  mcp.backend.stopActs = async () => { mcp.backend.events.push({ type: "stop_acts" }); letGo(); };
+  const id = mcp.start("const app = await cua.getApp('Notes'); await cua.screen.getScreenshot(); void app.pressKey('w', { durationMs: 9000 }); await new Promise((r) => setTimeout(r, 300)); nodeRepl.write('the script is over');");
+  await until(() => mcp.of("key").length === 1, "the key");
+  await pause(600);
+  mcp.backend.pressStop();
+  assert.match((await mcp.answer(id)).text, /The person pressed Stop on the screen/);
+  assert.equal(mcp.of("stop_acts").length, 1);
+}));
+
 test("the Stop ends the call of the one who has the screen, and no other's", () => using(async (mcp) => {
   const other = mcp.start("const app = await cua.getApp('Notes'); let n = 0; while (n < 40) { await app.click(2); n += 1; await new Promise((r) => setTimeout(r, 15)); } nodeRepl.write('all ' + n);", "s2", { name: "Fig", color: "#2E906A" });
   const holder = mcp.start(LOOP);

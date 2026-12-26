@@ -67,6 +67,10 @@ export function createDispatch(sky, hooks = {}) {
   /** What an app was called, by the name a caller used for it. */
   const met = new Map();
 
+  // An act on an attached app may need the real pointer, except on a Mac: the host's small window, which stays a while after the screen was used, steps off
+  // the place first, so that the act lands in the window it was read from.
+  if (sky.target !== "mac") sky.makeWay = async (action, points) => { if (hooks.screenInUse?.()) await hostWindow(action, points); };
+
   async function openBrowserSession(name) {
     if (!browserSessions.has(name)) browserSessions.set(name, await hooks.openBrowser(name));
     return browserSessions.get(name);

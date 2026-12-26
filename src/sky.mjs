@@ -187,7 +187,8 @@ export class Sky {
       file = path.join(dir, `Window ${randomUUID()}.jpeg`);
     }
     this.refuseStopped();
-    const result = await this.backend.lockedState(query, op.app, op.stamp, file, pictureOnly);
+    // This read can launch an app. Stop must reach its request in the driver.
+    const result = await this.#track(this.backend.lockedState(query, op.app, op.stamp, file, pictureOnly));
     await checkLogin(this);
     const app = result.app;
     if (result.stamp !== op.stamp || app?.id !== op.app.id || (op.app.pid && op.app.pid !== app.pid)) throw windowChanged();
@@ -397,6 +398,7 @@ export class Sky {
       app: app.path || app.id,
       screenshot,
     };
+    if (desktopOperation()) await checkLogin(this);
     if (snapshot.windowRef) this.readWindows.set(state, snapshot.windowRef);
     this.checkPicture(state, screenshot);
     let read = Boolean(initialRead);
@@ -1044,7 +1046,9 @@ export class Sky {
       const state = await this.get_app_state({ app: app.id, capture: true });
       return state.screenshot;
     }
-    return this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
+    const shot = await this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
+    if (desktopOperation()) await checkLogin(this);
+    return shot;
   }
 
   checkPicture(state, picture) {

@@ -35,6 +35,7 @@ export function lockedMenu(sky, app, action) {
 export async function checkLogin(sky) {
   const op = desktopOperation();
   if (!op) return;
+  sky.refuseStopped();
   const now = await sky.backend.lockState();
   sky.refuseStopped();
   if (now.stamp !== op.stamp || now.locked !== op.locked || sky.loginStamp !== op.stamp) throw changed();

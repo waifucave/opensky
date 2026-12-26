@@ -190,6 +190,54 @@ test("a change during a card or between calls invalidates window and menu number
   });
 });
 
+test("a second session's read of the same app means the first session must read its menus again", () =>
+  using({ backend: lockedMac(), person: () => "always" }, async (mcp) => {
+    const n = menuNumber(await mcp.js("const a = await cua.getApp('Notes')"));
+    const other = menuNumber(await mcp.js("const b = await cua.getApp('Notes')", { session: "s2" }));
+    assert.match((await mcp.js("await a.click(" + n + ")")).text, /Another session/);
+    assert.equal(mcp.events("menu").length, 0);
+    assert.equal((await mcp.js("await b.click(" + other + ")", { session: "s2" })).error, false);
+    assert.equal(mcp.events("menu").length, 1);
+    assert.equal(latestQuestion(mcp).session, "s2");
+  }));
+
+test("Stop reaches an in-flight locked read and no following menu press is sent", { timeout: 5000 }, async () => {
+  const backend = lockedMac();
+  let started, finish, stopped = false;
+  const entered = new Promise((resolve) => { started = resolve; });
+  backend.lockedState = () => new Promise((resolve) => { finish = resolve; started(); });
+  backend.stopActs = async () => { stopped = true; finish({}); };
+  await using({ backend, person: () => "always" }, async (mcp) => {
+    mcp.send({ jsonrpc: "2.0", id: 43000, method: "tools/call", params: {
+      name: "js", _meta: { "moss/session": "s1" }, arguments: { code: "const a = await cua.getApp('Notes'); await a.click(0)" },
+    } });
+    await entered;
+    mcp.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 43000 } });
+    const next = await mcp.js("nodeRepl.write(typeof a)");
+    assert.equal(stopped, true);
+    assert.match(next.text, /undefined$/);
+    assert.equal(mcp.events("menu").length, 0);
+  });
+});
+
+test("no ordinary tree is returned if the Mac locks during a read", async () => {
+  const backend = lockedMac();
+  backend.login = { locked: false, stamp: "open" };
+  const tree = backend.tree;
+  backend.tree = async (...args) => {
+    const result = await tree(...args);
+    backend.login = { locked: true, stamp: "one" };
+    return result;
+  };
+  await using({ backend, person: () => "always" }, async (mcp) => {
+    const row = await mcp.js("await cua.getApp('Notes')");
+    assert.equal(row.error, true);
+    assert.match(row.text, /lock state changed/);
+    assert.doesNotMatch(row.text, /alpha beta/);
+    menuNumber(await mcp.js("await cua.getApp('Notes')"));
+  });
+});
+
 test("Codex keeps its ordinary app path and does not ask about the lock", async () => {
   const backend = lockedMac();
   let probes = 0;

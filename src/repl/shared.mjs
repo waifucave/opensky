@@ -102,6 +102,9 @@ export function sharedResources() {
           sky.previousTextRead.delete(id);
           sky.trees.delete(id);
           sky.clickedFocus.delete(id);
+          // With no previous list left to compare, a changed target cannot be
+          // distinguished from the one this session last saw stay still.
+          sky.unanswered.delete(id);
         }
         if (op.read) published.set(id, Symbol("incomplete read"));
         else if (writing) published.set(id, call.owner);

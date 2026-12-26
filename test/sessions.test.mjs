@@ -362,3 +362,23 @@ test("an expired input stops only its own id on its original wire after another 
     assert.equal(await active, "finished");
   }
 });
+
+test("taking an app back starts a fresh observation even when the previous list was discarded", options, async () => {
+  const backend = createMemoryBackend();
+  const observations = [];
+  backend.click = async ({ look, quiet }) => {
+    observations.push([calls.getStore().session, look, quiet]);
+    return look ? { changed: false, quiet: "same-target" } : {};
+  };
+  await using(async ({ js }) => {
+    const click = "await app.click([10,10])";
+    assert.equal((await js("A", "const app = await cua.getApp('Notes'); " + click)).failed, false);
+    assert.equal((await js("A", "await app.getAXState(); " + click)).failed, false);
+    assert.equal((await js("B", "const app = await cua.getApp('Notes'); await app.setValue(1,'changed')")).failed, false);
+    assert.match((await js("A", click)).text, /Another session/);
+    const fresh = await js("A", "await app.getAXState(); " + click);
+    assert.match(fresh.text, /changed/);
+    assert.equal(fresh.images, 0);
+    assert.deepEqual(observations, [["A", true, undefined], ["A", false, "same-target"], ["A", true, undefined]]);
+  }, { backend });
+});

@@ -99,6 +99,12 @@ namespace OpenSky {
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT track);
     [DllImport("user32.dll")] public static extern IntPtr GetMessageExtraInfo();
+    public delegate IntPtr MouseHook(int code, IntPtr message, IntPtr data);
+    [StructLayout(LayoutKind.Sequential)] public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public IntPtr dwExtraInfo; }
+    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int kind, MouseHook hook, IntPtr module, uint thread);
+    [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr monitor, int kind, out uint x, out uint y);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr ShellExecute(IntPtr owner, string verb, string file, string args, string folder, int show);
@@ -195,6 +201,32 @@ namespace OpenSky {
     /// An act is about to look up or press these places: the pill is off them when this returns.
     public static void StandClear(params double[][] places) {
       if (thread != null) OnThread(() => { if (!shown) return; points = places; var before = at; Place(); if (at != before) Draw(); });
+    }
+
+    // While the driver holds a mouse button, Windows gives every press to the window that button went down on, the person's press on Stop too. For that long
+    // the pill's thread listens to the mouse itself.
+    static IntPtr hook;
+    static bool hooked;
+    static readonly Native.MouseHook onMouse = OnMouse;
+    public static void Holding(bool held) {
+      if (thread == null) return;
+      OnThread(() => {
+        if (held && shown && hook == IntPtr.Zero) hook = Native.SetWindowsHookEx(14, onMouse, Native.GetModuleHandle(null), 0);
+        else if (!held && hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+      });
+    }
+    static IntPtr OnMouse(int code, IntPtr message, IntPtr data) {
+      if (code == 0 && (message.ToInt32() == 0x201 || message.ToInt32() == 0x202)) {
+        var mouse = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(data, typeof(Native.MSLLHOOKSTRUCT));
+        if (mouse.dwExtraInfo != OwnMark) {
+          Native.RECT r;
+          if (message.ToInt32() == 0x201) {
+            hooked = shown && Native.GetWindowRect(stop.Handle, out r) && mouse.pt.X >= r.Left && mouse.pt.X < r.Right && mouse.pt.Y >= r.Top && mouse.pt.Y < r.Bottom;
+            if (hooked) { thread.BeginInvoke(new Action(Press)); return new IntPtr(1); }
+          } else if (hooked) { hooked = false; return new IntPtr(1); }
+        }
+      }
+      return Native.CallNextHookEx(hook, code, message, data);
     }
 
     static void Tick() {
@@ -901,15 +933,19 @@ namespace OpenSky {
       Pill.StandClear(new[] { x, y });
       MoveTo(x, y); Thread.Sleep(30);
       PressKeys(message, () => {
-        for (int i = 0; i < count && !Stopped(); i++) { Send(Mouse(down, 0)); Hold(Math.Max(15, hold)); Send(Mouse(up, 0)); if (i + 1 < count) Thread.Sleep(40); }
+        Pill.Holding(true);
+        try { for (int i = 0; i < count && !Stopped(); i++) { Send(Mouse(down, 0)); Hold(Math.Max(15, hold)); Send(Mouse(up, 0)); if (i + 1 < count) Thread.Sleep(40); } } finally { Pill.Holding(false); }
       });
     }
 
     static void DragReal(double x, double y, double toX, double toY) {
       Pill.StandClear(new[] { x, y }, new[] { toX, toY });
       MoveTo(x, y); Thread.Sleep(50); Send(Mouse(0x0002, 0)); Thread.Sleep(100);
-      for (int step = 1; step <= 16; step++) { MoveTo(x + (toX - x) * step / 16, y + (toY - y) * step / 16); Thread.Sleep(12); }
-      Thread.Sleep(100); Send(Mouse(0x0004, 0));
+      Pill.Holding(true);
+      try {
+        for (int step = 1; step <= 16; step++) { MoveTo(x + (toX - x) * step / 16, y + (toY - y) * step / 16); Thread.Sleep(12); }
+        Thread.Sleep(100);
+      } finally { Send(Mouse(0x0004, 0)); Pill.Holding(false); }
     }
 
     static void WheelReal(double x, double y, string direction, double pages) {

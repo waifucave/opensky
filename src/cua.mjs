@@ -634,7 +634,9 @@ export function createDispatch(sky, hooks = {}) {
         if (view.revision !== revision) throw new Error("The view changed. Look again.");
         const shot = await sky.screen_picture({ display: payload.display, area, lock, legacy: !moss, leaveOut: own.window ? [own.window] : [] }, view);
         const image = await readShot(shot);
-        const { id, caption } = shot.publish();
+        const { id, caption: own } = shot.publish();
+        // Where the system can't leave OpenSky's sign out of a picture: where it stands, and how to see what is under it.
+        const caption = shot.sign ? `${own ?? ""}Your own sign covers [${shot.sign}]. To see under it, move the pointer there and look again.\n` : own;
         hooks.usesScreen?.(session, sky.screenDisplay);
         const emits = caption ? [{ type: "text", text: caption }, { type: "image", ...image }] : [{ type: "image", ...image }];
         return { value: caption ? { ...image, view: id, caption } : image, emits: payload.emit === false ? [] : emits };

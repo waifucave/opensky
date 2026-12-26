@@ -2,7 +2,8 @@
 // so a GitHub-hosted runner only, never someone's screen.
 //   node scripts/pill/run.mjs <folder>
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { DriverClient } from "../../src/backends/driver-client.mjs";
 
@@ -34,6 +35,7 @@ try {
   let numbers = (await helper.request("pill", { ...MAPLE, seconds: 60 })).windows;
   await sleep(600);
   console.log(`pill: its windows ${JSON.stringify(numbers)}`);
+  helper.child?.on("exit", (code, signal) => console.log(`pill: the helper ended (${code}, ${signal})`));
   const where = () => { const all = JSON.parse(person("windows", ...numbers)); return { words: all.find((one) => one.number === numbers[0]), stop: all.find((one) => one.number === numbers[1]) }; };
   const middle = (one) => [Math.round(one.x + one.width / 2), Math.round(one.y + one.height / 2)];
   const home = where();
@@ -123,6 +125,16 @@ try {
 } finally {
   await helper.close();
   stage.kill();
+}
+// What the system wrote down of a helper that crashed: the thread that did.
+const reports = path.join(homedir(), "Library/Logs/DiagnosticReports");
+if (problems.length > 0) {
+  await sleep(4000);
+  for (const name of existsSync(reports) ? readdirSync(reports).filter((one) => /^opensky-helper.*\.ips$/.test(one)) : []) {
+    const report = JSON.parse(readFileSync(path.join(reports, name), "utf8").split("\n").slice(1).join("\n"));
+    const thread = report.threads?.find((one) => one.triggered);
+    console.log(`pill: crash ${JSON.stringify(report.exception)} ${JSON.stringify(report.asi ?? {})}\n${(thread?.frames ?? []).slice(0, 30).map((one) => `  ${report.usedImages?.[one.imageIndex]?.name} ${one.symbol ?? one.imageOffset}`).join("\n")}`);
+  }
 }
 console.log(problems.length === 0 ? "pill: all right" : `pill: ${problems.length} problem(s)`);
 process.exit(problems.length === 0 ? 0 : 1);

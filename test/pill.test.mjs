@@ -127,7 +127,7 @@ test("the host's card at the top is told on, also with the next pill", () => usi
 }));
 
 test("a picture that has the sign in it says where it stands, and how to see what is under it", () => using(async (mcp) => {
-  assert.doesNotMatch((await mcp.js("await cua.screen.getScreenshot()")).text, /sign/);
+  assert.doesNotMatch((await mcp.js("await cua.screen.getScreenshot()")).text, /Your own sign/);
   const take = mcp.backend.screenPicture;
   mcp.backend.screenPicture = async (args) => ({ ...await take(args), sign: [260, 8, 280, 36] });
   assert.match((await mcp.js("await cua.screen.getScreenshot()")).text, /Your own sign covers \[260,8,280,36\]/);

@@ -174,14 +174,15 @@ for (const [where, file, how] of [["behind", "e", "attached"], ["front", "d", "a
     }
     const person = saw();
     await pause(2500);
-    const moved = new RegExp(`white pawn, ${file}4`).test(await board());
+    // Black may have taken it since: what counts is that it left its square.
+    const later = await board(), moved = /standard window/.test(later) && !new RegExp(`white pawn, ${file}2\\b`).test(later);
     try { const shot = await sky.captureFresh("Chess"); writeFileSync(path.join(out, `chess-${file}.png`), readFileSync(fileURLToPath(shot.url))); } catch (error) { console.log(`no picture of Chess: ${error.message}`); }
-    Object.assign(row, { From: a.map(Math.round).join(), To: b.map(Math.round).join(), "The pawn stands there": moved ? "yes" : "no", "The agent is told": words.slice(0, 60) || "nothing", "The person's window": person });
+    Object.assign(row, { From: a.map(Math.round).join(), To: b.map(Math.round).join(), "The pawn moved": moved ? "yes" : "no", "The agent is told": words.slice(0, 60) || "nothing", "The person's window": person });
     if (where === "behind" && person !== "nothing") wrong.push(`the person's window noticed the drag in Chess: ${person}`);
     if (how === "attached" ? !moved && !words : !moved) wrong.push(`Chess, ${where}, ${how}: the pawn did not move${how === "attached" ? ", and the agent was not told" : ""}`);
-  } catch (error) { row["The pawn stands there"] = `not tried: ${error.message.slice(0, 300)}`; wrong.push(`Chess, ${where}, ${how}: not tried`); }
+  } catch (error) { row["The pawn moved"] = `not tried: ${error.message.slice(0, 300)}`; wrong.push(`Chess, ${where}, ${how}: not tried`); }
 }
-print("Chess: a pawn two squares forward", ["Where", "Move", "How", "From", "To", "The pawn stands there", "The agent is told", "The person's window"], chess);
+print("Chess: a pawn two squares forward", ["Where", "Move", "How", "From", "To", "The pawn moved", "The agent is told", "The person's window"], chess);
 spawnSync("pkill", ["-9", "-x", "Chess"], { timeout: 10000 });
 
 // Ordinary apps with something they draw themselves: text selected by a drag in TextEdit, and a page that is one canvas, in two browsers.
@@ -192,7 +193,9 @@ const page = path.join(out, "canvas.html");
 writeFileSync(page, `<!doctype html><title>canvas 0</title><style>body{margin:0}</style><canvas id=c width=1600 height=1200></canvas><script>let n=0;const g=c.getContext("2d");const draw=()=>{g.fillStyle=n%2?"teal":"navy";g.fillRect(0,0,1600,1200)};draw();c.onclick=(e)=>{n++;document.title="canvas "+n+" trusted "+e.isTrusted;draw()}</script>`);
 for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrome", page]]) {
   console.log(`opening ${name}`);
-  spawnSync("open", ["-g", "-a", name, file], { timeout: 60000 });
+  // Chrome by its own program: through `open` macOS first asks about it on a fresh machine.
+  if (name === "Google Chrome") spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [`--user-data-dir=${path.join(out, "chrome")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`], { stdio: "ignore" }).on("error", (error) => console.log(error.message));
+  else spawnSync("open", ["-g", "-a", name, file], { timeout: 60000 });
   await pause(name === "TextEdit" ? 4000 : 12000);
   for (const where of ["behind", "front"]) {
     try {
@@ -204,7 +207,8 @@ for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrom
       const count = (text) => Number(/canvas (\d+)/.exec(text)?.[1] ?? -1);
       let got, words;
       if (name === "TextEdit") {
-        const n = /text entry area[^\n]*bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(list).map(Number);
+        const n = /text entry area[^]*?bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(list)?.map(Number);
+        if (!n) throw new Error(`no text in the list: ${list.replace(/\s+/g, " ")}`);
         words = said(await act(name, "drag", { from_x: n[1] + 8, from_y: n[2] + 8, to_x: n[1] + 120, to_y: n[2] + 8 }));
         await pause(500);
         got = /selected[^\n]*alpha|alpha[^\n]*selected/i.exec(await read())?.[0]?.slice(0, 80) ?? "nothing selected";

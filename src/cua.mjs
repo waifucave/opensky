@@ -5,7 +5,7 @@ import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND
 import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
 import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
-import { checkLogin, desktopCall, desktopOperation, lockedMenu, lockedRefusal } from "./locked-apps.mjs";
+import { checkLogin, desktopCall, desktopOperation, lockedMenu, lockedNotAllowed, lockedRefusal } from "./locked-apps.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
@@ -102,9 +102,7 @@ export function createDispatch(sky, hooks = {}) {
       try {
         await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known), also: otherWays(known), locked });
       } catch (error) {
-        if (op?.locked && error.code === "access_refused") {
-          throw new Error("The host did not allow this action while the Mac is locked. Nothing was done.");
-        }
+        if (op?.locked && error.code === "access_refused") throw lockedNotAllowed();
         throw error;
       }
       sky.refuseStopped();

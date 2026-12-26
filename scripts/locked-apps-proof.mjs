@@ -69,7 +69,7 @@ try {
   console.log("Locked with the display on");
   commands.length = 0;
   answer = "refuse";
-  await assert.rejects(app("getAXStateAndScreenshot"), /host did not allow/);
+  await assert.rejects(app("getAXStateAndScreenshot"), /this isn't allowed while it is\. Nothing was done/);
   marked("get_app_state");
   assert.ok(!commands.includes("locked_app_state"));
   answer = "allow";

@@ -8,6 +8,8 @@ export const desktopOperation = () => operations.getStore();
 
 const changed = () => new SkyError("lock_changed", "The Mac's lock state changed. Read the app again before acting.");
 export const lockedRefusal = () => new SkyError("screen_locked", "The Mac is locked. Only app pictures, menus and opening an app are available until the person unlocks it.");
+/** The host said no to this one while the Mac is locked. Not every app and act is refused then, so it says what goes on and what to ask for. */
+export const lockedNotAllowed = () => new Error("The Mac is locked, and this isn't allowed while it is. Nothing was done. Until it is unlocked you can still look at an app that is allowed then (its window's picture and its menus), press an item in its menus and open it; nothing inside a window can be read, clicked or typed in. For anything else, ask the person to unlock the Mac.");
 
 export async function desktopCall(sky, name, args, invoke) {
   const relevant = name === "getApp" || name === "screen" || (name === "app" && args.method !== "approve")

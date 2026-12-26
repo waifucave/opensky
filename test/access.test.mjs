@@ -293,7 +293,7 @@ test("other acts are asked unmarked and refused while locked, including a point,
 
 test("refusal, read-only, off-limits and hosts without app access still decide before any locked operation", async () => {
   await using({ backend: lockedMac(), person: () => "refuse" }, async (mcp) => {
-    assert.match((await mcp.js("await cua.getApp('Notes')")).text, /host did not allow.*Mac is locked.*Nothing was done/);
+    assert.match((await mcp.js("await cua.getApp('Notes')")).text, /Mac is locked, and this isn't allowed while it is\. Nothing was done\. .*can still look at an app that is allowed then.*ask the person to unlock the Mac\.$/);
     assert.equal(mcp.backend.events.length, 0);
     mcp.backend.configure("Notes", { id: "com.waifucave.moss" });
     assert.match((await mcp.js("await cua.getApp('Notes')")).text, /off limits/);
@@ -301,7 +301,7 @@ test("refusal, read-only, off-limits and hosts without app access still decide b
   });
   await using({ backend: lockedMac(), person: () => "always", readOnly: () => true }, async (mcp) => {
     const n = menuNumber(await mcp.js("const a = await cua.getApp('Notes')"));
-    assert.match((await mcp.js("await a.click(" + n + ")")).text, /host did not allow/);
+    assert.match((await mcp.js("await a.click(" + n + ")")).text, /this isn't allowed while it is\. Nothing was done/);
     assert.equal(mcp.events("menu").length, 0);
   });
   await using({ backend: lockedMac(), capabilities: {} }, async (mcp) => {

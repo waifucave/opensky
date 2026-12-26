@@ -110,6 +110,14 @@ The session remembers geometry for its last 50 pictures through changes or reset
 
 Locks require a named `_meta["moss/session"]`. A changed display, runtime reset (including Stop or timeout), lost screen permission or end of screen use drops the lock. The next picture reports that. A host ending screen use should send the MCP notification `notifications/opensky/screen-ended` with `params: { "_meta": { "moss/session": "<session>" } }`. OpenSky cannot observe a host-only end of use without that signal. A new session never inherits a lock.
 
+While the screen is used, on a Mac, OpenSky shows a small sign at the top of it: who is using the computer, and a Stop. It stays until the use is over, 30 seconds after the last act at most. It is in no picture, moves off the place an act is for, and takes no focus. The person's press on Stop ends the running call at once, and nothing more is done for that session until its host says that the use is over (for a host that takes no word of the press, for 30 seconds). Windows and Linux show no sign yet.
+
+A host that starts OpenSky with `--host moss` can say more:
+
+- with each call, who makes it: `_meta["opensky/who"]: { "name": "Maple", "color": "#D15F0C" }`, and `darkColor` where the colour is another one in dark. Without it the sign says OpenSky.
+- `notifications/opensky/screen-card` with `params: { "card": { "x": 0, "y": 0, "width": 0, "height": 0 } }` where the host shows something of its own at the top of the screen, and `{ "card": null }` once it is gone: the sign goes below it.
+- `stopped: true` beside its other words in `opensky/access`: then it hears `notifications/opensky/screen-stopped` when the person pressed Stop.
+
 In an attached app too, an act waits and then gives up while the person is using the mouse or keyboard in that same app. Reading goes on.
 
 Password fields are never read or typed into, in an attached app or in the foreground, on any system.

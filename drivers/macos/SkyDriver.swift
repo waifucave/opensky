@@ -91,6 +91,13 @@ func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = ni
     fflush(stdout)
 }
 
+/// Something the client didn't ask for: a line with no id.
+func tell(_ event: String) {
+    guard outputFd >= 0, var data = try? JSONSerialization.data(withJSONObject: ["event": event]) else { return }
+    data.append(0x0A)
+    _ = writeAll(outputFd, data)
+}
+
 func fail(_ code: String, _ message: String) throws -> Never {
     throw DriverError(code: code, message: message)
 }
@@ -1761,6 +1768,7 @@ func pump(_ seconds: Double) {
     if seconds <= 0 { return }
     if Thread.isMainThread {
         spanned(.wait) { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(seconds)) }
+        pill.hearThePerson()
     } else {
         usleep(useconds_t(min(seconds, 2) * 1_000_000))
     }
@@ -1773,6 +1781,8 @@ final class StoppedActs {
     private var ids = Set<Int>()
     /// The request that is being carried out (main thread).
     var current: Int?
+    /// It is one with the person's own mouse and keyboard.
+    var onScreen = false
 
     func note(_ line: String) {
         guard line.contains("\"stop_act\""), let data = line.data(using: .utf8),
@@ -1784,6 +1794,14 @@ final class StoppedActs {
     func forget(_ over: [Int]) {
         lock.lock()
         ids.subtract(over)
+        lock.unlock()
+    }
+    /// The person pressed Stop on the screen: the act on the screen that is being carried out ends here, before its client has heard of it. Another session's
+    /// act in an app of its own goes on.
+    func stopCurrent() {
+        guard let current, onScreen else { return }
+        lock.lock()
+        ids.insert(current)
         lock.unlock()
     }
     var now: Bool {
@@ -4611,7 +4629,7 @@ func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect
     if windowOnly {
         filter = SCContentFilter(display: display, including: [window])
     } else {
-        filter = SCContentFilter(display: display, excludingWindows: [])
+        filter = SCContentFilter(display: display, excludingWindows: await pillWindows())
     }
     let config = SCStreamConfiguration()
     config.preservesAspectRatio = true
@@ -5219,6 +5237,19 @@ func runSelfTest() -> Bool {
     check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
     check("the helper's own click is not the person", !personIsActive(sinceAny: 0.3, sinceOwn: 0.3))
     check("a person who moves after the helper's click is active", personIsActive(sinceAny: 0.1, sinceOwn: 0.6))
+    let wide = CGRect(x: 0, y: 0, width: 1512, height: 982), pillSize = CGSize(width: 275, height: 36)
+    let home = pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [])
+    check("the pill is at the top centre", home == CGRect(x: 619, y: 41, width: 275, height: 36))
+    check("the pill goes below the host's card", pillPlace(display: wide, top: 41, size: pillSize, card: CGRect(x: 556, y: 0, width: 400, height: 180), points: []).minY == 188)
+    check("a card elsewhere moves nothing", pillPlace(display: wide, top: 41, size: pillSize, card: CGRect(x: 0, y: 0, width: 300, height: 180), points: []) == home)
+    let under = CGPoint(x: 850, y: 60)
+    check("the pill stands off an act's place", !pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [under]).contains(under))
+    check("the pill stays for an act elsewhere", pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [CGPoint(x: 700, y: 500)]) == home)
+    for color in ["#A97715", "#EC421E", "#1981E7", "#2E906A", "#8B68EE", "#198E97", "#708A27", "#BE54CE", "#D15F0C", "#5F70E2", "#141414", "#FAFAFA", "#1767D2", "#FFFF00", "nothing"] {
+        let (ground, ink) = pillColors(color)
+        let one = luminance(ground), other = luminance(ink.usingColorSpace(.sRGB)!)
+        check("the pill's words are read on \(color)", (max(one, other) + 0.05) / (min(one, other) + 0.05) >= 4.5)
+    }
     stoppedActs.current = 7
     let heldFrom = ProcessInfo.processInfo.systemUptime
     hold(0.12)
@@ -6588,6 +6619,380 @@ func setOverlay(_ active: Bool) {
     overlayPanel?.orderFrontRegardless()
 }
 
+// MARK: - The pill: who is using this computer
+
+/// Who the pill names, and in what colour. The host hands over both; without them it is OpenSky, in blue.
+struct PillWho {
+    var name = "OpenSky"
+    var color = "#1767D2"
+    /// The colour where the system is dark, when it is another one.
+    var darkColor: String?
+}
+
+func pillColor(_ hex: String) -> NSColor? {
+    let digits = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+    guard digits.count == 6, let value = UInt32(digits, radix: 16) else { return nil }
+    return NSColor(srgbRed: CGFloat(value >> 16 & 255) / 255, green: CGFloat(value >> 8 & 255) / 255, blue: CGFloat(value & 255) / 255, alpha: 1)
+}
+
+func luminance(_ color: NSColor) -> Double {
+    func part(_ value: CGFloat) -> Double { value <= 0.04045 ? Double(value) / 12.92 : pow((Double(value) + 0.055) / 1.055, 2.4) }
+    return 0.2126 * part(color.redComponent) + 0.7152 * part(color.greenComponent) + 0.0722 * part(color.blueComponent)
+}
+
+/// The pill's ground and its words: white words, on the colour made as much darker as they need to be read (4.5 to 1), or dark words on a colour
+/// that is nearly white.
+func pillColors(_ hex: String) -> (ground: NSColor, words: NSColor) {
+    let given = pillColor(hex) ?? pillColor(PillWho().color)!
+    if luminance(given) > 0.7 { return (given, NSColor(white: 0.08, alpha: 1)) }
+    var ground = given
+    var keep: CGFloat = 1
+    while 1.05 / (luminance(ground) + 0.05) < 4.5, keep > 0 {
+        keep -= 0.02
+        ground = NSColor(srgbRed: given.redComponent * keep, green: given.greenComponent * keep, blue: given.blueComponent * keep, alpha: 1)
+    }
+    return (ground, .white)
+}
+
+/// "Maple using your computer" and its Stop, with the shadow they cast.
+final class PillView: NSView {
+    static let height: CGFloat = 36
+    /// Room for the shadow on every side.
+    static let around: CGFloat = 24
+    static let widestName: CGFloat = 240
+    static let stopInset: CGFloat = 4
+    static let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+    var who = PillWho() { didSet { needsDisplay = true } }
+    var dark = false { didSet { needsDisplay = true } }
+    var pointerOnStop = false { didSet { needsDisplay = true } }
+
+    private static func words(_ text: String, _ color: NSColor) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
+    }
+
+    private static func width(_ text: String) -> CGFloat { ceil(words(text, .white).size().width) }
+    /// The name, cut where a very long one would make the pill too wide.
+    private var name: String {
+        guard Self.width(who.name) > Self.widestName else { return who.name }
+        var kept = who.name
+        while !kept.isEmpty, Self.width(kept + "…") > Self.widestName { kept.removeLast() }
+        return kept.trimmingCharacters(in: .whitespaces) + "…"
+    }
+    private static let restWidth = width(" using your computer")
+    private static let stopWidth = 12 + 10 + 7 + width("Stop") + 12
+
+    /// The whole pill's size, without its shadow.
+    var pillSize: NSSize { NSSize(width: 16 + Self.width(name) + Self.restWidth + 14 + Self.stopWidth + Self.stopInset, height: Self.height) }
+    var sizeWithShadow: NSSize { NSSize(width: pillSize.width + 2 * Self.around, height: pillSize.height + 2 * Self.around) }
+    /// Where Stop is, in this view.
+    var stopFrame: NSRect {
+        NSRect(x: Self.around + pillSize.width - Self.stopInset - Self.stopWidth, y: Self.around + Self.stopInset, width: Self.stopWidth, height: Self.height - 2 * Self.stopInset)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let colors = pillColors(dark ? who.darkColor ?? who.color : who.color)
+        let body = NSRect(origin: NSPoint(x: Self.around, y: Self.around), size: pillSize)
+        let shape = NSBezierPath(roundedRect: body, xRadius: Self.height / 2, yRadius: Self.height / 2)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor(white: 0, alpha: dark ? 0.5 : 0.28)
+        shadow.shadowBlurRadius = 14
+        shadow.shadowOffset = NSSize(width: 0, height: -4)
+        shadow.set()
+        colors.ground.setFill()
+        shape.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        // A fine line keeps a dark pill apart from a dark ground.
+        colors.words.withAlphaComponent(0.16).setStroke()
+        let line = NSBezierPath(roundedRect: body.insetBy(dx: 0.5, dy: 0.5), xRadius: Self.height / 2 - 0.5, yRadius: Self.height / 2 - 0.5)
+        line.lineWidth = 1
+        line.stroke()
+
+        // The letters' own middle (half their capitals' height) lies on the pill's.
+        let baseline = body.midY - Self.font.capHeight / 2
+        func put(_ text: String, x: CGFloat, width: CGFloat) {
+            let lineHeight = ceil(Self.font.ascender - Self.font.descender + Self.font.leading)
+            Self.words(text, colors.words).draw(with: NSRect(x: x, y: baseline + Self.font.descender, width: width, height: lineHeight), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+        put(name, x: body.minX + 16, width: Self.width(name) + 1)
+        put(" using your computer", x: body.minX + 16 + Self.width(name), width: Self.restWidth + 1)
+
+        let stop = stopFrame
+        // Towards black, so that white words on it are read even better than on the pill; on a pill that is nearly black itself, towards white.
+        NSColor(white: luminance(colors.ground) < 0.03 ? 1 : 0, alpha: pointerOnStop ? 0.34 : 0.18).setFill()
+        NSBezierPath(roundedRect: stop, xRadius: stop.height / 2, yRadius: stop.height / 2).fill()
+        colors.words.setFill()
+        NSBezierPath(roundedRect: NSRect(x: stop.minX + 12, y: stop.midY - 5, width: 10, height: 10), xRadius: 2.5, yRadius: 2.5).fill()
+        put("Stop", x: stop.minX + 12 + 10 + 7, width: Self.stopWidth)
+    }
+}
+
+/// Where the pill stands, in the screen's own points (y goes down): at the top centre, `top` below the display's edge, or below the host's card that is
+/// open there. Where an act is about to press, it stands aside.
+func pillPlace(display: CGRect, top: CGFloat, size: CGSize, card: CGRect?, points: [CGPoint]) -> CGRect {
+    var home = CGRect(x: (display.midX - size.width / 2).rounded(), y: display.minY + top, width: size.width, height: size.height)
+    if let card, home.insetBy(dx: -8, dy: -8).intersects(card) { home.origin.y = card.maxY + 8 }
+    var left = home, right = home, below = home
+    left.origin.x = display.minX + 16
+    right.origin.x = display.maxX - 16 - size.width
+    below.origin.y += 120
+    return [home, left, right, below].first { place in !points.contains { place.insetBy(dx: -12, dy: -12).contains($0) } } ?? below
+}
+
+/// Whether the app in front fills its screen the macOS way, with its own bar at the top.
+func frontIsFullScreen() -> Bool {
+    guard let app = NSWorkspace.shared.frontmostApplication, let window = focusedWindow(elementApp(app)) else { return false }
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &value) == .success && (value as? Bool) == true
+}
+
+/// The pill's Stop, which takes the pointer where the pill's words let it through.
+final class StopView: NSView {
+    let pill: PillView
+    var pressed: () -> Void = {}
+    private var down = false
+
+    init(_ pill: PillView) {
+        self.pill = pill
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Stop")
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        // Only Stop itself: outside of its round ends the pill below shows.
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).addClip()
+        context.translateBy(x: -pill.stopFrame.minX, y: -pill.stopFrame.minY)
+        pill.draw(pill.bounds)
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityPerformPress() -> Bool { pressed(); return true }
+    override func updateTrackingAreas() {
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+        super.updateTrackingAreas()
+    }
+    private func point(_ over: Bool) {
+        pill.pointerOnStop = over
+        needsDisplay = true
+    }
+    override func mouseEntered(with event: NSEvent) { point(true) }
+    override func mouseExited(with event: NSEvent) { point(false) }
+
+    /// A press this helper sent itself is the agent's, not the person's.
+    private func isThePersons(_ event: NSEvent) -> Bool { event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) }
+    override func mouseDown(with event: NSEvent) { down = isThePersons(event) }
+    override func mouseUp(with event: NSEvent) {
+        defer { down = false }
+        if down, isThePersons(event), bounds.contains(convert(event.locationInWindow, from: nil)) { pressed() }
+    }
+}
+
+/// A panel that stays where it is put: its shadow may lie over the menu bar, and macOS would push the whole window down for that.
+final class PillPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+/// The pill on the screen the agent works on. Its words let every click through; its Stop doesn't. It never takes the focus, and it is in no picture.
+final class Pill {
+    private let view = PillView(frame: .zero)
+    private lazy var stopView = StopView(view)
+    private var words: NSPanel?
+    private var stop: NSPanel?
+    private var display: CGDirectDisplayID?
+    private var card: CGRect?
+    private var points: [CGPoint] = []
+    private var until: TimeInterval = 0
+    private var ticks: Timer?
+    /// The person pressed Stop and the client hasn't said that it heard so: until then nothing is done on the screen.
+    private(set) var stopped = false
+    private(set) var shown = false
+
+    /// The two windows' numbers, for a picture to leave them out.
+    var numbers: [Int] { shown || (words?.isVisible ?? false) ? [words, stop].compactMap { $0?.windowNumber } : [] }
+
+    private func panel(_ content: NSView, letsThrough: Bool) -> NSPanel {
+        let panel = PillPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = "\(helperName): Stop"
+        panel.isFloatingPanel = true
+        // Over every app's windows, under the menu bar and what opens from it.
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.ignoresMouseEvents = letsThrough
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.contentView = content
+        return panel
+    }
+
+    private var screen: NSScreen? {
+        NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display } ?? NSScreen.screens.first
+    }
+
+    /// Puts both windows where they belong now; says whether they moved.
+    @discardableResult
+    private func place() -> Bool {
+        guard let words, let stop, let screen, let main = NSScreen.screens.first else { return false }
+        let bounds = CGRect(x: screen.frame.minX, y: main.frame.maxY - screen.frame.maxY, width: screen.frame.width, height: screen.frame.height)
+        let bar = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
+        let at = pillPlace(display: bounds, top: bar + (frontIsFullScreen() ? 60 : 8), size: view.pillSize, card: card, points: points)
+        let whole = NSRect(x: at.minX - PillView.around, y: main.frame.maxY - at.maxY - PillView.around, width: view.sizeWithShadow.width, height: view.sizeWithShadow.height)
+        guard whole != words.frame else { return false }
+        view.setFrameSize(whole.size)
+        words.setFrame(whole, display: true)
+        let part = view.stopFrame
+        stop.setFrame(NSRect(x: whole.minX + part.minX, y: whole.minY + part.minY, width: part.width, height: part.height), display: true)
+        stopView.updateTrackingAreas()
+        return true
+    }
+
+    func show(_ who: PillWho, seconds: Double, on display: CGDirectDisplayID?, card: CGRect?) {
+        if words == nil {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            NSApplication.shared.finishLaunching()
+            words = panel(view, letsThrough: true)
+            stop = panel(stopView, letsThrough: false)
+            stopView.pressed = { [weak self] in self?.press() }
+        }
+        view.who = who
+        view.dark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        stopView.needsDisplay = true
+        self.card = card
+        if let display { self.display = display }
+        until = ProcessInfo.processInfo.systemUptime + seconds
+        place()
+        if ticks == nil {
+            let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(timer, forMode: .common)
+            ticks = timer
+        }
+        guard !shown else { return }
+        shown = true
+        for window in [words, stop].compactMap({ $0 }) {
+            window.alphaValue = 0
+            window.orderFrontRegardless()
+        }
+        fade(to: 1)
+    }
+
+    /// The host's card opened or closed.
+    func cardIs(_ rect: CGRect?) {
+        card = rect
+        if shown { place() }
+    }
+
+    private func fade(to alpha: CGFloat, then: @escaping () -> Void = {}) {
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.18
+            words?.animator().alphaValue = alpha
+            stop?.animator().alphaValue = alpha
+        }, completionHandler: then)
+    }
+
+    func hide(atOnce: Bool = false) {
+        guard shown else { return }
+        shown = false
+        points = []
+        view.pointerOnStop = false
+        let away = { [weak self] in
+            guard let self, !self.shown else { return }
+            self.ticks?.invalidate()
+            self.ticks = nil
+            self.stop?.orderOut(nil)
+            self.words?.orderOut(nil)
+        }
+        // From here on nothing presses it any more, also while it fades.
+        stop?.orderOut(nil)
+        if atOnce { away() } else { fade(to: 0, then: away) }
+    }
+
+    /// An act is about to look up or press these places: the pill is off them, on the screen itself too, when this returns.
+    func standClear(of points: [CGPoint]) {
+        guard shown else { return }
+        self.points = points
+        guard place(), let stop, let main = NSScreen.screens.first else { return }
+        let wanted = CGPoint(x: stop.frame.minX, y: main.frame.maxY - stop.frame.maxY)
+        for _ in 0..<20 {
+            let record = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(stop.windowNumber)) as? [[String: Any]])?.first
+            if let now = record.flatMap({ cgBounds($0[kCGWindowBounds as String]) }), abs(now.minX - wanted.x) < 1, abs(now.minY - wanted.y) < 1 { return }
+            pump(0.01)
+        }
+    }
+
+    private func press() {
+        guard shown else { return }
+        stopped = true
+        stoppedActs.stopCurrent()
+        hide(atOnce: true)
+        tell("stop_pressed")
+    }
+
+    /// The client heard of it, or it is another client.
+    func heard() { stopped = false }
+
+    private func tick() {
+        hearThePerson()
+        if shown, ProcessInfo.processInfo.systemUptime >= until { hide() }
+    }
+
+    /// The helper's main loop is a plain run loop, so while the pill is there what the window server sends is taken here. A request may begin inside of it;
+    /// that one's own waits (`pump`) come here again, so the Stop is heard during a long act too.
+    func hearThePerson() {
+        guard ticks != nil, Thread.isMainThread else { return }
+        while let event = NSApplication.shared.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
+            NSApplication.shared.sendEvent(event)
+        }
+    }
+}
+let pill = Pill()
+
+/// A card's place as the client says it, in the screen's own points.
+func pillCard(_ value: Any?) -> CGRect? {
+    guard let place = value as? [String: Any], let x = number(place["x"]), let y = number(place["y"]), let width = number(place["width"]), let height = number(place["height"]) else { return nil }
+    return CGRect(x: x, y: y, width: width, height: height)
+}
+
+/// The windows of the pill, for a filter that wants them as ScreenCaptureKit's own.
+func pillWindows() async -> [SCWindow] {
+    let numbers = pill.numbers
+    guard !numbers.isEmpty, let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return [] }
+    return content.windows.filter { numbers.contains(Int($0.windowID)) }
+}
+
+/// OPENSKY_PILL_PICTURES=<folder>: the pill as it is drawn, at two pixels a point, with no window. The list on standard input says which:
+/// [{ file, name?, color?, darkColor?, dark?, pointer? }].
+func drawPillPictures(into folder: String) -> Bool {
+    guard let list = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [[String: Any]] else { return false }
+    for one in list {
+        let view = PillView(frame: .zero)
+        view.who = PillWho(name: one["name"] as? String ?? PillWho().name, color: one["color"] as? String ?? PillWho().color, darkColor: one["darkColor"] as? String)
+        view.dark = one["dark"] as? Bool ?? false
+        view.pointerOnStop = one["pointer"] as? Bool ?? false
+        let size = view.sizeWithShadow
+        view.setFrameSize(size)
+        guard let file = one["file"] as? String,
+              let picture = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2, bitsPerSample: 8, samplesPerPixel: 4,
+                  hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = { picture.size = size; return NSGraphicsContext(bitmapImageRep: picture) }() else { return false }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        view.draw(view.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = picture.representation(using: .png, properties: [:]) else { return false }
+        do { try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(file)) } catch { return false }
+    }
+    return true
+}
+
 // MARK: - Foreground mode: the person's own mouse and keyboard
 
 /// How long the person must have left the mouse and keyboard alone before foreground input is sent.
@@ -6693,9 +7098,10 @@ func appAt(_ point: CGPoint) -> NSRunningApplication? {
 }
 
 /// What a picture of a whole display shows: everything on it but the windows with these numbers, which the host named as its own small window over
-/// the person's screen. A number no window has now is no window.
+/// the person's screen, and the pill's. A number no window has now is no window.
 func screenFilter(_ display: SCDisplay, _ content: SCShareableContent, leavingOut numbers: [Int]) -> SCContentFilter {
-    SCContentFilter(display: display, excludingWindows: content.windows.filter { numbers.contains(Int($0.windowID)) })
+    let out = Set(numbers + pill.numbers)
+    return SCContentFilter(display: display, excludingWindows: content.windows.filter { out.contains(Int($0.windowID)) })
 }
 
 func configureScreenPicture(_ config: SCStreamConfiguration, _ place: [String: Any]) {
@@ -6826,6 +7232,7 @@ func screenInput(_ message: [String: Any]) throws {
     let onKeys = kind == "typeText" || kind == "pressKey"
     if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
     if onKeys && systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; nothing was typed.") }
+    if !onKeys { pill.standClear(of: kind == "drag" ? [point, CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)] : [point]) }
     // The answer was given for the app that was there a moment ago.
     let there = onKeys ? NSWorkspace.shared.frontmostApplication : appAt(point)
     if let expected = text(message["expect"]), there.map(appIdentifier) != expected {
@@ -6900,6 +7307,20 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
     if message["query"] != nil { keepStagedWindow() }
     switch cmd {
+    case "pill":
+        guard let name = text(message["name"]), let seconds = number(message["seconds"]), seconds > 0 else {
+            pill.hide()
+            return [:]
+        }
+        let display = number(message["display"]).map { CGDirectDisplayID($0) }
+        pill.show(PillWho(name: name, color: text(message["color"]) ?? PillWho().color, darkColor: text(message["darkColor"])), seconds: seconds, on: display, card: pillCard(message["card"]))
+        return ["windows": pill.numbers]
+    case "pill_card":
+        pill.cardIs(pillCard(message["card"]))
+        return [:]
+    case "stop_heard":
+        pill.heard()
+        return [:]
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
         return ["ok": true, "main": driverIsMainThread()]
@@ -6958,6 +7379,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["seconds": CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)]
     case "screen_app_at":
         let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
+        pill.standClear(of: [point])
         return ["app": appAt(point).map(publicApp) ?? NSNull()]
     case "screen_picture":
         return await screenPicture(message)
@@ -7326,6 +7748,8 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     do {
         lastActHow = nil
         stoppedActs.current = asked
+        stoppedActs.onScreen = cmd == "screen_input"
+        if pill.stopped, cmd == "screen_input" { try fail("stopped", "The person pressed Stop.") }
         result = try await handle(message)
         if let how = lastActHow { result?["how"] = how }
     } catch let error as DriverError {
@@ -7410,6 +7834,10 @@ if ProcessInfo.processInfo.environment["OPENSKY_SELF_TEST"] == "1" {
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
     exit(runFrameFilterSelfTest() ? 0 : 1)
+}
+
+if let folder = ProcessInfo.processInfo.environment["OPENSKY_PILL_PICTURES"] {
+    exit(drawPillPictures(into: folder) ? 0 : 1)
 }
 
 let mainLoop = CFRunLoopGetMain()
@@ -7627,6 +8055,8 @@ if let path = socketPath {
             CFRunLoopPerformBlock(mainLoop, mainMode) {
                 clientGeneration += 1
                 outputFd = -1
+                pill.hide(atOnce: true)
+                pill.heard()
                 close(client)
                 releaseTask = Task { @MainActor in
                     _ = try? await handle(["cmd": "release_keys"])
@@ -7655,4 +8085,8 @@ if let path = socketPath {
     }
 }
 traceBoot("ready")
-CFRunLoopRun()
+// AppKit stops this loop now and then while it handles an event of the pill's; the helper goes on.
+while true {
+    CFRunLoopRun()
+    usleep(1_000)
+}

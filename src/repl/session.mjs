@@ -194,6 +194,7 @@ export async function createReplSession(sky, options = {}) {
     askAside: (request) => options.askAside?.(request),
     whenFree: (who) => options.whenFree?.(who),
     acted: (session, id) => options.acted?.(session, id),
+    usesScreen: (session, display) => options.usesScreen?.(session, sky.currentCallMeta, display),
     ...(moss ? { openBrowser: options.openBrowser ?? owned.open } : {}),
   });
 
@@ -295,13 +296,13 @@ export async function createReplSession(sky, options = {}) {
   }
 
   async function evaluate(code, evalOptions = {}) {
-    if (evalOptions.signal?.aborted) return stoppedResult(0);
+    if (evalOptions.signal?.aborted) return stoppedResult(0, evalOptions.signal);
     if (closed) throw new Error("OpenSky is closing.");
     if (!worker) {
       sky.resetSession(evalOptions.meta?.["moss/session"]);
       needsDocs = true;
       await spawn();
-      if (evalOptions.signal?.aborted) return stoppedResult(0);
+      if (evalOptions.signal?.aborted) return stoppedResult(0, evalOptions.signal);
     }
     const session = evalOptions.meta?.["moss/session"];
     cell = { stopped: false, owner, session: typeof session === "string" && session ? session : null, abort: new AbortController(), writes: new Set() };
@@ -323,9 +324,10 @@ export async function createReplSession(sky, options = {}) {
     }
   }
 
-  /** What a call that was stopped ends with. Its host no longer waits for it, so this is read only by who uses the session itself. */
-  function stoppedResult(durationMs) {
-    const text = "This call was stopped.";
+  /** What a call that was stopped ends with. A host that stopped it no longer waits for it; one whose person pressed the pill's Stop does, and the
+   *  signal's reason is what its agent reads. */
+  function stoppedResult(durationMs, signal) {
+    const text = typeof signal?.reason === "string" ? signal.reason : "This call was stopped.";
     return { text, images: [], emits: [], output: [{ type: "text", text, kind: "write" }], isError: true, errorCode: "stopped", intro: null, durationMs, touched: { sequence: [], apps: [], browsers: [] } };
   }
 
@@ -378,7 +380,7 @@ export async function createReplSession(sky, options = {}) {
       worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {}, extension: options.extension !== false });
     });
     const durationMs = Date.now() - started;
-    if (timeout.stopped) return stoppedResult(durationMs);
+    if (timeout.stopped) return stoppedResult(durationMs, evalOptions.signal);
     if (timeout.timeout) {
       return {
         text: "js execution timed out; kernel reset, rerun your request",

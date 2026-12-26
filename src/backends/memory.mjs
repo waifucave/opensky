@@ -166,6 +166,18 @@ export function createMemoryBackend() {
       record("screen", { ...rest, app: app?.id ?? null });
       if (act.kind === "typeText" && target) insertText(target, act.text);
     },
+    async pill(state) {
+      record("pill", { state });
+    },
+    async pillCard(card) {
+      record("pill_card", { card });
+    },
+    onStopPressed(fn) {
+      this.pressStop = fn;
+    },
+    async stopHeard() {
+      record("stop_heard", {});
+    },
     async ensureApp(query, options = {}) {
       const app = resolve(query);
       if (!app) throw new SkyError("app_not_found", `No app matches ${query}`);

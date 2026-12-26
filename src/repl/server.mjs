@@ -8,6 +8,7 @@ import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
 import { forSystem } from "./text.mjs";
+import { CARD_NOTICE, ENDED_NOTICE, PILL_SECONDS, PRESSED_STOP, STOPPED_NOTICE, cardOf, createPill } from "../pill.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
   globalThis.__openskyLoaderRegistered = true;
@@ -81,6 +82,11 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   let takes = {};
   let elicitSeq = 0;
   const elicitWaiters = new Map();
+  const pill = createPill(sky.backend);
+  // The sessions the person stopped on the screen, and until when nothing they ask for is done: until the host says that the session's use is over, or,
+  // for a host that doesn't take the word, a while.
+  const stoppedThere = new Map();
+  const sessionOf = (message) => message.params?._meta?.["moss/session"] ?? null;
   /** The calls that run or wait in line, by request id. */
   const running = new Map();
   let ask = async () => {
@@ -105,6 +111,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     hostTakes: (kind) => takes[kind] === true,
     whenFree: (who) => watch.start(who),
     acted: (session, id) => watch.stop(session, id),
+    usesScreen: (session, meta, display) => pill.used(session ?? null, meta, display),
+    letScreenGo: (session) => pill.letGo(session ?? null),
     accessWaitMs,
   });
   let framing = "content-length";
@@ -123,6 +131,15 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   extensionLink?.onHello(noticeOf);
   extensionLink?.onRelease(() => noticeOf(null));
   sky.overlay = sky.overlay ?? { active: false };
+  sky.backend.onStopPressed?.(() => {
+    const whose = pill.pressed();
+    if (whose) {
+      stoppedThere.set(whose.session, takes.stopped ? Infinity : Date.now() + PILL_SECONDS * 1000);
+      for (const [, call] of running) if (call.session === whose.session) call.stop.abort(PRESSED_STOP);
+      if (takes.stopped) send({ jsonrpc: "2.0", method: STOPPED_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, kind: "stopped", session: whose.session } } } });
+    }
+    Promise.resolve(sky.backend.stopHeard?.()).catch(() => {});
+  });
   const send = (message) => output.write(encodeMessage(message, framing));
   function askHost(params) {
     const id = elicitSeq++;
@@ -179,12 +196,19 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     }
     if (message.method === "notifications/cancelled") {
       // The person pressed Stop, or the host gave the call up: it ends here, whatever its script is doing.
-      running.get(message.params?.requestId)?.abort();
+      running.get(message.params?.requestId)?.stop.abort();
       return;
     }
-    if (moss && message.method === "notifications/opensky/screen-ended") {
-      const owner = message.params?._meta?.["moss/session"];
-      if (typeof owner === "string" && owner) session.endScreen(owner);
+    if (moss && message.method === ENDED_NOTICE) {
+      const owner = sessionOf(message);
+      if (typeof owner !== "string" || !owner) return;
+      session.endScreen(owner);
+      stoppedThere.delete(owner);
+      pill.ended(owner);
+      return;
+    }
+    if (moss && message.method === CARD_NOTICE) {
+      pill.card(cardOf(message.params));
       return;
     }
     if (message.method === "initialize") {
@@ -242,10 +266,10 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
           validateToolArgs(name, args);
         }
         const stop = new AbortController();
-        running.set(message.id, stop);
+        running.set(message.id, { stop, session: sessionOf(message) });
         const result = await callTool(name, args, message, stop.signal).finally(() => running.delete(message.id));
-        // Nobody waits for the answer to a call that was given up.
-        if (!stop.signal.aborted) send({ jsonrpc: "2.0", id: message.id, result });
+        // Nobody waits for the answer to a call that was given up; one the person stopped on the screen is told so.
+        if (!stop.signal.aborted || stop.signal.reason === PRESSED_STOP) send({ jsonrpc: "2.0", id: message.id, result });
       } catch (error) {
         if (error instanceof InvalidParams || error?.rpcCode === -32602) {
           send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error.message } });
@@ -269,6 +293,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       return { content: [{ type: "text", text: `unknown tool: ${name}` }], isError: true };
     }
     if (name === "js") {
+      if ((stoppedThere.get(sessionOf(message)) ?? 0) > Date.now()) return { content: [{ type: "text", text: PRESSED_STOP }], isError: true };
       if (args.code === "") {
         return {
           content: [{ type: "text", text: "js expects non-empty JavaScript source" }],
@@ -289,7 +314,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
         timeoutMs: args.timeout_ms,
         meta: callMeta,
         signal,
-      });
+      }).finally(() => { if (!moss) pill.letGo(sessionOf(message)); });
       if (!moss && (evaluated.touched.apps.length || evaluated.touched.browsers.length)) {
         await sky.setOverlay?.(true);
       }
@@ -330,6 +355,8 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       const key = `${args.session_id}\0${args.turn_id}`;
       if (!finishedTurns.has(key)) {
         finishedTurns.add(key);
+        stoppedThere.delete(sessionOf(message));
+        pill.ended(sessionOf(message));
         await sky.setOverlay?.(false);
         await sky.turnEnded(args);
       }

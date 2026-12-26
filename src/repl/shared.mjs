@@ -25,7 +25,8 @@ class Queues {
   }
 }
 
-export function sharedResources() {
+/** `letScreenGo(session)`: the call that held the screen is over. */
+export function sharedResources({ letScreenGo } = {}) {
   const queues = new Queues();
   // A driver publishes the latest element table per app, across every caller.
   const published = new Map();
@@ -128,7 +129,10 @@ export function sharedResources() {
           sky.turnEvents.length = 0;
         }
       } finally {
-        if (screen === call) screen = null;
+        if (call && screen === call) {
+          screen = null;
+          letScreenGo?.(call.session);
+        }
       }
     },
   };

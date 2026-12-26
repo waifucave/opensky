@@ -25,7 +25,7 @@ function sessionSky(root, key) {
 
 export function createMossSessions(root, options) {
   const sessions = new Map();
-  const resources = sharedResources();
+  const resources = sharedResources({ letScreenGo: options.letScreenGo });
   const browsers = browserConnections(options);
   let tabSeq = 0;
   let closing = false;

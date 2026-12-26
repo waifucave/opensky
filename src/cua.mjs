@@ -619,6 +619,7 @@ export function createDispatch(sky, hooks = {}) {
         if (front) await hooks.useApps?.([front.id], "read");
         sky.refuseStopped();
         const state = await sky.screen_state(front, view);
+        hooks.usesScreen?.(session, sky.screenDisplay);
         return { value: state.text, emits: payload.emit === false ? [] : [{ type: "text", text: state.text }] };
       }
       if (method === "getScreenshot") {
@@ -634,6 +635,7 @@ export function createDispatch(sky, hooks = {}) {
         const shot = await sky.screen_picture({ display: payload.display, area, lock, legacy: !moss, leaveOut: own.window ? [own.window] : [] }, view);
         const image = await readShot(shot);
         const { id, caption } = shot.publish();
+        hooks.usesScreen?.(session, sky.screenDisplay);
         const emits = caption ? [{ type: "text", text: caption }, { type: "image", ...image }] : [{ type: "image", ...image }];
         return { value: caption ? { ...image, view: id, caption } : image, emits: payload.emit === false ? [] : emits };
       }
@@ -648,6 +650,7 @@ export function createDispatch(sky, hooks = {}) {
       await askForeground(SCREEN_ACTS.get(method), act.app);
       await hooks.useApps?.(act.landsIn.map((app) => app.id), "act");
       if (view.revision !== revision) throw new Error("The view changed. Look again.");
+      hooks.usesScreen?.(session, act.display?.id ?? sky.screenDisplay);
       await sky.screen_input(act);
       hooks.acted?.(callerKey(), FOREGROUND_ID);
       return { value: null };

@@ -102,6 +102,8 @@ export class Sky {
     this.stopped = () => false;
     this.acting = new Set();
     this.screenViews = new Map();
+    /** The display the last picture or reading of the screen was of, by the driver's id. */
+    this.screenDisplay = undefined;
   }
 
   setPolicyHook(hook) {
@@ -571,6 +573,7 @@ export class Sky {
     if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
     const display = this.#display(info);
     if (!display) throw new SkyError("no_display", "There is no display to work on.");
+    this.screenDisplay = display.id;
     view.state(info.displays, display);
     this.screenTree = null;
     const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.`];
@@ -600,6 +603,7 @@ export class Sky {
     if (!fallback) throw new SkyError("no_display", "There is no display to work on.");
     const plan = view.plan(info.displays, fallback, options);
     const display = plan.source;
+    this.screenDisplay = display.id;
     const shotDir = this.#captureDir();
     await mkdir(shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpeg" : "png";

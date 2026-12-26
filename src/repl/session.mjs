@@ -259,8 +259,10 @@ export async function createReplSession(sky, options = {}) {
     }
   }
 
-  async function resetKernel(session) {
+  async function resetKernel(session, signal) {
+    if (signal?.aborted) return;
     await afterCell();
+    if (signal?.aborted) return;
     const id = ++seq;
     const done = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
     worker.postMessage({ op: "reset", id });
@@ -410,8 +412,8 @@ export async function createReplSession(sky, options = {}) {
       worker.postMessage({ op: "dirs", dirs: [...moduleDirs] });
       return [...moduleDirs];
     },
-    reset(session) {
-      const run = evalQueue.then(() => resetKernel(session));
+    reset(session, signal) {
+      const run = evalQueue.then(() => resetKernel(session, signal));
       evalQueue = run.then(() => undefined, () => undefined);
       return run;
     },

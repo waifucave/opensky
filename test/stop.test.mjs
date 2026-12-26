@@ -41,7 +41,7 @@ async function using({ asks = false, answer } = {}, run) {
   const stop = (id) => send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "cancelled" } });
   const acts = () => backend.events.filter((event) => ["click", "type", "key", "screen", "scroll", "drag"].includes(event.type));
   await answerTo(call("initialize", { protocolVersion: "2025-06-18", capabilities: asks ? { experimental: { [ACCESS_META]: { version: 1 } } } : {}, clientInfo: { name: "test", version: "0" } }));
-  try { await run({ backend, sky, cards, replies, start, js, stop, acts }); } finally { attached.close(); }
+  try { await run({ backend, sky, cards, replies, start, call, js, stop, acts }); } finally { attached.close(); }
 }
 
 /** Stopped, nothing more comes, no answer is sent, and the next call works. */
@@ -172,6 +172,16 @@ test("a call keeps its own session while another session's call comes in", () =>
   const second = mcp.start("nodeRepl.write('hi')", "s2");
   await until(() => mcp.replies.has(first) && mcp.replies.has(second), "both");
   assert.deepEqual(mcp.cards.map((card) => card._meta[ACCESS_META].session), ["s1"]);
+}));
+
+test("a cancelled reset waiting behind work does not erase the running session's names", () => using({}, async (mcp) => {
+  const first = mcp.start("const draft = 17; await new Promise((r) => setTimeout(r, 100))");
+  const reset = mcp.call("tools/call", { name: "js_reset", arguments: {}, _meta: { "moss/session": "s2" } });
+  mcp.stop(reset);
+  const next = await mcp.js("nodeRepl.write(draft)");
+  assert.equal(mcp.replies.get(first).result.isError, false);
+  assert.equal(mcp.replies.has(reset), false);
+  assert.equal(next.text, "17");
 }));
 
 test("Stop for a call that is over, or that there never was, changes nothing", () => using({}, async (mcp) => {

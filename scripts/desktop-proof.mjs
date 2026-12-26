@@ -150,7 +150,9 @@ async function row(app, what, expected, body) {
   const after = { front: inFront(), pointer: pointer() };
   const typed = existsSync(personFile) ? readFileSync(personFile, "utf8") : "";
   const untouched = before.front === after.front && before.pointer === after.pointer && typed === "";
-  const right = ok && (how === "foreground" || untouched) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
+  // An attached app may come forward for typing and keys; the person's pointer stays where it is all the same.
+  const pointerKept = app === "Foreground mode" || before.pointer === after.pointer;
+  const right = ok && pointerKept && (how === "foreground" || untouched) && (expected === "any" || expected === how || (expected === "background" && how === "brief"));
   rows.push({ app, what, how, worked: ok, untouched, right, detail: detail.replace(/\s+/g, " ").slice(0, 300), before, after });
   console.log(`${right ? "ok  " : "FAIL"} ${app} | ${what} | ${how} | person untouched: ${untouched} | ${detail.replace(/\s+/g, " ").slice(0, 240)}`);
   if (how !== "foreground" && !untouched) console.log(`  moved: ${whatMoved(before, after, typed, since)}`);
@@ -339,14 +341,38 @@ const folder = [
     return "note is selected";
   }],
 ];
-// This file manager leaves its files out of its accessibility tree, so a file is a point in the picture.
+/** An act an attached app takes in no way without the person's mouse: refused before anything is done, and the other way is named. */
+const refusal = (what, code) => [`${what}: refused, and cua.screen is named`, "read", async () => {
+  const had = (await js("nodeRepl.write(await list());")).text;
+  let said = "";
+  try { await js(code); } catch (error) { said = error.message; }
+  must(/doesn't take .* in the background\. Nothing was done\. `cua\.screen` is the other way/.test(said), `it said: ${said || "nothing"}`);
+  must((await js("nodeRepl.write(await list());")).text === had, "the window changed");
+  return said;
+}];
+// This file manager leaves its files out of its accessibility tree, so a file is a point in the picture, which only the person's mouse reaches.
 const folderByPicture = [
-  ["select a file by its place in the picture", "foreground", async () => {
-    const { text } = await js("await app.click([240, 130]); await new Promise((done) => setTimeout(done, 600)); nodeRepl.write(await list());");
-    const status = text.split("\n").find((line) => /status bar/.test(line)) ?? "";
-    must(/note/.test(status), `the status bar says: ${status}`);
-    return status.trim();
+  refusal("a file by its place in the picture", "await app.click([240, 130]);"),
+  refusal("a double click there", "await app.click([240, 130], { clickCount: 2 });"),
+  refusal("a drag there", "await app.drag([240, 130], [240, 260]);"),
+];
+const words = [
+  ["a double click selects the word", "background", async () => {
+    const { text } = await js(`${FIND} await app.click(${JSON.stringify(windows ? [40, 62] : [40, 56])}, { clickCount: 2 }); await app.typeText('first'); nodeRepl.write(await list());`);
+    must(/first/.test(text), `not replaced: ${text.slice(0, 300)}`);
+    return "the word was typed over";
   }],
+];
+const says = (what, code, words) => [what, "background", async () => {
+  const { text } = await js(`${FIND} ${code} await new Promise((done) => setTimeout(done, 700)); nodeRepl.write(await list());`);
+  must(words.test(text), "the page did not hear of it");
+  return "the page says so";
+}];
+const onPage = [
+  windows ? says("a double click in a page", "await app.click([300, 300], { clickCount: 2 });", /clicked twice/) : refusal("a double click in a page", "await app.click([300, 300], { clickCount: 2 });"),
+  refusal("a drag in a page", "await app.drag([300, 300], [380, 340]);"),
+  says("a right click on a button", "await app.click(lineOf(await list(), /button Save/), { mouseButton: 'right' });", /menu asked for/),
+  ["the menu closed again with Escape", "any", async () => { await js("await app.pressKey('Escape');"); return "sent"; }],
 ];
 
 if (windows) start("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(here, "person.ps1"), personFile]);
@@ -362,19 +388,19 @@ try {
     await macApps({ sky, store, js, row, app, must, pause, start, here, out, files, note, page, personFile, FIND, GUIDE_BROWSER, refused, told, hearsFree, steps: { editor, folder, web, ownTab }, only: flag("--only")?.split(",") });
   } else if (windows) {
     start("notepad.exe", [note]);
-    await app("Notepad", "notepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("taskkill", ["/F", "/IM", "notepad.exe"]), "notepad")] });
+    await app("Notepad", "notepad", { ready: 3000, steps: [...editor, ...words, quits(() => execFileSync("taskkill", ["/F", "/IM", "notepad.exe"]), "notepad")] });
     start("explorer.exe", [files]);
-    await app("File Explorer", "explorer.exe", { ready: 5000, steps: folder });
+    await app("File Explorer", "explorer.exe", { ready: 5000, steps: [...folder, refusal("a drag of a file", "await app.drag([240, 200], [240, 320]);")] });
     const profile = (name) => [`--user-data-dir=${path.join(out, name)}`, "--no-first-run", "--no-default-browser-check", `file:///${page.replace(/\\/g, "/")}`];
     start("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", profile("chrome-profile"));
-    await app("Chrome", GUIDE_BROWSER, { ready: 9000, steps: [...web, ...ownTab] });
+    await app("Chrome", GUIDE_BROWSER, { ready: 9000, steps: [...web, ...ownTab, ...onPage] });
     await personAtIt("Chrome");
     await refused("Chrome", GUIDE_BROWSER);
     start("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", profile("edge-profile"));
-    await app("Edge", "Microsoft Edge", { ready: 9000, steps: [...web, ...ownTab] });
+    await app("Edge", "Microsoft Edge", { ready: 9000, steps: [...web, ...ownTab, ...onPage] });
   } else {
     start("mousepad", [note]);
-    await app("Mousepad", "mousepad", { ready: 3000, steps: [...editor, quits(() => execFileSync("pkill", ["-x", "mousepad"]), "mousepad")] });
+    await app("Mousepad", "mousepad", { ready: 3000, steps: [...editor, ...words, quits(() => execFileSync("pkill", ["-x", "mousepad"]), "mousepad")] });
     start("thunar", [files]);
     await app("Thunar", "thunar", { ready: 4000, steps: folderByPicture });
     start("google-chrome", [`--user-data-dir=${path.join(out, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", `file://${page}`]);
@@ -382,14 +408,14 @@ try {
     const browsers = () => execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => /^\/opt\/google\/chrome\/chrome( |$)/.test(line) && !line.includes("--type=")).length;
     // The first start on a fresh machine can take longer than any fixed wait.
     for (const until = Date.now() + 60000; Date.now() < until && !windowsOf("google-chrome").length;) await pause(500);
-    await app("Chrome", GUIDE_BROWSER, { ready: 3000, steps: [...web, ...ownTab], alone: browsers });
+    await app("Chrome", GUIDE_BROWSER, { ready: 3000, steps: [...web, ...ownTab, ...onPage], alone: browsers });
     await personAtIt("Chrome");
     await refused("Chrome", GUIDE_BROWSER);
   }
   const electron = flag("--electron");
   if (electron && !mac) {
     start(electron, [...(windows ? [] : ["--no-sandbox"]), "--force-renderer-accessibility", out]);
-    await app("Electron app", windows ? "electron.exe" : electron, { ready: 8000, steps: web });
+    await app("Electron app", windows ? "electron.exe" : electron, { ready: 8000, steps: [...web, ...onPage] });
   }
   await row("Each app", "its own icon, for the card", "read", async () => {
     const said = [];

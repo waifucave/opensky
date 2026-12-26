@@ -2,9 +2,11 @@
 """OpenSky's Linux driver. JSON lines on stdin and stdout.
 
 An act on an attached app goes through AT-SPI, the desktop's accessibility interface, and leaves the person's
-pointer, keyboard and front window alone. Only when the app offers no way to do it there does its window come to
-the front and XTest (xdotool) move the real pointer and keyboard. Every reply to an act says which it was:
-"background" or "foreground".
+pointer, keyboard and front window alone. A click, a scroll or a drag the app offers no way for is refused before
+anything is done: an attached app never uses the person's mouse (events sent to a window by themselves are no way
+either: GTK apps and Chrome took none, and an Electron app came to the front). Typing and keys it takes in no other
+way bring its window forward for a moment. Every reply to an act says which it was: "background" or "foreground".
+XTest (xdotool) moves the real pointer in foreground mode alone (`screen_input`).
 
 The foreground needs an X11 session. In a Wayland session, also one that runs X11 programs, AT-SPI still reads
 apps and acts on them; pointing, free typing and pictures are answered with a plain error.
@@ -43,6 +45,8 @@ LOADING_ROLES = {"progress bar", "spinner", "animation"}
 SECURE_ROLE = "password text"
 PRESS_ACTIONS = ("click", "press", "activate", "jump", "toggle", "select", "expand or contract", "do default", "dodefault")
 # In a list, a click selects; opening is an action of its own.
+MENU_ACTIONS = ("showcontextmenu", "show menu", "popup", "menu")
+OPEN_ACTIONS = ("activate", "open")
 ITEM_ROLES = {"icon", "table cell", "list item", "tree item", "table row"}
 PERSON_QUIET_SECONDS = 0.8
 OWN_INPUT_MARGIN = 0.15
@@ -906,38 +910,102 @@ def do_press(node):
     return False
 
 
+def act_named(node, wanted):
+    """Does the first of these actions that the element offers. False when it offers none, or did not take it."""
+    folded = [name.casefold() for name in action_names(node)]
+    found = next((name for name in wanted if name in folded), None)
+    return found is not None and bool(safe(lambda: node.do_action(folded.index(found))))
+
+
+def no_way(app, what):
+    """An attached app never uses the person's mouse. Said before anything is done; the foreground is the agent's own choice."""
+    fail("no_background_way", f"{app.get('displayName')} doesn't take {what} in the background. Nothing was done.")
+
+
+def at_point(app, x, y):
+    """The elements that are shown at a place on the screen, the smallest first."""
+    found = []
+    for item, depth, _ in walk_tree(app):
+        rect = extents(item)
+        if rect and rect["width"] > 0 and rect["x"] <= x < rect["x"] + rect["width"] and rect["y"] <= y < rect["y"] + rect["height"] and "showing" in state_names(item):
+            found.append((rect["width"] * rect["height"], -depth, len(found), item))
+    return [item for *_, item in sorted(found, key=lambda entry: entry[:3])]
+
+
+def text_place(node, x, y):
+    """Which character of a text is at a place on the screen, or None."""
+    offset = safe(lambda: Atspi.Text.get_offset_at_point(node, int(x), int(y), Atspi.CoordType.SCREEN))
+    return offset if isinstance(offset, int) and offset >= 0 else None
+
+
+def mark_text(app, node, start, end):
+    """Selects from one character to another, or puts the caret there, and keeps the field as the one typing goes to."""
+    refuse_secure(node)
+    for _ in range(int(safe(lambda: Atspi.Text.get_n_selections(node)) or 0)):
+        safe(lambda: Atspi.Text.remove_selection(node, 0))
+    done = safe(lambda: node.set_caret_offset(start)) if start == end else safe(lambda: node.add_selection(min(start, end), max(start, end)))
+    if done and is_text_field(node):
+        chosen[app["id"]] = node
+    return bool(done)
+
+
 def click(app, message):
     x, y = message.get("x") or 0, message.get("y") or 0
-    button, count, combo, duration = message.get("button") or "left", message.get("count") or 1, message.get("combo"), message.get("duration") or 0
-    node = None
-    plain = button in ("left", "l") and int(count) == 1 and not combo and not duration
-    if message.get("elementIndex") is not None:
-        node = element_at(app, int(message["elementIndex"]))
-    elif plain:
-        best = None
-        for item, _, _ in walk_tree(app):
-            rect = extents(item)
-            if not rect or rect["width"] <= 0 or not (rect["x"] <= x < rect["x"] + rect["width"] and rect["y"] <= y < rect["y"] + rect["height"]):
-                continue
-            pressable = safe(item.get_role_name) in ITEM_ROLES or any(name.casefold() in [wanted.casefold() for wanted in PRESS_ACTIONS] for name in action_names(item))
-            if (pressable or is_text_field(item)) and "showing" in state_names(item) and (best is None or rect["width"] * rect["height"] <= best[0]):
-                best = (rect["width"] * rect["height"], item)
-        node = best[1] if best else None
-    if node is not None and plain:
-        if is_text_field(node):
+    button, count, combo, duration = message.get("button") or "left", int(message.get("count") or 1), message.get("combo"), message.get("duration") or 0
+    left = button in ("left", "l")
+    named = element_at(app, int(message["elementIndex"])) if message.get("elementIndex") is not None else None
+    there = [named] if named is not None else at_point(app, x, y)
+    if combo or duration:
+        no_way(app, "a click with a key held" if combo else "a held click")
+    if left and count == 1:
+        wanted = [name.casefold() for name in PRESS_ACTIONS]
+        node = named or next((item for item in there if safe(item.get_role_name) in ITEM_ROLES or is_text_field(item) or any(name.casefold() in wanted for name in action_names(item))), None)
+        if node is not None and is_text_field(node):
             chosen[app["id"]] = node
-            if active_window() is None or active_window() != window_of(app, title_of(app)):
-                return "background"
-        elif do_press(node):
+            if active_window() is not None and active_window() == window_of(app, title_of(app)):
+                # It has the keys already: the field gets them, and the caret goes where the point is.
+                safe(node.grab_focus)
+                place = None if named is not None or is_secure(node) else text_place(node, x, y)
+                if place is not None:
+                    mark_text(app, node, place, place)
+            return "background"
+        if node is not None and do_press(node):
             chosen.pop(app["id"], None)
             return "background"
-    if node is not None and message.get("elementIndex") is not None:
-        rect = extents(node)
-        if rect and rect["width"] > 0:
-            x, y = rect["x"] + rect["width"] // 2, rect["y"] + rect["height"] // 2
-    bring_forward(app)
-    click_real(x, y, button, count, combo, duration)
-    return "foreground"
+        no_way(app, "this click")
+    if button in ("right", "r") and count == 1:
+        # Asked of the innermost first: a web page's own element, then what holds it.
+        if any(act_named(node, MENU_ACTIONS) for node in there):
+            return "background"
+        no_way(app, "a right click")
+    if left and count == 2:
+        node = next((item for item in there if safe(item.get_role_name) in ITEM_ROLES), None)
+        if node is not None and any(name.casefold() in OPEN_ACTIONS for name in action_names(node)):
+            select_item(node)
+            if act_named(node, OPEN_ACTIONS):
+                return "background"
+    if left and count in (2, 3) and named is None:
+        node = next((item for item in there if is_text_field(item) and not is_secure(item)), None)
+        place = None if node is None else text_place(node, x, y)
+        if place is not None:
+            size = Atspi.TextGranularity.WORD if count == 2 else Atspi.TextGranularity.LINE
+            part = safe(lambda: Atspi.Text.get_string_at_offset(node, place, size))
+            if part is not None and part.end_offset > part.start_offset:
+                marked = full_text(node)[part.start_offset:part.end_offset]
+                if mark_text(app, node, part.start_offset, part.end_offset - (len(marked) - len(marked.rstrip()) if marked.strip() else 0)):
+                    return "background"
+    no_way(app, {2: "a double click", 3: "a triple click"}.get(count, "these clicks") + " there" if left else "this kind of click")
+
+
+def drag(app, message):
+    """A drag over a text selects it. Any other goes by where the real pointer is, which stays the person's."""
+    x, y, to_x, to_y = message["fromX"], message["fromY"], message["toX"], message["toY"]
+    node = next((item for item in at_point(app, x, y) if is_text_field(item) and not is_secure(item)), None)
+    if node is not None:
+        start, end = text_place(node, x, y), text_place(node, to_x, to_y)
+        if start is not None and end is not None and start != end and mark_text(app, node, start, end):
+            return "background"
+    no_way(app, "this drag")
 
 
 def typing_target(app):
@@ -1058,7 +1126,7 @@ def scroll(app, message):
                 if stopped():
                     return "background"
                 done.append(safe(lambda: area.do_action(names.index(wanted))))
-            if all(done):
+            if any(done):
                 return "background"
         for index in range(min(safe(area.get_child_count) or 0, 50)):
             bar = safe(lambda: area.get_child_at_index(index))
@@ -1079,9 +1147,7 @@ def scroll(app, message):
                     return "background"
             except Exception:
                 continue
-    bring_forward(app)
-    wheel_real(x, y, direction, pages)
-    return "foreground"
+    no_way(app, "a scroll there")
 
 
 def set_value(app, index, value):
@@ -1385,9 +1451,7 @@ def handle(message):
     if cmd == "click":
         how = click(app, message)
     elif cmd == "drag":
-        bring_forward(app)
-        drag_real(message["fromX"], message["fromY"], message["toX"], message["toY"])
-        how = "foreground"
+        how = drag(app, message)
     elif cmd == "scroll":
         how = scroll(app, message)
     elif cmd == "type_text":

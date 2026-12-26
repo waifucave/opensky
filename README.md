@@ -108,19 +108,25 @@ Password fields are never read or typed into, in an attached app or in the foreg
 
 ## What works where
 
-"Background" leaves the person's pointer, keyboard and front window alone. The rows were run by `scripts/desktop-proof.mjs`, for Windows and Linux on GitHub's runners (workflow `Desktop`) and for macOS on a Mac with Stage Manager on, with another window in front whose text box had to stay empty; "brief" means the app came to the front by itself for a moment and the person's window was put back. After "foreground" typing and keys the person's window goes back too, once the call is over; after the pointer the app stays in front, because a menu may be open.
+An attached app never uses the person's mouse: the pointer isn't moved, hidden or borrowed, not for a moment either. A click, a scroll or a drag the app takes in no other way is refused before anything is done, in one line that names `cua.screen`, which works with the person's own mouse and which the agent has to choose. Only typing and keys that an app takes in no other way bring its window forward for a moment.
 
-| | macOS | Windows | Linux (X11) |
+"Background" leaves the person's pointer, keyboard and front window alone; "forward" is the app in front for the act, after which the person's window goes back; "brief" is an app that came to the front by itself for a moment and was put back. `scripts/desktop-proof.mjs` runs the rows, for Windows and Linux on GitHub's runners (workflow `Desktop`) and for macOS on a Mac with Stage Manager on, with another window in front whose text box has to stay empty.
+
+| In an attached app | macOS | Windows | Linux (X11) |
 |---|---|---|---|
 | Read, and a picture while covered | background | background | background |
-| Press a button | background | background; browsers and Electron: brief | background |
+| Press a button, a link or a menu entry | background | background | background |
 | Type, select, paste in a plain text editor | background | background | background |
-| Type into a web page's field | background; Safari: brief at times; an editor that draws its own text (Visual Studio Code): brief | brief | foreground |
-| Select a file in the file manager | background | brief | Thunar lists no files: a point in the picture, foreground |
-| Scroll | background; a page without a scroll bar (Chrome): brief, by its keys | browsers and Electron: brief | background in browsers and Electron |
-| Shortcuts | brief | foreground | foreground |
-| Drag, right and double clicks | sent to the app from behind (not run on macOS) | foreground | foreground |
-| Apps with no accessibility interface (games, canvases) | points in the picture (not run on macOS) | foreground | foreground |
+| Type into a web page's field | background; Safari: brief at times; an editor that draws its own text (Visual Studio Code): brief | brief | forward |
+| Select a file in the file manager | background | background | refused in Thunar, which lists no files |
+| Scroll | background; a page without a scroll bar (Chrome): brief, by its keys | background | background where there is a scroll bar or a web page, else refused |
+| Shortcuts | brief | forward | forward |
+| Right click | sent to the app from behind | background in Chrome, Edge, Electron, File Explorer and plain text fields, else refused | background where the element offers its menu (web pages), else refused |
+| Double click | sent to the app from behind | background in Chrome, Edge, Electron and File Explorer; selects the word in a text; else refused | opens a list's entry; selects the word in a text; else refused |
+| Drag | sent to the app from behind | selects in a text; else refused, since it can turn into Windows' own drag and drop, which goes by the real pointer | selects in a text; else refused |
+| A click on a point of a game or a canvas | sent to the app from behind | background in Chrome, Edge and Electron, else refused | refused |
+
+What is sent from behind is not confirmed by the app: when nothing in its window changed within a second, the agent is told. Which windows take a mouse event or message with the pointer elsewhere was measured with `scripts/without-pointer/measure.mjs`: on Linux Mousepad, Thunar and Chrome took none, and an Electron app came to the front and stayed there.
 
 Run on macOS: TextEdit, Calculator, Finder, Preview, Chrome, Safari, Visual Studio Code, and a small program without a bundle id.
 

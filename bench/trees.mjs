@@ -8,7 +8,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { assignStableIds, diffTrees, formatTree } from "../src/tree.mjs";
+import { assignStableIds, diffTrees, formatTree, renderTreeRead } from "../src/tree.mjs";
 import { createRun, flag, now, repoRoot, sample } from "./lib.mjs";
 import { syntheticSnapshot } from "./synthetic.mjs";
 
@@ -61,11 +61,11 @@ async function renderRows(label, raw, rawChanged, count) {
     const second = assignStableIds(rawChanged, table);
     const diff = await sample(n, () => diffTrees(first, second, {}), { warmup: warm(2) });
     run.row(`${label} diffTrees (2% values changed)`, diff, extra);
-    // What sky.get_app_state does after an action: assign, a full format to compare, and the diff.
+    // Include the full-text comparison and the same line reuse as sky.get_app_state.
+    const previous = { snapshot: first, fullText: text, read: true };
     const whole = await sample(n, () => {
       const snap = assignStableIds(rawChanged, table);
-      formatTree(snap, {});
-      diffTrees(first, snap, {});
+      renderTreeRead(previous, snap);
     }, { warmup: warm(1) });
     run.row(`${label} sky read after an action (assign+format+diff)`, whole, { ...extra, msPerNode: whole.sort((a, b) => a - b)[Math.floor(whole.length / 2)] / count });
   }

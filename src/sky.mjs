@@ -10,7 +10,7 @@ import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
 import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
-import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole } from "./tree.mjs";
+import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole, renderTreeRead } from "./tree.mjs";
 
 function traceJs(event) {
   if (process.env.OPENSKY_TRACE !== "1" && !process.env.OPENSKY_TRACE_FILE) return;
@@ -318,22 +318,12 @@ export class Sky {
       );
       return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText, Boolean(previous.read), shotAhead);
     }
-    const forceFull = previous ? !previous.read : false;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
     if (!deferFocus && !Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
       snapshot.focusedIndex = previous.snapshot.focusedIndex;
     }
     this.trees.set(app.id, snapshot);
-    const full = formatTree(snapshot, treeOptions);
-    const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
-    let rendered;
-    if (!previous || args?.disableDiff || forceFull) {
-      rendered = { kind: "full", text: full };
-    } else if (same) {
-      rendered = diffTrees(snapshot, snapshot, treeOptions);
-    } else {
-      rendered = diffTrees(previous.snapshot, snapshot, treeOptions);
-    }
+    const { rendered, full, same } = renderTreeRead(previous, snapshot, { ...treeOptions, disableDiff: args?.disableDiff });
     return this.#stateFrom(app, snapshot, rendered, args, full, Boolean(previous?.read) && same, shotAhead);
   }
 
@@ -973,12 +963,6 @@ function freshScreenshotError(value) {
 }
 
 const COCOA_EPOCH_MS = Date.UTC(2001, 0, 1);
-
-function normalizeTree(text) {
-  return String(text ?? "")
-    .replace(/\n+The focused UI element is[\s\S]*$/, "")
-    .replace(/(^|\n)(\t*)\d+\s/g, "$1$2");
-}
 
 function cocoaDay(value) {
   if (value == null || value === "") return null;

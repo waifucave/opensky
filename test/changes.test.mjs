@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assignStableIds, createIdTable, diffTrees } from "../src/tree.mjs";
+import { assignStableIds, createIdTable, diffTrees, formatTree, renderTreeRead } from "../src/tree.mjs";
+import { syntheticSnapshot } from "../bench/synthetic.mjs";
 
 const window = { index: 0, role: "standard window", name: "List", parentIndex: null };
 const row = (index, name, value = "") => ({ index, role: "text entry area", name, value, parentIndex: 0 });
@@ -29,4 +30,24 @@ test("the whole list comes again when most of it changed or it is short", () => 
   assert.equal(diffTrees(first, read(table, [window, ...rows(40).map((node) => ({ ...node, value: `${node.value} now` }))])).kind, "full");
   const small = createIdTable();
   assert.equal(diffTrees(read(small, [window, row(1, "Body", "a")]), read(small, [window, row(1, "Body", "b")])).kind, "full");
+});
+
+test("a single render gives the same full text and diff, even past the visible line budget", () => {
+  const ids = createIdTable();
+  const first = assignStableIds(syntheticSnapshot(500, { mixed: true, seed: 3 }), ids);
+  const changed = assignStableIds(syntheticSnapshot(500, { mixed: true, seed: 3, changed: 1 }), ids);
+  const focused = { ...first, focusedIndex: first.nodes.at(-1).index };
+  for (const options of [{}, { showBounds: true }, { budget: 1200 }, { omitFocus: true }]) {
+    const previous = { snapshot: first, fullText: formatTree(first, options), read: true };
+    for (const next of [changed, focused, { ...changed, windowTitle: "Another window" }]) {
+      const { rendered, full, same } = renderTreeRead(previous, next, options);
+      assert.equal(full, formatTree(next, options));
+      // The focused line itself can displace a menu row at the budget boundary.
+      const body = (text) => text.split("\n\nThe focused UI element is")[0];
+      assert.equal(same, body(previous.fullText) === body(full));
+      assert.deepEqual(rendered, diffTrees(first, next, options));
+      assert.deepEqual(renderTreeRead({ ...previous, read: false }, next, options).rendered, { kind: "full", text: full });
+      assert.deepEqual(renderTreeRead(previous, next, { ...options, disableDiff: true }).rendered, { kind: "full", text: full });
+    }
+  }
 });

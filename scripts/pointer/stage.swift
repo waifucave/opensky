@@ -20,12 +20,18 @@ final class Stage: NSWindow {
             return
         }
         super.sendEvent(event)
+        if event.type == .leftMouseUp { report(["up": true]) }
     }
 }
 let window = Stage(contentRect: CGRect(x: left, y: top - 430, width: 360, height: 260),
                    styleMask: [.titled, .miniaturizable, .resizable], backing: .buffered, defer: false)
 window.title = name
 window.backgroundColor = NSColor(white: name == "Maple" ? 0.95 : 0.22, alpha: 1)
+for note in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
+    NotificationCenter.default.addObserver(forName: note, object: window, queue: nil) { change in
+        report(["key": change.name == NSWindow.didBecomeKeyNotification, "event": change.name.rawValue, "active": app.isActive])
+    }
+}
 window.makeKeyAndOrderFront(nil)
 app.activate(ignoringOtherApps: true)
 let home = window.frame.origin
@@ -41,6 +47,7 @@ DispatchQueue.global().async {
     while let line = readLine() {
         DispatchQueue.main.async {
             switch line {
+            case "keys": report(["keys": true, "key": window.isKeyWindow && app.isActive])
             case "cover": window.setFrameOrigin(CGPoint(x: 70, y: home.y))
             case "home": window.setFrameOrigin(home)
             case "move": window.setFrameOrigin(CGPoint(x: home.x + 60, y: home.y - 36))

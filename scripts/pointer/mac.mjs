@@ -80,7 +80,9 @@ try {
   const beforeFocus = fig.events.length;
   await base.read();
   await base.click(74, 108);
-  if (!await until(() => maple.events.some(({ press }) => press?.[0] === 74))) throw new Error("Missing baseline press");
+  if (!await until(() => maple.events.some(({ press }) => press?.[0] === 74) && maple.events.some((e) => e.up))) throw new Error("Missing baseline press");
+  fig.send("keys");
+  if (!await until(() => fig.events.some((e) => e.keys))) throw new Error("Missing baseline focus report");
   console.log("The original helper, focus during a background press", fig.events.slice(beforeFocus));
   const x = 132, y = 116;
   const tip = () => [maple.last().left + x, maple.last().top + y];
@@ -105,8 +107,10 @@ try {
   for (const [px, py] of targets) await first.click(px, py);
   check("each background press arrived in order", await until(() => {
     const presses = maple.events.slice(from).filter((e) => e.press).map((e) => e.press);
-    return JSON.stringify(presses) === JSON.stringify(targets);
+    return JSON.stringify(presses) === JSON.stringify(targets) && maple.events.slice(from).filter((e) => e.up).length === targets.length;
   }));
+  fig.send("keys");
+  if (!await until(() => fig.events.slice(frontAt).some((e) => e.keys))) throw new Error("Missing focus report after mouse up");
   check("the window in front kept the keys", fig.last().key && fig.events.slice(frontAt).every((e) => e.key !== false), fig.events);
   const still = await backend.cursor();
   check("the person's pointer did not move", still.X === mouse.X && still.Y === mouse.Y);

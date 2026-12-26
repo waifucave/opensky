@@ -36,7 +36,9 @@ const pixel = (picture, x, y) => JSON.parse(person("pixel", picture, x + 6, y + 
 const orange = ([r,g,b]) => r > 165 && g < 145 && b < 100;
 try {
   await client.request("ping", {}, 60000);
-  // The driver starts AT-SPI. Give the fixture that desktop from launch.
+  // Ping enables accessibility. The first app lookup also brings up the
+  // AT-SPI registry that GTK connects to when the fixture starts.
+  if (!windows) await client.request("lookup_running", { query: tool("stage.py") });
   stage = windows ? spawn(file("tools.exe"), ["stage", log, "button"]) : spawn("python3", [tool("stage.py"), log, "button"], { stdio: "inherit" });
   if (!await until(() => last()?.key)) throw new Error("The stage did not open");
   const { displays: [display] } = await client.request("screen_info");

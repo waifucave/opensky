@@ -16,16 +16,20 @@ const tool = (...args) => execFileSync("xdotool", args, { encoding: "utf8", time
 const actors = [];
 const children = [];
 const rows = [];
+const previous = new Map();
 async function actor(directory, label, pointer) {
   const src = (name) => import(path.resolve(directory, "src", name + ".mjs"));
   const { createLinuxBackend } = await src("backends/linux");
   const { Sky } = await src("sky");
   const { calls } = await src("call-context");
   const { createDispatch } = await src("cua");
+  const { createAccess, createMemoryAccessHost } = await src("access");
   const backend = createLinuxBackend();
   const sky = new Sky(backend);
-  const cua = createDispatch(sky, { host: "moss" });
-  const call = (method, payload) => calls.run({ meta: { "opensky/who": { pointer } } },
+  const host = createMemoryAccessHost(() => "session");
+  const access = createAccess({ ask: (request) => host.ask(request) });
+  const cua = createDispatch(sky, { host: "moss", access: () => access });
+  const call = (method, payload) => calls.run({ meta: { "moss/session": label, "opensky/who": { pointer } } },
     () => cua.dispatch("app", { appId: "google-chrome", method, payload }));
   const read = async () => {
     const { value } = await call("getAXState", { disableDiffing: true, emit: false });
@@ -94,7 +98,10 @@ try {
       const after = await read();
       if (!/doesn't take .* in the background\. Nothing was done\./.test(said) || !said.includes("cua.screen")) throw new Error(label + " unexpected reply " + said);
       if (tool("getactivewindow") !== person || after.window !== before.window) throw new Error("The app or window changed");
-      const row = { round, label, visible, quiet: delta(first, before), drag: delta(before, after) };
+      const last = previous.get(label);
+      const row = { round, label, visible, quiet: delta(first, before), drag: delta(before, after),
+        betweenTabs: last ? delta(last, first) : null };
+      previous.set(label, after);
       rows.push(row);
       writeFileSync(file("comparisons.jsonl"), JSON.stringify(row) + "\n", { flag: "a" });
       console.log("Trial", round, label, "windows", visible, "quiet changes", row.quiet.count ?? 0, "drag changes", row.drag.count ?? 0);
@@ -105,7 +112,8 @@ try {
   }
   for (const { label } of actors) {
     const trials = rows.filter((r) => r.label === label);
-    console.log("Summary", label, trials.length, "quiet differences", trials.filter((r) => !r.quiet.equal).length, "drag differences", trials.filter((r) => !r.drag.equal).length);
+    console.log("Summary", label, trials.length, "quiet differences", trials.filter((r) => !r.quiet.equal).length,
+      "drag differences", trials.filter((r) => !r.drag.equal).length, "between tab cycles", trials.filter((r) => r.betweenTabs?.equal === false).length);
   }
 } finally {
   for (const child of children) child.kill();

@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Duplex } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { DriverClient, SocketClient } from "../src/backends/driver-client.mjs";
@@ -219,4 +220,45 @@ test("a reply hook that throws does not hold up the request, and bytes counts UT
     for (const child of children) child.kill("SIGTERM");
     done();
   }
+});
+
+test("a late acknowledgement of nobody retires that socket and the next one clears before any work", { timeout: 12000 }, async () => {
+  const heard = [];
+  let late;
+  const client = new SocketClient({ connect() {
+    let newest = 0;
+    const connection = heard.push([]);
+    const socket = new Duplex({
+      read() {},
+      write(line, _, done) {
+        const m = JSON.parse(String(line));
+        heard[connection - 1].push([m.cmd, m.number, m.owner]);
+        done();
+        if (connection === 1) { this.destroy(); return; }
+        const applied = m.cmd !== "pill" || m.number > newest;
+        if (m.cmd === "pill" && applied) newest = m.number;
+        const answer = () => this.push(JSON.stringify({ id: m.id, ok: true, result: { applied } }) + "\n");
+        if (connection === 2 && applied) late = answer;
+        else answer();
+      },
+    });
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  } });
+  try {
+    await assert.rejects(client.request("pill", { number: 30, owner: 7 }), { code: "driver_dropped" });
+    await assert.rejects(client.request("release_keys"), { code: "driver_timeout" });
+    assert.equal(client.connected, false);
+    late();
+    await client.request("ping");
+    await client.request("screen_info");
+    await client.request("pill", { number: 32, owner: 8 });
+    await client.request("screen_input", { owner: 8 });
+    assert.deepEqual(heard, [
+      [["pill", 30, 7]],
+      [["pill", 31, undefined]],
+      [["pill", 31, undefined], ["ping", undefined, undefined], ["screen_info", undefined, undefined],
+        ["pill", 32, 8], ["screen_input", undefined, 8]],
+    ]);
+  } finally { await client.close(); }
 });

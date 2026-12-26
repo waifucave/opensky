@@ -314,9 +314,16 @@ export class SocketClient {
       const found = this.socket ? Promise.resolve(this.socket) : this.connectOrLaunch().then((socket) => { this.attach(socket); return socket; });
       this.connecting = found.then(async (socket) => {
         if (this.unsure !== null) {
-          const said = await this.attempt("pill", { number: this.unsure + 1 }, 5000, Promise.resolve(socket));
-          if (said?.applied !== true) throw signLost("What stands on the screen isn't known.");
-          this.unsure = null;
+          try {
+            const said = await this.attempt("pill", { number: this.unsure + 1 }, 5000, Promise.resolve(socket));
+            if (said?.applied !== true) throw signLost("What stands on the screen isn't known.");
+            this.unsure = null;
+          } catch (error) {
+            // The helper may have accepted the clear and lost only its reply.
+            // Its numbers start over on a new socket. Keep the clear pending.
+            if (this.socket === socket) await this.close();
+            throw error;
+          }
         }
         return socket;
       }).then(

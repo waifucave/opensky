@@ -45,7 +45,7 @@ async function measure(label, title, query, where, acts) {
   if (query) { try { const state = await sky.get_app_state({ app: query, showBounds: true, disableDiff: true }); list = state.text; frame = state.snapshot?.window ?? frame; } catch (error) { console.log(`${label}: ${error.message}`); } }
   console.log(`== ${label}\n${list.split("\n").slice(0, 60).join("\n").slice(0, 6000)}`);
   const look = () => {
-    if (windows) { const { front: _, pointer: __, ...rest } = send("state", window); return { ...rest, ...(query ? {} : {}) }; }
+    if (windows) { const { front: _, pointer: __, ...rest } = send("state", window); return rest; }
     return { title: run("xdotool", "getwindowname", window), ...send("state", run("xdotool", "getwindowpid", window)) };
   };
   const chosen = async () => (query ? (await sky.get_app_state({ app: query, disableDiff: true, capture: false })).text.split("\n").filter((line) => /selected|status bar|item.*selected/i.test(line)).slice(0, 4).join(" / ").trim().slice(0, 200) : "");
@@ -56,6 +56,7 @@ async function measure(label, title, query, where, acts) {
       rows.push(row);
       try {
         const [x, y, toX, toY] = where(list, act);
+        row.At = `${x},${y}`;
         const before = { ...look(), chosen: await chosen() }, at = pointer();
         // Windows takes places on the screen, X11 places in the window.
         const origin = windows ? originOf(window) : [0, 0];
@@ -76,7 +77,7 @@ if (windows) start("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
 else start("python3", path.join(proof, "person.py"), personFile);
 await pause(5000);
 const every = ["click", "double", "wheel", "drag", "right"];
-const inText = (list) => { const n = /(text|document)[^\n]*bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(list); const [x, y] = n ? [Number(n[2]), Number(n[3])] : [10, 60]; return [x + 60, y + 10, x + 140, y + 10]; };
+const inText = (list) => { const n = /(text entry area|document Text Editor)[^]*?bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(list); const [x, y] = n ? [Number(n[2]), Number(n[3])] : [10, 60]; return [x + 60, y + 10, x + 140, y + 10]; };
 const onFile = (list) => { const n = /file-01[^\n]*bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(list); return n ? [Number(n[1]) + 30, Number(n[2]) + Number(n[4]) / 2, Number(n[1]) + 60, Number(n[2]) + 90] : [240, 130, 270, 230]; };
 const onPage = () => [300, 330, 400, 380];
 const profile = (name) => [`--user-data-dir=${path.join(out, name)}`, "--no-first-run", "--no-default-browser-check", `file://${windows ? "/" : ""}${page.replace(/\\/g, "/")}`];
@@ -85,7 +86,7 @@ try {
     start("notepad.exe", note);
     await measure("Notepad", "note", "notepad", inText, every);
     start("explorer.exe", files);
-    await measure("File Explorer", "files", "explorer.exe", onFile, ["click", "wheel", "right"]);
+    await measure("File Explorer", "files", "explorer.exe", onFile, ["click", "double", "wheel", "right", "drag"]);
     const chrome = start("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", ...profile("chrome-profile"));
     await measure("Chrome", "Measure", null, onPage, every);
     chrome.kill();
@@ -109,7 +110,7 @@ try {
     await measure("Electron app", "Measure", null, onPage, every);
   }
 } finally {
-  const names = ["App", "Act", "Sent to", "What it did", "In front", "The pointer"];
+  const names = ["App", "Act", "At", "Sent to", "What it did", "In front", "The pointer"];
   const text = [`| ${names.join(" | ")} |`, `|${"---|".repeat(names.length)}`, ...rows.map((row) => `| ${names.map((name) => String(row[name] ?? "").replace(/\|/g, "/").slice(0, 400)).join(" | ")} |`)].join("\n");
   console.log(`\n${text}`);
   if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`, { flag: "a" });

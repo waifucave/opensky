@@ -93,6 +93,8 @@ export class Sky {
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
     this.clickedFocus = new Map();
+    // The apps where a click changed nothing, until they are read again.
+    this.unanswered = new Set();
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
@@ -130,6 +132,7 @@ export class Sky {
     this.previousTextRead.clear();
     this.lastActionAt.clear();
     this.clickedFocus?.clear();
+    this.unanswered?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
     if (session) this.screenViews.get(session)?.clear("runtime reset");
@@ -354,6 +357,7 @@ export class Sky {
       },
     });
     this.#noteUse(app.id);
+    this.unanswered.delete(app.id);
     return state;
   }
 
@@ -370,7 +374,7 @@ export class Sky {
     const node = args.element_index == null ? null : this.#node(app, args.element_index);
     const accessibilityOnly = node != null && (menuRole(node.role) || !this.#insideWindow(app, node));
     const point = accessibilityOnly ? { screenX: 0, screenY: 0 } : this.#point(app, args, true);
-    await this.#unlessPerson(() => this.backend.click({
+    const seen = await this.#unlessPerson(() => this.backend.click({
       app,
       x: point.screenX,
       y: point.screenY,
@@ -380,9 +384,11 @@ export class Sky {
       accessibilityOnly,
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
+      look: !this.unanswered.has(app.id),
     }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
+    return this.#answered(app, seen);
   }
 
   async drag(args) {
@@ -390,14 +396,23 @@ export class Sky {
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
-    await this.#unlessPerson(() => this.backend.drag({
+    const seen = await this.#unlessPerson(() => this.backend.drag({
       app,
       fromX: from.screenX,
       fromY: from.screenY,
       toX: to.screenX,
       toY: to.screenY,
+      look: !this.unanswered.has(app.id),
     }));
     this.#markAction(app.id);
+    return this.#answered(app, seen);
+  }
+
+  // Looking costs up to a second when nothing happens: once that was said, the app is read before it is looked at again.
+  #answered(app, seen) {
+    if (seen?.changed !== false) return undefined;
+    this.unanswered.add(app.id);
+    return { changed: false };
   }
 
   async paste(args) {
@@ -899,6 +914,7 @@ export class Sky {
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
+    this.unanswered.delete(app.id);
     if (this.backend.platform !== "macos") {
       const state = await this.get_app_state({ app: app.id, capture: true });
       return state.screenshot;

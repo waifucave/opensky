@@ -1673,7 +1673,12 @@ var keyedPids = Set<pid_t>()
 var lastOwnInput = -1.0
 func noteOwnInput() { lastOwnInput = ProcessInfo.processInfo.systemUptime }
 
-/// Mouse and wheel events carry the window they are for: apps leave one without it unanswered.
+typealias SetWindowLocationFn = @convention(c) (CGEvent, CGPoint) -> Void
+let setWindowLocation = dlsym(dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW), "CGEventSetWindowLocation").map { unsafeBitCast($0, to: SetWindowLocationFn.self) }
+
+/// Mouse and wheel events carry the window they are for and the place in it: apps leave one without them unanswered. The place on the
+/// screen alone is not enough. An event that is sent to an app passes by the window server, which works out the place in the window; the
+/// app then reads one just outside the corner, whatever was clicked.
 func addressToWindow(_ event: CGEvent, _ pid: pid_t) {
     guard let app = NSRunningApplication(processIdentifier: pid),
           let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) else { return }
@@ -1681,6 +1686,9 @@ func addressToWindow(_ event: CGEvent, _ pid: pid_t) {
     if let number = CGEventField(rawValue: 51) { event.setIntegerValueField(number, value: Int64(wid)) }
     event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(wid))
     event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(wid))
+    if let setWindowLocation, let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) {
+        setWindowLocation(event, CGPoint(x: event.location.x - frame.minX, y: event.location.y - frame.minY))
+    }
     trace("address", "type=\(event.type.rawValue) wid=\(wid) at=\(event.location) nsWindow=\(NSEvent(cgEvent: event)?.windowNumber ?? -1)")
 }
 
@@ -1741,9 +1749,11 @@ func postUnicode(_ text: String, _ app: NSRunningApplication) throws {
     postKeyEvent(ups, pid)
 }
 
-func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ pid: pid_t) {
+/// `clicks`: which click of a row it is, 2 for the second of a double click.
+func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ pid: pid_t, clicks: Int = 1) {
     let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
     event?.location = point
+    if clicks > 1 { event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks)) }
     post(event, pid)
 }
 
@@ -2048,6 +2058,86 @@ func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ coun
         waitForMenu(element)
     }
     return true
+}
+
+/// What a window shows, in grey, a value for each point.
+struct WindowLook {
+    var width: Int, height: Int, grey: [UInt8]
+}
+
+func windowLook(_ wid: CGWindowID) -> WindowLook? {
+    guard CGPreflightScreenCaptureAccess(), let image = captureWindowBacking(wid, nominal: true), image.width > 0, image.height > 0 else { return nil }
+    var grey = [UInt8](repeating: 0, count: image.width * image.height)
+    let drawn = grey.withUnsafeMutableBytes { raw -> Bool in
+        guard let context = CGContext(data: raw.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return true
+    }
+    return drawn ? WindowLook(width: image.width, height: image.height, grey: grey) : nil
+}
+
+/// What differs between two looks: how much of the window, and the box around it. nil when nothing does.
+func lookChange(_ before: WindowLook, _ after: WindowLook) -> (share: Double, box: CGRect)? {
+    let whole = CGRect(x: 0, y: 0, width: after.width, height: after.height)
+    guard before.width == after.width, before.height == after.height else { return (1, whole) }
+    let side = 8
+    var changed = 0, box = CGRect.null
+    for top in stride(from: 0, to: after.height, by: side) {
+        for left in stride(from: 0, to: after.width, by: side) {
+            let right = min(left + side, after.width), bottom = min(top + side, after.height)
+            var differs = false
+            search: for y in top..<bottom {
+                for i in (y * after.width + left)..<(y * after.width + right) where abs(Int(before.grey[i]) - Int(after.grey[i])) > 6 { differs = true; break search }
+            }
+            if differs {
+                changed += (right - left) * (bottom - top)
+                box = box.union(CGRect(x: left, y: top, width: right - left, height: bottom - top))
+            }
+        }
+    }
+    return changed == 0 ? nil : (Double(changed) / Double(after.width * after.height), box)
+}
+
+/// Whether a change can come from the click: it reaches the place that was clicked, or it is more than a corner of the window, such as a
+/// clock that goes on by itself.
+func answersClick(_ change: (share: Double, box: CGRect), _ at: CGPoint) -> Bool {
+    change.share >= 0.01 || change.box.insetBy(dx: -40, dy: -40).contains(at)
+}
+
+/// How long a window has to show that it took a mouse event.
+let clickAnswerWait = 1.0
+
+/// Sends an act that goes out as bare mouse events, which nothing confirms, and looks whether the window changed. The answer goes back to the
+/// caller, who tells the agent: `false` when it did not. nil when the window can't be looked at, or was not to be.
+func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, _ act: () throws -> Void) rethrows -> Bool? {
+    guard message["look"] as? Bool == true, let window, let wid = axWindowID(window), let before = windowLook(wid),
+          let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) else { try act(); return nil }
+    try act()
+    let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+    let answered = waitUntil(bound: clickAnswerWait, poll: 0.06, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        if stoppedActs.now { return true }
+        guard let after = windowLook(wid) else { return true }
+        return lookChange(before, after).map { answersClick($0, at) } ?? false
+    }, idle: { pump($0) })
+    trace("lookedFor", "changed=\(answered) wid=\(wid)")
+    return answered
+}
+
+/// A drag inside an app's window, in steps and with a little time in it, as a hand's: an app that follows the mouse sees none in one jump. A
+/// stopped call lets go where it is.
+func dragInApp(_ from: CGPoint, _ to: CGPoint, _ pid: pid_t) {
+    mouse(.leftMouseDown, from, .left, pid)
+    pump(0.05)
+    var at = from
+    for step in 1...12 where !stoppedActs.now {
+        let part = CGFloat(step) / 12
+        at = CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part)
+        mouse(.leftMouseDragged, at, .left, pid)
+        pump(0.015)
+    }
+    pump(0.05)
+    mouse(.leftMouseUp, at, .left, pid)
 }
 
 /// The smallest element under a point that takes a click is clicked.
@@ -2782,10 +2872,12 @@ func raiseMinimized(_ window: AXUIElement) {
     }
 }
 
-func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
-    raiseMinimized(try tree.keyWindow().element)
+/// false when the click went out as mouse events and nothing in the window changed after it.
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws -> Bool? {
+    let window = try tree.keyWindow().element
+    raiseMinimized(window)
     clearRecentCaret()
-    if try performedAccessibilityClick(message, tree) { return }
+    if try performedAccessibilityClick(message, tree) { return nil }
     if message["accessibilityOnly"] as? Bool == true {
         try fail("action_failed", "The element did not accept an accessibility press")
     }
@@ -2799,37 +2891,39 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
     let pid = app.processIdentifier
     if eventFlags.isEmpty && codes.isEmpty {
         // A point names no element, so the window is walked to find what is under it.
-        if try clickAtPoint(try tree.full(), point, name, count) { return }
+        if try clickAtPoint(try tree.full(), point, name, count) { return nil }
     }
     if !codes.isEmpty || !eventFlags.isEmpty {
         guard mayPostKeyEvents(app) else {
             try fail("no_focused_element", "Refusing to send keys to a background app")
         }
     }
-    for code in codes {
-        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
-        event?.flags = eventFlags
-        postKeyEvent(event, pid)
-    }
-    let mapped = buttonKind(name)
-    if duration > 0 {
-        mouse(mapped.1, point, mapped.0, pid)
-        hold(duration)
-        mouse(mapped.2, point, mapped.0, pid)
-        for _ in 1..<count {
-            mouse(mapped.1, point, mapped.0, pid)
-            mouse(mapped.2, point, mapped.0, pid)
+    return lookingFor(message, window, point) {
+        for code in codes {
+            let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+            event?.flags = eventFlags
+            postKeyEvent(event, pid)
         }
-    } else {
-        for _ in 0..<count {
+        let mapped = buttonKind(name)
+        if duration > 0 {
             mouse(mapped.1, point, mapped.0, pid)
+            hold(duration)
             mouse(mapped.2, point, mapped.0, pid)
+            for click in 1..<count {
+                mouse(mapped.1, point, mapped.0, pid, clicks: click + 1)
+                mouse(mapped.2, point, mapped.0, pid, clicks: click + 1)
+            }
+        } else {
+            for click in 1...count {
+                mouse(mapped.1, point, mapped.0, pid, clicks: click)
+                mouse(mapped.2, point, mapped.0, pid, clicks: click)
+            }
         }
-    }
-    for code in codes.reversed() {
-        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
-        event?.flags = eventFlags
-        postKeyEvent(event, pid)
+        for code in codes.reversed() {
+            let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
+            event?.flags = eventFlags
+            postKeyEvent(event, pid)
+        }
     }
 }
 
@@ -5110,6 +5204,17 @@ func runSelfTest() -> Bool {
         })
         return (ready, clock, checks)
     }
+    let blank = WindowLook(width: 400, height: 300, grey: [UInt8](repeating: 40, count: 120_000))
+    func painted(_ x: Int, _ y: Int, _ w: Int, _ h: Int) -> WindowLook {
+        var look = blank
+        for row in y..<(y + h) { for column in x..<(x + w) { look.grey[row * 400 + column] = 200 } }
+        return look
+    }
+    check("the same picture twice is no change", lookChange(blank, blank) == nil)
+    check("a clock far from the click is no answer to it", !answersClick(lookChange(blank, painted(360, 4, 24, 10))!, CGPoint(x: 60, y: 200)))
+    check("a small change where it was clicked is one", answersClick(lookChange(blank, painted(56, 196, 8, 8))!, CGPoint(x: 60, y: 200)))
+    check("a large change anywhere is one", answersClick(lookChange(blank, painted(200, 0, 200, 60))!, CGPoint(x: 20, y: 280)))
+    check("the place in a window can be given to an event", setWindowLocation != nil)
     check("a person typing now is active", personIsActive(sinceAny: 0.2, sinceOwn: .infinity))
     check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
     check("the helper's own click is not the person", !personIsActive(sinceAny: 0.3, sinceOwn: 0.3))
@@ -7066,18 +7171,16 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "click":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        try click(message, app, try ActionTree.forAction(app))
-        return ["ok": true]
+        let changed = try click(message, app, try ActionTree.forAction(app))
+        return changed == nil ? ["ok": true] : ["ok": true, "changed": changed!]
     case "drag":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
         let pid = app.processIdentifier
         let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
         let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
-        mouse(.leftMouseDown, from, .left, pid)
-        mouse(.leftMouseDragged, to, .left, pid)
-        mouse(.leftMouseUp, to, .left, pid)
-        return ["ok": true]
+        let changed = lookingFor(message, focusedWindow(elementApp(app)), to) { dragInApp(from, to, pid) }
+        return changed == nil ? ["ok": true] : ["ok": true, "changed": changed!]
     case "scroll":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)

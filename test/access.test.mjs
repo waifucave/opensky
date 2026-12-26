@@ -649,6 +649,18 @@ test("a picture the script keeps stays silent, and an invalid area never replace
   assert.equal((await mcp.js("await cua.screen.getScreenshot({area:[4,8,90,60],lock:true})", { session: null })).error, true);
 }));
 
+test("a failed request on a second display leaves the first lock intact", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.screen.displays.push({ id: 2, x: -600, y: 0, width: 600, height: 500 });
+  await screenPicture(mcp, "{display:0,area:[1,2,70,80],lock:true}");
+  assert.equal((await mcp.js("await cua.screen.getScreenshot({display:1,area:[500,0,200,40]})")).error, true);
+  assert.match((await screenPicture(mcp)).text, /Area \[1,2,70,80\] locked on display 0/);
+  const picture = mcp.backend.screenPicture;
+  mcp.backend.screenPicture = async () => ({ error: "capture failed" });
+  assert.equal((await mcp.js("await cua.screen.getScreenshot({display:1})")).error, true);
+  mcp.backend.screenPicture = picture;
+  assert.match((await screenPicture(mcp)).text, /Area \[1,2,70,80\] locked on display 0/);
+}));
+
 test("a crop still needs the screen card and checks the actual app at the translated point", async () => {
   await using({ person: () => "refuse" }, async (mcp) => {
     const refused = await mcp.js("await cua.screen.getScreenshot({area:[20,20,60,60],lock:true})");

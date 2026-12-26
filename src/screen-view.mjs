@@ -83,10 +83,8 @@ export class ScreenView {
     const index = wanted ?? this.lock?.pinned ?? displays.indexOf(fallback);
     const display = displays[index];
     if (!Number.isInteger(index) || !display) throw new SkyError("no_display", "There is no display " + index + ", counted from 0");
-    if (this.frame && this.frame.index !== index) {
-      this.clear("display changed");
-    }
-    const crop = area === undefined ? this.lock?.area : area === null ? null : rectangle(area, display);
+    const switching = this.frame && this.frame.index !== index;
+    const crop = area === undefined ? (switching ? null : this.lock?.area) : area === null ? null : rectangle(area, display);
     const size = pictureSize(display, crop);
     const source = crop ? { ...display, area: crop, output: size } : display;
     const revision = ++this.revision;
@@ -97,7 +95,8 @@ export class ScreenView {
         if (image.width !== size.width || image.height !== size.height || (crop && !image.area)) {
           throw new SkyError("screenshot_failed", "The display did not return the requested picture. Look at the whole display again.");
         }
-        if (area === null) this.clear("reset");
+        if (switching) this.clear("display changed");
+        else if (area === null) this.clear("reset");
         if (lock) this.lock = { area: crop, pinned: wanted };
         // Even when a crop falls out of the history, we cannot tell whether an
         // unlabelled pair was copied from it. Only a new use of the screen starts clean.

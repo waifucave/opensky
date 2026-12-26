@@ -6766,6 +6766,8 @@ final class StopView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
+        // Only Stop itself: outside of its round ends the pill below shows.
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).addClip()
         context.translateBy(x: -pill.stopFrame.minX, y: -pill.stopFrame.minY)
         pill.draw(pill.bounds)
     }

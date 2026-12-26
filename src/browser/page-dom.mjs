@@ -309,6 +309,8 @@ export function collectNodes(onlyIndex) {
         role: role || element.tagName.toLowerCase(),
         name: (isSecure(element) ? label : (label || raw)).trim().replace(/\s+/g, " ").slice(0, 160),
         interactive: isInteractive,
+        // The sort compares each row many times. Its ancestors are fixed for this synchronous walk.
+        section: zone(element),
         contentRank: contentRank(element),
       });
     }
@@ -323,7 +325,7 @@ export function collectNodes(onlyIndex) {
     if (shown) return shown;
     const heading = (a.role === "h1" ? 0 : 1) - (b.role === "h1" ? 0 : 1);
     if (heading) return heading;
-    const zones = zone(a.element) - zone(b.element);
+    const zones = a.section - b.section;
     if (zones) return zones;
     const ranks = (a.contentRank ?? 3) - (b.contentRank ?? 3);
     if (ranks) return ranks;

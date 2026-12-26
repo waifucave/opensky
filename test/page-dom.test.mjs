@@ -390,3 +390,21 @@ test("an indexed read gives precisely that row of the ranked snapshot and reads 
   button.rect.x += 8;
   assert.equal(collect(at)[0].bounds.x, 40);
 });
+
+test("section ranking walks each row's ancestors only once and sees a new section on the next read", () => {
+  const box = { x: 10, y: 1, width: 8, height: 8 };
+  let rootReads = 0;
+  const rows = Array.from({ length: 60 }, (_, i) => {
+    const row = element(i % 2 ? "button" : "p", box, { text: String(i) });
+    row.getRootNode = () => { rootReads++; return row; };
+    return row;
+  });
+  const a = element("nav", box, { children: rows.slice(0, 30) });
+  const b = element("main", box, { children: rows.slice(30) });
+  const collect = run(collectNodes, { document: { body: element("body", box, { children: [a, b] }) } });
+  assert.equal(collect()[0].name, "30");
+  assert.ok(rootReads <= 2 * rows.length);
+  a.tagName = "MAIN";
+  b.tagName = "NAV";
+  assert.equal(collect()[0].name, "0");
+});

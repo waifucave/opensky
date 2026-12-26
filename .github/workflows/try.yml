@@ -1,0 +1,43 @@
+name: Try
+on:
+  push:
+    branches: ["lane/astra-speed"]
+
+permissions:
+  contents: read
+
+jobs:
+  driver:
+    uses: ./.github/workflows/macos-driver.yml
+  desktop:
+    uses: ./.github/workflows/desktop.yml
+  bun:
+    uses: ./.github/workflows/bun.yml
+  browser:
+    name: Built-in browser before and after
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: The same local page, Chrome binary and harness on both revisions
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          before="$RUNNER_TEMP/before"
+          mkdir -p "$before/bench"
+          git archive e216933351b199988f468012f679ac162cea6ef5 src package.json | tar -x -C "$before"
+          cp bench/cdp-direct.mjs bench/lib.mjs "$before/bench/"
+          node <<'JS'
+          const rows = Array.from({length: 2000}, (_, i) =>
+            `<tr><td>${i}</td><td><a href="#r${i}">row ${i}</a></td><td><button>go ${i}</button></td><td><input value="v${i}"></td></tr>`);
+          require("node:fs").writeFileSync(process.env.RUNNER_TEMP + "/big.html",
+            "<!doctype html><h1>OpenSky big page</h1><table>" + rows.join("") + "</table>");
+          JS
+          for rev in "$before" "$GITHUB_WORKSPACE"; do
+            echo "Testing $rev"
+            node "$rev/bench/cdp-direct.mjs" --builtin --shell "$(command -v google-chrome)" --page "$RUNNER_TEMP/big.html" --n 10
+          done

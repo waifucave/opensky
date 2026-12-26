@@ -1756,6 +1756,45 @@ func pump(_ seconds: Double) {
     }
 }
 
+/// The acts whose call was stopped, by request id. They are noted as the line comes in, off the main thread, which a held key or a long
+/// text keeps busy for seconds.
+final class StoppedActs {
+    private let lock = NSLock()
+    private var ids = Set<Int>()
+    /// The request that is being carried out (main thread).
+    var current: Int?
+
+    func note(_ line: String) {
+        guard line.contains("\"stop_act\""), let data = line.data(using: .utf8),
+              let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any], message["cmd"] as? String == "stop_act" else { return }
+        lock.lock()
+        ids.formUnion((message["acts"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue })
+        lock.unlock()
+    }
+    func forget(_ over: [Int]) {
+        lock.lock()
+        ids.subtract(over)
+        lock.unlock()
+    }
+    var now: Bool {
+        guard let current else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return ids.contains(current)
+    }
+}
+let stoppedActs = StoppedActs()
+
+/// Holds a key or a button for this long, or until its call is stopped.
+func hold(_ seconds: Double) {
+    let end = ProcessInfo.processInfo.systemUptime + seconds
+    while !stoppedActs.now {
+        let left = end - ProcessInfo.processInfo.systemUptime
+        if left <= 0 { return }
+        pump(min(left, 0.05))
+    }
+}
+
 // MARK: - Waiting on a condition, woken by accessibility notifications
 
 /// Checks `done` until it holds or `bound` seconds pass. Between checks it calls `idle` with
@@ -2775,7 +2814,7 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
     let mapped = buttonKind(name)
     if duration > 0 {
         mouse(mapped.1, point, mapped.0, pid)
-        pump(duration)
+        hold(duration)
         mouse(mapped.2, point, mapped.0, pid)
         for _ in 1..<count {
             mouse(mapped.1, point, mapped.0, pid)
@@ -3037,6 +3076,7 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
 
 func postChunks(_ value: String, _ app: NSRunningApplication) throws {
     for (typed, character) in value.enumerated() {
+        if stoppedActs.now { try fail("stopped", "The call was stopped after \(typed) of \(value.count) characters were typed.") }
         // The app is in front only for this; a person who starts to work meanwhile goes first.
         if broughtForward && personIsActiveNow() {
             try fail("interrupted", "The person started to use the mouse or keyboard after \(typed) of \(value.count) characters were typed. Look before typing the rest.")
@@ -3901,7 +3941,7 @@ func postChord(_ app: NSRunningApplication, _ resolvedFlags: CGEventFlags, _ cod
         event?.flags = resolvedFlags
         postKeyEvent(event, pid)
     }
-    if duration > 0 { pump(min(duration, 10)) }
+    if duration > 0 { hold(min(duration, 10)) }
     for code in codes.reversed() {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
         event?.flags = resolvedFlags
@@ -5068,6 +5108,19 @@ func runSelfTest() -> Bool {
     check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
     check("the helper's own click is not the person", !personIsActive(sinceAny: 0.3, sinceOwn: 0.3))
     check("a person who moves after the helper's click is active", personIsActive(sinceAny: 0.1, sinceOwn: 0.6))
+    stoppedActs.current = 7
+    let heldFrom = ProcessInfo.processInfo.systemUptime
+    hold(0.12)
+    check("a hold lasts as long as it was asked to", ProcessInfo.processInfo.systemUptime - heldFrom >= 0.12 && !stoppedActs.now)
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { stoppedActs.note("{\"id\":8,\"cmd\":\"stop_act\",\"acts\":[7]}") }
+    let stoppedFrom = ProcessInfo.processInfo.systemUptime
+    hold(5)
+    check("a stopped call lets go of what it holds", ProcessInfo.processInfo.systemUptime - stoppedFrom < 1 && stoppedActs.now)
+    stoppedActs.current = 9
+    check("another call's act goes on", !stoppedActs.now)
+    stoppedActs.note("{\"id\":10,\"cmd\":\"type_text\",\"text\":\"stop_act\",\"acts\":[9]}")
+    check("a text about stopping stops nothing", !stoppedActs.now)
+    stoppedActs.current = nil
     check("command-v writes text, command-c does not", writesText(.maskCommand, [("v", 9)]) && !writesText(.maskCommand, [("c", 8)]))
     check("a letter writes text, Return does not", writesText([], [("a", 0)]) && !writesText([], [("return", 36)]))
     check("an app is identified without being opened", identifyApp("com.apple.TextEdit")?["id"] as? String == "com.apple.TextEdit")
@@ -6587,6 +6640,7 @@ func foregroundMouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseBut
 
 func foregroundType(_ value: String) {
     for character in value {
+        if stoppedActs.now { return }
         let code: CGKeyCode? = character == "\n" || character == "\r" ? 36 : (character == "\t" ? 48 : nil)
         for down in [true, false] {
             let event = CGEvent(keyboardEventSource: source(), virtualKey: code ?? 0, keyDown: down)
@@ -6650,13 +6704,13 @@ func screenInput(_ message: [String: Any]) throws {
         let (flags, codes) = try resolvedKeys(message)
         let mapped = buttonKind(text(message["button"]) ?? "left")
         let count = max(Int(number(message["count"]) ?? 1), 1)
-        let hold = min(number(message["duration"]) ?? 0, 10)
+        let held = min(number(message["duration"]) ?? 0, 10)
         foregroundMouse(.mouseMoved, point, .left)
         pump(0.03)
         holdingKeys(flags, codes) {
-            for click in 1...count {
+            for click in 1...count where !stoppedActs.now {
                 foregroundMouse(mapped.1, point, mapped.0, flags, clicks: click)
-                pump(max(hold, 0.02))
+                hold(max(held, 0.02))
                 foregroundMouse(mapped.2, point, mapped.0, flags, clicks: click)
                 if click < count { pump(0.05) }
             }
@@ -6695,7 +6749,7 @@ func screenInput(_ message: [String: Any]) throws {
             for key in keys { foregroundType(keyGlyph(key.0) ?? key.0) }
             return
         }
-        holdingKeys(flags, codes) { pump(max(min(number(message["duration"]) ?? 0, 10), 0.02)) }
+        holdingKeys(flags, codes) { hold(max(min(number(message["duration"]) ?? 0, 10), 0.02)) }
     default:
         try fail("unknown_command", "Unknown screen input \(kind)")
     }
@@ -7063,6 +7117,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "is_loading":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         return ["loading": cheapLoading(app)]
+    case "stop_act":
+        stoppedActs.forget((message["acts"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue })
+        return ["ok": true]
     case "release_keys":
         releaseForegroundKeys()
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -7127,8 +7184,10 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     let handleStarted = spanNowNs()
     var result: [String: Any]? = nil
     var failure: [String: Any]? = nil
+    let asked = (message["id"] as? NSNumber)?.intValue
     do {
         lastActHow = nil
+        stoppedActs.current = asked
         result = try await handle(message)
         if let how = lastActHow { result?["how"] = how }
     } catch let error as DriverError {
@@ -7277,6 +7336,7 @@ func armExitSignal(_ sig: Int32) -> DispatchSourceSignal {
 let exitSignals = [armExitSignal(SIGTERM), armExitSignal(SIGINT), armExitSignal(SIGHUP)]
 
 func dispatchLine(_ line: String) {
+    stoppedActs.note(line)
     let receivedUptime = ProcessInfo.processInfo.systemUptime
     CFRunLoopPerformBlock(mainLoop, mainMode) {
         // The generation is read here, on the main thread in arrival order, so a reply

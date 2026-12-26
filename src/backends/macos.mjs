@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SkyError } from "../errors.mjs";
 import { toMacCombo } from "../keys.mjs";
-import { DriverClient, SocketClient } from "./driver-client.mjs";
+import { DriverClient, SocketClient, stopActs } from "./driver-client.mjs";
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const binaryPath = path.join(repoRoot, "drivers/macos/opensky-sky-driver");
@@ -276,6 +276,9 @@ export function createMacosBackend(options = {}) {
     async isLoading(appId) {
       const result = await client.request("is_loading", { query: appId });
       return Boolean(result.loading);
+    },
+    async stopActs() {
+      await stopActs(client);
     },
     async releaseKeys() {
       return client.request("release_keys");

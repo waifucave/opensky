@@ -75,6 +75,7 @@ export function createDispatch(sky, hooks = {}) {
       refuseOffLimits(known);
       for (const name of [query, known.id, known.path]) if (name) met.set(String(name), known);
       await access.need({ kind: KIND_APP, id: known.id, name: known.displayName, system: sky.target, action, session: callerKey(), note: noteFor(known), also: otherWays(known) });
+      sky.refuseStopped();
       return known;
     }
     const found = await sky.lookupApp(query, { allowCache: options.allowCache === true });
@@ -106,8 +107,8 @@ export function createDispatch(sky, hooks = {}) {
   // The person's own browser asks like an app does. MOSS's built-in browser has its own rules and is not asked for.
   async function askBrowser(browserId, action) {
     const access = accessNow();
-    if (!access || browserId !== "extension") return;
-    await access.need({ kind: KIND_APP, id: EXTENSION_BROWSER_ID, name: EXTENSION_BROWSER_NAME, system: sky.target, action, session: callerKey(), also: EXTENSION_BROWSER_APPS });
+    if (access && browserId === "extension") await access.need({ kind: KIND_APP, id: EXTENSION_BROWSER_ID, name: EXTENSION_BROWSER_NAME, system: sky.target, action, session: callerKey(), also: EXTENSION_BROWSER_APPS });
+    sky.refuseStopped();
   }
 
   /**

@@ -422,6 +422,26 @@ try {
     must(store.cards.filter((card) => card.kind === "foreground").length === 1, "not one foreground card");
     return "the text arrived; one foreground card";
   });
+  for (const [what, code] of [["a long text", "await cua.screen.typeText('x'.repeat(4000));"], ["a key held for nine seconds", "await cua.screen.pressKey('x', { durationMs: 9000 }); await cua.screen.typeText('after');"]]) {
+    await row("Foreground mode", `Stop in the middle of ${what}`, "foreground", async () => {
+      const id = seq + 1;
+      void request("tools/call", { name: "js", arguments: { code, timeout_ms: 90000 }, _meta: { "moss/session": "proof" } });
+      await pause(1500);
+      const began = Date.now();
+      send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "cancelled" } });
+      const { text } = await js("nodeRepl.write('next');");
+      const took = Date.now() - began;
+      must(/next/.test(text) && took < 4000, `the next call came after ${took} ms`);
+      const held = readFileSync(personFile, "utf8");
+      await pause(1500);
+      const later = readFileSync(personFile, "utf8");
+      // The box writes itself down a moment after a key.
+      must(later.length - held.length < 60 && later.length < 2000 && !later.includes("after"), `the box went from ${held.length} to ${later.length} characters`);
+      await pause(1000);
+      must(readFileSync(personFile, "utf8").length === later.length, "it went on afterwards");
+      return `the next call after ${took} ms; the box holds ${later.length} characters`;
+    });
+  }
   }
 } catch (error) {
   console.log(`\n${error.message}`);

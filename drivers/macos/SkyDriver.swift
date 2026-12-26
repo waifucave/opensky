@@ -1985,7 +1985,7 @@ func waitUntil(bound: Double, poll: Double, now: () -> Double, done: () -> Bool,
 }
 
 final class AxSignal {
-    var changed: ((String) -> Void)?
+    var changed: ((AXUIElement, String) -> Void)?
     var fired = 0
 }
 
@@ -2005,11 +2005,11 @@ final class AxWatch {
     func watch(_ element: AXUIElement, _ notifications: [String]) -> Bool {
         if observer == nil {
             var created: AXObserver?
-            let callback: AXObserverCallback = { _, _, name, refcon in
+            let callback: AXObserverCallback = { _, source, name, refcon in
                 guard let refcon else { return }
                 let signal = Unmanaged<AxSignal>.fromOpaque(refcon).takeUnretainedValue()
                 signal.fired += 1
-                signal.changed?(name as String)
+                signal.changed?(source, name as String)
             }
             let error = spanned(.ax) { AXObserverCreate(pid, callback, &created) }
             guard error == .success, let created else { return false }
@@ -6968,6 +6968,8 @@ private final class PointerView: NSView {
     var color = NSColor.black
     var outlineColor = NSColor.black
     var edge: CGFloat = 0, rim: CGFloat = 0
+    var pose: [String: Double] = [:]
+    var light = 1.0
     var kind = "rest"
     var reduce = false, contrast = false
     var age = 0.0
@@ -6981,6 +6983,8 @@ private final class PointerView: NSView {
         accent = pointerPath(event["accent"], closed: true)
         edge = CGFloat(number(event["edge"]) ?? 0.65)
         rim = CGFloat(number(event["rim"]) ?? 1.25)
+        light = number(event["light"]) ?? 1
+        pose = event["pose"] as? [String: Double] ?? [:]
         let ink = (dark ? text(event["darkColor"]) : nil) ?? text(event["color"]) ?? PillWho().color
         color = pillColor(ink) ?? pillColor(PillWho().color)!
         let outside = (dark ? text(event["darkEdgeColor"]) : nil) ?? text(event["edgeColor"]) ?? ""
@@ -7036,13 +7040,16 @@ private final class PointerView: NSView {
         }
         c.saveGState()
         c.scaleBy(x: flipX, y: flipY)
+        var scale = pose["rest"] ?? 1
         if !reduce {
-            if kind == "think" { c.rotate(by: sin(age * .pi * 2 / 1.4) * 0.095 * (1 - age / 1.4)) }
+            if kind == "think" { c.rotate(by: sin(age * .pi * 2 / 1.4) * (pose["thinkDegrees"] ?? 0) * .pi / 180 * (1 - age / 1.4)) }
+            if kind == "wait" { c.rotate(by: (pose["waitDegrees"] ?? 0) * .pi / 180); scale = pose["wait"] ?? scale }
+            if kind == "drag" { scale = pose["drag"] ?? scale }
             let press = kind == "double" && age >= 0.11 ? age - 0.11 : age
-            let scale = kind == "drag" ? 0.91 : pressed && press < 0.18 ? 1 - 0.14 * sin(press * .pi / 0.18) : 1
+            if pressed && press < 0.18 { scale += ((pose["press"] ?? 1) - scale) * sin(press * .pi / 0.18) }
             if age < 0.18 { c.rotate(by: -trail.x * flipX * 0.003 * (1 - age / 0.18)) }
-            c.scaleBy(x: scale, y: scale)
         }
+        c.scaleBy(x: scale, y: scale)
         let border = contrast ? rim + 0.5 : rim
         stroke(outline, contrast ? black : outlineColor.cgColor, 2 * (edge + border))
         stroke(outline, white, 2 * border)
@@ -7050,6 +7057,7 @@ private final class PointerView: NSView {
         c.setFillColor(ink)
         c.fillPath(using: .evenOdd)
         c.addPath(accent)
+        c.setAlpha(light)
         c.setFillColor(white)
         c.fillPath(using: .evenOdd)
         c.restoreGState()
@@ -7087,6 +7095,8 @@ private final class AppPointer {
     private var point: CGPoint?
     private var journey: (from: CGPoint, to: CGPoint, duration: Double)?
     private var frame = CGRect.zero
+    private var reported = CGSize.zero
+    private var shelved = false
     private var closed = false
     private var shown = false
     private var menu = false
@@ -7111,8 +7121,17 @@ private final class AppPointer {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.contentView = view
         // Track the actual window, never the next key window of this app.
-        watch.signal.changed = { [weak self] name in
-            if name == "AXMenuOpened" { self?.menu = true }
+        watch.signal.changed = { [weak self] source, name in
+            if CFEqual(element, source) {
+                if name == "AXUIElementDestroyed" { pointers.remove(id); return }
+                if name == "AXWindowMiniaturized" { self?.shelved = true }
+                if name == "AXWindowDeminiaturized" { self?.shelved = false }
+            }
+            if name == "AXMenuOpened" {
+                self?.menu = true
+                // WindowServer can publish the menu just after its AX event.
+                DispatchQueue.main.async { [weak self] in self?.place() }
+            }
             if name == "AXMenuClosed" { self?.menu = false }
             self?.place()
         }
@@ -7142,8 +7161,9 @@ private final class AppPointer {
     func place() {
         guard !closed else { return }
         if pointers.deferPlacement(id) { return }
-        guard let record = cgWindowRecord(wid), (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+        guard !shelved, let record = cgWindowRecord(wid), (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
               cgOnScreen(record), let bounds = cgBounds(record[kCGWindowBounds as String]), !bounds.isEmpty,
+              !stripThumbnail(Int(bounds.width), Int(bounds.height), Int(reported.width), Int(reported.height)),
               !NSScreen.screens.isEmpty else {
             panel.orderOut(nil)
             shown = false
@@ -7159,32 +7179,40 @@ private final class AppPointer {
     private func position(reorder: Bool = false) {
         guard let point, let main = NSScreen.screens.first, !closed, !pointers.deferPlacement(id) else { return }
         let at = CGPoint(x: frame.minX + point.x, y: frame.minY + point.y)
-        guard frame.contains(at) else { panel.orderOut(nil); shown = false; return }
+        // A menu can extend outside the app frame. Only its own visible
+        // popup at the tip, during menu tracking, can change our level.
+        var above = wid, visible = frame
+        if menu, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+           let list = CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow, wid) as? [[String: Any]],
+           let item = list.first(where: { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+               (cgLayer($0) ?? 0) >= NSWindow.Level.popUpMenu.rawValue && cgBounds($0[kCGWindowBounds as String])?.contains(at) == true }),
+           let bounds = cgBounds(item[kCGWindowBounds as String]) {
+            above = cgWindowID(item)
+            visible = bounds
+        }
+        guard visible.contains(at) else { panel.orderOut(nil); shown = false; return }
         let origin = CGPoint(x: floor(at.x) - 52, y: main.frame.maxY - floor(at.y) - 52)
         view.tip = CGPoint(x: 52 + at.x - floor(at.x), y: 52 + at.y - floor(at.y))
-        view.clip = frame.offsetBy(dx: -at.x, dy: -at.y)
-        view.flipX = point.x + 42 > frame.width && point.x >= 42 ? -1 : 1
-        view.flipY = point.y + 42 > frame.height && point.y >= 42 ? -1 : 1
+        view.clip = visible.offsetBy(dx: -at.x, dy: -at.y)
+        view.flipX = view.clip.maxX < 42 && view.clip.minX <= -42 ? -1 : 1
+        view.flipY = view.clip.maxY < 42 && view.clip.minY <= -42 ? -1 : 1
         if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
         view.display()
         if shown && !menu && !reorder { return }
         // Normal level, immediately above the target. Windows in front cover
         // even part of the drawing without any sampling of their contents.
-        var above = wid
-        if menu, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-           let list = CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow, wid) as? [[String: Any]],
-           let item = list.first(where: { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
-               (cgLayer($0) ?? 0) >= NSWindow.Level.popUpMenu.rawValue && cgBounds($0[kCGWindowBounds as String])?.contains(at) == true }) {
-            above = cgWindowID(item)
-        }
         let level: NSWindow.Level = above == wid ? .normal : .popUpMenu
         if panel.level != level { panel.level = level }
         panel.order(.above, relativeTo: Int(above))
         shown = true
     }
 
-    func update(_ event: [String: Any]) {
+    func update(_ event: [String: Any], window: [String: Any]? = nil) {
         guard !closed, let kind = text(event["kind"]) else { return }
+        if let window {
+            reported = CGSize(width: number(window["width"]) ?? 0, height: number(window["height"]) ?? 0)
+            if kind != "think" { shelved = false }
+        }
         if event["outline"] != nil {
             view.setArt(event, dark: NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
         }
@@ -7316,7 +7344,7 @@ private final class AppPointers {
             items[id] = AppPointer(id, pid, wid, element)
         }
         if let at { event["at"] = [at.x - (number(ref["screenX"]) ?? 0), at.y - (number(ref["screenY"]) ?? 0)] }
-        items[id]?.update(event)
+        items[id]?.update(event, window: ref)
         return items[id]
     }
 
@@ -8747,6 +8775,9 @@ func argumentValue(_ name: String) -> String? {
 func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Double = 0) async {
     // A client that just left has its held keys released first; this client's commands wait for it.
     if let release = releaseTask { await release.value }
+    // The main loop may have taken the disconnect between receiving this
+    // line and starting its task. Leave the departed client's signs down.
+    guard generation == clientGeneration else { return }
     let startedUptime = ProcessInfo.processInfo.systemUptime
     let overlappedAtStart = requestsInFlight > 0
     requestsInFlight += 1

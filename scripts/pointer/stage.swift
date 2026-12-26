@@ -45,6 +45,27 @@ DispatchQueue.global().async {
             case "home": window.setFrameOrigin(home)
             case "move": window.setFrameOrigin(CGPoint(x: home.x + 60, y: home.y - 36))
             case "mini": window.miniaturize(nil)
+            case "menu":
+                let menu = NSMenu()
+                menu.minimumWidth = 210
+                for title in ["New", "Open", "Close", "Save", "Duplicate", "Print", "Share"] {
+                    menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+                }
+                let check = Timer(timeInterval: 0.05, repeats: true) { _ in
+                    let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+                    for item in windows where (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == getpid() {
+                        guard let layer = item[kCGWindowLayer as String] as? Int, layer > 0,
+                              let rect = item[kCGWindowBounds as String] as? NSDictionary,
+                              let frame = CGRect(dictionaryRepresentation: rect as CFDictionary),
+                              frame.contains(CGPoint(x: window.frame.midX + 6, y: top - window.frame.midY + 10)) else { continue }
+                        report(["menu": layer])
+                    }
+                }
+                RunLoop.main.add(check, forMode: .eventTracking)
+                RunLoop.main.add(Timer(timeInterval: 2, repeats: false) { _ in menu.cancelTracking() }, forMode: .eventTracking)
+                menu.popUp(positioning: nil, at: NSPoint(x: 80, y: 205), in: window.contentView)
+                check.invalidate()
+                report(["closed": true])
             default: break
             }
         }

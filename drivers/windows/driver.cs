@@ -730,7 +730,7 @@ namespace OpenSky {
       PointF from, to;
       double travel;
       Bitmap last;
-      int started;
+      int started, appeared;
       bool disposed, animate;
       string kind;
 
@@ -779,6 +779,7 @@ namespace OpenSky {
             if (!one.layer.Excluded) { one.Dispose(); return; }
           }
           if (kind == "think" && one.art != null && MsSince(one.started) < 480 && one.kind != "wait" && one.kind != "rest") return;
+          if (one.art == null) one.appeared = Environment.TickCount;
           if (Has(drawing, "outline")) one.art = drawing;
           one.state = drawing;
           int enabled;
@@ -848,7 +849,9 @@ namespace OpenSky {
         bool visible = Native.IsWindowVisible(target) && !Native.IsIconic(target) && !Cloaked(target) && p.X >= 0 && p.Y >= 0 && p.X < box.Width && p.Y < box.Height;
         int hold = (kind == "think" || kind == "type") ? 1400 : (kind == "click" || kind == "double" || kind == "drop") ? 550 : 900;
         bool active = age < hold, pressed = kind == "click" || kind == "double" || kind == "right" || kind == "drop";
-        bool changing = animate && visible && (travel > 0 || kind == "done" || (active && (pressed || kind == "think")));
+        bool settle = !active && age < hold + 1400 && (pressed || kind == "type" || kind == "key" || kind == "scroll" || kind == "drag");
+        int sinceAppearance = MsSince(appeared);
+        bool changing = animate && visible && (travel > 0 || settle || sinceAppearance < 150 || kind == "done" || (active && (pressed || kind == "think")));
         timer.Interval = changing ? 16 : Math.Max(1, (kind == "done" ? 180 : active ? hold : 30000) - age);
         timer.Start();
         if (!visible) { Native.SetWindowPos(layer.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x97); return; }
@@ -887,9 +890,19 @@ namespace OpenSky {
           }
           var saved = g.Save();
           g.ScaleTransform(sx, sy);
-          if (animate && active && kind == "think") g.RotateTransform((float)(5 * Math.Sin(age * Math.PI / 700) * (1 - age / 1400.0)));
+          var pose = (Dictionary<string, object>)art["pose"];
+          double size = Number(pose, "rest", 1);
+          if (animate && (active || settle)) {
+            double thinking = settle ? age - hold : age;
+            if (kind == "think" || settle) g.RotateTransform((float)(Number(pose, "thinkDegrees", 0) * Math.Sin(thinking * Math.PI / 700) * (1 - thinking / 1400.0)));
+            if (kind == "wait") { g.RotateTransform((float)Number(pose, "waitDegrees", 0)); size = Number(pose, "wait", size); }
+            if (active && kind == "drag") size = Number(pose, "drag", size);
+            int touch = kind == "double" && age >= 110 ? age - 110 : age;
+            if (pressed && touch < 180) size += (Number(pose, "press", 1) - size) * Math.Sin(touch * Math.PI / 180);
+          }
+          g.ScaleTransform((float)size, (float)size);
           g.DrawPath(edge, shape); g.DrawPath(white, shape); g.FillPath(tint, shape);
-          if (detail.PointCount > 0) g.FillPath(Brushes.White, detail);
+          if (detail.PointCount > 0) using (var light = new SolidBrush(Color.FromArgb((int)(255 * Number(art, "light", 1)), Color.White))) g.FillPath(light, detail);
           g.Restore(saved);
           if (active && mark.PointCount > 0) using (var line = Stroke(Color.White, 1.9f)) {
             g.TranslateTransform(sx * 30, sy * 26);
@@ -898,7 +911,8 @@ namespace OpenSky {
             g.DrawPath(line, mark);
           }
         }
-        layer.Draw(last, x - half, y - half, kind == "done" ? (byte)(255 - age * 255 / 180) : (byte)255);
+        var alpha = kind == "done" ? 255 - age * 255 / 180 : animate ? Math.Min(255, 115 + sinceAppearance * 140 / 150) : 255;
+        layer.Draw(last, x - half, y - half, (byte)alpha);
         var before = Native.GetWindow(target, 3); // GW_HWNDPREV
         Native.SetWindowPos(layer.Handle, before, 0, 0, 0, 0, 0x53u | (before == layer.Handle ? 4u : 0u));
       }

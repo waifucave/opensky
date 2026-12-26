@@ -1673,6 +1673,7 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             self.timer = self.expiry = 0
             self.kind = "rest"
             self.start = 0
+            self.appeared = time.monotonic()
             self.art = {}
             self.surface = None
             self.place = None
@@ -1776,9 +1777,14 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
                 if self.kind == "done":
                     self.close()
                     return False
+                if self.animate and self.kind in ("click", "double", "right", "drop", "drag", "type", "key", "scroll"):
+                    self.kind = "think"
+                    self.start = time.monotonic()
+                    self.art["mark"] = []
+                    return self.tick()
                 self.kind = "rest"
             else:
-                moving = self.animate and self.place and (self.trip or self.kind in ("click", "double", "right", "think", "done"))
+                moving = self.animate and self.place and (time.monotonic() - self.appeared < 0.15 or self.trip or self.kind in ("click", "double", "right", "think", "done"))
                 self.timer = GLib.timeout_add(16 if moving else max(1, math.ceil((duration - t)*1000)), self.tick)
             if self.place:
                 self.render()
@@ -1820,15 +1826,28 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
                 c.set_dash([])
             c.save()
             c.scale(self.sx, self.sy)
-            if self.animate and self.kind == "think":
-                c.rotate(0.095 * math.sin(age * math.tau / 1.4) * (1 - age / 1.4))
+            pose = self.art["pose"]
+            size = pose["rest"]
+            if self.animate:
+                if self.kind == "think":
+                    c.rotate(math.radians(pose["thinkDegrees"]) * math.sin(age * math.tau / 1.4) * (1 - age / 1.4))
+                elif self.kind == "wait":
+                    c.rotate(math.radians(pose["waitDegrees"]))
+                    size = pose["wait"]
+                elif self.kind == "drag":
+                    size = pose["drag"]
+                elif self.kind in ("click", "double", "right", "drop"):
+                    touch = age - 0.11 if self.kind == "double" and age >= 0.11 else age
+                    if touch < 0.18:
+                        size += (pose["press"] - size) * math.sin(touch * math.pi / 0.18)
+            c.scale(size, size)
             path(c, self.art["outline"])
             stroke(edge, 2*(self.art["rim"] + self.art["edge"]))
             stroke(white, 2*self.art["rim"])
             c.set_source_rgb(*color)
             c.fill()
             path(c, self.art["accent"])
-            c.set_source_rgb(*white)
+            c.set_source_rgba(*white, self.art["light"])
             c.fill()
             c.restore()
             if self.kind != "rest" and self.art["mark"]:
@@ -1842,7 +1861,7 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             if not composited:
                 self.popup.get_window().shape_combine_region(Gdk.cairo_region_create_from_surface(self.surface), 0, 0)
             elif self.animate:
-                self.popup.set_opacity(max(0, 1 - age/0.18) if self.kind == "done" else 1)
+                self.popup.set_opacity(max(0, 1 - age/0.18) if self.kind == "done" else min(1, 0.45 + (time.monotonic() - self.appeared)*4))
             self.popup.queue_draw()
 
     def changed(*_):

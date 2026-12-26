@@ -1,9 +1,13 @@
 // One drawing for all drivers. Absolute SVG commands in a 32 × 32 square,
 // y down. The first point is the tip. This is the provisional arrow.
-const drawing = {
-  hotspot: [3, 3], rim: 1.25, edge: 0.65,
-  path: "M3 3 L25 16 Q26 16.8 24.7 17.1 L16.5 18.1 L21 26 Q21.5 27 20.5 27.5 L17 29 Q16 29.5 15.5 28.5 L11.2 20.2 L5 26 Q4 27 4 25.5 Z",
-  accent: "",
+export const drawing = {
+  hotspot: [3, 3], rim: 1.25, edge: 0.65, color: "#1767D2",
+  path: "M3 3 Q3.8 2.3 5.4 3.2 L25.8 14.3 Q28.8 16.1 25.3 17.1 L18.7 18.2 Q17.7 18.4 18.2 19.3 L21.4 25.1 Q22.4 27 20.4 27.9 L18 29 Q16 29.8 15 28 L11.5 21.6 Q11.1 20.8 10.3 21.5 L6.6 25.2 Q3.9 27.8 3.7 24.1 L2.4 5.2 Q2.3 3.6 3 3 Z",
+  accent: "M5.2 6.5 Q5.1 5.4 6.1 5.9 L16 11.6 Q10.8 9.5 7.6 9 Q6 8.6 5.8 14 Z",
+  light: 0.22, edgeTint: [6, 33, 61], edgeMix: 0.67,
+  // Angles in degrees, scales relative to the 32-point drawing. Every
+  // transform pivots on the same hot spot, including the small press.
+  pose: { rest: 1, thinkDegrees: 5.5, press: 0.86, drag: 0.91, wait: 0.96, waitDegrees: -5 },
 };
 
 // Flatten just once. Each closed contour becomes one list of x,y pairs
@@ -35,7 +39,7 @@ export function contours(path, [ox, oy]) {
 
 export const arrow = {
   outline: contours(drawing.path, drawing.hotspot), accent: contours(drawing.accent, drawing.hotspot),
-  rim: drawing.rim, edge: drawing.edge,
+  rim: drawing.rim, edge: drawing.edge, light: drawing.light, pose: drawing.pose,
 };
 
 // Strokes centred in a 20-point disc. Never display typed text or key values.
@@ -54,8 +58,8 @@ const marks = {
 // Tint the outside edge towards deep navy, keeping the white rim distinct
 // even on a light surface. Interpolate the three sRGB channels separately.
 export function edgeColor(hex) {
-  const mix = (dark, i) => Math.round(dark * 0.67 + Number.parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16) * 0.33);
-  return "#" + [6, 33, 61].map(mix).map((v) => v.toString(16).padStart(2, "0")).join("");
+  const mix = (dark, i) => Math.round(dark * drawing.edgeMix + Number.parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16) * (1 - drawing.edgeMix));
+  return "#" + drawing.edgeTint.map(mix).map((v) => v.toString(16).padStart(2, "0")).join("");
 }
 
 export function mark(kind, direction) {

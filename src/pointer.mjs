@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { calls } from "./call-context.mjs";
 import { WHO_META, whoOf } from "./pill.mjs";
-import { arrow, edgeColor, mark } from "./pointer-art.mjs";
+import { arrow, drawing, edgeColor, mark } from "./pointer-art.mjs";
 
 // Each runtime owns a pointer. The driver connection, like the desktop, is shared.
 // A screen tree goes through the very same backend as an attached tree, so only
@@ -20,7 +20,7 @@ export function pointerKind(cmd, input) {
   }
 }
 
-export function pointerArt(kind, direction, color = "#1767D2", darkColor) {
+export function pointerArt(kind, direction, color = drawing.color, darkColor) {
   return { kind, ...arrow, mark: mark(kind, direction), color, darkColor, edgeColor: edgeColor(color),
     darkEdgeColor: darkColor && edgeColor(darkColor) };
 }
@@ -93,7 +93,7 @@ export class AttachedPointer {
     }
     if (name !== "getApp" && name !== "app" && !(name === "computer" && args.payload?.app)) return invoke();
     const id = this.#id ??= randomUUID();
-    const { color = "#1767D2", darkColor } = whoOf(meta);
+    const { color, darkColor } = whoOf(meta);
     const live = () => this.#id === id;
     try {
       return await attached.run({ id, sky, color, darkColor, live, method: args.method, input: args.payload ?? {},

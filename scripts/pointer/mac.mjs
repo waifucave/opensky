@@ -93,6 +93,12 @@ try {
   check("the window in front kept the keys", fig.last().key && fig.events.slice(frontAt).every((e) => e.key !== false), fig.events);
   const still = await backend.cursor();
   check("the person's pointer did not move", still.X === mouse.X && still.Y === mouse.Y);
+  fig.send("menu");
+  if (await until(() => fig.events.some((e) => e.menu))) {
+    const menu = photo("menu");
+    check("the pointer is above the app's open menu", green(pixel(menu, otherTip)), fig.events.find((e) => e.menu));
+  } else check("the app opened its menu at the pointer", false);
+  if (!await until(() => fig.events.some((e) => e.closed))) throw new Error("the menu did not close");
   fig.send("cover");
   if (!await until(() => fig.last().left === maple.last().left)) throw new Error("the covering window did not move");
   await pause(300);

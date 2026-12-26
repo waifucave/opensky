@@ -3,6 +3,7 @@ import net from "node:net";
 import readline from "node:readline";
 import { performance } from "node:perf_hooks";
 import { SkyError } from "../errors.mjs";
+import { refuseStopped } from "../call-context.mjs";
 
 // Measurement hook. A client whose `onReply` is a function calls it once per reply with
 // { cmd, ms, parseMs, bytes, timing }: the round trip seen here, the JSON.parse time of the
@@ -93,6 +94,7 @@ export class DriverClient {
   }
 
   request(cmd, params = {}, timeoutMs = 20000) {
+    if (ACTS.has(cmd)) refuseStopped();
     this.start();
     const id = this.nextId;
     this.nextId += 1;
@@ -286,6 +288,8 @@ export class SocketClient {
 
   attempt(cmd, params, timeoutMs) {
     return this.ensure().then((socket) => {
+      // While connecting, the action has no request id for stop_act yet.
+      if (ACTS.has(cmd)) refuseStopped();
       const id = this.nextId;
       this.nextId += 1;
       return new Promise((resolve, reject) => {

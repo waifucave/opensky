@@ -7,8 +7,27 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { SocketClient } from "../src/backends/driver-client.mjs";
 import { createMacosClient } from "../src/backends/macos.mjs";
+import { calls } from "../src/call-context.mjs";
 
 const fake = fileURLToPath(new URL("./fixtures/fake-helper.mjs", import.meta.url));
+
+test("Stop during reconnect discards the input before writing to the new socket", async () => {
+  const client = new SocketClient({ socketPath: "/unused" });
+  const call = { stopped: false };
+  const writes = [];
+  let connect;
+  client.ensure = () => new Promise((resolve) => { connect = resolve; });
+  const clicked = calls.run(call, () => client.request("click", { x: 10, y: 20 }));
+  call.stopped = true;
+  const pendingOwn = new Map();
+  connect({ pendingOwn, write(line) {
+    const request = JSON.parse(line);
+    writes.push(request.cmd);
+    pendingOwn.get(request.id).resolve({});
+  } });
+  await assert.rejects(clicked, { code: "stopped" });
+  assert.deepEqual(writes, []);
+});
 
 test("a lost reply never repeats an input, but a dropped read still reconnects", async () => {
   const client = new SocketClient({ socketPath: "/unused" });

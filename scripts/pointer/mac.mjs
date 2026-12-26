@@ -73,11 +73,21 @@ try {
   const mapSky = new Sky(backend), figSky = new Sky(backend);
   const first = session(mapSky, maple.program, "#E96214");
   const second = session(figSky, fig.program, "#16AA70");
+  const source = (module) => import(path.resolve("before/src/" + module + ".mjs"));
+  const oldSky = await source("sky"), oldBackend = await source("backends/macos");
+  earlier = oldBackend.createMacosBackend({ binary: process.env.BEFORE_DRIVER });
+  const base = session(new oldSky.Sky(earlier), maple.program, "#E96214", (await source("cua")).createDispatch, (await source("call-context")).calls);
+  const beforeFocus = fig.events.length;
+  await base.read();
+  await base.click(74, 108);
+  if (!await until(() => maple.events.some(({ press }) => press?.[0] === 74))) throw new Error("Missing baseline press");
+  console.log("The original helper, focus during a background press", fig.events.slice(beforeFocus));
   const x = 132, y = 116;
   const tip = () => [maple.last().left + x, maple.last().top + y];
   const frontAt = fig.events.length;
   await first.read();
   await second.read();
+  check("showing two pointers leaves the keys alone", fig.last().key && fig.events.slice(frontAt).every((e) => e.key !== false));
   await first.click(x, y);
   check("the app got the requested click", await until(() => maple.events.some(({ press }) => press?.[0] === x && press[1] === y)), maple.events);
   await pause(550);
@@ -127,10 +137,6 @@ try {
 
   // The same attached app call through dispatch and both actual helpers.
   // Interleave to keep changes in runner load from favouring one version.
-  const source = (module) => import(path.resolve("before/src/" + module + ".mjs"));
-  const oldSky = await source("sky"), oldBackend = await source("backends/macos");
-  earlier = oldBackend.createMacosBackend({ binary: process.env.BEFORE_DRIVER });
-  const base = session(new oldSky.Sky(earlier), maple.program, "#E96214", (await source("cua")).createDispatch, (await source("call-context")).calls);
   await base.read();
   await first.read();
   const results = [[], []];

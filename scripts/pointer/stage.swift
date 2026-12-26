@@ -58,7 +58,13 @@ DispatchQueue.global().async {
                               let rect = item[kCGWindowBounds as String] as? NSDictionary,
                               let frame = CGRect(dictionaryRepresentation: rect as CFDictionary),
                               frame.contains(CGPoint(x: window.frame.midX + 6, y: top - window.frame.midY + 10)) else { continue }
-                        report(["menu": layer])
+                        let signs = windows.compactMap { row -> Int? in
+                            guard let b = row[kCGWindowBounds as String] as? NSDictionary,
+                                  let area = CGRect(dictionaryRepresentation: b as CFDictionary),
+                                  area.width == 104, area.height == 104, area.intersects(frame) else { return nil }
+                            return row[kCGWindowLayer as String] as? Int
+                        }
+                        report(["menu": layer, "signs": signs])
                     }
                 }
                 RunLoop.main.add(check, forMode: .eventTracking)

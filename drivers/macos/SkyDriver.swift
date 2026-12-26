@@ -2331,6 +2331,28 @@ struct WindowTitles: Equatable {
     }
 }
 
+// A text selection can be drawn in its own layer. Compare only the range
+// in the text area at the start of this drag, never its contents.
+func dragSelection(_ message: [String: Any], _ window: AXUIElement) -> (() -> Bool)? {
+    guard let x = number(message["fromX"]), let y = number(message["fromY"]) else { return nil }
+    let pid = elementPid(window)
+    guard let read = publishedWindowByPid[pid], CFEqual(read, window),
+          let area = publishedByPid[pid]?.first(where: {
+              $0.role == "AXTextArea" && axFrame($0.element)?.contains(CGPoint(x: x, y: y)) == true
+          })?.element else { return nil }
+    func range() -> NSRange? {
+        guard let raw = axCopy(area, AX.selectedTextRange), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var r = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &r) else { return nil }
+        return NSRange(location: r.location, length: r.length)
+    }
+    guard let before = range() else { return nil }
+    return {
+        guard let after = range() else { return false }
+        return after.length > 0 && after != before
+    }
+}
+
 func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, page: AXUIElement?, _ act: () throws -> Void) rethrows -> [String: Any]? {
     let began = ProcessInfo.processInfo.systemUptime
     let prior = text(message["quiet"])
@@ -2342,6 +2364,7 @@ func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoi
         return nil
     }
     let titles = WindowTitles(window, page)
+    let selected = dragSelection(message, window)
     let sent = ProcessInfo.processInfo.systemUptime
     try act()
     let acted = ProcessInfo.processInfo.systemUptime
@@ -2357,6 +2380,7 @@ func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoi
         looks += 1
         if looks == 1 { firstLook = ProcessInfo.processInfo.systemUptime }
         change = lookChange(before, after, at: at, ignoring: &moving)
+        if change == .still && looks == 1 && selected?() == true { change = .local }
         if change == .still && (looks == 1 || page != nil) {
             let current = WindowTitles(window, page)
             windowTitleChanged = current.window != titles.window
@@ -2370,6 +2394,7 @@ func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoi
         windowTitleChanged = current.window != titles.window
         pageTitleChanged = current.page != titles.page
         if windowTitleChanged || pageTitleChanged || axWindowID(window) != wid { change = .uncertain }
+        else if selected?() == true { change = .local }
     }
     trace("lookedFor", "wid=\(wid) titleChanged=\(windowTitleChanged) webTitleChanged=\(pageTitleChanged) farTiles=\(moving.count)")
     trace("lookedFor", "result=\(change) wid=\(wid) before=\(ms(began, sent)) afterFirst=\(ms(acted, firstLook)) looks=\(looks) all=\(ms(began, ProcessInfo.processInfo.systemUptime)) size=\(before.width)x\(before.height)")
@@ -7089,6 +7114,8 @@ private final class AppPointer {
     let panel: PointerPanel
     private let watch: AxWatch
     private var observers: [NSObjectProtocol] = []
+    private var menuObservers: [NSObjectProtocol] = []
+    private var menuPlacement: Timer?
     private var tick: Timer?
     private var expiry: Timer?
     private var started = 0.0
@@ -7111,6 +7138,8 @@ private final class AppPointer {
         // window never needs the application's interactive launch sequence.
         panel = PointerPanel(contentRect: view.bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isMovable = false
         panel.level = .normal
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -7127,12 +7156,10 @@ private final class AppPointer {
                 if name == "AXWindowMiniaturized" { self?.shelved = true }
                 if name == "AXWindowDeminiaturized" { self?.shelved = false }
             }
-            if name == "AXMenuOpened" {
-                self?.menu = true
-                // WindowServer can publish the menu just after its AX event.
-                DispatchQueue.main.async { [weak self] in self?.place() }
+            if name == "AXMenuOpened" || name == "AXMenuClosed" {
+                self?.trackingMenu(name == "AXMenuOpened")
+                return
             }
-            if name == "AXMenuClosed" { self?.menu = false }
             self?.place()
         }
         // AppKit announces a window move separately from an element move.
@@ -7140,11 +7167,32 @@ private final class AppPointer {
         let geometry = ["AXWindowMoved", "AXWindowResized", "AXWindowMiniaturized", "AXWindowDeminiaturized"]
         watch.watch(element, geometry + ["AXMoved", "AXResized", "AXUIElementDestroyed"])
         watch.watch(AXUIElementCreateApplication(pid), geometry + ["AXMenuOpened", "AXMenuClosed", "AXMainWindowChanged"])
+        // Some standard menus are tracked by the system before the app
+        // publishes their accessibility elements. Only inspect the stack
+        // for the active app and require its own menu at the arrow's tip.
+        for phase in ["begin", "end"] {
+            let name = Notification.Name("com.apple.HIToolbox.\(phase)MenuTrackingNotification")
+            menuObservers.append(DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.trackingMenu(phase == "begin")
+            })
+        }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
                      NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
                      NSWorkspace.didTerminateApplicationNotification, NSWorkspace.accessibilityDisplayOptionsDidChangeNotification] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.place() })
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.place(reorder: true) })
+        }
+    }
+
+    private func trackingMenu(_ opened: Bool) {
+        guard !closed, menu || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        menu = opened
+        trace("pointerMenu", "wid=\(wid) opened=\(opened)")
+        menuPlacement?.invalidate()
+        place(reorder: true)
+        if opened && panel.level == .normal {
+            // AX can announce tracking before the first menu frame is on screen.
+            menuPlacement = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: false) { [weak self] _ in self?.place(reorder: true) }
         }
     }
 
@@ -7152,13 +7200,15 @@ private final class AppPointer {
         closed = true
         tick?.invalidate()
         expiry?.invalidate()
+        menuPlacement?.invalidate()
+        for observer in menuObservers { DistributedNotificationCenter.default().removeObserver(observer) }
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         watch.stop()
         panel.orderOut(nil)
         panel.close()
     }
 
-    func place() {
+    func place(reorder: Bool = false) {
         guard !closed else { return }
         if pointers.deferPlacement(id) { return }
         guard !shelved, let record = cgWindowRecord(wid), (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
@@ -7173,7 +7223,7 @@ private final class AppPointer {
         view.reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         view.contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         if point == nil { point = CGPoint(x: bounds.width / 2, y: bounds.height / 2) }
-        position(reorder: true)
+        position(reorder: reorder)
     }
 
     private func position(reorder: Bool = false) {
@@ -7201,9 +7251,14 @@ private final class AppPointer {
         if shown && !menu && !reorder { return }
         // Normal level, immediately above the target. Windows in front cover
         // even part of the drawing without any sampling of their contents.
-        let level: NSWindow.Level = above == wid ? .normal : .popUpMenu
+        let level: NSWindow.Level = above == wid ? .normal : NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
         if panel.level != level { panel.level = level }
-        panel.order(.above, relativeTo: Int(above))
+        if above == wid {
+            panel.order(.above, relativeTo: Int(wid))
+        } else {
+            trace("pointerMenu", "wid=\(wid) above=\(above)")
+            panel.orderFrontRegardless()
+        }
         shown = true
     }
 

@@ -221,7 +221,7 @@ export function focusedSecureField() {
   return isSecure(element) ? "secure" : "";
 }
 
-export function collectNodes() {
+export function collectNodes(onlyIndex) {
   const isSecure = (element) => {
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
@@ -335,7 +335,7 @@ export function collectNodes() {
     kept.pop();
     kept.unshift(missingHeading);
   }
-  return kept.map((item, index) => ({
+  const describe = (item, index) => ({
     index,
     role: item.role,
     name: item.name,
@@ -350,7 +350,12 @@ export function collectNodes() {
       width: Math.round(item.rect.width),
       height: Math.round(item.rect.height),
     },
-  }));
+  });
+  // Number after the same complete, fresh walk and ranking as snapshot(). Only the
+  // requested row needs to cross the browser connection for an indexed act.
+  if (onlyIndex === undefined) return kept.map(describe);
+  if (!Number.isInteger(onlyIndex) || onlyIndex < 0 || onlyIndex >= kept.length) return [];
+  return [describe(kept[onlyIndex], onlyIndex)];
 }
 
 export function paragraphMentions(nodes, subject) {

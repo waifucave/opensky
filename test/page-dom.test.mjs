@@ -375,3 +375,18 @@ test("a snapshot and the page text leave a secure field's value out, and keep an
   assert.match(html, /value="ordinary words"/);
   assert.equal(nodes.some((node) => node.name === "Search"), true);
 });
+
+test("an indexed read gives precisely that row of the ranked snapshot and reads its current position", () => {
+  const box = { x: 32, y: 8, width: 18, height: 22 };
+  const button = element("button", box, { text: "Go" });
+  const children = Array.from({ length: 2050 }, (_, i) => element("p", { ...box, y: 2000 + i }, { text: String(i) }));
+  children.push(button, element("h1", { ...box, y: 5000 }, { text: "Heading" }));
+  const collect = run(collectNodes, { document: { body: element("body", box, { children }) } });
+  const full = collect();
+  assert.equal(full.length, 2000);
+  const at = full.find((node) => node.name === "Go").index;
+  for (const index of [0, at, 1999]) assert.equal(JSON.stringify(collect(index)), JSON.stringify([full[index]]));
+  for (const index of [-1, 2000, "0", 0.1]) assert.equal(collect(index).length, 0);
+  button.rect.x += 8;
+  assert.equal(collect(at)[0].bounds.x, 40);
+});

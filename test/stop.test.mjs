@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { ACCESS_META } from "../src/access.mjs";
+import { stopActs } from "../src/backends/driver-client.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
@@ -157,3 +158,12 @@ test("Stop for a call that is over, or that there never was, changes nothing", (
   mcp.stop(999);
   assert.match((await mcp.js("nodeRepl.write(kept)")).text, /7/);
 }));
+
+test("a driver is told which of its requests are stopped acts, and nothing when there are none", async () => {
+  const sent = [];
+  const client = { waiting: () => new Map([[4, { cmd: "tree" }], [5, { cmd: "press_key" }], [6, { cmd: "screen_input" }]]), request: async (cmd, params) => { sent.push([cmd, params]); } };
+  await stopActs(client);
+  assert.deepEqual(sent, [["stop_act", { acts: [5, 6] }]]);
+  await stopActs({ ...client, waiting: () => new Map([[7, { cmd: "tree" }]]) });
+  assert.equal(sent.length, 1);
+});

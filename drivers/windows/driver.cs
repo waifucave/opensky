@@ -8,6 +8,7 @@
 
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -130,14 +131,19 @@ namespace OpenSky {
       try { Native.SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
       var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
       var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-      string line;
-      while ((line = input.ReadLine()) != null) {
-        if (line.Trim().Length == 0) continue;
+      var lines = new BlockingCollection<string>();
+      new Thread(() => {
+        string read;
+        while ((read = input.ReadLine()) != null) { if (read.Trim().Length > 0) { NoteStopped(read); lines.Add(read); } }
+        lines.CompleteAdding();
+      }) { IsBackground = true }.Start();
+      foreach (var line in lines.GetConsumingEnumerable()) {
         object id = null;
         var reply = new Dictionary<string, object>();
         try {
           var message = (Dictionary<string, object>)Json.DeserializeObject(line);
           message.TryGetValue("id", out id);
+          currentAct = id == null ? -1 : Convert.ToInt32(id);
           reply["result"] = Handle(message);
           reply["ok"] = true;
         } catch (Exception raw) {
@@ -150,6 +156,32 @@ namespace OpenSky {
         reply["id"] = id;
         output.WriteLine(Json.Serialize(reply));
       }
+    }
+
+    // The acts whose call was stopped, by request id. The lines are read on a thread of their own, since a held key or a long text
+    // keeps this one busy for seconds.
+    static readonly HashSet<int> stoppedActs = new HashSet<int>();
+    static int currentAct = -1;
+
+    static IEnumerable<int> ActsOf(Dictionary<string, object> message) {
+      object acts; if (!message.TryGetValue("acts", out acts) || acts == null) yield break;
+      foreach (var act in (IEnumerable)acts) yield return Convert.ToInt32(act);
+    }
+
+    static void NoteStopped(string line) {
+      if (!line.Contains("\"stop_act\"")) return;
+      Dictionary<string, object> message;
+      try { message = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(line); } catch (ArgumentException) { return; }
+      if (Text(message, "cmd") != "stop_act") return;
+      lock (stoppedActs) stoppedActs.UnionWith(ActsOf(message));
+    }
+
+    static bool Stopped() { lock (stoppedActs) return stoppedActs.Contains(currentAct); }
+
+    /// Holds a key or a button for this long, or until its call is stopped.
+    static void Hold(int ms) {
+      int since = Environment.TickCount;
+      while (!Stopped()) { int left = ms - MsSince(since); if (left <= 0) return; Thread.Sleep(Math.Min(left, 50)); }
     }
 
     // ---- small helpers
@@ -564,6 +596,7 @@ namespace OpenSky {
 
     static void TypeUnicode(string value) {
       foreach (char ch in value.Replace("\r\n", "\n")) {
+        if (Stopped()) return;
         if (ch == '\n' || ch == '\r') { Send(Key(0x0d, 0x1c, 0), Key(0x0d, 0x1c, 2)); }
         else if (ch == '\t') { Send(Key(0x09, 0x0f, 0), Key(0x09, 0x0f, 2)); }
         else Send(Key(0, ch, 4), Key(0, ch, 6));
@@ -617,7 +650,7 @@ namespace OpenSky {
       int count = (int)Math.Max(1, Number(message, "count", 1)), hold = (int)(Math.Min(10, Number(message, "duration", 0)) * 1000);
       MoveTo(x, y); Thread.Sleep(30);
       PressKeys(message, () => {
-        for (int i = 0; i < count; i++) { Send(Mouse(down, 0)); Thread.Sleep(Math.Max(15, hold)); Send(Mouse(up, 0)); if (i + 1 < count) Thread.Sleep(40); }
+        for (int i = 0; i < count && !Stopped(); i++) { Send(Mouse(down, 0)); Hold(Math.Max(15, hold)); Send(Mouse(up, 0)); if (i + 1 < count) Thread.Sleep(40); }
       });
     }
 
@@ -799,7 +832,7 @@ namespace OpenSky {
       Foreground(app);
       if (chosen.ContainsKey(app.Id) && target != null) { try { target.SetFocus(); } catch (InvalidOperationException) { } Thread.Sleep(50); }
       if (Writes(message)) RefuseSecure(AutomationElement.FocusedElement);
-      PressKeys(message, () => Thread.Sleep((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
+      PressKeys(message, () => Hold((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
       byKeys = !KeepsFront(message);
       return "foreground";
     }
@@ -987,7 +1020,7 @@ namespace OpenSky {
       else if (kind == "drag") DragReal(x, y, Number(message, "toX", 0), Number(message, "toY", 0));
       else if (kind == "scroll") WheelReal(x, y, Text(message, "direction"), Number(message, "pages", 1));
       else if (kind == "typeText") TypeUnicode(Text(message, "text"));
-      else if (kind == "pressKey") PressKeys(message, () => Thread.Sleep((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
+      else if (kind == "pressKey") PressKeys(message, () => Hold((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
       else throw new DriverError("unknown_command", "Unknown screen input " + kind);
       return Map("ok", true, "how", "foreground");
     }
@@ -1048,6 +1081,7 @@ namespace OpenSky {
         case "clipboard_get": return ClipboardGet();
         case "clipboard_set": return ClipboardSet(Text(message, "text"), Text(message, "html"));
         case "is_loading": { var app = Running(query); return Map("loading", app != null && Loading(app)); }
+        case "stop_act": lock (stoppedActs) stoppedActs.ExceptWith(ActsOf(message)); return Map("ok", true);
         case "release_keys": ReleaseKeys(); GiveBack(); return Map("ok", true);
         case "person_idle": {
           var info = new Native.LASTINPUTINFO { cbSize = 8 };

@@ -6,7 +6,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { matchedPress, pawnResult } from "./proof.mjs";
+import { matchedPress, pawnResult, selectedAfterDrag } from "./proof.mjs";
 import { createDispatch } from "../../src/cua.mjs";
 import { createSky } from "../../src/sky.mjs";
 
@@ -261,10 +261,17 @@ for (const [name, file] of [["TextEdit", note], ["Safari", page], ["Google Chrom
       const count = (text) => Number(/canvas (\d+)/.exec(text)?.[1] ?? -1);
       let got, words;
       if (name === "TextEdit") {
-        const n = /text entry area[^\n]*bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(list).map(Number);
-        words = said(await act(name, "drag", { from_x: n[1] + 8, from_y: n[2] + 8, to_x: n[1] + 120, to_y: n[2] + 8 }));
+        const before = sky.trees.get(sky.lastResolvedAppId);
+        const area = before.nodes.find((node) => /AXTextArea|text entry area/.test(node.role) && node.bounds?.width > 120);
+        if (!area) throw new Error("no text area in the document");
+        const { x, y } = area.bounds;
+        words = said(await act(name, "drag", { from_x: x + 8, from_y: y + 8, to_x: x + 120, to_y: y + 8 }));
         await pause(500);
-        got = /selected[^\n]*alpha|alpha[^\n]*selected/i.exec(await read())?.[0]?.slice(0, 80) ?? "nothing selected";
+        await read();
+        const after = sky.trees.get(sky.lastResolvedAppId);
+        const selected = selectedAfterDrag(before, after);
+        got = selected ? `selected ${JSON.stringify(selected.slice(0, 60))}` : "no new selection observed";
+        if (selected && words) wrong.push(`TextEdit ${where}: selected text but reported an unchanged window`);
       } else {
         words = said(await act(name, "click", { x: width / 2, y: height * 0.7 }));
         await pause(700);

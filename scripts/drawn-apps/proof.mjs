@@ -12,3 +12,10 @@ export function pawnResult(before, after, file) {
   return square(file + "2").test(after) && square("white pawn, " + file + "4").test(after)
     ? "yes" : "not proven (move not observed)";
 }
+
+// The printed tree has no line for a text range. Inspect the captured AX selection.
+export function selectedAfterDrag(before, after) {
+  if (before?.windowRef?.id !== after?.windowRef?.id || before?.pid !== after?.pid) return "";
+  const selection = after?.selectedText ?? "";
+  return selection !== before?.selectedText ? selection : "";
+}

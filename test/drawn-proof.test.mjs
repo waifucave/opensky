@@ -1,6 +1,8 @@
+import { formatTree } from "../src/tree.mjs";
+import { createMemoryBackend } from "../src/backends/memory.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchedPress, pawnResult } from "../scripts/drawn-apps/proof.mjs";
+import { matchedPress, pawnResult, selectedAfterDrag } from "../scripts/drawn-apps/proof.mjs";
 
 test("the Qt press must land in the requested window with the claimed focus", () => {
   const behind = {event:1, window:39, active:false, key:false};
@@ -20,4 +22,17 @@ test("Chess requires the right change of both squares in this trial", () => {
   assert.match(pawnResult(before, before, "e"), /not proven/);
   assert.match(pawnResult(before, after.split("\n")[1], "e"), /not proven/);
   assert.equal(pawnResult(before, after, "e"), "yes");
+});
+
+
+test("the text trial reads the actual selection and requires it to change", () => {
+  const b = createMemoryBackend();
+  const before = b.snapshot("Notes");
+  b.configure("Notes", {selection:{start:0,end:5}});
+  const after = b.snapshot("Notes");
+  assert.equal(after.selectedText, "alpha");
+  assert.doesNotMatch(formatTree(after), /selected[^\n]*alpha|alpha[^\n]*selected/i);
+  assert.equal(selectedAfterDrag(before, after), "alpha");
+  assert.equal(selectedAfterDrag(after, after), "");
+  assert.equal(selectedAfterDrag(before, {...after, pid:401}), "");
 });

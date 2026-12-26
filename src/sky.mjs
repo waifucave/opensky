@@ -87,6 +87,9 @@ export class Sky {
     this.captureOrdinal = 0;
     this.usage = new Map();
     this.trees = new Map();
+    // A picture-only read can show a different window from the last numbered list.
+    this.pointWindows = new Map();
+    this.readWindows = new WeakMap();
     this.idTables = new Map();
     this.previousTextRead = new Map();
     this.readApps = new Map();
@@ -127,6 +130,7 @@ export class Sky {
 
   resetSession(session = this.currentCallMeta?.["moss/session"]) {
     this.trees.clear();
+    this.pointWindows.clear();
     this.idTables.clear();
     this.previousTextRead.clear();
     this.lastActionAt.clear();
@@ -309,7 +313,11 @@ export class Sky {
         deferFocus = omitFocus;
       }
     }
-    const previous = this.previousTextRead.get(app.id);
+    this.refuseStopped();
+    const last = this.previousTextRead.get(app.id);
+    const old = last?.snapshot?.windowRef;
+    const previous = old && (!raw.windowRef || !sameWindow(old, raw.windowRef)) ? null : last;
+    if (raw.windowRef) this.pointWindows.set(app.id, raw.windowRef);
     const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus };
     const shelved = raw.minimized || raw.parked;
     if (deferFocus && previous?.snapshot && !args?.disableDiff) {
@@ -340,6 +348,8 @@ export class Sky {
       app: app.path || app.id,
       screenshot,
     };
+    if (snapshot.windowRef) this.readWindows.set(state, snapshot.windowRef);
+    this.checkPicture(state, screenshot);
     let read = Boolean(initialRead);
     Object.defineProperty(state, "text", {
       enumerable: true,
@@ -361,8 +371,8 @@ export class Sky {
   }
 
   async click(args, { look = true } = {}) {
-    const app = await this.#app(args?.app);
-    await this.backend.unminimize?.(app);
+    const app = await this.#app(args?.app, true);
+    if (!app.windowRef) await this.backend.unminimize?.(app);
     await this.#guard("click", args);
     const button = args.mouse_button ?? "left";
     if (!BUTTONS.has(button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${button}`);
@@ -372,9 +382,10 @@ export class Sky {
     }
     const node = args.element_index == null ? null : this.#node(app, args.element_index);
     const accessibilityOnly = node != null && (menuRole(node.role) || !this.#insideWindow(app, node));
-    const point = accessibilityOnly ? { screenX: 0, screenY: 0 } : this.#point(app, args, true);
+    const point = accessibilityOnly ? { screenX: 0, screenY: 0, windowRef: app.windowRef } : this.#point(app, args, true);
     const seen = await this.#unlessPerson(() => this.backend.click({
       app,
+      windowRef: point.windowRef,
       x: point.screenX,
       y: point.screenY,
       button,
@@ -391,12 +402,13 @@ export class Sky {
   }
 
   async drag(args, { look = true } = {}) {
-    const app = await this.#app(args?.app);
+    const app = await this.#app(args?.app, true);
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
     const seen = await this.#unlessPerson(() => this.backend.drag({
       app,
+      windowRef: from.windowRef,
       fromX: from.screenX,
       fromY: from.screenY,
       toX: to.screenX,
@@ -479,7 +491,7 @@ export class Sky {
   }
 
   async scroll(args) {
-    const app = await this.#app(args?.app);
+    const app = await this.#app(args?.app, true);
     await this.#guard("scroll", args);
     const direction = DIRECTIONS.get(args?.direction);
     if (!direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
@@ -493,6 +505,7 @@ export class Sky {
     const clicks = Math.max(1, Math.round((pages * span) / 100));
     await this.#unlessPerson(() => this.backend.scroll({
       app,
+      windowRef: point.windowRef,
       x: point.screenX,
       y: point.screenY,
       direction,
@@ -799,22 +812,29 @@ export class Sky {
     };
   }
 
-  async #app(query) {
+  async #app(query, pointer = false) {
     // An app that was read and has quit since is not opened again by an act: what the act was meant for is gone.
     const wasRead = this.#wasRead(required(query, "app"));
-    const app = await this.backend.ensureApp(query, { background: true, launch: !wasRead });
+    let app;
+    try {
+      app = await this.backend.ensureApp(query, { background: true, launch: !wasRead });
+    } catch (error) {
+      if (pointer && wasRead && ["app_not_running", "app_not_found", "no_window"].includes(error.code)) throw windowChanged();
+      throw error;
+    }
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
     if (!this.trees.has(app.id)) {
       this.trees.set(app.id, assignStableIds(await this.backend.tree(app), this.#idTable(app.id)));
     }
     app.window = this.trees.get(app.id).window;
+    app.windowRef = this.trees.get(app.id).windowRef;
     return app;
   }
 
   #wasRead(query) {
     const name = String(query).toLowerCase();
-    return [...this.readApps.values()].some((app) => this.trees.has(app.id) && [app.id, app.path, app.displayName].some((known) => String(known ?? "").toLowerCase() === name));
+    return [...this.readApps.values()].some((app) => (this.trees.has(app.id) || this.pointWindows.has(app.id)) && [app.id, app.path, app.displayName].some((known) => String(known ?? "").toLowerCase() === name));
   }
 
   #node(app, index) {
@@ -843,7 +863,7 @@ export class Sky {
       const node = this.#node(app, args.element_index);
       const x = node.bounds.x + Math.floor(node.bounds.width / 2);
       const y = node.bounds.y + Math.floor(node.bounds.height / 2);
-      return this.#windowPoint(app, x, y);
+      return this.#windowPoint(app, x, y, app.windowRef);
     }
     if (args.x == null || args.y == null) {
       throw new SkyError("missing_argument", "Provide element_index or both x and y");
@@ -862,18 +882,19 @@ export class Sky {
       x = Math.min(Math.max(x, 0), maxX);
       y = Math.min(Math.max(y, 0), maxY);
     }
-    return this.#windowPoint(app, x, y);
+    return this.#windowPoint(app, x, y, app.windowRef);
   }
 
-  #windowPoint(app, x, y) {
-    const window = this.trees.get(app.id)?.window;
+  #windowPoint(app, x, y, windowRef = this.pointWindows.get(app.id) ?? app.windowRef) {
+    const window = windowRef ?? app.window;
     if (!window) throw new SkyError("no_window", `No key window for ${app.id}`);
-    if (x < 0 || y < 0 || x >= window.width || y >= window.height) {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= window.width || y >= window.height) {
       throw new SkyError("out_of_bounds", `Coordinate ${x},${y} is outside ${window.width}x${window.height}`);
     }
     return {
       x,
       y,
+      windowRef,
       screenX: window.screenX + x,
       screenY: window.screenY + y,
     };
@@ -950,6 +971,12 @@ export class Sky {
     return this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
   }
 
+  checkPicture(state, picture) {
+    const listed = this.readWindows.get(state);
+    const pictured = this.readWindows.get(picture);
+    if (listed && pictured && !sameWindow(listed, pictured)) throw windowChanged();
+  }
+
   async #screenshot(app, snapshot, options = {}) {
     if (this.forceScreenshotError) {
       this.captureFailures += 1;
@@ -1002,12 +1029,28 @@ export class Sky {
       };
     }
     if (image?.bytes && !image.fileWritten) await writeFile(file, image.bytes);
-    return {
+    this.refuseStopped();
+    if (image.windowRef) {
+      if (snapshot.windowRef && !sameWindow(snapshot.windowRef, image.windowRef)) throw windowChanged();
+      this.pointWindows.set(app.id, image.windowRef);
+      this.readApps.set(app.id, { id: app.id, path: app.path, displayName: app.displayName });
+    }
+    const picture = {
       url: pathToFileURL(image?.path ?? file).href,
       width: image.width,
       height: image.height,
     };
+    if (image.windowRef) this.readWindows.set(picture, image.windowRef);
+    return picture;
   }
+}
+
+function sameWindow(a, b) {
+  return ["pid", "id", "sheet", "width", "height"].every((key) => a[key] === b[key]);
+}
+
+function windowChanged() {
+  return new SkyError("window_changed", "The window changed or closed. Look again before acting.");
 }
 
 function freshScreenshotError(value) {

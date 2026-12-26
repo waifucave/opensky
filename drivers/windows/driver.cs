@@ -115,6 +115,8 @@ namespace OpenSky {
     static bool ownInputSent;
     static readonly List<ushort> heldKeys = new List<ushort>();
     static readonly Dictionary<string, List<Published>> published = new Dictionary<string, List<Published>>();
+    static readonly Dictionary<string, IntPtr> publishedWindow = new Dictionary<string, IntPtr>();
+    static readonly Dictionary<string, System.Windows.Rect> publishedFrame = new Dictionary<string, System.Windows.Rect>();
     // The field a click chose in an app that is not in front, where typing then goes.
     static readonly Dictionary<string, AutomationElement> chosen = new Dictionary<string, AutomationElement>();
     static List<Installed> installed;
@@ -457,6 +459,44 @@ namespace OpenSky {
       return false;
     }
 
+    static Dictionary<string, object> WindowRef(AppInfo app, System.Windows.Rect frame) {
+      return Map("pid", (int)app.Pid, "id", app.Window.ToInt64().ToString(), "screenX", (int)frame.X, "screenY", (int)frame.Y,
+        "width", (int)frame.Width, "height", (int)frame.Height);
+    }
+
+    static DriverError WindowChanged() { return new DriverError("window_changed", "The window changed or closed. Look again before acting."); }
+
+    static void AimAtWindow(Dictionary<string, object> message, AppInfo app) {
+      if (!Has(message, "windowRef")) return;
+      var source = (Dictionary<string, object>)message["windowRef"];
+      var live = Frame(app.Window);
+      if (!Native.IsWindowVisible(app.Window) || Native.IsIconic(app.Window) || (int)app.Pid != Number(source, "pid", -1)
+          || app.Window.ToInt64().ToString() != Text(source, "id") || live.Width != Number(source, "width", -1)
+          || live.Height != Number(source, "height", -1)) throw WindowChanged();
+      var dx = live.X - Number(source, "screenX", 0);
+      var dy = live.Y - Number(source, "screenY", 0);
+      foreach (var k in new[] { "x", "fromX", "toX" }) if (Has(message, k)) message[k] = Number(message, k, 0) + dx;
+      foreach (var k in new[] { "y", "fromY", "toY" }) if (Has(message, k)) message[k] = Number(message, k, 0) + dy;
+      message["windowRef"] = WindowRef(app, live);
+    }
+
+    static AppInfo PointerApp(Dictionary<string, object> message, string query) {
+      if (!Has(message, "windowRef")) return Resolve(query, true);
+      var app = Running(query);
+      if (app == null) throw WindowChanged();
+      AimAtWindow(message, app);
+      // UI Automation's cached bounds are absolute. Refresh point hit testing on a move.
+      if (published.ContainsKey(app.Id) && (publishedWindow[app.Id] != app.Window || publishedFrame[app.Id] != Frame(app.Window))) {
+        if (Has(message, "elementIndex")) {
+          if (publishedWindow[app.Id] != app.Window) throw WindowChanged();
+        } else {
+          Tree(app);
+          AimAtWindow(message, app);
+        }
+      }
+      return app;
+    }
+
     static object Tree(AppInfo app) {
       var frame = Frame(app.Window);
       var root = AutomationElement.FromHandle(app.Window).GetUpdatedCache(ReadRequest());
@@ -500,7 +540,10 @@ namespace OpenSky {
       };
       walk(root, 0, -1, false);
       published[app.Id] = elements;
+      publishedWindow[app.Id] = app.Window;
+      publishedFrame[app.Id] = frame;
       return Map("app", app.Id, "pid", (int)app.Pid, "windowTitle", app.Title, "focusedIndex", focused < 0 ? (object)null : focused,
+        "windowRef", WindowRef(app, frame),
         "window", Map("screenX", (int)frame.X, "screenY", (int)frame.Y, "width", (int)frame.Width, "height", (int)frame.Height, "title", app.Title),
         "minimized", Native.IsIconic(app.Window), "nodes", nodes);
     }
@@ -531,7 +574,8 @@ namespace OpenSky {
         }
         var area = Rectangle.Intersect(new Rectangle((int)frame.X - outer.Left, (int)frame.Y - outer.Top, (int)frame.Width, (int)frame.Height), new Rectangle(0, 0, width, height));
         using (var part = whole.Clone(area, PixelFormat.Format24bppRgb)) part.Save(path, ImageFormat.Png);
-        return Map("path", path, "width", area.Width, "height", area.Height, "fileWritten", true);
+        if (area.Width != frame.Width || area.Height != frame.Height) throw WindowChanged();
+        return Map("path", path, "width", area.Width, "height", area.Height, "fileWritten", true, "windowRef", WindowRef(app, frame));
       }
     }
 
@@ -721,6 +765,8 @@ namespace OpenSky {
         if (!bounds.IsEmpty && bounds.Width > 0) { x = bounds.X + bounds.Width / 2; y = bounds.Y + bounds.Height / 2; }
       }
       Foreground(app);
+      AimAtWindow(message, app);
+      if (!Has(message, "elementIndex")) { x = Number(message, "x", x); y = Number(message, "y", y); }
       ClickReal(message, x, y);
       return "foreground";
     }
@@ -869,7 +915,8 @@ namespace OpenSky {
         return "background";
       }
       Foreground(app);
-      WheelReal(x, y, direction, pages);
+      AimAtWindow(message, app);
+      WheelReal(Number(message, "x", x), Number(message, "y", y), direction, pages);
       return "foreground";
     }
 
@@ -1092,9 +1139,9 @@ namespace OpenSky {
         }
         case "tree": return Map("snapshot", Tree(Resolve(query, true)));
         case "screenshot": return Screenshot(Resolve(query, true), Text(message, "path"));
-        case "click": { var app = Resolve(query, true); return Act(app, () => Click(message, app)); }
-        case "drag": { var app = Resolve(query, true); Foreground(app); DragReal(Number(message, "fromX", 0), Number(message, "fromY", 0), Number(message, "toX", 0), Number(message, "toY", 0)); return Done("foreground"); }
-        case "scroll": { var app = Resolve(query, true); return Act(app, () => Scroll(message, app)); }
+        case "click": { var app = PointerApp(message, query); return Act(app, () => Click(message, app)); }
+        case "drag": { var app = PointerApp(message, query); Foreground(app); AimAtWindow(message, app); DragReal(Number(message, "fromX", 0), Number(message, "fromY", 0), Number(message, "toX", 0), Number(message, "toY", 0)); return Done("foreground"); }
+        case "scroll": { var app = PointerApp(message, query); return Act(app, () => Scroll(message, app)); }
         case "type_text": { var app = Resolve(query, true); return Act(app, () => TypeText(app, Text(message, "text"))); }
         case "press_key": { var app = Resolve(query, true); return Act(app, () => PressKey(message, app)); }
         case "set_value": { var app = Resolve(query, true); return Act(app, () => SetValue(app, index, Text(message, "value"))); }

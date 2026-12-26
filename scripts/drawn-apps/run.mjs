@@ -6,6 +6,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { matchedPress, pawnResult } from "./proof.mjs";
 import { createDispatch } from "../../src/cua.mjs";
 import { createSky } from "../../src/sky.mjs";
 
@@ -37,12 +38,20 @@ const print = (title, names, rows) => {
 /** Puts the person's window, or that program, in front; then what the act did to the person's window: "nothing", or each change of it. */
 const place = async (where, pid) => {
   if (where === "behind") writeFileSync(`${person}.front`, "");
+  else if (pid === ready.pid) writeFileSync(`${log}.front`, "");
   else spawnSync("osascript", ["-e", `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`]);
-  await pause(500);
+  const placed = () => {
+    const last = lines(person).at(-1);
+    return where === "behind" ? last?.active && last.key && last.pid === cover.pid : last?.pid === pid;
+  };
+  const end = Date.now() + 4000;
+  do { await pause(50); } while (!placed() && Date.now() < end);
+  if (!placed()) throw new Error(`unverified ${where} placement of pid ${pid}: ${JSON.stringify(lines(person).at(-1))}`);
   const from = lines(person).length;
   return () => lines(person).slice(from).map((l) => `${l.front}, active ${l.active}, keys ${l.key}, text ${l.text}, pointer ${l.pointer}`).join(" > ") || "nothing";
 };
 
+const wrong = [];
 const names = Object.keys(ready.targets);
 const clicks = [];
 for (const where of ["behind", "front"]) {
@@ -56,7 +65,8 @@ for (const where of ["behind", "front"]) {
       await pause(250);
       const got = lines(log).slice(from);
       const took = got.filter((line) => line.took).map((line) => `${line.took}:${line.what}`);
-      const given = got.find((line) => line.event === 1);
+      const given = matchedPress(got, where, ready.window);
+      if (!given) wrong.push(`${where} ${way}: ${name} did not receive a press with the requested focus`);
       row[name] = took.includes(`${name}:click`) ? (took.some((t) => t.includes("elsewhere")) ? "yes, by its own look at the mouse: elsewhere" : "yes") : took.join(" ") || (given ? `given at ${given.x},${given.y}, not taken` : "nothing came");
       if (person() !== "nothing") touched.push(`${name}: ${person()}`);
     }
@@ -67,7 +77,6 @@ for (const where of ["behind", "front"]) {
 print("Clicks in a Qt Quick 6.7.2 window", ["Where", "How it was sent", ...names, "The person's window"], clicks);
 
 // The same through OpenSky, as an agent's code has it.
-const wrong = [];
 const sky = await createSky({ captureRoot: path.join(out, "shots") });
 const cua = createDispatch(sky, { elicit: async () => true });
 const about = (await sky.list_apps()).find((one) => one.pid === ready.pid) ?? { id: "org.python.python" };
@@ -78,14 +87,19 @@ for (const where of ["behind", "front"]) {
   const row = { Where: where };
   const touched = [];
   for (const [name, [x, y]] of Object.entries(ready.targets)) {
-    const person = await place(where, ready.pid);
     await act(about.id, "getAXState", { emit: false });
+    const person = await place(where, ready.pid);
     // The first target begins under the title bar.
     const left = ready.targets.area[0] - 210, top = ready.targets.area[1] - 40 - 28;
     const from = lines(log).length, began = Date.now();
     let words;
     try { words = said(await act(about.id, "click", { x: x - left, y: y - top })); } catch (error) { words = `error: ${error.message}`; }
-    const took = lines(log).slice(from).filter((line) => line.took).map((line) => `${line.took}:${line.what}`), ms = Date.now() - began;
+    const ms = Date.now() - began;
+    const end = Date.now() + 500;
+    while (!lines(log).slice(from).some((line) => line.event === 2) && Date.now() < end) await pause(10);
+    const received = lines(log).slice(from);
+    if (!matchedPress(received, where, ready.window)) wrong.push(`${where}: ${name} had no matching Qt press: ${JSON.stringify(received)}`);
+    const took = received.filter((line) => line.took).map((line) => `${line.took}:${line.what}`);
     const got = took.includes(`${name}:click`);
     row[name] = `${got ? "yes" : "no"}, ${ms} ms${words ? `, told: ${words.slice(0, 60)}…` : ""}`;
     const told = /nothing in its window changed/.test(words);
@@ -192,31 +206,34 @@ for (const [where, file] of [["behind", "e"], ["front", "d"]]) {
     await pause(2500);
     const after = await board();
     try { const shot = await sky.captureFresh("Chess"); writeFileSync(path.join(out, `chess-${where}.png`), readFileSync(fileURLToPath(shot.url))); } catch (error) { console.log(`no picture of Chess: ${error.message}`); }
-    const moved = new RegExp(`white pawn, ${file}4`).test(after);
+    const moved = pawnResult(list, after, file);
     const saw = person();
     if (where === "behind" && saw !== "nothing") wrong.push(`the person's window noticed the drag in Chess: ${saw}`);
-    chess.push({ Where: where, Move: `${file}2 to ${file}4`, "The pawn stands there": moved ? "yes" : "no", "The person's window": saw });
-  } catch (error) { chess.push({ Where: where, Move: file, "The pawn stands there": `not tried: ${error.message.slice(0, 300)}` }); }
+    chess.push({ Where: where, Move: `${file}2 to ${file}4`, "The pawn stands there": moved, "The person's window": saw });
+  } catch (error) { chess.push({ Where: where, Move: file, "The pawn stands there": `not proven, not tried: ${error.message.slice(0, 300)}` }); }
 }
 print("Chess: a pawn dragged by OpenSky", ["Where", "Move", "The pawn stands there", "The person's window"], chess);
 // The same drag with the runner's own mouse, to know whether Chess takes one at all; then the two presses through its list.
 for (const how of ["the runner's own mouse", "two presses in its list"]) {
   try {
-    await place("front", Number(execFileSync("pgrep", ["-x", "Chess"], { encoding: "utf8" }).split("\n")[0]));
+    const pid = Number(execFileSync("pgrep", ["-x", "Chess"], { encoding: "utf8" }).split("\n")[0]);
+    await place("front", pid);
     const list = (await sky.get_app_state({ app: "Chess", showBounds: true, disableDiff: true, capture: false })).text;
     const tall = Number(/window[^\n]* bounds=[-\d.]+,[-\d.]+,[\d.]+,([\d.]+)/.exec(list)?.[1] ?? 0);
     const line = (square) => list.split("\n").find((one) => new RegExp(`[, ]${square}\\b`).test(one));
     if (how.startsWith("two")) for (const square of ["c2", "c4"]) { await act("Chess", "click", { element_index: Number(/\d+/.exec(line(square))[0]) }); await pause(500); }
     else {
-      const front = (await sky.backend.screenInfo()).front.window;
+      const current = (await sky.backend.screenInfo()).front;
+      if (current?.pid !== pid) throw new Error("Chess lost the front");
+      const front = current.window;
       const spot = (square) => { const n = /bounds=(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+)/.exec(line(square)); return { x: front.x + Number(n[1]) + Number(n[3]) / 2, y: front.y + tall - Number(n[2]) - Number(n[4]) / 2 }; };
       const [a, b] = [spot("c2"), spot("c4")];
-      await sky.backend.screenInput({ kind: "drag", x: a.x, y: a.y, toX: b.x, toY: b.y });
+      await sky.backend.screenInput({ kind: "drag", app: current, x: a.x, y: a.y, toX: b.x, toY: b.y });
     }
     await pause(2500);
     const after = (await sky.get_app_state({ app: "Chess", disableDiff: true, capture: false })).text;
-    chess.push({ Where: "front", Move: `c2 to c4 by ${how}`, "The pawn stands there": /white pawn, c4/.test(after) ? "yes" : "no" });
-  } catch (error) { chess.push({ Where: "front", Move: how, "The pawn stands there": `not tried: ${error.message.slice(0, 200)}` }); }
+    chess.push({ Where: "front", Move: `c2 to c4 by ${how}`, "The pawn stands there": pawnResult(list, after, "c") });
+  } catch (error) { chess.push({ Where: "front", Move: how, "The pawn stands there": `not proven, not tried: ${error.message.slice(0, 200)}` }); }
 }
 print("Chess, for comparison", ["Where", "Move", "The pawn stands there"], chess.slice(-2));
 spawnSync("pkill", ["-x", "Chess"]);

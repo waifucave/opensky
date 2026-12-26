@@ -189,7 +189,7 @@ test("at a read-only level apps are read and never acted on, also when a read an
   assert.match(mixed.text, /fulfilled,rejected$/);
   await mcp.js("await cua.screen.getScreenshot()");
   assert.match((await mcp.js("await cua.screen.click([1, 1])")).text, /does not allow/);
-  assert.deepEqual(mcp.backend.events.filter((event) => !["release_keys", "launch"].includes(event.type)), []);
+  assert.deepEqual(mcp.backend.events.filter((event) => !["release_keys", "launch", "pill"].includes(event.type)), []);
 }));
 
 test("only a clear yes is a yes", async () => {

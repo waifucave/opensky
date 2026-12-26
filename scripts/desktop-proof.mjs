@@ -357,6 +357,42 @@ const folder = [
     return "note is selected";
   }],
 ];
+// Compare the complete lists. Only the failure message is shortened. Match each
+// occurrence once so an inserted row doesn't make every later row look changed.
+function windowChange(before, after) {
+  const old = before.split("\n"), now = after.split("\n");
+  function missing(lines, other) {
+    const rest = other.slice(), found = [];
+    for (let i = 0; i < lines.length && found.length < 2; i++) {
+      const at = rest.indexOf(lines[i]);
+      if (at < 0) found.push(i);
+      else rest.splice(at, 1);
+    }
+    return found;
+  }
+  const gone = missing(old, now), added = missing(now, old);
+  if (!gone.length && !added.length) { // Only the order changed.
+    const at = old.findIndex((line, i) => line !== now[i]);
+    gone.push(at);
+    added.push(at);
+  }
+  // Keep both sides in the row's 240-character log entry, including blank lines.
+  const limit = Math.min(90, Math.floor(176 / (gone.length + added.length)));
+  const changes = [];
+  for (let i = 0; i < Math.max(gone.length, added.length); i++) {
+    const a = JSON.stringify(old[gone[i]]), b = JSON.stringify(now[added[i]]);
+    let start = 0;
+    if (a && b && Math.max(a.length, b.length) > limit) {
+      while (start < a.length && a[start] === b[start]) start++;
+      start = Math.max(0, start - Math.floor(limit / 2));
+    }
+    const show = (s) => (start ? "…" : "") + s.slice(start, start + limit) + (s.length > start + limit ? "…" : "");
+    if (a) changes.push("-L" + (gone[i] + 1) + " " + show(a));
+    if (b) changes.push("+L" + (added[i] + 1) + " " + show(b));
+  }
+  return "the window changed. " + changes.join(" ");
+}
+
 /** An act an attached app takes in no way without the person's mouse: refused before anything is done, and the other way is named. */
 const refusal = (what, code) => [`${what}: refused, and cua.screen is named`, "read", async () => {
   // A page can still be settling from the row before.
@@ -365,7 +401,8 @@ const refusal = (what, code) => [`${what}: refused, and cua.screen is named`, "r
   let said = "";
   try { await js(code); } catch (error) { said = error.message; }
   must(/doesn't take .* in the background\. Nothing was done\. `cua\.screen` is the other way/.test(said), `it said: ${said || "nothing"}`);
-  must((await js("nodeRepl.write(await list());")).text === had, "the window changed");
+  const now = (await js("nodeRepl.write(await list());")).text;
+  if (now !== had) throw new Error(windowChange(had, now));
   return said;
 }];
 // This file manager leaves its files out of its accessibility tree, so a file is a point in the picture, which only the person's mouse reaches.

@@ -87,7 +87,7 @@ export async function createHarness(options = {}) {
   const sky = new Sky(backend, { captureRoot: options.captureRoot });
   const input = new PassThrough();
   const output = new PassThrough();
-  const attached = await attachMcp({ input, output, sky, host: HOST_MOSS, openBrowser: options.openBrowser, modules: options.modules });
+  const attached = await attachMcp({ input, output, sky, host: HOST_MOSS, openBrowser: options.openBrowser, modules: options.modules, idleMs: options.idleMs });
   let buffer = "";
   const waiting = new Map();
   output.on("data", (chunk) => {
@@ -146,9 +146,10 @@ export async function createHarness(options = {}) {
 
   return {
     sky,
+    session: attached.session,
     backend: raw,
     js: (code, extra = {}, meta) => timed("tools/call", { name: "js", arguments: { code, ...extra }, _meta: meta }),
-    reset: () => timed("tools/call", { name: "js_reset", arguments: {} }),
+    reset: (meta) => timed("tools/call", { name: "js_reset", arguments: {}, _meta: meta }),
     async close() {
       await attached.shutdown();
       await raw.close?.();

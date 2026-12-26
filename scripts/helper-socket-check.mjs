@@ -18,6 +18,10 @@ async function once(label) {
     assert.equal(ping.platform, "macos");
     console.log(`${label}: ping ok=true accessibility=${ping.accessibility === true} screenRecording=${ping.screenRecording === true}`);
     if (probe) {
+      if (label === "first connection" && process.argv.includes("--measure-queue")) {
+        const { measureDriverQueue } = await import("../bench/driver-queue.mjs");
+        await measureDriverQueue("macos ping", () => client.request("list_apps", { runningOnly: true }), () => client.request("ping", { prompt: false }));
+      }
       const main = await client.request("main_actor_ping", {}, 10000);
       console.log(`${label}: main_actor_ping ok=${main.ok === true} main=${main.main === true}`);
       const apps = await client.request("list_apps", { runningOnly: true }, 20000);

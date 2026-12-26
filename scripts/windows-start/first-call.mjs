@@ -1,6 +1,6 @@
 // How long a person's first use of an app takes on Windows: OpenSky's server is started as MOSS starts it, asked for its tools, and `js` opens Notepad
-// with the ordinary time limit. Only a machine on which nothing ran before shows a first start, so each run on GitHub is a machine of its own.
-//   node scripts/windows-start/first-call.mjs --root <an OpenSky folder> [--after <ms between the list of tools and the call>] [--starts 2] [--home <folder>]
+// with the ordinary time limit (or --limit). Only a machine on which nothing ran before shows a first start, so each run on GitHub is a machine of its own.
+//   node scripts/windows-start/first-call.mjs --root <an OpenSky folder> [--after <ms between the list of tools and the call>] [--starts 2] [--limit <ms>] [--home <folder>]
 // The server gets what MOSS gives it of the environment, and the folders of an account that never ran PowerShell.
 // Opens Notepad: for a runner, not for a desktop somebody uses.
 import { spawn, spawnSync } from "node:child_process";
@@ -21,6 +21,7 @@ const env = { USERPROFILE: user, APPDATA: path.join(user, "AppData", "Roaming"),
   OPENSKY_BROWSER_SOCKET: path.join(home, "data", "browser.sock") };
 for (const folder of [env.APPDATA, env.LOCALAPPDATA, env.TEMP, path.join(home, "data")]) mkdirSync(folder, { recursive: true });
 for (const [name, value] of Object.entries(process.env)) if (["PATH", "PROCESSOR_ARCHITECTURE", "SYSTEMDRIVE", "SYSTEMROOT", "USERNAME", "PROGRAMFILES"].includes(name.toUpperCase())) env[name] = value;
+const limit = Number(flag("--limit", 0));
 let failed = false;
 
 for (let start = 1; start <= Number(flag("--starts", 2)); start += 1) {
@@ -43,11 +44,11 @@ for (let start = 1; start <= Number(flag("--starts", 2)); start += 1) {
   if (after) await new Promise((resolve) => setTimeout(resolve, after));
   for (const call of ["first", "next"]) {
     const from = performance.now();
-    const { result } = await request("tools/call", { name: "js", arguments: { code: "await cua.getApp('Notepad')" }, _meta: { "moss/session": "s1" } });
+    const { result } = await request("tools/call", { name: "js", arguments: { code: "await cua.getApp('Notepad')", ...(limit ? { timeout_ms: limit } : {}) }, _meta: { "moss/session": "s1" } });
     const text = result.content.map((item) => item.text ?? "").join("\n");
     const works = !result.isError && /Notepad/.test(text);
     if (!works) failed = true;
-    console.log(`start ${start} (tools listed after ${listed}; ${after} ms later): ${call} call ${seconds(from)}, ${works ? "Notepad read" : `failed: ${text.slice(-300)}`}`);
+    console.log(`start ${start} (tools listed after ${listed}; ${after} ms later${limit ? `; ${limit} ms to work in` : ""}): ${call} call ${seconds(from)}, ${works ? "Notepad read" : `failed: ${text.slice(-300)}`}`);
   }
   const ended = new Promise((resolve) => server.on("exit", resolve));
   server.stdin.end();

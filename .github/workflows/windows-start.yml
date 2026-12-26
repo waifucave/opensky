@@ -10,7 +10,7 @@ permissions:
 # Each job is a machine on which OpenSky never ran: only its first start is a first start. "with toolkits": the PowerShell modules GitHub's image adds stay.
 jobs:
   first:
-    name: ${{ matrix.version }}, ${{ matrix.after }} ms after the tools, ${{ matrix.modules }}, machine ${{ matrix.machine }}
+    name: ${{ matrix.version }}, ${{ matrix.after }} ms after the tools, ${{ matrix.modules }}, machine ${{ matrix.machine }}${{ matrix.limit && ', 5 s to work in' || '' }}
     runs-on: windows-latest
     timeout-minutes: 10
     strategy:
@@ -23,6 +23,10 @@ jobs:
         exclude:
           - { version: before, after: 20000 }
           - { after: 20000, modules: with toolkits }
+        # A call with less time than the driver's start takes: the start isn't counted.
+        include:
+          - { version: before, after: 0, modules: with toolkits, machine: 4, limit: 5000 }
+          - { version: now, after: 0, modules: with toolkits, machine: 4, limit: 5000 }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -43,4 +47,4 @@ jobs:
             mkdir $root
             git archive 50df3c005e7bae7f60559851f9376f0d9f2776bd src package.json drivers/windows | (cd $root && tar -x)
           fi
-          node scripts/windows-start/first-call.mjs --root $root --after ${{ matrix.after }} ${{ matrix.version == 'before' && '--measure-only' || '' }}
+          node scripts/windows-start/first-call.mjs --root $root --after ${{ matrix.after }} --limit ${{ matrix.limit || 0 }} ${{ matrix.version == 'before' && '--measure-only' || '' }}

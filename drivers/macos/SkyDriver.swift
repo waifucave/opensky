@@ -6483,6 +6483,135 @@ func setOverlay(_ active: Bool) {
     overlayPanel?.orderFrontRegardless()
 }
 
+// MARK: - The pill: who is using this computer
+
+/// Who the pill names, and in what colour. The host hands over both; without them it is OpenSky, in blue.
+struct PillWho {
+    var name = "OpenSky"
+    var color = "#1767D2"
+    /// The colour where the system is dark, when it is another one.
+    var darkColor: String?
+}
+
+func pillColor(_ hex: String) -> NSColor? {
+    let digits = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+    guard digits.count == 6, let value = UInt32(digits, radix: 16) else { return nil }
+    return NSColor(srgbRed: CGFloat(value >> 16 & 255) / 255, green: CGFloat(value >> 8 & 255) / 255, blue: CGFloat(value & 255) / 255, alpha: 1)
+}
+
+func luminance(_ color: NSColor) -> Double {
+    func part(_ value: CGFloat) -> Double { value <= 0.04045 ? Double(value) / 12.92 : pow((Double(value) + 0.055) / 1.055, 2.4) }
+    return 0.2126 * part(color.redComponent) + 0.7152 * part(color.greenComponent) + 0.0722 * part(color.blueComponent)
+}
+
+/// The pill's ground and its words: white words, on the colour made as much darker as they need to be read (4.5 to 1), or dark words on a colour
+/// that is nearly white.
+func pillColors(_ hex: String) -> (ground: NSColor, words: NSColor) {
+    let given = pillColor(hex) ?? pillColor(PillWho().color)!
+    if luminance(given) > 0.7 { return (given, NSColor(white: 0.08, alpha: 1)) }
+    var ground = given
+    var keep: CGFloat = 1
+    while 1.05 / (luminance(ground) + 0.05) < 4.5, keep > 0 {
+        keep -= 0.02
+        ground = NSColor(srgbRed: given.redComponent * keep, green: given.greenComponent * keep, blue: given.blueComponent * keep, alpha: 1)
+    }
+    return (ground, .white)
+}
+
+/// "Maple using your computer" and its Stop, with the shadow they cast.
+final class PillView: NSView {
+    static let height: CGFloat = 36
+    /// Room for the shadow on every side.
+    static let around: CGFloat = 24
+    static let widestName: CGFloat = 240
+    static let stopInset: CGFloat = 4
+    static let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+    var who = PillWho() { didSet { needsDisplay = true } }
+    var dark = false { didSet { needsDisplay = true } }
+    var pointerOnStop = false { didSet { needsDisplay = true } }
+
+    private static func words(_ text: String, _ color: NSColor) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
+    }
+
+    private static func width(_ text: String) -> CGFloat { ceil(words(text, .white).size().width) }
+    private var nameWidth: CGFloat { min(Self.width(who.name), Self.widestName) }
+    private static let restWidth = width(" using your computer")
+    private static let stopWidth = 12 + 10 + 7 + width("Stop") + 12
+
+    /// The whole pill's size, without its shadow.
+    var pillSize: NSSize { NSSize(width: 16 + nameWidth + Self.restWidth + 14 + Self.stopWidth + Self.stopInset, height: Self.height) }
+    var sizeWithShadow: NSSize { NSSize(width: pillSize.width + 2 * Self.around, height: pillSize.height + 2 * Self.around) }
+    /// Where Stop is, in this view.
+    var stopFrame: NSRect {
+        NSRect(x: Self.around + pillSize.width - Self.stopInset - Self.stopWidth, y: Self.around + Self.stopInset, width: Self.stopWidth, height: Self.height - 2 * Self.stopInset)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let colors = pillColors(dark ? who.darkColor ?? who.color : who.color)
+        let body = NSRect(origin: NSPoint(x: Self.around, y: Self.around), size: pillSize)
+        let shape = NSBezierPath(roundedRect: body, xRadius: Self.height / 2, yRadius: Self.height / 2)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor(white: 0, alpha: dark ? 0.5 : 0.28)
+        shadow.shadowBlurRadius = 14
+        shadow.shadowOffset = NSSize(width: 0, height: -4)
+        shadow.set()
+        colors.ground.setFill()
+        shape.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        // A fine line keeps a dark pill apart from a dark ground.
+        colors.words.withAlphaComponent(0.16).setStroke()
+        let line = NSBezierPath(roundedRect: body.insetBy(dx: 0.5, dy: 0.5), xRadius: Self.height / 2 - 0.5, yRadius: Self.height / 2 - 0.5)
+        line.lineWidth = 1
+        line.stroke()
+
+        // The letters' own middle (half their capitals' height) lies on the pill's.
+        let baseline = body.midY - Self.font.capHeight / 2
+        func put(_ text: String, x: CGFloat, width: CGFloat) {
+            let lineHeight = ceil(Self.font.ascender - Self.font.descender + Self.font.leading)
+            Self.words(text, colors.words).draw(with: NSRect(x: x, y: baseline + Self.font.descender, width: width, height: lineHeight), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+        put(who.name, x: body.minX + 16, width: nameWidth)
+        put(" using your computer", x: body.minX + 16 + nameWidth, width: Self.restWidth + 1)
+
+        let stop = stopFrame
+        colors.words.withAlphaComponent(pointerOnStop ? 0.34 : 0.18).setFill()
+        NSBezierPath(roundedRect: stop, xRadius: stop.height / 2, yRadius: stop.height / 2).fill()
+        colors.words.setFill()
+        NSBezierPath(roundedRect: NSRect(x: stop.minX + 12, y: stop.midY - 5, width: 10, height: 10), xRadius: 2.5, yRadius: 2.5).fill()
+        put("Stop", x: stop.minX + 12 + 10 + 7, width: Self.stopWidth)
+    }
+}
+
+/// OPENSKY_PILL_PICTURES=<folder>: the pill as it is drawn, at two pixels a point, with no window. The list on standard input says which:
+/// [{ file, name?, color?, darkColor?, dark?, pointer? }].
+func drawPillPictures(into folder: String) -> Bool {
+    guard let list = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [[String: Any]] else { return false }
+    for one in list {
+        let view = PillView(frame: .zero)
+        view.who = PillWho(name: one["name"] as? String ?? PillWho().name, color: one["color"] as? String ?? PillWho().color, darkColor: one["darkColor"] as? String)
+        view.dark = one["dark"] as? Bool ?? false
+        view.pointerOnStop = one["pointer"] as? Bool ?? false
+        let size = view.sizeWithShadow
+        view.setFrameSize(size)
+        guard let file = one["file"] as? String,
+              let picture = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2, bitsPerSample: 8, samplesPerPixel: 4,
+                  hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = { picture.size = size; return NSGraphicsContext(bitmapImageRep: picture) }() else { return false }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        view.draw(view.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = picture.representation(using: .png, properties: [:]) else { return false }
+        do { try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(file)) } catch { return false }
+    }
+    return true
+}
+
 // MARK: - Foreground mode: the person's own mouse and keyboard
 
 /// How long the person must have left the mouse and keyboard alone before foreground input is sent.
@@ -7307,6 +7436,10 @@ if ProcessInfo.processInfo.environment["OPENSKY_SELF_TEST"] == "1" {
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
     exit(runFrameFilterSelfTest() ? 0 : 1)
+}
+
+if let folder = ProcessInfo.processInfo.environment["OPENSKY_PILL_PICTURES"] {
+    exit(drawPillPictures(into: folder) ? 0 : 1)
 }
 
 let mainLoop = CFRunLoopGetMain()

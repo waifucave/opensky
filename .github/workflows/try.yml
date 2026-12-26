@@ -7,6 +7,25 @@ permissions:
   contents: read
 
 jobs:
+  pill:
+    name: The pill as it is drawn
+    if: github.ref_name == 'lane/using-pill'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: |
+          node scripts/build-helper.mjs --out "$RUNNER_TEMP/app"
+          mkdir -p "$RUNNER_TEMP/pill"
+          OPENSKY_PILL_PICTURES="$RUNNER_TEMP/pill" "$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" < test/fixtures/pill/pictures.json
+          ls "$RUNNER_TEMP/pill"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pill
+          path: ${{ runner.temp }}/pill
   driver:
     uses: ./.github/workflows/macos-driver.yml
   desktop:

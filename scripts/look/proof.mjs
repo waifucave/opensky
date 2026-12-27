@@ -55,8 +55,17 @@ if (mac) {
 }
 
 // ---- the server, as a host runs it
+const helpers = [];
 async function server(root, takes) {
-  const child = spawn(process.execPath, [path.join(root, "src/cli.mjs"), "repl"], { cwd: root, stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, OPENSKY_HOST: "moss", OPENSKY_MODULES: "off" } });
+  // On a Mac a host starts the helper itself, and the server reaches it on a socket.
+  let there = {};
+  if (mac) {
+    const at = path.join("/tmp", `opensky-look-${process.pid}-${helpers.length}.sock`);
+    helpers.push(spawn(process.env.OPENSKY_DRIVER, ["--socket", at, "--idle-exit", "900"], { stdio: "inherit" }));
+    if (!await until(() => existsSync(at), 20_000)) throw new Error("the helper doesn't listen");
+    there = { OPENSKY_HELPER_SOCKET: at };
+  }
+  const child = spawn(process.execPath, [path.join(root, "src/cli.mjs"), "repl"], { cwd: root, stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...there, OPENSKY_HOST: "moss", OPENSKY_MODULES: "off" } });
   const looks = [], waiting = new Map();
   let id = 100;
   const say = (m) => child.stdin.write(JSON.stringify(m) + "\n");
@@ -67,7 +76,11 @@ async function server(root, takes) {
     else if (m.method === "notifications/opensky/look") looks.push({ at: performance.now(), ...m.params._meta["opensky/access"] });
     else if (m.id != null) { waiting.get(m.id)?.(m); waiting.delete(m.id); }
   });
-  const ask = (method, params) => new Promise((resolve) => { waiting.set(++id, resolve); say({ jsonrpc: "2.0", id, method, params }); });
+  const ask = (method, params) => new Promise((resolve, reject) => {
+    const late = setTimeout(() => reject(new Error(`${method} had no answer in 90 seconds`)), 90_000);
+    waiting.set(++id, (m) => { clearTimeout(late); resolve(m); });
+    say({ jsonrpc: "2.0", id, method, params });
+  });
   await ask("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { "opensky/access": { version: 1, ...takes } } } });
   const js = async (code) => {
     const { result, error } = await ask("tools/call", { name: "js", arguments: { code, title: "The proof", timeout_ms: 60_000 }, _meta: { "moss/session": "s_proof" } });
@@ -135,4 +148,5 @@ try {
   for (const [, s] of all) s.close();
   await pause(500);
   stage?.kill();
+  for (const helper of helpers) helper.kill();
 }

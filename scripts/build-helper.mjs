@@ -4,7 +4,7 @@
 //                                 [--bundle-id <id> --name <shown name>] [--no-timestamp]
 // A test build with an id and name of its own has permissions of its own: it never shares those of another build.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,6 +12,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export const HELPER_BUNDLE_ID = "com.waifucave.opensky.helper";
 export const HELPER_DEV_BUNDLE_ID = "com.waifucave.opensky.helper.dev";
+/** Its icon (assets/logo/make.mjs makes it). A copy of the sources without it builds a helper without one. */
+export const HELPER_ICON = path.join(root, "assets", "logo", "helper.icns");
 
 export function parseArgs(argv) {
   const options = { dev: false, out: path.join(root, "build"), sign: "-", keychain: null, hardened: true, bundleId: null, name: null, timestamp: true };
@@ -36,7 +38,7 @@ export function parseArgs(argv) {
   return options;
 }
 
-export function infoPlist({ bundleId, name, version }) {
+export function infoPlist({ bundleId, name, version, icon = false }) {
   const esc = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -45,7 +47,7 @@ export function infoPlist({ bundleId, name, version }) {
   <key>CFBundleIdentifier</key><string>${esc(bundleId)}</string>
   <key>CFBundleName</key><string>${esc(name)}</string>
   <key>CFBundleDisplayName</key><string>${esc(name)}</string>
-  <key>CFBundleExecutable</key><string>opensky-helper</string>
+  <key>CFBundleExecutable</key><string>opensky-helper</string>${icon ? "\n  <key>CFBundleIconFile</key><string>icon</string>" : ""}
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleShortVersionString</key><string>${esc(version)}</string>
@@ -95,7 +97,12 @@ export function buildHelper(options) {
     "-framework", "CoreVideo",
     "-framework", "ScreenCaptureKit",
   ]);
-  writeFileSync(path.join(app, "Contents", "Info.plist"), infoPlist({ bundleId, name, version }));
+  const icon = existsSync(HELPER_ICON);
+  if (icon) {
+    mkdirSync(path.join(app, "Contents", "Resources"));
+    copyFileSync(HELPER_ICON, path.join(app, "Contents", "Resources", "icon.icns"));
+  }
+  writeFileSync(path.join(app, "Contents", "Info.plist"), infoPlist({ bundleId, name, version, icon }));
   run("codesign", signArgs({ sign: options.sign, bundleId, hardened: options.hardened, keychain: options.keychain, app, timestamp: options.timestamp }));
   const requirement = run("codesign", ["-d", "-r-", app], { capture: true });
   console.log(`built ${app}`);

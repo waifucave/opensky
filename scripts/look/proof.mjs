@@ -98,7 +98,9 @@ try {
     const had = hits();
     const shown = await heard.js(`await app.getScreenshot(); await app.click([${spot}]); "clicked"`);
     check("the click reached the window", await until(() => hits() > had), { spot });
-    await until(() => heard.looks.some((l) => l.pointer), 3_000);
+    // The word on the click comes at most a second after the one on the picture: the last one holds.
+    await until(() => heard.looks.some((l) => l.image), 3_000);
+    await pause(1_500);
     const look = heard.looks.findLast((l) => l.pointer), pictured = heard.looks.findLast((l) => l.image);
     check("the picture and the pointer were told", Boolean(look && pictured), heard.looks.map(({ image, ...l }) => ({ ...l, image: image?.length })));
     if (!look || !pictured) continue;
@@ -118,8 +120,10 @@ try {
     for (let round = 0; round < 34; round++) {
       for (let k = 0; k < all.length; k++) {
         const i = (k + round) % all.length;
-        const answer = await all[i][1].js(`{ const began = Date.now(); for (let n = 0; n < 2; n++) { ${act}; } String((Date.now() - began) / 2) }`);
-        if (round >= 4) samples[i].push(Number(answer.content.findLast((c) => c.type === "text").text.replace(/[^0-9.]/g, "")));
+        const answer = await all[i][1].js(`{ const began = performance.now(); for (let n = 0; n < 2; n++) { ${act}; } console.log("took " + (performance.now() - began) / 2 + " ms"); }`);
+        const took = Number(/took ([0-9.]+) ms/.exec(answer.content.filter((c) => c.type === "text").map((c) => c.text).join("\n"))?.[1]);
+        if (!(took > 0)) throw new Error("no time was measured: " + JSON.stringify(answer.content).slice(0, 300));
+        if (round >= 4) samples[i].push(took);
       }
     }
     for (const [i, s] of samples.entries()) rows.push({ what, how: all[i][0], ...stats(s) });

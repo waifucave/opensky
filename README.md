@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo/opensky.png" width="128" alt="OpenSky's logo: an arrow of blue glass on a sky"></p>
+
 # opensky
 
 OpenSky is a computer-use library for agent hosts. Its main API is a `sky` object driven from a persistent JavaScript REPL, which OpenSky serves over MCP to two hosts: MOSS, and Codex as a plugin. The same methods run on macOS, Windows, Linux, and a local browser. A second adapter takes actions in the common computer-tool format and runs them on the same machinery.
@@ -29,6 +31,8 @@ npm run build:helper -- --dev        # com.waifucave.opensky.helper.dev, "OpenSk
 npm run build:helper -- --out <dir> --sign "<identity>" --keychain <file>
 npm run build:helper -- --bundle-id <id> --name "<name>"   # a test build with permissions of its own
 ```
+
+Its icon is `assets/logo/helper.icns`. The logo is painted by `assets/logo/drawing.mjs`; `node assets/logo/make.mjs` makes the pictures and the icon from it, and `--check` (a test runs it too) says whether they are still the drawing's. `assets/logo/social.png` is the picture for the repository's preview, which is set by hand in GitHub's settings.
 
 The bundle id is `com.waifucave.opensky.helper`; the code-signing identifier is the same, and the build prints the designated requirement at the end. `--no-hardened` drops the hardened runtime. `node scripts/macos-smoke.mjs` compiles the old bare binary for its run.
 

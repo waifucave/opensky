@@ -1,0 +1,54 @@
+name: Logo
+
+# The logo's files are the drawing's, and the helper is built and signed with its icon.
+on:
+  push:
+    branches: ["lane/logo"]
+  pull_request:
+    paths: ["assets/logo/**", "scripts/build-helper.mjs", "test/logo.test.mjs", ".github/workflows/logo.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  files:
+    name: Files on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node --test test/logo.test.mjs
+  helper:
+    name: The helper with its icon
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/build-helper.mjs --out "$RUNNER_TEMP/app"
+      - name: Its icon, name, identifier and seal
+        run: |
+          app="$RUNNER_TEMP/app/OpenSky Helper.app"
+          read() { plutil -extract "$1" raw "$app/Contents/Info.plist"; }
+          cmp assets/logo/helper.icns "$app/Contents/Resources/$(read CFBundleIconFile).icns"
+          test "$(read CFBundleDisplayName)" = "OpenSky Helper"
+          test "$(read CFBundleIdentifier)" = com.waifucave.opensky.helper
+          codesign --verify --strict "$app"
+          codesign -dv "$app" 2>&1 | grep -x "Identifier=com.waifucave.opensky.helper"
+          iconutil -c iconset -o "$RUNNER_TEMP/icon.iconset" assets/logo/helper.icns
+          ls "$RUNNER_TEMP/icon.iconset"
+  suite:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/macos-driver.yml
+  bun:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/bun.yml

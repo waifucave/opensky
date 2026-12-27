@@ -7047,14 +7047,7 @@ private final class PointerPaint {
             let images = pictures.compactMap { encoded -> CGImage? in
                 guard let data = Data(base64Encoded: encoded),
                       let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-                guard let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
-                      let provider = image.dataProvider, let space = image.colorSpace else { return nil }
-                // A PNG can default to nearest-neighbour sampling on a turn,
-                // even in a high-quality context. Retain the decoded pixels.
-                return CGImage(width: image.width, height: image.height, bitsPerComponent: image.bitsPerComponent,
-                               bitsPerPixel: image.bitsPerPixel, bytesPerRow: image.bytesPerRow, space: space,
-                               bitmapInfo: image.bitmapInfo, provider: provider, decode: nil, shouldInterpolate: true,
-                               intent: image.renderingIntent)
+                return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
             }
             slots[index] = images.count == pictures.count ? images : nil
         }
@@ -7096,7 +7089,37 @@ private final class PointerView: NSView {
         c.restoreGState()
     }
 
+    // Quartz can sample an unscaled, rotated image at the nearest pixel
+    // even at high interpolation quality. Give just the moving rim four
+    // samples per pixel. Reuse this surface and the same cached paintings.
+    private var turnBuffer: CGContext?
     func stamp(_ c: CGContext, _ scale: CGFloat) {
+        if pose.angle != 0 || pose.stretch != 0 || pose.tip != 0 || pose.turn != 0 {
+            let pixels = Int(ceil(104 * scale * 2))
+            if turnBuffer?.width != pixels {
+                turnBuffer = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            }
+            if let buffer = turnBuffer {
+                let side = CGFloat(pixels)
+                buffer.clear(CGRect(x: 0, y: 0, width: side, height: side))
+                buffer.saveGState()
+                buffer.translateBy(x: side/2, y: side/2)
+                buffer.scaleBy(x: side/104, y: -side/104)
+                paint(buffer, scale * 2)
+                buffer.restoreGState()
+                if let image = buffer.makeImage() {
+                    c.scaleBy(x: 1, y: -1)
+                    c.interpolationQuality = .high
+                    c.draw(image, in: CGRect(x: -52, y: -52, width: 104, height: 104))
+                    return
+                }
+            }
+        }
+        paint(c, scale)
+    }
+
+    private func paint(_ c: CGContext, _ scale: CGFloat) {
         let dir = atan2(delta.y, delta.x)
         let turn = dir + .pi * 0.75
         let rotation = max(-1.15, min(1.15, 0.62 * atan2(sin(turn), cos(turn))))

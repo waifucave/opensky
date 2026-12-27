@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto";
+import { calls } from "../call-context.mjs";
+import { WHO_META } from "../pill.mjs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
+import { createAccess } from "../access.mjs";
 import { createDispatch } from "../cua.mjs";
-import { HOST_MOSS, guideFor, levelOfMeta } from "./moss.mjs";
+import { HOST_CODEX, HOST_MOSS, guideFor, levelOfMeta, LEVEL_META, mossJsDescription } from "./moss.mjs";
+import { forSystem } from "./text.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TOKEN_LIMIT = 25_000;
@@ -68,31 +73,165 @@ function timestampMicros(date = new Date()) {
   return date.toISOString().replace(/(\.\d{3})Z$/, `$1${extra}Z`);
 }
 
-function capOutput(text, { charLimit } = {}) {
-  const value = String(text ?? "");
-  if (charLimit != null && value.length > charLimit) {
-    return `${value.slice(0, charLimit)}\n[output truncated at ${charLimit} characters]`;
+// The text view is the concatenation of writes. MCP consumes the individual pieces instead.
+function capOutput(value, pieces, limit) {
+  if (limit == null || value.length <= limit) return { text: value, output: pieces };
+  let shown = value.slice(0, limit);
+  if (/[\uD800-\uDBFF]$/.test(shown)) shown = shown.slice(0, -1);
+  const note = `\n[output truncated: ${value.length - shown.length} of ${value.length} characters omitted. Print a smaller part with nodeRepl.write(value.slice(${shown.length}, ${shown.length + limit})).]`;
+  // Preserve all state reads and pictures, and the original order of the surviving writes.
+  let left = shown.length, ended = false;
+  const output = [];
+  for (const part of pieces) {
+    if (part.kind !== "write") output.push(part);
+    else if (!ended) {
+      const text = part.text.slice(0, left);
+      left -= text.length;
+      ended = left === 0;
+      output.push({ ...part, text: ended ? text + note : text });
+    }
   }
-  return value;
+  return { text: shown + note, output };
+}
+
+// MOSS identifies the exact preloaded description, including the operating system, capabilities
+// and level. An older host, a different guide or an unknown session gets the guide in full.
+function firstGuideShown(meta, options, system) {
+  const level = meta?.[LEVEL_META];
+  const shown = meta?.["moss/descriptionShown"];
+  const session = meta?.["moss/session"];
+  if (typeof session !== "string" || !session || typeof shown !== "string") return false;
+  if (!["read-only", "ask", "ask-risky", "accept-edits", "automatic"].includes(level)) return false;
+  const description = forSystem(mossJsDescription(level, options.browserOnly === true, options.accessOn?.() === true,
+    options.modules !== false, options.extension !== false), system);
+  return createHash("sha256").update(JSON.stringify([level, description])).digest("hex") === shown;
+}
+
+/** A timer that can be held: `hold()` stops it and returns the call that lets it run on. */
+export function startClock(ms, fire) {
+  let left = ms;
+  let since = Date.now();
+  let holds = 0;
+  let over = false;
+  let timer = setTimeout(run, left);
+  function run() {
+    over = true;
+    fire();
+  }
+  return {
+    hold() {
+      if (over) return () => {};
+      if (holds === 0) {
+        clearTimeout(timer);
+        left = Math.max(1, left - (Date.now() - since));
+      }
+      holds += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        holds -= 1;
+        if (over || holds > 0) return;
+        since = Date.now();
+        timer = setTimeout(run, left);
+      };
+    },
+    stop() {
+      over = true;
+      clearTimeout(timer);
+    },
+  };
+}
+
+// A server has exactly one listener per browser transport. Session-specific state
+// (including the public tab handles) lives in that session's own dispatch.
+export function browserConnections(options) {
+  const opening = new Map();
+  let builtin;
+  let runtime;
+  async function connect(name) {
+    if (options.openBrowser) return options.openBrowser(name);
+    if (name === "builtin") {
+      const { BuiltinBrowser, BuiltinClient } = await import("../browser/builtin-client.mjs");
+      const client = new BuiltinClient({
+        socketPath: process.env.OPENSKY_BUILTIN_SOCKET,
+        sessionOf: () => calls.getStore()?.session ?? null,
+      });
+      await client.listen();
+      builtin = new BuiltinBrowser(client);
+      return builtin;
+    }
+    const { setupBrowserRuntime } = await import("../browser/runtime.mjs");
+    runtime ??= await setupBrowserRuntime({
+      ...(options.extensionLink ? { extensionClient: options.extensionLink } : {}),
+      extensionSocketPath: process.env.OPENSKY_BROWSER_SOCKET,
+      extensionDev: process.env.OPENSKY_BROWSER_DEV === "1",
+    });
+    return runtime.agent.browsers.get(name);
+  }
+  return {
+    open(name) {
+      if (!opening.has(name)) opening.set(name, connect(name).catch((error) => { opening.delete(name); throw error; }));
+      return opening.get(name);
+    },
+    async close() {
+      await Promise.allSettled(opening.values());
+      await builtin?.close().catch(() => {});
+      await runtime?.agent.extensionBrowser?.close().catch(() => {});
+    },
+  };
 }
 
 export async function createReplSession(sky, options = {}) {
   const moduleDirs = [];
   const moss = options.host === HOST_MOSS;
   let needsDocs = true;
+  let previousLevel;
   let worker = null;
   let seq = 0;
   let readyResolve = null;
   const pending = new Map();
   const touched = { sequence: [] };
+  const owned = moss && !options.openBrowser ? browserConnections(options) : null;
+  const owner = Symbol("runtime");
+  let closed = false;
+  // Each of the kernel's requests belongs to the cell that made it, also one that goes on for a while after its cell has ended:
+  // a stopped cell's acts are refused (Sky.refuseStopped).
+  let cell = null;
+  const access = typeof options.askAccess === "function"
+    ? createAccess({
+      ask: options.askAccess,
+      waitMs: options.accessWaitMs,
+      onWait() {
+        // A slow lookup from a stopped call must not open a card or hold the next call's clock.
+        sky.refuseStopped();
+        return calls.getStore()?.clock?.hold();
+      },
+    })
+    : null;
   const dispatch = createDispatch(sky, {
-    host: options.host,
+    host: options.host ?? HOST_CODEX,
     async elicit(query) {
       if (typeof options.elicit === "function") return options.elicit(query);
       throw new Error(ELICIT_UNAVAILABLE);
     },
+    access: () => (access && options.accessOn?.() !== false ? access : null),
+    nextTabId: options.nextTabId,
+    useApps: options.resources?.use,
     noteApp(id) { touched.sequence.push({ kind: "app", id: String(id) }); },
     noteBrowser(id) { touched.sequence.push({ kind: "browser", id: String(id) }); },
+    ...(options.browserOnly === true ? { browserOnly: true } : {}),
+    ...(options.extension === false && !options.extensionLink ? { extension: false } : {}),
+    ...(options.extensionLink ? { extensionConnected: () => Boolean(options.extensionLink.hello) } : {}),
+    hostTakes: (kind) => options.hostTakes?.(kind) === true,
+    askAside: (request) => options.askAside?.(request),
+    whenFree: (who) => options.whenFree?.(who),
+    acted: (session, id) => options.acted?.(session, id),
+    looked: (session, look) => options.looked?.(session, look),
+    signs: () => options.signs?.() === true,
+    claimScreen: (display) => options.claimScreen(calls.getStore(), display),
+    holdKeyboard: () => options.resources?.keyboard(calls.getStore()),
+    ...(moss ? { openBrowser: options.openBrowser ?? owned.open } : {}),
   });
 
   function failPending(error) {
@@ -109,17 +248,22 @@ export async function createReplSession(sky, options = {}) {
       return;
     }
     if (msg.op === "host") {
-      dispatch.dispatch(msg.name, msg.args).then(
+      // An answer goes to the kernel that asked: a new one counts its questions from the beginning.
+      const asked = worker;
+      const answer = (reply) => { if (asked === worker) worker?.postMessage(reply); };
+      if (!cell || cell.stopped) return;
+      const run = () => dispatch.dispatch(msg.name, msg.args);
+      calls.run(cell, () => options.resources ? options.resources.dispatch(sky, msg.name, msg.args, run) : run()).then(
         (value) => {
           try {
-            worker?.postMessage({ op: "host-result", id: msg.id, ok: true, value });
+            answer({ op: "host-result", id: msg.id, ok: true, value });
           } catch {
             // The worker may already have been reset after a timeout.
           }
         },
         (error) => {
           try {
-            worker?.postMessage({
+            answer({
               op: "host-result",
               id: msg.id,
               ok: false,
@@ -144,52 +288,110 @@ export async function createReplSession(sky, options = {}) {
     worker = new Worker(new URL("./kernel-worker.mjs", import.meta.url), {
       execArgv: ["--experimental-vm-modules", "--disable-warning=ExperimentalWarning"],
     });
-    worker.on("message", onMessage);
-    worker.on("error", (error) => failPending(error));
-    const ready = new Promise((resolve) => {
+    const spawned = worker;
+    const ready = new Promise((resolve, reject) => {
       readyResolve = resolve;
+      const failed = (error) => {
+        if (worker !== spawned) return;
+        worker = null;
+        readyResolve = null;
+        reject(error);
+        failPending(error);
+      };
+      spawned.on("message", (msg) => { if (worker === spawned) onMessage(msg); });
+      spawned.on("error", failed);
+      spawned.on("exit", () => failed(new Error("The script runtime exited. Check the current state before repeating any action.")));
     });
-    worker.postMessage({ op: "init", target: sky.target, dirs: [...moduleDirs], host: options.host ?? null });
+    worker.postMessage({ op: "init", target: sky.target, words: sky.backend?.words ?? null, dirs: [...moduleDirs], host: options.host ?? null, browserOnly: options.browserOnly === true, modules: options.modules !== false, extension: options.extension !== false });
     return ready;
   }
 
-  let ready = spawn();
-  await ready;
+  await spawn();
 
   // Work the host would otherwise do when a turn ends: let go of held keys and put back
   // a clipboard an interrupted paste left changed. It must run before sky.resetSession(),
   // which forgets the dirty clipboard.
-  async function afterCell() {
+  async function afterCell(call) {
     if (typeof options.afterCell !== "function") return;
     try {
-      await options.afterCell();
+      await options.afterCell(call);
     } catch (error) {
       console.error(`opensky: end-of-call cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  async function resetKernel() {
-    await afterCell();
+  async function resetKernel(session, signal) {
+    if (signal?.aborted || closed) return;
+    await afterCell({ session, writes: new Set() });
+    if (signal?.aborted || closed) return;
+    if (!worker) await spawn();
+    if (signal?.aborted || closed) return;
     const id = ++seq;
     const done = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
     worker.postMessage({ op: "reset", id });
     await done;
-    sky.resetSession();
+    sky.resetSession(session);
     needsDocs = true;
   }
 
   async function evaluate(code, evalOptions = {}) {
+    if (evalOptions.meta?.[WHO_META]?.pointer === false) sky.pointer.end();
+    if (evalOptions.signal?.aborted) return stoppedResult(0, evalOptions.signal);
+    if (closed) throw new Error("OpenSky is closing.");
+    if (!worker) {
+      sky.resetSession(evalOptions.meta?.["moss/session"]);
+      needsDocs = true;
+      await spawn();
+      if (evalOptions.signal?.aborted) return stoppedResult(0, evalOptions.signal);
+    }
+    const session = evalOptions.meta?.["moss/session"];
+    cell = { stopped: false, owner, meta: evalOptions.meta ?? {}, session: typeof session === "string" && session ? session : null,
+      get editOwner() { return options.editOwner?.(this.session); }, abort: new AbortController(), writes: new Set() };
     let cleaned = false;
     const cleanup = async () => {
       if (cleaned) return;
       cleaned = true;
-      await afterCell();
+      cell.stopped = true;
+      cell.abort.abort();
+      // A step the script didn't wait for may still hold a key or a button: it is this call's until it ends, and Stop ends it.
+      const own = cell, letGo = () => { void stopActsOf(own); };
+      evalOptions.signal?.addEventListener("abort", letGo, { once: true });
+      if (evalOptions.signal?.aborted && !own.ended) letGo();
+      try { await afterCell(cell); } finally { evalOptions.signal?.removeEventListener("abort", letGo); }
     };
+    let result, left;
     try {
-      return await evaluateCell(code, evalOptions, cleanup);
+      result = await evaluateCell(code, evalOptions, cleanup);
     } finally {
       await cleanup();
+      // Stopped after the script had come to its end: the same as while it ran.
+      if (evalOptions.signal?.aborted && !cell.ended) await startOver(cell);
+      left = cell.left;
+      cell = null;
     }
+    return evalOptions.signal?.aborted ? stoppedResult(result.durationMs, evalOptions.signal, left) : result;
+  }
+
+  /** What a stopped call leaves: nothing of its runtime, of what it had read, or of the area of the screen it kept. */
+  async function startOver(own) {
+    const dead = worker;
+    worker = null;
+    await dead?.terminate();
+    sky.resetSession(own.session);
+    needsDocs = true;
+  }
+
+  /** What this call had already sent lets go: a held key or button goes up. */
+  async function stopActsOf(call) {
+    if (!sky.acting.size) return;
+    await calls.run(call, async () => { try { await sky.backend.stopActs?.(); } catch { /* the driver may have closed */ } });
+  }
+
+  /** What a call that was stopped ends with. A host that stopped it no longer waits for it; one whose person pressed the pill's Stop does, and the
+   *  signal's reason is what its agent reads, with what a text field was left with (`left`). */
+  function stoppedResult(durationMs, signal, left) {
+    const text = (typeof signal?.reason === "string" ? signal.reason : "This call was stopped.") + (left ? ` ${left}` : "");
+    return { text, images: [], emits: [], output: [{ type: "text", text, kind: "write" }], isError: true, errorCode: "stopped", intro: null, durationMs, touched: { sequence: [], apps: [], browsers: [] } };
   }
 
   async function evaluateCell(code, evalOptions, cleanup) {
@@ -199,41 +401,55 @@ export async function createReplSession(sky, options = {}) {
     touched.sequence.length = 0;
     const started = Date.now();
     const timeout = await new Promise((resolve, reject) => {
-      const timer = setTimeout(async () => {
+      const own = cell;
+      // Ends the script wherever it stands, its own waits and loops too. What it had already sent is let go of (a held key or button) and
+      // ends before the keys are released; a next step of the same request is refused.
+      const end = async () => {
+        clock.stop();
+        evalOptions.signal?.removeEventListener("abort", stop);
+        own.stopped = true;
+        own.ended = true;
+        own.abort.abort();
         pending.delete(id);
         const dead = worker;
         worker = null;
-        await dead?.terminate();
-        ready = spawn();
-        await ready;
+        await Promise.all([dead?.terminate(), stopActsOf(own)]);
+        await sky.actsEnded();
         await cleanup();
-        sky.resetSession();
+        sky.resetSession(own.session);
         needsDocs = true;
+      };
+      const stop = () => { void end().then(() => resolve({ stopped: true }), reject); };
+      own.stop = stop;
+      const clock = startClock(timeoutMs, async () => {
+        await end();
         const osName = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
         const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : process.arch;
         const redacted = redactSource(code);
         console.error(`${timestampMicros()} ERROR opensky: js call timed out timeout_ms=${timeoutMs} redacted_source_available=true redacted_source=${JSON.stringify(redacted)} target_os=${JSON.stringify(osName)} target_arch=${JSON.stringify(arch)}`);
         resolve({ timeout: true });
-      }, timeoutMs);
+      });
+      own.clock = clock;
       pending.set(id, {
         resolve: (msg) => {
-          clearTimeout(timer);
+          clock.stop();
+          evalOptions.signal?.removeEventListener("abort", stop);
           resolve(msg);
         },
-        reject: (error) => {
-          clearTimeout(timer);
-          reject(error);
-        },
+        reject: (error) => { void end().then(() => reject(error), reject); },
       });
-      worker.postMessage({ op: "eval", id, code: String(code), meta: evalOptions.meta ?? {} });
+      evalOptions.signal?.addEventListener("abort", stop, { once: true });
+      worker.postMessage({ op: "eval", id, code: String(code), meta: own.meta, extension: options.extension !== false, access: options.accessOn?.() === true });
     });
     const durationMs = Date.now() - started;
+    if (timeout.stopped) return stoppedResult(durationMs, evalOptions.signal);
     if (timeout.timeout) {
+      const text = `js execution timed out after ${timeoutMs / 1000} s. The script stopped and its JavaScript names were cleared. Check the current state before repeating any action.`;
       return {
-        text: "js execution timed out; kernel reset, rerun your request",
+        text,
         images: [],
         emits: [],
-        output: [{ type: "text", text: "js execution timed out; kernel reset, rerun your request", kind: "write" }],
+        output: [{ type: "text", text, kind: "write" }],
         isError: true,
         errorCode: "execution_timeout",
         intro: null,
@@ -241,17 +457,23 @@ export async function createReplSession(sky, options = {}) {
         touched: { sequence: [], apps: [], browsers: [] },
       };
     }
-    const intro = needsDocs ? guideFor(options.host, { level: levelOfMeta(evalOptions.meta) }) : null;
+    const level = moss ? evalOptions.meta?.[LEVEL_META] : undefined;
+    let intro = null;
+    if (needsDocs || level !== previousLevel) {
+      // A reset or a timed-out first call has already advanced the session sequence.
+      intro = moss && id === 1 && firstGuideShown(evalOptions.meta, options, sky.backend?.words)
+        ? "Use the guide in the js tool description."
+        : forSystem(guideFor(options.host, { level: levelOfMeta(evalOptions.meta), browserOnly: options.browserOnly === true,
+          extension: options.extension !== false, access: options.accessOn?.() === true, modules: options.modules !== false }), sky.backend?.words);
+    }
+    previousLevel = level;
     needsDocs = Boolean(timeout.rewrite);
-    const text = capOutput(timeout.text ?? "", {
-      charLimit: options.outputCharLimit,
-      tokenLimit: options.tokenLimit ?? TOKEN_LIMIT,
-    });
+    const { text, output } = capOutput(timeout.text ?? "", timeout.output ?? [], options.outputCharLimit);
     return {
       text,
       images: timeout.images ?? [],
       emits: timeout.emits ?? [],
-      output: timeout.output ?? [],
+      output,
       isError: Boolean(timeout.isError),
         errorCode: timeout.isError ? (timeout.errorKind === "syntax_error" ? "unknown" : "unknown") : null,
         errorKind: timeout.errorKind ?? (timeout.isError ? "unknown" : null),
@@ -293,15 +515,20 @@ export async function createReplSession(sky, options = {}) {
       worker.postMessage({ op: "dirs", dirs: [...moduleDirs] });
       return [...moduleDirs];
     },
-    reset() {
-      const run = evalQueue.then(() => resetKernel());
+    reset(session, signal) {
+      const run = evalQueue.then(() => resetKernel(session, signal));
       evalQueue = run.then(() => undefined, () => undefined);
       return run;
     },
     async close() {
+      sky.pointer.end();
+      closed = true;
+      if (cell && !cell.stopped) cell.stop?.();
+      await evalQueue;
       const current = worker;
       worker = null;
       await current?.terminate();
+      await owned?.close();
     },
   };
 }

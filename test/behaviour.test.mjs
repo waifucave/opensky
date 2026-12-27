@@ -113,7 +113,7 @@ test("the renderer, the app list, the driver source and the REPL keep their beha
     redacted: 'nodeRepl.write(""); await new Promise((id0) => setTimeout(id0, 8000)); nodeRepl.write("");',
     methodLengths: { getAXState: 1, click: 2, scroll: 3 },
     consoleText: "abc",
-    timeoutText: "js execution timed out; kernel reset, rerun your request",
+    timeoutText: "js execution timed out after 0.2 s. The script stopped and its JavaScript names were cleared. Check the current state before repeating any action.",
   };
   assert.equal(
     redactSource('nodeRepl.write("hello"); await new Promise((resolve) => setTimeout(resolve, 8000)); nodeRepl.write("x");'),

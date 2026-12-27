@@ -2,8 +2,10 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SkyError } from "../errors.mjs";
+import { desktopOperation } from "../locked-apps.mjs";
 import { toMacCombo } from "../keys.mjs";
-import { DriverClient, SocketClient } from "./driver-client.mjs";
+import { withPointer } from "../pointer.mjs";
+import { DriverClient, SocketClient, pillOf, stopActs } from "./driver-client.mjs";
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const binaryPath = path.join(repoRoot, "drivers/macos/opensky-sky-driver");
@@ -44,6 +46,15 @@ export function createMacosClient(options = {}) {
   return new DriverClient(binary, []);
 }
 
+const HELPER_NAME = "OpenSky Helper";
+
+// The name of the host's own app that holds macOS's permissions and does the work in place of OpenSky Helper, or null. A host that
+// gives one (OPENSKY_HELPER_NAME) also asks the person for the permissions, in a window of its own: OpenSky then never makes macOS ask.
+export function hostHelperName(env = process.env) {
+  const name = String(env.OPENSKY_HELPER_NAME ?? "").replace(/[\p{C}\s]+/gu, " ").trim();
+  return name && name.length <= 60 ? name : null;
+}
+
 const GRANT_PLACES = {
   accessibility: {
     name: "Accessibility",
@@ -53,7 +64,8 @@ const GRANT_PLACES = {
     name: "Screen Recording",
     steps:
       "Turn on OpenSky Helper in System Settings > Privacy & Security > Screen & System Audio Recording (add it with + if it is not listed). " +
-      "If macOS then offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own within a few seconds.",
+      "If macOS then offers to quit and reopen OpenSky Helper, accept: MOSS starts the helper again on its own within a few seconds. " +
+      "At the first picture macOS asks once more whether OpenSky Helper may record the screen; choose Allow.",
   },
 };
 
@@ -65,11 +77,24 @@ function grantWords(missing, asked) {
   const names = missing.map((name) => GRANT_PLACES[name].name);
   const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names[0];
   const lead = asked
-    ? `macOS is asking for ${list} for OpenSky Helper.`
-    : `OpenSky Helper does not have ${list} yet.`;
+    ? `macOS is asking for ${list} for ${HELPER_NAME}.`
+    : `${HELPER_NAME} does not have ${list} yet.`;
   const steps = missing.map((name) => GRANT_PLACES[name].steps).join(" ");
   return `${lead} ${steps} Then run the code again. Nothing was done in the app.`;
 }
+
+// The same where the host asks: what is missing, and that the answer is the person's.
+function hostGrantWords(name, missing) {
+  const names = missing.map((grant) => GRANT_PLACES[grant].name);
+  return `${name} does not have ${names.join(" and ")} yet. MOSS asks the person for ${names.length === 2 ? "them" : "it"} in a window of its own; ` +
+    "if they closed it, they can open it again in MOSS's Settings, under Devices. Run the code again once they have answered; trying before that changes nothing, so tell them in one line and end the turn or do something else. Nothing was done in the app.";
+}
+
+// The host's app doesn't run while the person is being asked, so nothing listening is mostly that.
+const hostDownWords = (name) =>
+  `${name} is not ready. While MOSS's window asks the person for its permissions, Accessibility and Screen Recording, it does not run: ` +
+  "run the code again once they have answered; if they closed the window, they can open it again in MOSS's Settings, under Devices. " +
+  "If it has both, MOSS is starting it again: run the code once more in a few seconds. If it says this again, trying further changes nothing: tell the person in one line and end the turn or do something else. Nothing was done in the app.";
 
 const HELPER_DOWN_WORDS =
   "OpenSky Helper is not running right now. MOSS starts it again on its own within a few seconds; run the code again then. If this keeps happening, turn OpenSky off and on in MOSS.";
@@ -78,8 +103,9 @@ const HELPER_DOWN_WORDS =
 // grants are there, a request is answered in words and not sent; the helper is asked to show macOS's prompts once for
 // this server, and later requests only look (a ping without a prompt) and say again what is missing. Once both are
 // there, requests go straight through. MOSS owns the helper in this mode (`dontLaunch`: this client starts none), so a
-// helper that is down is MOSS's to start again, and the words say so.
-export function guardGrants(client, { dontLaunch = false } = {}) {
+// helper that is down is MOSS's to start again, and the words say so. With `hostName` (`hostHelperName`) the host asks for the
+// permissions itself: no prompt is raised here at all.
+export function guardGrants(client, { dontLaunch = false, hostName = null } = {}) {
   const request = client.request.bind(client);
   let granted = false;
   let asked = false;
@@ -87,7 +113,7 @@ export function guardGrants(client, { dontLaunch = false } = {}) {
     try {
       return await request(cmd, params, timeoutMs);
     } catch (error) {
-      if (dontLaunch && error?.code === "driver_unavailable") throw new SkyError("driver_unavailable", HELPER_DOWN_WORDS);
+      if (dontLaunch && error?.code === "driver_unavailable") throw new SkyError("driver_unavailable", hostName ? hostDownWords(hostName) : HELPER_DOWN_WORDS);
       throw error;
     }
   };
@@ -99,6 +125,7 @@ export function guardGrants(client, { dontLaunch = false } = {}) {
       granted = true;
       return send(cmd, params, timeoutMs);
     }
+    if (hostName) throw new SkyError("permission_missing", hostGrantWords(hostName, missing), { missing });
     const first = !asked;
     asked = true;
     if (first) await send("ping", { prompt: true }).catch(() => {});
@@ -108,14 +135,35 @@ export function guardGrants(client, { dontLaunch = false } = {}) {
 }
 
 export function createMacosBackend(options = {}) {
-  const client = createMacosClient(options);
+  const client = options.client ?? createMacosClient(options);
   if (options.grants === true && client instanceof SocketClient) {
-    guardGrants(client, { dontLaunch: !client.appPath });
+    guardGrants(client, { dontLaunch: !client.appPath, hostName: hostHelperName(options.env) });
   }
   // Measurement only: see onReply in driver-client.mjs.
   if (typeof options.onReply === "function") client.onReply = options.onReply;
-  return {
+  // The host may have taken time to answer. Bind ordinary MOSS app work to
+  // the unlocked login in which it was requested, including after connecting.
+  const unlocked = (cmd, params, timeoutMs) => {
+    params = withPointer(cmd, params);
+    const op = desktopOperation();
+    return client.request(cmd, op ? { ...params, openStamp: op.stamp } : params, timeoutMs);
+  };
+  // How the last act reached its app: "background", or "brief" when the app came forward for a moment.
+  const act = async (cmd, params) => {
+    const result = await unlocked(cmd, params);
+    if (result?.how) backend.lastHow = result.how;
+    return result;
+  };
+  const backend = {
     platform: "macos",
+    lockState() { return client.request("app_lock"); },
+    lockedState(query, app, stamp, file, pictureOnly) {
+      return client.request("locked_app_state", { query, appId: app.id, pid: app.pid, stamp, path: file, pictureOnly }, 20000);
+    },
+    pressLockedMenu(query, { pid, stamp, item }) {
+      return client.request("locked_menu", { query, pid, stamp, item });
+    },
+    lastHow: null,
     async close() {
       await client.close();
     },
@@ -129,11 +177,31 @@ export function createMacosBackend(options = {}) {
       const result = await client.request("list_apps", { runningOnly: options.all !== true });
       return result.apps;
     },
+    async identifyApp(query) {
+      return (await client.request("identify_app", { query })).app || null;
+    },
+    async appIcon(query) {
+      return (await client.request("app_icon", { query })).png || null;
+    },
+    async screenInfo() {
+      return client.request("screen_info");
+    },
+    async screenAppAt({ x, y }) {
+      return (await client.request("screen_app_at", { x, y })).app || null;
+    },
+    async screenPicture({ display, path: file, leaveOut = [] }) {
+      return unlocked("screen_picture", { display, path: file, ...(leaveOut.length ? { leaveOut } : {}) }, 20000);
+    },
+    async screenInput({ app, key, modifiers, ...act }) {
+      const chord = key ?? modifiers;
+      return unlocked("screen_input", { ...act, expect: app?.id, combo: chord ? toMacCombo(chord) : undefined }, 60000);
+    },
+    ...pillOf(client),
     async setOverlay(active) {
       return client.request("overlay", { active: Boolean(active) });
     },
-    async ensureApp(query) {
-      const result = await client.request("ensure_app", { query });
+    async ensureApp(query, options = {}) {
+      const result = await unlocked("ensure_app", { query, launch: options.launch !== false });
       return result.app;
     },
     async appTerminated(app) {
@@ -148,16 +216,17 @@ export function createMacosBackend(options = {}) {
       return result.app || null;
     },
     async tree(app, options = {}) {
-      const result = await client.request("tree", {
+      const result = await unlocked("tree", {
         query: app.id,
         stage: options.stage === true,
         warm: options.warm === true,
         tail: options.tail ?? "",
       });
+      for (const node of result.snapshot?.nodes ?? []) if (node.states?.includes("selected")) node.showsSelected = true;
       return result.snapshot;
     },
     async restoreMinimized(app, options = {}) {
-      return client.request("unminimize", {
+      return unlocked("unminimize", {
         query: app.id,
         settle: options.settle !== false,
         early: options.early === true,
@@ -165,18 +234,18 @@ export function createMacosBackend(options = {}) {
       });
     },
     async settleRestored(app) {
-      return client.request("settle_window", { query: app.id });
+      return unlocked("settle_window", { query: app.id });
     },
     async screenshot({ app, path: file, restore = true }) {
-      return client.request("screenshot", {
+      return unlocked("screenshot", {
         query: app.id,
         path: file,
         restore,
       }, 20000);
     },
-    async click({ app, x, y, button, count, key, duration, elementIndex, accessibilityOnly }) {
-      return client.request("click", {
-        query: app.id,
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, accessibilityOnly, look, quiet }) {
+      return act("click", {
+        query: app.id, windowRef,
         x,
         y,
         button,
@@ -185,25 +254,27 @@ export function createMacosBackend(options = {}) {
         accessibilityOnly: accessibilityOnly === true,
         combo: key ? toMacCombo(key) : undefined,
         duration,
+        look: look === true,
+        quiet,
       });
     },
-    async drag({ app, fromX, fromY, toX, toY }) {
-      return client.request("drag", { query: app.id, fromX, fromY, toX, toY });
+    async drag({ app, windowRef, fromX, fromY, toX, toY, look, quiet }) {
+      return act("drag", { query: app.id, windowRef, fromX, fromY, toX, toY, look: look === true, quiet });
     },
-    async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
-      return client.request("scroll", { query: app.id, x, y, direction, clicks, pages, elementIndex });
+    async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
+      return act("scroll", { query: app.id, windowRef, x, y, direction, clicks, pages, elementIndex });
     },
     async typeText({ app, text }) {
-      return client.request("type_text", { query: app.id, text });
+      return act("type_text", { query: app.id, text });
     },
     async pressKey({ app, key, duration }) {
-      return client.request("press_key", { query: app.id, combo: toMacCombo(key), duration });
+      return act("press_key", { query: app.id, combo: toMacCombo(key), duration });
     },
     async setValue({ app, elementIndex, value }) {
-      return client.request("set_value", { query: app.id, elementIndex, value });
+      return act("set_value", { query: app.id, elementIndex, value });
     },
     async selectText(args) {
-      return client.request("select_text", {
+      return act("select_text", {
         query: args.app.id,
         elementIndex: args.elementIndex,
         text: args.text,
@@ -213,23 +284,34 @@ export function createMacosBackend(options = {}) {
       });
     },
     async secondary({ app, elementIndex, action }) {
-      return client.request("secondary", { query: app.id, elementIndex, action });
+      return act("secondary", { query: app.id, elementIndex, action });
     },
     async clipboardGet() {
-      return client.request("clipboard_get");
+      return unlocked("clipboard_get");
     },
-    async clipboardSet(data) {
-      return client.request("clipboard_set", data);
+    async clipboardSet(data, { initial = false } = {}) {
+      return initial ? unlocked("clipboard_set", data) : client.request("clipboard_set", data);
     },
     async isLoading(appId) {
-      const result = await client.request("is_loading", { query: appId });
+      const result = await unlocked("is_loading", { query: appId });
       return Boolean(result.loading);
+    },
+    async stopActs() {
+      await stopActs(client);
     },
     async releaseKeys() {
       return client.request("release_keys");
+    },
+    /** Seconds since the last touch of the mouse or the keyboard. */
+    async personIdle() {
+      return (await client.request("person_idle")).seconds ?? null;
+    },
+    async typingPause(pid) {
+      return (await unlocked("typing_pause", { pid })).ms;
     },
     async cursor() {
       return client.request("cursor");
     },
   };
+  return backend;
 }

@@ -1,9 +1,26 @@
 import { SkyError } from "../errors.mjs";
 import { solidPng } from "../png.mjs";
+import { sameDisplay } from "../screen-view.mjs";
 import { canonicalAction } from "../tree.mjs";
+
+/** One pixel: what the in-memory apps have for an icon. */
+export const MEMORY_ICON = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+function windowOf(app) {
+  return { ...app.window, id: app.windowId, pid: app.pid, sheet: app.sheetId ?? null };
+}
+
+function translation(app, ref) {
+  if (!ref) return { dx: 0, dy: 0 };
+  const live = windowOf(app);
+  if (app.minimized || live.id == null || ["id", "pid", "sheet", "width", "height"].some((key) => live[key] !== ref[key])) {
+    throw new SkyError("window_changed", "The window changed or closed. Look again before acting.");
+  }
+  return { dx: live.screenX - ref.screenX, dy: live.screenY - ref.screenY };
 }
 
 function buildSnapshot(app) {
@@ -15,6 +32,7 @@ function buildSnapshot(app) {
     app: app.id,
     appName: app.displayName,
     pid: app.pid,
+    windowRef: windowOf(app),
     window: { ...app.window },
     windowTitle: app.nodes[0]?.name ?? app.displayName,
     focusedIndex: app.focusedIndex,
@@ -41,6 +59,7 @@ export function createMemoryBackend() {
       path: "/Applications/Notes.app",
       isRunning: false,
       pid: 400,
+      windowId: 1,
       focused: false,
       focusedIndex: 1,
       window: { screenX: 100, screenY: 80, width: 320, height: 200 },
@@ -55,6 +74,12 @@ export function createMemoryBackend() {
     });
   }
   seed();
+  // The screen for foreground mode: one display, the app in front, and a person who may be at the keyboard.
+  const screen = { displays: [{ x: 0, y: 0, width: 800, height: 600, main: true }], front: null, personActive: 0 };
+
+  function publicApp(app) {
+    return { id: app.id, displayName: app.displayName, path: app.path, pid: app.pid, isRunning: app.isRunning };
+  }
 
   function record(type, detail) {
     events.push({ type, ...detail });
@@ -73,6 +98,13 @@ export function createMemoryBackend() {
     const app = resolve(query?.id ?? query);
     if (!app || !app.isRunning) throw new SkyError("app_not_found", `No running app matches ${query?.id ?? query}`);
     return app;
+  }
+
+  // The person working in this very app, as the drivers see it.
+  function leaveToPerson(app) {
+    if (screen.front == null || resolve(screen.front) !== app || screen.personActive <= 0) return;
+    screen.personActive -= 1;
+    throw new SkyError("person_active", "The person is using this app");
   }
 
   function insertText(app, text) {
@@ -96,6 +128,9 @@ export function createMemoryBackend() {
     setLoading(value) {
       loading = value;
     },
+    async appTerminated(app) {
+      return resolve(app?.id)?.isRunning !== true;
+    },
     async listApps() {
       return [...apps.values()].map((app) => ({
         id: app.id,
@@ -104,9 +139,66 @@ export function createMemoryBackend() {
         isRunning: app.isRunning,
       }));
     },
+    async identifyApp(query) {
+      const app = resolve(query);
+      return app ? publicApp(app) : null;
+    },
+    async appIcon(query) {
+      return resolve(query) ? MEMORY_ICON : null;
+    },
+    screen,
+    /** Still hands once nobody is at the keyboard. */
+    async personIdle() { return screen.personActive > 0 ? 0 : 60; },
+    async screenInfo() {
+      const front = screen.front ? resolve(screen.front) : null;
+      return {
+        displays: screen.displays.map((display) => ({ ...display })),
+        front: front ? { ...publicApp(front), window: { x: front.window.screenX, y: front.window.screenY, width: front.window.width, height: front.window.height } } : null,
+      };
+    },
+    async screenAppAt({ x, y }) {
+      const front = screen.front ? resolve(screen.front) : null;
+      const inside = (app) => app?.isRunning && x >= app.window.screenX && y >= app.window.screenY
+        && x < app.window.screenX + app.window.width && y < app.window.screenY + app.window.height;
+      const found = inside(front) ? front : [...apps.values()].find(inside);
+      return found ? publicApp(found) : null;
+    },
+    async screenPicture({ display }) {
+      const { width, height } = display.output ?? display;
+      return { bytes: solidPng(width, height), width, height, area: display.area };
+    },
+    async screenInput(act) {
+      if (act.display && !screen.displays.some((display) => sameDisplay(display, act.display))) {
+        throw new SkyError("display_changed", "Display changed. Look at the screen again.");
+      }
+      if (screen.personActive > 0) {
+        screen.personActive -= 1;
+        throw new SkyError("person_active", "The person is using the mouse or keyboard");
+      }
+      const target = act.app ? resolve(act.app.id) : null;
+      if (act.kind === "typeText" && target?.nodes[target.focusedIndex]?.secure) throw new SkyError("secure_field", "A password field has the focus");
+      const { app, ...rest } = act;
+      record("screen", { ...rest, app: app?.id ?? null });
+      if (act.kind === "typeText" && target) insertText(target, act.text);
+    },
+    async pill(state) {
+      record("pill", { state });
+      return { applied: true };
+    },
+    async pillCard(card) {
+      record("pill_card", { card });
+    },
+    /** The person's press on the sign that is shown now, or that another one named. */
+    onStopPressed(fn) {
+      this.pressStop = (owner = events.findLast((one) => one.type === "pill")?.state.owner) => fn(owner);
+    },
+    onDriverLost(fn) {
+      this.loseDriver = fn;
+    },
     async ensureApp(query, options = {}) {
       const app = resolve(query);
       if (!app) throw new SkyError("app_not_found", `No app matches ${query}`);
+      if (!app.isRunning && options.launch === false) throw new SkyError("app_not_running", `${app.displayName} is not running, so nothing was done. Reading it again opens it.`);
       if (!app.isRunning) {
         app.isRunning = true;
         record("launch", { app: app.id, background: options.background !== false, activate: false });
@@ -123,9 +215,10 @@ export function createMemoryBackend() {
       const app = requireApp(appRef);
       return buildSnapshot(app);
     },
-    async screenshot({ snapshot }) {
-      const { width, height } = snapshot.window;
-      return { bytes: solidPng(width, height), width, height, fileWritten: false };
+    async screenshot({ app, snapshot }) {
+      const windowRef = app ? windowOf(requireApp(app)) : snapshot.windowRef;
+      const { width, height } = windowRef ?? snapshot.window;
+      return { bytes: solidPng(width, height), width, height, windowRef, fileWritten: false };
     },
     async unminimize(app) {
       const found = requireApp(app);
@@ -147,8 +240,12 @@ export function createMemoryBackend() {
       return { omitFocus, main: wasMain, front: wasFront, restored, minimized, parked };
     },
     async settleRestored() {},
-    async click({ app, x, y, button, count, key, duration, elementIndex }) {
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex }) {
       const found = requireApp(app);
+      leaveToPerson(found);
+      const { dx, dy } = translation(found, windowRef);
+      x += dx;
+      y += dy;
       found.focused = true;
       record("click", { app: found.id, x, y, button, count, key, duration, elementIndex, targeted: true });
       const localX = x - found.window.screenX;
@@ -159,12 +256,18 @@ export function createMemoryBackend() {
       });
       if (hit) found.focusedIndex = found.nodes.indexOf(hit);
     },
-    async drag({ app, fromX, fromY, toX, toY }) {
+    async drag({ app, windowRef, fromX, fromY, toX, toY }) {
       const found = requireApp(app);
-      record("drag", { app: found.id, fromX, fromY, toX, toY, targeted: true });
+      leaveToPerson(found);
+      const { dx, dy } = translation(found, windowRef);
+      record("drag", { app: found.id, fromX: fromX + dx, fromY: fromY + dy, toX: toX + dx, toY: toY + dy, targeted: true });
     },
-    async scroll({ app, x, y, direction, clicks, pages, elementIndex }) {
+    async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
       const found = requireApp(app);
+      leaveToPerson(found);
+      const { dx, dy } = translation(found, windowRef);
+      x += dx;
+      y += dy;
       const delta = direction === "up" || direction === "left" ? -clicks : clicks;
       if (direction === "left" || direction === "right") found.scroll.x += delta;
       else found.scroll.y += delta;
@@ -172,11 +275,13 @@ export function createMemoryBackend() {
     },
     async typeText({ app, text }) {
       const found = requireApp(app);
+      leaveToPerson(found);
       record("type", { app: found.id, text, targeted: true });
       insertText(found, text);
     },
     async pressKey({ app, key, duration }) {
       const found = requireApp(app);
+      leaveToPerson(found);
       record("key", { app: found.id, key, duration, targeted: true });
       if (key === "ctrl+v" || key === "super+v") {
         const pasted = clipboard.format === "html" ? clipboard.html || clipboard.text : clipboard.text;

@@ -1,92 +1,32 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { toWindowsCombo } from "../keys.mjs";
+import { createDesktopBackend, guardReady } from "./desktop.mjs";
 import { DriverClient } from "./driver-client.mjs";
 
-const driverPath = path.join(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../drivers/windows/driver.ps1",
-);
+const driverPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../drivers/windows/driver.ps1");
 
-export function createWindowsBackend() {
-  const client = new DriverClient("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driverPath]);
-  return {
-    platform: "windows",
-    async close() {
-      await client.close();
-    },
-    async doctor() {
-      return client.request("ping");
-    },
-    async listApps() {
-      const result = await client.request("list_apps");
-      return result.apps;
-    },
-    async ensureApp(query) {
-      const result = await client.request("ensure_app", { query });
-      return result.app;
-    },
-    async tree(app) {
-      const result = await client.request("tree", { query: app.id });
-      return result.snapshot;
-    },
-    async screenshot({ app, path: file }) {
-      return client.request("screenshot", { query: app.id, path: file }, 20000);
-    },
-    async click({ app, x, y, button, count, key, duration }) {
-      return client.request("click", {
-        query: app.id,
-        x,
-        y,
-        button,
-        count,
-        combo: key ? toWindowsCombo(key) : undefined,
-        duration,
-      });
-    },
-    async drag({ app, fromX, fromY, toX, toY }) {
-      return client.request("drag", { query: app.id, fromX, fromY, toX, toY });
-    },
-    async scroll({ app, x, y, direction, clicks, pages }) {
-      return client.request("scroll", { query: app.id, x, y, direction, clicks, pages });
-    },
-    async typeText({ app, text }) {
-      return client.request("type_text", { query: app.id, text });
-    },
-    async pressKey({ app, key, duration }) {
-      return client.request("press_key", { query: app.id, combo: toWindowsCombo(key), duration });
-    },
-    async setValue({ app, elementIndex, value }) {
-      return client.request("set_value", { query: app.id, elementIndex, value });
-    },
-    async selectText(args) {
-      return client.request("select_text", {
-        query: args.app.id,
-        elementIndex: args.elementIndex,
-        text: args.text,
-        prefix: args.prefix,
-        suffix: args.suffix,
-        selectionType: args.selectionType,
-      });
-    },
-    async secondary({ app, elementIndex, action }) {
-      return client.request("secondary", { query: app.id, elementIndex, action });
-    },
-    async clipboardGet() {
-      return client.request("clipboard_get");
-    },
-    async clipboardSet(data) {
-      return client.request("clipboard_set", data);
-    },
-    async isLoading(appId) {
-      const result = await client.request("is_loading", { query: appId });
-      return Boolean(result.loading);
-    },
-    async releaseKeys() {
-      return client.request("release_keys");
-    },
-    async cursor() {
-      return client.request("cursor");
-    },
+/** Why apps can't be used on this computer, in one line, or null. */
+export function windowsNotReady(_state, failed) {
+  if (!failed) return null;
+  return `Apps can't be used on this computer: OpenSky's driver did not start in Windows PowerShell (${String(failed.message).replace(/\s+/g, " ").trim().slice(0, 240)}).`;
+}
+
+export function createWindowsBackend({ client = new DriverClient("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driverPath]) } = {}) {
+  const start = client.request.bind(client);
+  const guarded = guardReady(client, windowsNotReady).request;
+  let used = false;
+  client.request = (...args) => { used = true; return guarded(...args); };
+  const backend = createDesktopBackend({ platform: "windows", client, combo: toWindowsCombo });
+  // The first start since the computer was turned on takes many times as long as the next, whose files Windows still holds in memory. So one is made
+  // when a host asks for the tools, once. A call that comes meanwhile uses that driver; else it ends, and nothing runs that nobody uses.
+  let ahead = false;
+  backend.startAhead = async () => {
+    if (ahead || used) return;
+    ahead = true;
+    // (One that fails is told to the call that needs an app, by its own start.)
+    await start("ping", {}, 60000).catch(() => {});
+    if (!used) await client.close();
   };
+  return backend;
 }

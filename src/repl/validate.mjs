@@ -66,10 +66,9 @@ export function validateToolArgs(name, args) {
     if (Object.hasOwn(input, "title")) requireString("js", input, "title");
     if (Object.hasOwn(input, "timeout_ms")) {
       const value = input.timeout_ms;
-      if (typeof value !== "number" || !Number.isInteger(value)) {
-        throw new InvalidParams(`js: invalid type: ${typeName(value)} ${literal(value)}, expected a nonzero u64`);
+      if (!Number.isInteger(value) || value <= 0) {
+        throw new InvalidParams("js: timeout_ms takes a positive whole number of milliseconds.");
       }
-      if (value <= 0) throw new InvalidParams(`js: invalid value: integer ${quoted(value)}, expected a nonzero u64`);
     }
     return input;
   }

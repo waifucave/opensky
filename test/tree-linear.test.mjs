@@ -31,7 +31,8 @@ test("the trees in test/trees render byte for byte as before", () => {
 test("synthetic trees of 500 and 1,600 nodes render byte for byte as before, full and diff", () => {
   for (const count of [500, 1600]) {
     assertSame(syntheticSnapshot(count), syntheticSnapshot(count, { changed: 0.02 }), `plain ${count}`);
-    assertSame(syntheticSnapshot(count, { mixed: true, seed: 3 }), syntheticSnapshot(count, { mixed: true, seed: 3, changed: 0.02 }), `mixed ${count}`);
+    // Not cut: a list with a web page in it is cut elsewhere than before, within the page first (tree-keys.test.mjs).
+    assertSame(syntheticSnapshot(count, { mixed: true, seed: 3 }), syntheticSnapshot(count, { mixed: true, seed: 3, changed: 0.02 }), `mixed ${count}`, { budget: 1_000_000 });
   }
 });
 

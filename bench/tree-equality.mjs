@@ -1,9 +1,9 @@
 // The renderer before and after it was made linear, on the same trees in the same process:
 // every text (full read, full with bounds, without focus, second read with known ids, diff
-// read, unchanged diff) must be byte-identical, and each side is timed.
+// read, unchanged diff) must be byte-identical, but that a diff read may give the changes alone; each side is timed.
 //   node bench/tree-equality.mjs [--sizes 500,1600,5000,20000] [--modes plain,mixed]
 // The reference is test/fixtures/tree-reference.mjs (src/tree.mjs before the change).
-import { renderAll } from "../test/fixtures/tree-compare.mjs";
+import { agrees, renderAll } from "../test/fixtures/tree-compare.mjs";
 import * as current from "../src/tree.mjs";
 import * as reference from "../test/fixtures/tree-reference.mjs";
 import { createRun, flag, now } from "./lib.mjs";
@@ -26,7 +26,7 @@ for (const count of sizes) {
     started = now();
     const got = renderAll(current, first, next);
     const after = now() - started;
-    const differing = Object.keys(want).filter((key) => got[key] !== want[key]);
+    const differing = Object.keys(want).filter((key) => !agrees(got, want, key));
     if (differing.length) failures += 1;
     const verdict = differing.length ? `DIFFERS in ${differing.join(", ")}` : "identical";
     const chars = Object.values(want).reduce((sum, text) => sum + text.length, 0);

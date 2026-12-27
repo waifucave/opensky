@@ -202,7 +202,7 @@ test("js timeout_ms overrides the 30s default", async () => {
   await session.eval("const marker = 7");
   const timed = await session.eval("await new Promise(() => {})", { timeoutMs: 50 });
   assert.equal(timed.isError, true);
-  assert.equal(timed.text, "js execution timed out; kernel reset, rerun your request");
+  assert.equal(timed.text, "js execution timed out after 0.05 s. The script stopped and its JavaScript names were cleared. Check the current state before repeating any action.");
   assert.equal(timed.errorCode, "execution_timeout");
   const next = await session.eval("nodeRepl.write(String(typeof marker))");
   assert.equal(next.text, "undefined");

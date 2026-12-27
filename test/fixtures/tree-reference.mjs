@@ -1,5 +1,5 @@
 // The tree renderer as it was before it was made linear (src/tree.mjs at 95618b3), kept
-// verbatim as the reference that test/tree-linear.test.mjs compares the new one against.
+// as an independent reference, with the current cut notice and its reserved space.
 const ROLE_NAMES = new Map([
   ["AXWindow", "standard window"],
   ["window", "standard window"],
@@ -751,8 +751,9 @@ export function formatTree(snapshot, options = {}) {
     collect(node, 0, into);
   }
   const hasFocus = !options.omitFocus && Number.isInteger(snapshot?.focusedIndex);
-  const focus = hasFocus ? focusLine(snapshot) : "";
   const budget = options.budget ?? TREE_CHAR_BUDGET;
+  const fullFocus = hasFocus ? focusLine(snapshot) : "";
+  const focus = hasFocus && header.length + fullFocus.length + 100 >= budget ? `The focused UI element is ${snapshot.focusedIndex}` : fullFocus;
   const fixed = hasFocus ? [header, focus] : [header];
   let used = fixed.reduce((sum, line) => sum + line.length + 1, 0);
   const keptMenu = [];
@@ -762,7 +763,10 @@ export function formatTree(snapshot, options = {}) {
     keptMenu.push(line);
     reserved += line.length + 1;
   }
-  const bodyLimit = Math.max(used, budget - reserved);
+  // Match the revised cut wording while keeping this renderer independent of the indexed walk.
+  const total = windowLines.length + menuLines.length;
+  const limit = keptMenu.length < menuLines.length || used + reserved + windowLines.reduce((n, s) => n + s.length + 1, 0) > budget ? budget - 96 : budget;
+  const bodyLimit = Math.max(used, limit - reserved);
   const body = [];
   let bodyCut = false;
   let truncated = false;
@@ -781,17 +785,15 @@ export function formatTree(snapshot, options = {}) {
       break;
     }
   }
+  const firstGap = body.length;
   truncated = false;
   for (const line of keptMenu) {
-    if (!push(line, budget)) break;
+    if (!push(line, limit)) break;
   }
-  if (bodyCut || truncated) {
-    const note = "…";
-    if (body.length && used + note.length + 1 > budget) {
-      used -= body[body.length - 1].length + 1;
-      body.pop();
-    }
-    body.push(note);
+  if (bodyCut || truncated || body.length < total) {
+    const at = bodyCut ? firstGap : body.length;
+    const start = body.slice(0, at).reduce((n, s) => n + s.length + 1, 0);
+    body.splice(at, 0, `[… ${total - body.length} of ${total} lines omitted. app.getAXState({offset:${start}})]`);
   }
   if (!hasFocus) return `${[header, ...body].join("\n")}\n`;
   return [header, ...body, "", focus].join("\n");

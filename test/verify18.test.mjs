@@ -50,7 +50,8 @@ test("the Codex plugin hooks are grouped and the repl defaults to the platform b
   const cli = readFileSync(new URL("../src/cli.mjs", import.meta.url), "utf8");
   const repl = cli.slice(cli.indexOf('if (command === "repl")'), cli.indexOf('else if (command === "doctor")'));
   assert.match(repl, /defaultBackendName\(\)/);
-  assert.equal(repl.includes('"memory"'), false);
+  // The platform backend stays the default; memory appears only behind the browser-only opt-in.
+  assert.match(repl, /browserOnly \? "memory" : \(backendName \?\? defaultBackendName\(\)\)/);
   if (process.platform === "darwin") assert.equal(defaultBackendName(), "macos");
   if (process.platform === "linux") assert.equal(defaultBackendName(), "linux");
 });

@@ -1,76 +1,21 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { toXdotoolCombo } from "../keys.mjs";
+import { createDesktopBackend, guardReady } from "./desktop.mjs";
 import { DriverClient } from "./driver-client.mjs";
 
-const driverPath = path.join(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../drivers/linux/driver.py",
-);
+const driverPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../drivers/linux/driver.py");
+
+/** Why apps can't be used in this session, in one line, or null. */
+export function linuxNotReady(state, failed) {
+  if (failed?.code === "driver_missing") return "Apps can't be used on this computer yet: OpenSky needs Python 3 (python3).";
+  if (failed) return `Apps can't be used on this computer: OpenSky's driver did not start (${String(failed.message).split("\n").pop().slice(0, 200)}).`;
+  if (state.atspi !== true) return "Apps can't be used on this computer yet: OpenSky needs the desktop's accessibility interface for Python. On Debian and Ubuntu that is python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 xdotool xclip; on Fedora python3-gobject at-spi2-core gtk3 xdotool xclip.";
+  if (!state.display && state.wayland !== true) return "Apps can't be used here: this session has no desktop.";
+  return null;
+}
 
 export function createLinuxBackend() {
-  const client = new DriverClient("python3", ["-u", driverPath]);
-  return {
-    platform: "linux",
-    async close() {
-      await client.close();
-    },
-    async doctor() {
-      return client.request("ping");
-    },
-    async listApps() {
-      const result = await client.request("list_apps");
-      return result.apps;
-    },
-    async ensureApp(query) {
-      const result = await client.request("ensure_app", { query });
-      return result.app;
-    },
-    async tree(app) {
-      const result = await client.request("tree", { query: app.id });
-      return result.snapshot;
-    },
-    async screenshot({ app, path: file }) {
-      return client.request("screenshot", { query: app.id, path: file }, 20000);
-    },
-    async click({ app, x, y, button, count, key, duration }) {
-      return client.request("click", { query: app.id, x, y, button, count, key, duration });
-    },
-    async drag({ app, fromX, fromY, toX, toY }) {
-      return client.request("drag", { query: app.id, fromX, fromY, toX, toY });
-    },
-    async scroll({ app, x, y, direction, clicks, pages }) {
-      return client.request("scroll", { query: app.id, x, y, direction, clicks, pages });
-    },
-    async typeText({ app, text }) {
-      return client.request("type_text", { query: app.id, text });
-    },
-    async pressKey({ app, key, duration }) {
-      return client.request("press_key", { query: app.id, key, duration });
-    },
-    async setValue({ app, elementIndex, value }) {
-      return client.request("set_value", { query: app.id, elementIndex, value });
-    },
-    async selectText(args) {
-      return client.request("select_text", { query: args.app.id, ...args, elementIndex: args.elementIndex });
-    },
-    async secondary({ app, elementIndex, action }) {
-      return client.request("secondary", { query: app.id, elementIndex, action });
-    },
-    async clipboardGet() {
-      return client.request("clipboard_get");
-    },
-    async clipboardSet(data) {
-      return client.request("clipboard_set", data);
-    },
-    async isLoading(appId) {
-      const result = await client.request("is_loading", { query: appId });
-      return Boolean(result.loading);
-    },
-    async releaseKeys() {
-      return client.request("release_keys");
-    },
-    async cursor() {
-      return client.request("cursor");
-    },
-  };
+  const client = guardReady(new DriverClient("python3", ["-u", driverPath]), linuxNotReady);
+  return createDesktopBackend({ platform: "linux", client, combo: toXdotoolCombo });
 }

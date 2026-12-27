@@ -465,7 +465,7 @@ function assignStableIdsAt(snapshot, previous) {
       : {}),
   }))));
   const printed = nodesInPrintOrder(simplified, snapshot);
-  const fresh = table.byKey.size === 0;
+  const fresh = table.byKey.size === 0 && table.nextId === 0;
   const used = new Set(table.byKey.values());
   const nodes = printed.map((node, ordinal) => {
     let index = table.byKey.get(node.key);
@@ -486,7 +486,7 @@ function assignStableIdsAt(snapshot, previous) {
   };
 }
 
-function windowTitle(snapshot) {
+export function windowTitle(snapshot) {
   if (snapshot.windowTitle) return snapshot.windowTitle;
   const found = (snapshot.nodes ?? []).find((node) => humanRole(node.role) === "standard window");
   return found?.name ?? "";
@@ -704,6 +704,7 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
   if (states.includes("disabled")) flags.push("disabled");
   if (states.includes("settable") || states.includes("editable") || ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric)) flags.push("settable");
   if (states.includes("expanded")) flags.push("expanded");
+  if (node.showsSelected === true) flags.push("selected");
   if ((role === "scroll bar" || role === "ruler marker" || role === "value indicator") && numeric) flags.push("float");
   const flagText = flags.length ? ` (${flags.join(", ")})` : "";
   const described = ["checkbox", "color well", "combo box"].includes(role);
@@ -791,6 +792,32 @@ function formatLine(node, depth, showBounds, parent, nodes = []) {
 }
 
 const TREE_CHAR_BUDGET = 15000;
+/** At most this much of it is kept for what is around a web page. */
+const AROUND_PAGE = 6000;
+const CUT_SPACE = 96; // room for the omission count and the next call
+const lengthOf = (lines) => lines.reduce((sum, line) => sum + line.length + 1, 0);
+
+// Continue in ordinary window/menu order, even when one element alone fills a page.
+// Offsets are in the rendered body, never element numbers. Every call reads the app anew.
+function treePage(lines, offset, budget, read) {
+  const size = Math.max(0, lengthOf(lines) - 1);
+  if (offset >= size) return "[End of the current list. Read again without offset if the window changed.]";
+  const room = budget - (offset + budget < size ? CUT_SPACE : 0);
+  if (room < 2) return "[No room for the list. Read the window again after changing focus.]";
+  let start = 0, text = "";
+  for (const line of lines) {
+    const end = start + line.length + 1;
+    if (end > offset) {
+      text += line.slice(Math.max(0, offset - start), offset + room - start);
+      if (end <= offset + room && end <= size) text += "\n";
+      if (end >= offset + room) break;
+    }
+    start = end;
+  }
+  if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+  const next = offset + text.length;
+  return next < size ? `${text}\n[… ${size - next} characters left. ${read}({offset:${next}})]` : text;
+}
 
 export function formatTree(snapshot, options = {}) {
   return withLookups(() => formatTreeAt(snapshot, options));
@@ -815,19 +842,25 @@ function formatTreeAt(snapshot, options = {}) {
       && node.name === parent.name
       && humanRole(node.role) === "text";
     const line = formatLine(node, depth, showBounds, parent, nodes);
-    if (!duplicateText && line) into.push(line);
+    if (!duplicateText && line) { if (inWeb) ofPage.add(into.length); into.push(line); options.seen?.set(node.index, line); }
     const childDepth = line ? depth + 1 : depth;
     for (const child of orderedChildren(nodes, node, frame, web, title)) collect(child, childDepth, into, web);
   };
   const windowLines = [];
   const menuLines = [];
+  /** The window's lines that are inside a web page. */
+  const ofPage = new Set();
   for (const node of roots(nodes)) {
     const into = humanRole(node.role) === "menu bar" ? menuLines : windowLines;
     collect(node, 0, into);
   }
   const hasFocus = !options.omitFocus && Number.isInteger(snapshot?.focusedIndex);
-  const focus = hasFocus ? focusLine(snapshot) : "";
   const budget = options.budget ?? TREE_CHAR_BUDGET;
+  let focus = hasFocus ? focusLine(snapshot) : "";
+  // A focused field can itself fill the whole budget. Its value belongs to the paged row too.
+  if (hasFocus && header.length + focus.length + CUT_SPACE + 4 >= budget) {
+    focus = `The focused UI element is ${snapshot.focusedIndex}`;
+  }
   const fixed = hasFocus ? [header, focus] : [header];
   let used = fixed.reduce((sum, line) => sum + line.length + 1, 0);
   const keptMenu = [];
@@ -837,36 +870,47 @@ function formatTreeAt(snapshot, options = {}) {
     keptMenu.push(line);
     reserved += line.length + 1;
   }
-  const bodyLimit = Math.max(used, budget - reserved);
+  const read = options.screen ? "cua.screen.getState" : "app.getAXState";
+  if (Number.isSafeInteger(options.offset) && options.offset >= 0) {
+    const part = treePage([...windowLines, ...menuLines], options.offset, budget - used - 1, read);
+    const page = hasFocus ? [header, part, "", focus].join("\n") : [header, part, ""].join("\n");
+    if (!options.onPage) return page;
+    options.onPage(page);
+  }
+  const total = windowLines.length + menuLines.length;
+  const windowSize = lengthOf(windowLines);
+  const cut = used + windowSize + reserved > budget || keptMenu.length < menuLines.length;
+  const available = cut ? budget - CUT_SPACE : budget;
+  const bodyLimit = Math.max(used, available - reserved);
   const body = [];
-  let bodyCut = false;
-  let truncated = false;
-  const push = (line, limit) => {
-    if (used + line.length + 1 > limit) {
-      truncated = true;
-      return false;
+  let firstMissing, offset;
+  function missing() {
+    if (firstMissing !== undefined) return;
+    firstMissing = body.length;
+    offset = lengthOf(body);
+  }
+  // Give up page lines before the browser's own tabs and address field.
+  const around = Math.min(lengthOf(windowLines.filter((_, at) => !ofPage.has(at))), AROUND_PAGE);
+  const pageLimit = used + windowSize > bodyLimit ? bodyLimit - around : Infinity;
+  let ofPageUsed = used;
+  for (const [at, line] of windowLines.entries()) {
+    if (ofPage.has(at)) {
+      ofPageUsed += line.length + 1;
+      if (ofPageUsed > pageLimit) { missing(); continue; }
     }
+    if (used + line.length + 1 > bodyLimit) { missing(); break; }
     body.push(line);
     used += line.length + 1;
-    return true;
-  };
-  for (const line of windowLines) {
-    if (!push(line, bodyLimit)) {
-      bodyCut = true;
-      break;
-    }
   }
-  truncated = false;
   for (const line of keptMenu) {
-    if (!push(line, budget)) break;
+    if (used + line.length + 1 > available) { missing(); break; }
+    body.push(line);
+    used += line.length + 1;
   }
-  if (bodyCut || truncated) {
-    const note = "…";
-    if (body.length && used + note.length + 1 > budget) {
-      used -= body[body.length - 1].length + 1;
-      body.pop();
-    }
-    body.push(note);
+  if (body.length < total) {
+    missing();
+    const left = total - body.length;
+    body.splice(firstMissing, 0, `[… ${left} of ${total} lines omitted. ${read}({offset:${offset}})]`);
   }
   if (!hasFocus) return `${[header, ...body].join("\n")}\n`;
   return [header, ...body, "", focus].join("\n");
@@ -918,12 +962,41 @@ function idRanges(ids) {
   return ranges.join(", ");
 }
 
+function normalizeTree(text) {
+  return String(text ?? "")
+    .replace(/\n+The focused UI element is[\s\S]*$/, "")
+    .replace(/(^|\n)(\t*)\d+\s/g, "$1$2");
+}
+
+// Format the fresh snapshot once. Keep its complete line map (including lines past the
+// budget) only for the duration of this read. No lookup or rendered row survives it.
+export function renderTreeRead(previous, next, options = {}) {
+  return withLookups(() => {
+    const compare = previous?.read && !options.disableDiff && options.offset === undefined;
+    let page;
+    const seen = compare ? new Map() : null;
+    const full = formatTreeAt(next, { ...options, seen, onPage: (part) => { page = part; } });
+    const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
+    const rendered = compare
+      ? diffTreesAt(same ? next : previous.snapshot, next, options, { full, seen })
+      : { kind: "full", text: page ?? full };
+    return { full, same, rendered };
+  });
+}
+
 export function diffTrees(previous, next, options = {}) {
   return withLookups(() => diffTreesAt(previous, next, options));
 }
 
-function diffTreesAt(previous, next, options = {}) {
+function diffTreesAt(previous, next, options, current) {
   if (!previous) return { kind: "full", text: formatTree(next, options) };
+  const title = windowTitle(next);
+  const focus = options.omitFocus || !Number.isInteger(next.focusedIndex) ? "" : focusLine(next);
+  const unchanged = () => {
+    const lead = `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.`;
+    return { kind: "diff", text: focus ? `${lead}\n${focus}` : lead };
+  };
+  if (previous === next) return unchanged();
   const oldNodes = annotate(previous.nodes ?? []);
   const newNodes = annotate(next.nodes ?? []);
   const oldByKey = new Map(oldNodes.map((node) => [node.key, node]));
@@ -945,11 +1018,8 @@ function diffTreesAt(previous, next, options = {}) {
   const removedVisible = removed.filter((node) => !isEmptyGroup(node));
   const addedVisible = added.filter((node) => !isEmptyGroup(node));
   const changedVisible = changed.filter((item) => !isEmptyGroup(item.node) || !isEmptyGroup(item.prior));
-  const title = windowTitle(next);
-  const focus = options.omitFocus || !Number.isInteger(next.focusedIndex) ? "" : focusLine(next);
   if (!removedVisible.length && !addedVisible.length && !changedVisible.length) {
-    const lead = `There has been no change in the accessibility tree for Window: ${JSON.stringify(title)}.`;
-    return { kind: "diff", text: focus ? `${lead}\n${focus}` : lead };
+    return unchanged();
   }
   const presentationOnly = !removedVisible.length && !addedVisible.length && changedVisible.every(({ prior, node }) => {
     const fields = changedFields(prior, node);
@@ -967,7 +1037,28 @@ function diffTreesAt(previous, next, options = {}) {
     if (focus) lines.push(focus);
     return { kind: "diff", text: lines.join("\n") };
   }
-  return { kind: "full", text: formatTree(next, options) };
+  return changesOnly(previous, next, title, focus, options, current);
+}
+
+// What changed between two lists of one window, line by line as they are printed; the whole list again when that is not
+// clearly shorter. An element keeps its number, so the numbers of what is not repeated still hold.
+function changesOnly(previous, next, title, focus, options, current) {
+  const now = current?.seen ?? new Map();
+  const full = { kind: "full", text: current?.full ?? formatTree(next, { ...options, seen: now }) };
+  if (windowTitle(previous) !== title) return full;
+  const was = new Map();
+  formatTree(previous, { ...options, seen: was });
+  const lines = [
+    `The following is a diff from the previous accessibility tree for Window: ${JSON.stringify(title)} with ~ and + representing changed and added elements, respectively. Removed elements are summarized by ID range.`,
+  ];
+  for (const [index, line] of now) {
+    if (was.get(index) !== line) lines.push(`${was.has(index) ? "~" : "+"}${line}`);
+  }
+  const gone = [...was.keys()].filter((index) => !now.has(index));
+  if (gone.length) lines.push(`Removed: ${idRanges(gone)}`);
+  if (focus) lines.push(focus);
+  const text = lines.join("\n");
+  return text.length * 2 < full.text.length ? { kind: "diff", text } : full;
 }
 
 export function findNode(snapshot, index) {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
-import { collectNodes, paragraphMentions, selectorPoint } from "../src/browser/page-dom.mjs";
+import { collectNodes, fieldFactsBySelector, focusedSecureField, paragraphMentions, selectorPoint, serializeDocument, setFieldAtPoint, setFieldBySelector } from "../src/browser/page-dom.mjs";
 
 function element(tag, rect, options = {}) {
   const node = {
@@ -295,4 +295,130 @@ test("a saved Wikipedia page keeps the heading and the lead paragraph", () => {
   assert.ok(headingAt < 5);
   assert.equal(paragraphMentions(nodes, "Ada Lovelace"), true);
   assert.ok(offscreenHeading > paragraphAt);
+});
+
+function field(tag, attrs, extra = {}) {
+  const node = element(tag, { x: 0, y: 0, width: 120, height: 20 }, { attrs, ...extra });
+  node.type = attrs.type ?? "";
+  node.attributes = Object.entries(attrs).map(([name, value]) => ({ name, value }));
+  return node;
+}
+
+test("the Playwright evaluation argument carries the selector or point and the requested field value together", () => {
+  const label = field("input", { type: "text" });
+  const size = field("select", {});
+  size.options = [{ value: "L", text: "Large" }];
+  const document = {
+    querySelector: (selector) => selector === "#label" ? label : null,
+    elementFromPoint: (x, y) => x === 20 && y === 30 ? size : null,
+  };
+  assert.equal(run(setFieldBySelector, { document })(["#label", "draft", "set"]), "ok");
+  assert.equal(label.value, "draft");
+  assert.equal(run(setFieldAtPoint, { document })([20, 30, "Large", "select"]), "ok");
+  assert.equal(size.value, "L");
+});
+
+test("typing into a password field is refused; an ordinary field works", () => {
+  const verdictFor = (focused) => run(focusedSecureField, { document: { activeElement: focused } })();
+  const password = field("input", { type: "password", value: "hunter2secret" });
+  assert.equal(verdictFor(password), "secure");
+  const card = field("input", { type: "text", autocomplete: "cc-number", value: "4111111111111111" });
+  assert.equal(verdictFor(card), "secure");
+  const code = field("input", { type: "text", autocomplete: "one-time-code", value: "123456" });
+  assert.equal(verdictFor(code), "secure");
+  const ordinary = field("input", { type: "text", value: "hello" });
+  assert.equal(verdictFor(ordinary), "");
+  const plain = field("textarea", {}, { text: "notes" });
+  plain.type = "";
+  assert.equal(verdictFor(plain), "");
+  const frame = field("iframe", { src: "https://js.stripe.com/frame.html" });
+  assert.equal(verdictFor(frame), "frame");
+});
+
+test("choosing from a drop-down sets it, a date field is set directly, and a picker click is refused by its facts", () => {
+  const events = [];
+  class FakeEvent { constructor(type) { this.type = type; } }
+  const select = field("select", { id: "country" });
+  select.options = [{ value: "ca", text: "Canada", label: "Canada" }, { value: "us", text: "United States", label: "United States" }];
+  select.dispatchEvent = (e) => { events.push(e.type); return true; };
+  const date = field("input", { type: "date", id: "when" });
+  date.dispatchEvent = (e) => { events.push(e.type); return true; };
+  const password = field("input", { type: "password", id: "pw", value: "hunter2secret" });
+  password.value = "hunter2secret";
+  const byId = { country: select, when: date, pw: password };
+  const document = {
+    querySelector(sel) { return byId[sel.replace(/^#/, "")] ?? null; },
+    body: null,
+    documentElement: null,
+  };
+  const ctx = { document, Event: FakeEvent };
+  assert.equal(run(setFieldBySelector, ctx)("#country", "Canada", "select"), "ok");
+  assert.equal(select.value, "ca");
+  assert.deepEqual(events, ["input", "change"]);
+  assert.equal(run(setFieldBySelector, ctx)("#country", "Atlantis", "select"), "missing-option");
+  assert.equal(run(setFieldBySelector, ctx)("#when", "2026-01-01", "set"), "ok");
+  assert.equal(date.value, "2026-01-01");
+  assert.equal(run(setFieldBySelector, ctx)("#pw", "whatever", "set"), "secure");
+  assert.equal(password.value, "hunter2secret");
+  const whenFacts = run(fieldFactsBySelector, ctx)("#when");
+  assert.equal(whenFacts.picker, true);
+  assert.equal(whenFacts.secure, false);
+  assert.equal(whenFacts.select, false);
+  assert.equal(run(fieldFactsBySelector, ctx)("#country").select, true);
+  assert.equal(run(fieldFactsBySelector, ctx)("#pw").secure, true);
+  assert.equal(run(fieldFactsBySelector, ctx)("#missing"), null);
+});
+
+test("a snapshot and the page text leave a secure field's value out, and keep an ordinary field's words", () => {
+  const password = field("input", { type: "password", value: "hunter2secret", "aria-label": "Password" });
+  const search = field("input", { type: "search", value: "ordinary words", "aria-label": "Search" });
+  const cardArea = field("textarea", { autocomplete: "cc-number", "aria-label": "Card number" }, { text: "4111 1111 secret" });
+  cardArea.childNodes = [{ nodeType: 3, textContent: "4111 1111 secret" }];
+  const body = element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: [password, search, cardArea] });
+  body.attributes = [];
+  password.parentElement = body;
+  search.parentElement = body;
+  cardArea.parentElement = body;
+  const document = { body, documentElement: body };
+  const nodes = run(collectNodes, { document, window: { innerWidth: 800, innerHeight: 600 } })();
+  assert.equal(JSON.stringify(nodes).includes("hunter2secret"), false);
+  assert.equal(JSON.stringify(nodes).includes("4111 1111 secret"), false);
+  const html = run(serializeDocument, { document })();
+  assert.equal(html.includes("hunter2secret"), false);
+  assert.equal(html.includes("4111 1111 secret"), false);
+  assert.match(html, /value="ordinary words"/);
+  assert.equal(nodes.some((node) => node.name === "Search"), true);
+});
+
+test("an indexed read gives precisely that row of the ranked snapshot and reads its current position", () => {
+  const box = { x: 32, y: 8, width: 18, height: 22 };
+  const button = element("button", box, { text: "Go" });
+  const children = Array.from({ length: 2050 }, (_, i) => element("p", { ...box, y: 2000 + i }, { text: String(i) }));
+  children.push(button, element("h1", { ...box, y: 5000 }, { text: "Heading" }));
+  const collect = run(collectNodes, { document: { body: element("body", box, { children }) } });
+  const full = collect();
+  assert.equal(full.length, 2000);
+  const at = full.find((node) => node.name === "Go").index;
+  for (const index of [0, at, 1999]) assert.equal(JSON.stringify(collect(index)), JSON.stringify([full[index]]));
+  for (const index of [-1, 2000, "0", 0.1]) assert.equal(collect(index).length, 0);
+  button.rect.x += 8;
+  assert.equal(collect(at)[0].bounds.x, 40);
+});
+
+test("section ranking walks each row's ancestors only once and sees a new section on the next read", () => {
+  const box = { x: 10, y: 1, width: 8, height: 8 };
+  let rootReads = 0;
+  const rows = Array.from({ length: 60 }, (_, i) => {
+    const row = element(i % 2 ? "button" : "p", box, { text: String(i) });
+    row.getRootNode = () => { rootReads++; return row; };
+    return row;
+  });
+  const a = element("nav", box, { children: rows.slice(0, 30) });
+  const b = element("main", box, { children: rows.slice(30) });
+  const collect = run(collectNodes, { document: { body: element("body", box, { children: [a, b] }) } });
+  assert.equal(collect()[0].name, "30");
+  assert.ok(rootReads <= 2 * rows.length);
+  a.tagName = "MAIN";
+  b.tagName = "NAV";
+  assert.equal(collect()[0].name, "0");
 });

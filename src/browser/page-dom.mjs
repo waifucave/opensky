@@ -1,6 +1,242 @@
-/** Page-world helpers. Playwright serializes these functions, so each one is self-contained. */
+/** Page-world helpers. Playwright serializes these functions, so each one is self-contained.
+ *
+ *  The secure-field rule is written into each helper that needs it (a serialized helper cannot share a
+ *  closure): a password input, an `autocomplete` password / one-time-code / card field, or any text entry
+ *  in a payment provider's frame. Its value is never returned, and typing into one is refused by the tab
+ *  code that asks `focusedSecureField` first. */
 
-export function collectNodes() {
+export function fieldFactsBySelector(selector) {
+  const isSecure = (element) => {
+    const tag = element.tagName;
+    if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
+    const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
+    const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
+    const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
+    if (!paymentHosts.some((h) => host === h || host.endsWith("." + h))) return false;
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
+    return Boolean(element.isContentEditable);
+  };
+  const findBySelector = (sel) => {
+    try {
+      const light = document.querySelector(sel);
+      if (light) return light;
+    } catch { /* fall through to the pierced walk */ }
+    let found = null;
+    const walk = (root) => {
+      for (const child of root.children || []) {
+        if (found) return;
+        try { if (child.matches && child.matches(sel)) { found = child; return; } } catch { /* keep walking */ }
+        if (child.shadowRoot) walk(child.shadowRoot);
+      }
+    };
+    walk(document);
+    return found;
+  };
+  const element = findBySelector(selector);
+  if (!element) return null;
+  const tag = element.tagName;
+  const type = String(element.type || "").toLowerCase();
+  return {
+    secure: isSecure(element),
+    select: tag === "SELECT",
+    file: tag === "INPUT" && type === "file",
+    picker: tag === "SELECT" || (tag === "INPUT" && (["date", "time", "datetime-local", "month", "week", "color"].includes(type) || type === "file")),
+    editable: Boolean(element.isContentEditable) && tag !== "SELECT",
+  };
+}
+
+export function setFieldBySelector(selector, value, mode) {
+  // Playwright passes one argument to evaluate. The two browser attaches call this directly.
+  if (arguments.length === 1 && Array.isArray(selector)) [selector, value, mode] = selector;
+  const isSecure = (element) => {
+    const tag = element.tagName;
+    if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
+    const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
+    const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
+    const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
+    if (!paymentHosts.some((h) => host === h || host.endsWith("." + h))) return false;
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
+    return Boolean(element.isContentEditable);
+  };
+  const findBySelector = (sel) => {
+    try {
+      const light = document.querySelector(sel);
+      if (light) return light;
+    } catch { /* fall through to the pierced walk */ }
+    let found = null;
+    const walk = (root) => {
+      for (const child of root.children || []) {
+        if (found) return;
+        try { if (child.matches && child.matches(sel)) { found = child; return; } } catch { /* keep walking */ }
+        if (child.shadowRoot) walk(child.shadowRoot);
+      }
+    };
+    walk(document);
+    return found;
+  };
+  const applySet = (element, val, how) => {
+    const tag = element.tagName;
+    const type = String(element.type || "").toLowerCase();
+    const setNative = (el, v) => {
+      let proto = Object.getPrototypeOf(el);
+      while (proto) {
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) { setter.call(el, v); return; }
+        proto = Object.getPrototypeOf(proto);
+      }
+      el.value = v;
+    };
+    const fire = () => {
+      if (typeof Event !== "undefined" && element.dispatchEvent) {
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+        element.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    };
+    const pickOption = (el, v) => {
+      const options = [...(el.options || [])];
+      const opt = options.find((o) => o.value === v || o.text === v || o.label === v);
+      if (!opt) return "missing-option";
+      setNative(el, opt.value);
+      return "ok";
+    };
+    if (mode === "select") {
+      if (tag !== "SELECT") return "not-select";
+      const picked = pickOption(element, val);
+      if (picked === "ok") fire();
+      return picked;
+    }
+    if (tag === "SELECT") {
+      const picked = pickOption(element, val);
+      if (picked === "ok") fire();
+      return picked;
+    }
+    if (tag === "INPUT" && type === "file") return "file";
+    if (tag === "TEXTAREA" || (tag === "INPUT" && ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time", "color"].includes(type))) {
+      setNative(element, val);
+      fire();
+      return "ok";
+    }
+    if (element.isContentEditable) return "editable";
+    return "not-field";
+  };
+  const found = findBySelector(selector);
+  if (!found) return "missing";
+  if (isSecure(found)) return "secure";
+  return applySet(found, value, mode);
+}
+
+export function setFieldAtPoint(x, y, value, mode) {
+  if (arguments.length === 1 && Array.isArray(x)) [x, y, value, mode] = x;
+  const isSecure = (element) => {
+    const tag = element.tagName;
+    if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
+    const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
+    const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
+    const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
+    if (!paymentHosts.some((h) => host === h || host.endsWith("." + h))) return false;
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
+    return Boolean(element.isContentEditable);
+  };
+  const applySet = (element, val, how) => {
+    const tag = element.tagName;
+    const type = String(element.type || "").toLowerCase();
+    const setNative = (el, v) => {
+      let proto = Object.getPrototypeOf(el);
+      while (proto) {
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) { setter.call(el, v); return; }
+        proto = Object.getPrototypeOf(proto);
+      }
+      el.value = v;
+    };
+    const fire = () => {
+      if (typeof Event !== "undefined" && element.dispatchEvent) {
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+        element.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    };
+    const pickOption = (el, v) => {
+      const options = [...(el.options || [])];
+      const opt = options.find((o) => o.value === v || o.text === v || o.label === v);
+      if (!opt) return "missing-option";
+      setNative(el, opt.value);
+      return "ok";
+    };
+    if (mode === "select") {
+      if (tag !== "SELECT") return "not-select";
+      const picked = pickOption(element, val);
+      if (picked === "ok") fire();
+      return picked;
+    }
+    if (tag === "SELECT") {
+      const picked = pickOption(element, val);
+      if (picked === "ok") fire();
+      return picked;
+    }
+    if (tag === "INPUT" && type === "file") return "file";
+    if (tag === "TEXTAREA" || (tag === "INPUT" && ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time", "color"].includes(type))) {
+      setNative(element, val);
+      fire();
+      return "ok";
+    }
+    if (element.isContentEditable) return "editable";
+    return "not-field";
+  };
+  let element = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
+  while (element && element.shadowRoot && element.shadowRoot.elementFromPoint) {
+    const inner = element.shadowRoot.elementFromPoint(x, y);
+    if (!inner) break;
+    element = inner;
+  }
+  if (!element) return "missing";
+  if (isSecure(element)) return "secure";
+  return applySet(element, value, mode);
+}
+
+export function focusedSecureField() {
+  const secureAutocomplete = (token) => token === "current-password" || token === "new-password" || token === "one-time-code" || token.startsWith("cc-");
+  const isTextEntry = (element) => {
+    const tag = element.tagName;
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
+    return Boolean(element.isContentEditable);
+  };
+  const isSecure = (element) => {
+    const tag = element.tagName;
+    if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
+    const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    if (tokens.some(secureAutocomplete)) return true;
+    const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
+    const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
+    const inPaymentFrame = paymentHosts.some((h) => host === h || host.endsWith("." + h));
+    return inPaymentFrame && isTextEntry(element);
+  };
+  let element = document.activeElement;
+  while (element && element.shadowRoot && element.shadowRoot.activeElement) element = element.shadowRoot.activeElement;
+  if (!element) return "";
+  if (element.tagName === "IFRAME" || element.tagName === "FRAME") return "frame";
+  return isSecure(element) ? "secure" : "";
+}
+
+export function collectNodes(onlyIndex) {
+  const isSecure = (element) => {
+    const tag = element.tagName;
+    if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
+    const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
+    const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
+    const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
+    if (!paymentHosts.some((h) => host === h || host.endsWith("." + h))) return false;
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
+    return Boolean(element.isContentEditable);
+  };
   const root = document.body || document.documentElement;
   const found = [];
   let order = 0;
@@ -74,8 +310,10 @@ export function collectNodes() {
         order: order++,
         rect,
         role: role || element.tagName.toLowerCase(),
-        name: (label || raw).trim().replace(/\s+/g, " ").slice(0, 160),
+        name: (isSecure(element) ? label : (label || raw)).trim().replace(/\s+/g, " ").slice(0, 160),
         interactive: isInteractive,
+        // The sort compares each row many times. Its ancestors are fixed for this synchronous walk.
+        section: zone(element),
         contentRank: contentRank(element),
       });
     }
@@ -90,7 +328,7 @@ export function collectNodes() {
     if (shown) return shown;
     const heading = (a.role === "h1" ? 0 : 1) - (b.role === "h1" ? 0 : 1);
     if (heading) return heading;
-    const zones = zone(a.element) - zone(b.element);
+    const zones = a.section - b.section;
     if (zones) return zones;
     const ranks = (a.contentRank ?? 3) - (b.contentRank ?? 3);
     if (ranks) return ranks;
@@ -102,10 +340,14 @@ export function collectNodes() {
     kept.pop();
     kept.unshift(missingHeading);
   }
-  return kept.map((item, index) => ({
+  const describe = (item, index) => ({
     index,
     role: item.role,
     name: item.name,
+    tag: item.element.tagName,
+    inputType: String(item.element.type || "").toLowerCase(),
+    secure: isSecure(item.element),
+    picker: item.element.tagName === "SELECT" || (item.element.tagName === "INPUT" && ["date", "time", "datetime-local", "month", "week", "color", "file"].includes(String(item.element.type || "").toLowerCase())),
     depth: item.depth,
     bounds: {
       x: Math.round(item.rect.x),
@@ -113,7 +355,12 @@ export function collectNodes() {
       width: Math.round(item.rect.width),
       height: Math.round(item.rect.height),
     },
-  }));
+  });
+  // Number after the same complete, fresh walk and ranking as snapshot(). Only the
+  // requested row needs to cross the browser connection for an indexed act.
+  if (onlyIndex === undefined) return kept.map(describe);
+  if (!Number.isInteger(onlyIndex) || onlyIndex < 0 || onlyIndex >= kept.length) return [];
+  return [describe(kept[onlyIndex], onlyIndex)];
 }
 
 export function paragraphMentions(nodes, subject) {
@@ -284,13 +531,28 @@ export function selectorPoint(selector) {
 }
 
 export function serializeDocument() {
+  const isSecure = (element) => {
+    const tag = element.tagName;
+    if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
+    const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
+    const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
+    const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
+    if (!paymentHosts.some((h) => host === h || host.endsWith("." + h))) return false;
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
+    return Boolean(element.isContentEditable);
+  };
   const serialize = (node) => {
     if (!node) return "";
     if (node.nodeType === 3) return node.textContent ?? "";
     if (node.nodeType !== 1) return "";
     if (node.tagName === "WINTER-AGENT-OVERLAY") return "";
-    const attrs = [...node.attributes].map((attr) => ` ${attr.name}="${String(attr.value).replaceAll('"', "&quot;")}"`).join("");
-    const children = [...node.childNodes].map(serialize).join("");
+    const secure = isSecure(node);
+    const attrs = [...node.attributes]
+      .filter((attr) => !(secure && attr.name.toLowerCase() === "value"))
+      .map((attr) => ` ${attr.name}="${String(attr.value).replaceAll('"', "&quot;")}"`).join("");
+    const children = secure && node.tagName === "TEXTAREA" ? "" : [...node.childNodes].map(serialize).join("");
     const shadow = node.shadowRoot
       ? `<template shadowrootmode="open">${[...node.shadowRoot.childNodes].map(serialize).join("")}</template>`
       : "";

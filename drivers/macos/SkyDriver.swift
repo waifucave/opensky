@@ -4,6 +4,7 @@ import Carbon
 import Carbon.HIToolbox
 import CoreGraphics
 import CoreVideo
+import ImageIO
 import ScreenCaptureKit
 
 // Start-up timing for the `boot` trace line: wall time at the first top-level statement.
@@ -91,6 +92,13 @@ func emit(_ id: Any?, _ ok: Bool, result: Any? = nil, error: [String: Any]? = ni
     fflush(stdout)
 }
 
+/// Something the client didn't ask for: a line with no id.
+func tell(_ event: String, _ more: [String: Any] = [:]) {
+    guard outputFd >= 0, var data = try? JSONSerialization.data(withJSONObject: more.merging(["event": event]) { $1 }) else { return }
+    data.append(0x0A)
+    _ = writeAll(outputFd, data)
+}
+
 func fail(_ code: String, _ message: String) throws -> Never {
     throw DriverError(code: code, message: message)
 }
@@ -98,6 +106,7 @@ func fail(_ code: String, _ message: String) throws -> Never {
 struct DriverError: Error {
     let code: String
     let message: String
+    var typing: (pid: pid_t, ms: Int)?
 }
 
 // MARK: - Request timing (measurement only)
@@ -284,6 +293,9 @@ func AXUIElementPerformAction(_ element: AXUIElement, _ action: CFString) -> AXE
     spanned(.ax) { ApplicationServices.AXUIElementPerformAction(element, action) }
 }
 
+/// A number too long for a display's, such as those that name the pill's owner.
+func whole(_ value: Any?) -> Int? { (value as? NSNumber)?.intValue }
+
 func number(_ value: Any?) -> Double? {
     if let value = value as? Double { return value }
     if let value = value as? Int { return Double(value) }
@@ -394,9 +406,17 @@ func cachedAppIsTerminated(_ pid: pid_t, _ query: String) -> Bool {
     return known
 }
 
+/// One identifier per app: its bundle id, else its path (a program without a bundle id keeps the same one from one
+/// start to the next), else its process.
+func appIdentifier(_ app: NSRunningApplication) -> String {
+    if let id = app.bundleIdentifier, !id.isEmpty { return id }
+    if let path = app.bundleURL?.path ?? app.executableURL?.path, !path.isEmpty { return path }
+    return "pid:\(app.processIdentifier)"
+}
+
 func publicApp(_ app: NSRunningApplication) -> [String: Any] {
     [
-        "id": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "id": appIdentifier(app),
         "displayName": app.localizedName ?? "",
         "path": app.bundleURL?.path ?? "",
         "isRunning": !app.isTerminated,
@@ -410,7 +430,7 @@ func match(_ app: NSRunningApplication, _ query: String) -> Bool {
 
 /// `folded` is the query folded once by the caller, not once per running app.
 func match(_ app: NSRunningApplication, _ query: String, _ folded: String) -> Bool {
-    let values = [app.bundleIdentifier ?? "", app.localizedName ?? "", app.bundleURL?.path ?? ""]
+    let values = [appIdentifier(app), app.localizedName ?? "", app.bundleURL?.path ?? ""]
     return values.contains { value in
         value == query || value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) == folded
     }
@@ -444,10 +464,65 @@ func applicationURL(_ query: String) -> URL? {
         guard let found = names.first(where: { $0.caseInsensitiveCompare(fileName) == .orderedSame }) else { continue }
         return URL(fileURLWithPath: (root as NSString).appendingPathComponent(found))
     }
+    return applicationByShownName(trimmed)
+}
+
+/// An installed app by the name the person sees (which follows the system's language), or one that sits a folder
+/// deeper, as suites install themselves.
+func applicationByShownName(_ query: String) -> URL? {
+    let files = FileManager.default
+    func fold(_ value: String) -> String {
+        let folded = value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        return folded.hasSuffix(".app") ? String(folded.dropLast(4)) : folded
+    }
+    let wanted = fold(query)
+    func search(_ folder: String, _ deeper: Bool) -> URL? {
+        guard let names = try? files.contentsOfDirectory(atPath: folder) else { return nil }
+        for name in names where name.hasSuffix(".app") {
+            let path = (folder as NSString).appendingPathComponent(name)
+            if fold(name) == wanted || fold(files.displayName(atPath: path)) == wanted { return URL(fileURLWithPath: path) }
+        }
+        guard deeper else { return nil }
+        for name in names where !name.hasSuffix(".app") && !name.hasPrefix(".") {
+            if let found = search((folder as NSString).appendingPathComponent(name), false) { return found }
+        }
+        return nil
+    }
+    for root in applicationRoots() {
+        if let found = search(root, true) { return found }
+    }
     return nil
 }
 
-func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
+/// Which app a name, path or identifier means, without opening it. nil when it means none.
+func identifyApp(_ query: String) -> [String: Any]? {
+    let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    if let app = firstRunning(where: { match($0, query, folded) }) { return publicApp(app) }
+    guard let url = applicationURL(query)?.standardizedFileURL.resolvingSymlinksInPath(),
+          url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url) else { return nil }
+    let id = bundle.bundleIdentifier ?? url.path
+    if let app = firstRunning(where: { appIdentifier($0) == id }) { return publicApp(app) }
+    var name = FileManager.default.displayName(atPath: url.path)
+    if name.lowercased().hasSuffix(".app") { name = String(name.dropLast(4)) }
+    return ["id": id, "displayName": name, "path": url.path, "isRunning": false]
+}
+
+/// An app's own icon as a small PNG in base64, for a host that shows it beside its question; nil when no such app is here.
+@MainActor
+func appIcon(_ query: String) -> String? {
+    guard let path = (firstRunning(where: { match($0, query) })?.bundleURL ?? applicationURL(query))?.path else { return nil }
+    let side = 64
+    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    context.imageInterpolation = .high
+    NSWorkspace.shared.icon(forFile: path).draw(in: NSRect(x: 0, y: 0, width: side, height: side), from: .zero, operation: .sourceOver, fraction: 1)
+    NSGraphicsContext.restoreGraphicsState()
+    return bitmap.representation(using: .png, properties: [:])?.base64EncodedString()
+}
+
+func resolve(_ query: String, launch: Bool, lockedStamp: String? = nil) throws -> NSRunningApplication {
     let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     if let app = firstRunning(where: { match($0, query, folded) }) { return app }
     guard launch else { try fail("app_not_found", "No running app matches \(query)") }
@@ -457,6 +532,7 @@ func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
     config.addsToRecentItems = false
     let box = LaunchBox()
     let deadline = Date().addingTimeInterval(5)
+    if let lockedStamp { try requireLogin(true, lockedStamp) }
     NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
         box.app = app
         box.error = error
@@ -466,7 +542,7 @@ func resolve(_ query: String, launch: Bool) throws -> NSRunningApplication {
     waitForCallback(box, deadline)
     if let openError = box.error { try fail("launch_failed", openError.localizedDescription) }
     guard let opened = box.app else { try fail("launch_failed", "\(query) did not launch") }
-    return waitUntilReady(opened, query, deadline)
+    return lockedStamp == nil ? waitUntilReady(opened, query, deadline) : opened
 }
 
 // The open callback is delivered on the main queue. A semaphore wait on this
@@ -569,6 +645,58 @@ func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
 
 func children(_ element: AXUIElement) -> [AXUIElement] {
     cfChildren(axCopy(element, AX.children))
+}
+
+// A modal sheet can be an AX child even while its parent remains AXFocusedWindow.
+// Prefer its own window when available. A sheet drawn in the parent's backing
+// still needs a distinct identity to invalidate points on the document beneath it.
+func activeSheet(_ window: AXUIElement) -> AXUIElement? {
+    if roleName(window) == "AXSheet" { return window }
+    if let sheet = cfChildren(axCopy(window, "AXSheets")).first { return sheet }
+    return children(window).first { roleName($0) == "AXSheet" }
+}
+
+func attachedWindow(_ root: AXUIElement) -> AXUIElement? {
+    guard let window = focusedWindow(root) else { return nil }
+    if let sheet = activeSheet(window), let id = axWindowID(sheet), id != axWindowID(window), axFrame(sheet) != nil { return sheet }
+    return window
+}
+
+var lastSheet: [pid_t: (element: AXUIElement, token: String)] = [:]
+func sheetToken(_ window: AXUIElement, _ pid: pid_t) -> String {
+    guard let sheet = activeSheet(window) else {
+        lastSheet.removeValue(forKey: pid)
+        return ""
+    }
+    if let old = lastSheet[pid], CFEqual(old.element, sheet) { return old.token }
+    let token = UUID().uuidString
+    lastSheet[pid] = (sheet, token)
+    return token
+}
+
+func windowReference(_ element: AXUIElement, _ frame: CGRect, _ wid: CGWindowID) -> [String: Any] {
+    let pid = elementPid(element)
+    return ["id": Int(wid), "pid": Int(pid), "sheet": sheetToken(element, pid),
+            "screenX": Int(frame.minX), "screenY": Int(frame.minY), "width": Int(frame.width), "height": Int(frame.height)]
+}
+
+let changedWindowMessage = "The window changed or closed. Look again before acting."
+
+func aimedInput(_ message: [String: Any], _ live: [String: Any]) throws -> [String: Any] {
+    guard let observed = message["windowRef"] as? [String: Any] else { return message }
+    guard (number(live["id"]) ?? 0) > 0, text(observed["sheet"]) == text(live["sheet"]),
+          ["pid", "id", "width", "height"].allSatisfy({ number(observed[$0]) == number(live[$0]) }) else {
+        try fail("window_changed", changedWindowMessage)
+    }
+    var aimed = message
+    for (axis, keys) in [("screenX", ["x", "fromX", "toX"]), ("screenY", ["y", "fromY", "toY"])] {
+        guard let old = number(observed[axis]), let current = number(live[axis]) else { try fail("window_changed", changedWindowMessage) }
+        for key in keys {
+            if let value = number(message[key]) { aimed[key] = current + (value - old) }
+        }
+    }
+    aimed["windowRef"] = live
+    return aimed
 }
 
 func roleName(_ element: AXUIElement) -> String {
@@ -1128,7 +1256,17 @@ struct BuiltTree {
     var windowElement: AXUIElement
 }
 
+/// When each process was asked to show its web pages to accessibility.
+var webAskedAt: [pid_t: TimeInterval] = [:]
+/// Chrome opens its pages two seconds after the last request, so a request with every read would put that off for good.
+let webAskAgain: TimeInterval = 30
+let webOpensWithin: TimeInterval = 3.5
+
 func enableWebAccessibility(_ root: AXUIElement) {
+    let pid = elementPid(root)
+    let now = ProcessInfo.processInfo.systemUptime
+    if let asked = webAskedAt[pid], now - asked < webAskAgain { return }
+    webAskedAt[pid] = now
     _ = AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 }
@@ -1137,6 +1275,8 @@ func looksLikeBrowser(_ app: NSRunningApplication) -> Bool {
     let id = (app.bundleIdentifier ?? "").lowercased()
     let name = (app.localizedName ?? "").lowercased()
     if name == "safari" || name.contains("chrome") || name.contains("firefox") || name.contains("edge") { return true }
+    // An app whose window is a web page, such as an editor built on Electron.
+    if let bundle = app.bundleURL, FileManager.default.fileExists(atPath: bundle.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) { return true }
     return ["safari", "chrome", "webkit", "firefox", "edge", "brave", "opera"].contains { id.contains($0) }
 }
 
@@ -1196,9 +1336,10 @@ func buildTree(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws ->
 func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throws -> BuiltTree {
     let root = elementApp(app)
     enableWebAccessibility(root)
-    guard let window = focusedWindow(root), let frame = axFrame(window) else {
+    guard let window = attachedWindow(root), let frame = axFrame(window) else {
         try fail("no_window", "No key window for \(app.localizedName ?? queryName(app))")
     }
+    let reference = windowReference(window, frame, axWindowID(window) ?? 0)
     var nodes: [[String: Any]] = []
     var elements: [AXUIElement] = []
     let deadline = Date().addingTimeInterval(treeBudgetSeconds)
@@ -1220,7 +1361,9 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
                 nodeStates.append("settable")
             }
         }
-        var storedValue = info.value
+        // What is in a password field is never read, not even as dots.
+        let secure = info.subrole == secureFieldSubrole
+        var storedValue = secure ? NSNull() : info.value
         var rich = false
         if info.role == "AXTextArea" {
             if let markdown = attributedMarkdown(element) {
@@ -1256,6 +1399,8 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         if axDumpEnabled() { dumpAccessibility(element, info, inToolbar || info.role == "AXToolbar") }
         return index
     }
+    // What a web page holds is read last: a long page must not take the room of the browser's own tabs, buttons and menus.
+    var pages: [(AxSnapshot, Int, Int, Bool)] = []
     func walk(_ element: AXUIElement, _ depth: Int, _ parent: Int?, _ inWeb: Bool, _ inToolbar: Bool = false) {
         if nodes.count >= maxNodes || Date() >= deadline { return }
         let info = readSnapshot(element)
@@ -1265,6 +1410,10 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         if depth > 0 && listLike && !web && !onScreen(info.frame, frame) { return }
         let index = add(element, info, depth, parent, inToolbar || info.role == "AXToolbar")
         if info.role == "AXLink" && (!info.title.isEmpty || !info.detail.isEmpty) { return }
+        if info.role == "AXWebArea" && !inWeb { pages.append((info, depth, index, inToolbar)); return }
+        below(info, depth, index, web, inToolbar)
+    }
+    func below(_ info: AxSnapshot, _ depth: Int, _ index: Int, _ web: Bool, _ inToolbar: Bool) {
         let collapsed = info.disclosed == false || (info.role == "AXRow" && info.expanded == false)
         let kids = info.children
         let hugeList = kids.count > rowCap && (
@@ -1326,6 +1475,7 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
             }
         }
     }
+    for (info, depth, index, inToolbar) in pages { below(info, depth, index, true, inToolbar) }
     var focusedIndex: Any = NSNull()
     var selected = ""
     if let rawFocused = axCopy(root, AX.focusedUIElement), var focusedElement = axElementValue(rawFocused) {
@@ -1348,9 +1498,10 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
     }
     if selected.isEmpty { selected = selectionText(window) }
     let snapshot: [String: Any] = [
-        "app": app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+        "app": appIdentifier(app),
         "appName": app.localizedName ?? "",
         "windowTitle": axString(window, AX.title),
+        "windowRef": reference,
         "pid": Int(app.processIdentifier),
         "focusedIndex": focusedIndex,
         "selectedText": selected,
@@ -1368,9 +1519,10 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
         "nodes": nodes,
     ]
     if allowRetry && shouldRetryWeb(nodes, app) {
-        let deadline = Date().addingTimeInterval(0.6)
+        let asked = webAskedAt[app.processIdentifier] ?? 0
+        let opening = asked + webOpensWithin - ProcessInfo.processInfo.systemUptime
+        let deadline = Date().addingTimeInterval(max(0.6, opening))
         while Date() < deadline {
-            enableWebAccessibility(root)
             if let window = focusedWindow(root), hasWebArea(window, 0) { break }
             pump(0.12)
         }
@@ -1483,6 +1635,7 @@ final class ActionTree {
     var pid: pid_t { app.processIdentifier }
     private var built: BuiltTree?
     private var key: (element: AXUIElement, frame: CGRect)?
+    private var bound: WindowAddress?
 
     init(_ app: NSRunningApplication) { self.app = app }
 
@@ -1498,6 +1651,9 @@ final class ActionTree {
     func full() throws -> BuiltTree {
         if let built { return built }
         let tree = try buildTree(app)
+        if let bound, !CFEqual(bound.element, tree.windowElement) || bound.frame != tree.window {
+            try fail("window_changed", changedWindowMessage)
+        }
         built = tree
         key = (tree.windowElement, tree.window)
         return tree
@@ -1507,7 +1663,7 @@ final class ActionTree {
     /// without a window still fails the same way.
     func keyWindow() throws -> (element: AXUIElement, frame: CGRect) {
         if let key { return key }
-        guard let window = focusedWindow(elementApp(app)), let frame = axFrame(window) else {
+        guard let window = attachedWindow(elementApp(app)), let frame = axFrame(window) else {
             try fail("no_window", "No key window for \(app.localizedName ?? queryName(app))")
         }
         key = (window, frame)
@@ -1515,6 +1671,42 @@ final class ActionTree {
     }
 
     var window: CGRect { get throws { try keyWindow().frame } }
+
+    func bindPointer(_ message: [String: Any]) throws -> [String: Any] {
+        guard let window = attachedWindow(elementApp(app)), let address = WindowAddress(pid, window),
+              !minimizedFlag(window), !app.isTerminated else { try fail("window_changed", changedWindowMessage) }
+        if message["elementIndex"] != nil, let read = publishedWindowByPid[pid], !CFEqual(read, window) {
+            try fail("window_changed", changedWindowMessage)
+        }
+        let aimed = try aimedInput(message, windowReference(window, address.frame, address.wid))
+        if let sheet = activeSheet(window), !CFEqual(window, sheet) {
+            guard let bounds = axFrame(sheet) else { try fail("window_changed", changedWindowMessage) }
+            for (x, y) in [("x", "y"), ("fromX", "fromY"), ("toX", "toY")] {
+                if let px = number(aimed[x]), let py = number(aimed[y]), !bounds.contains(CGPoint(x: px, y: py)) {
+                    try fail("window_changed", changedWindowMessage)
+                }
+            }
+        }
+        key = (window, address.frame)
+        bound = address
+        return aimed
+    }
+
+    func pointerAddress() throws -> WindowAddress {
+        guard let bound else { try fail("window_changed", changedWindowMessage) }
+        return bound
+    }
+
+    // Reuse the page already found during hit testing. An observation never walks
+    // the whole tree just to find a page title.
+    func observedPage() -> AXUIElement? {
+        if let built, let nodes = built.snapshot["nodes"] as? [[String: Any]],
+           let index = nodes.firstIndex(where: { text($0["role"]) == "AXWebArea" }), index < built.elements.count {
+            return built.elements[index]
+        }
+        guard let read = publishedWindowByPid[pid], let bound, CFEqual(read, bound.element) else { return nil }
+        return publishedByPid[pid]?.first { $0.role == "AXWebArea" }?.element
+    }
 
     /// The last read's elements, only when that read walked the window that is key now.
     /// A search over the whole window (a keypad, the scroll area under a point) may use them
@@ -1559,6 +1751,35 @@ func source() -> CGEventSource? {
     CGEventSource(stateID: .hidSystemState)
 }
 
+// Keep the background button-down, drag and button-up together in a
+// private event state table, independent of the person's hardware state.
+private let attachedMouse = CGEventSource(stateID: .privateState)
+
+// An inactive AppKit window can briefly be the destination of keyboard
+// events when it gets a mouse-down, even though its app stays behind.
+// Measure a pause from the last keyboard event, independent of mouse
+// activity. No key contents. Foreground input has its own longer rule.
+let backgroundTypingGap = 0.30
+private var lastBackgroundPress: TimeInterval?
+func typingPauseMs(_ pid: pid_t) -> Int {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else { return 0 }
+    let since = [CGEventType.keyDown, .keyUp, .flagsChanged].map {
+        CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0)
+    }.min() ?? .infinity
+    // A word boundary can fit one press, but another one late in the same
+    // pause can coincide with the next word. Let fresh typing start a new
+    // gap. After a full quiet period ordinary clicks can run back to back.
+    let used = lastBackgroundPress.map { ProcessInfo.processInfo.systemUptime - $0 <= since } ?? false
+    let required = used ? personQuietSeconds : backgroundTypingGap
+    return Int(ceil(max(0, required - since) * 1000))
+}
+
+func beforeMouseDown(_ address: WindowAddress) throws {
+    try address.checkBeforePress()
+    let ms = typingPauseMs(address.pid)
+    if ms > 0 { throw DriverError(code: "person_active", message: "The person is typing in another window.", typing: (address.pid, ms)) }
+}
+
 func flags(from names: [String]) -> CGEventFlags {
     var flags = CGEventFlags()
     for name in names {
@@ -1584,9 +1805,69 @@ func combo(from message: [String: Any]) -> (CGEventFlags, [(String, Int?)]) {
 
 var keyedPids = Set<pid_t>()
 
-func post(_ event: CGEvent?, _ pid: pid_t) {
+/// When this helper last posted input of any kind, so that its own events are never taken for the person's.
+var lastOwnInput = -1.0
+func noteOwnInput() { lastOwnInput = ProcessInfo.processInfo.systemUptime }
+
+typealias SetWindowLocationFn = @convention(c) (CGEvent, CGPoint) -> Void
+let setWindowLocation = dlsym(dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW), "CGEventSetWindowLocation").map { unsafeBitCast($0, to: SetWindowLocationFn.self) }
+
+/// Resolve once before the press. Even if the press opens a sheet or focuses a
+/// different window, every drag step and the corresponding up keep this address.
+struct WindowAddress {
+    let pid: pid_t
+    let element: AXUIElement
+    let wid: CGWindowID
+    let frame: CGRect
+    let eventFrame: CGRect
+    let sheet: String
+
+    init?(_ pid: pid_t, _ element: AXUIElement) {
+        guard elementPid(element) == pid, let wid = axWindowID(element), let frame = axFrame(element),
+              let record = cgWindowRecord(wid), let bounds = cgBounds(record[kCGWindowBounds as String]),
+              (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else { return nil }
+        self.pid = pid
+        self.element = element
+        self.wid = wid
+        self.frame = frame
+        self.eventFrame = bounds
+        self.sheet = sheetToken(element, pid)
+    }
+
+    func checkBeforePress() throws {
+        guard let current = attachedWindow(AXUIElementCreateApplication(pid)), CFEqual(current, element),
+              axWindowID(current) == wid, axFrame(current) == frame, sheetToken(current, pid) == sheet, !minimizedFlag(current) else {
+            try fail("window_changed", changedWindowMessage)
+        }
+    }
+}
+
+func pointerTarget(_ message: [String: Any]) throws -> (NSRunningApplication, ActionTree, [String: Any]) {
+    guard let app = try? resolve(text(message["query"]) ?? "", launch: message["windowRef"] == nil) else {
+        try fail("window_changed", changedWindowMessage)
+    }
+    try leaveAppToPerson(app)
+    let tree = ActionTree(app)
+    return (app, tree, try tree.bindPointer(message))
+}
+
+func addressToWindow(_ event: CGEvent, _ address: WindowAddress) {
+    let wid = address.wid, frame = address.eventFrame
+    // Where NSEvent takes its windowNumber from; it has no name in the headers.
+    if let number = CGEventField(rawValue: 51) { event.setIntegerValueField(number, value: Int64(wid)) }
+    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(wid))
+    event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(wid))
+    if let setWindowLocation {
+        setWindowLocation(event, CGPoint(x: event.location.x - frame.minX, y: event.location.y - frame.minY))
+    }
+    trace("address", "type=\(event.type.rawValue) wid=\(wid) at=\(event.location) nsWindow=\(NSEvent(cgEvent: event)?.windowNumber ?? -1)")
+}
+
+func post(_ event: CGEvent?, _ address: WindowAddress) {
     guard let event else { return }
-    event.postToPid(pid)
+    addressToWindow(event, address)
+    event.postToPid(address.pid)
+    noteOwnInput()
 }
 
 func appIsFrontmost(_ app: NSRunningApplication) -> Bool {
@@ -1612,6 +1893,7 @@ func mayPostKeyEvents(_ app: NSRunningApplication) -> Bool {
 func postKeyEvent(_ event: CGEvent?, _ pid: pid_t) {
     guard let event, pid > 0 else { return }
     event.postToPid(pid)
+    noteOwnInput()
     keyedPids.insert(pid)
 }
 
@@ -1638,18 +1920,86 @@ func postUnicode(_ text: String, _ app: NSRunningApplication) throws {
     postKeyEvent(ups, pid)
 }
 
-func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ pid: pid_t) {
-    let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
+/// `clicks`: which click of a row it is, 2 for the second of a double click.
+func mouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ address: WindowAddress, clicks: Int = 1) {
+    let mouseSource = actBehind?.pid == address.pid ? attachedMouse : source()
+    if actBehind?.pid == address.pid && (kind == .leftMouseDown || kind == .rightMouseDown || kind == .otherMouseDown) {
+        lastBackgroundPress = ProcessInfo.processInfo.systemUptime
+    }
+    let event = CGEvent(mouseEventSource: mouseSource, mouseType: kind, mouseCursorPosition: point, mouseButton: button)
     event?.location = point
-    post(event, pid)
+    event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+    post(event, address)
 }
 
 func pump(_ seconds: Double) {
     if seconds <= 0 { return }
     if Thread.isMainThread {
         spanned(.wait) { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(seconds)) }
+        pill.hearThePerson()
     } else {
         usleep(useconds_t(min(seconds, 2) * 1_000_000))
+    }
+}
+
+/// The acts whose call was stopped, by request id. They are noted as the line comes in, off the main thread, which a held key or a long
+/// text keeps busy for seconds.
+final class StoppedActs {
+    private let lock = NSLock()
+    private var ids = Set<Int>()
+    /// The request that is being carried out, and whose it is where it works with the person's own mouse and keyboard: the number of the sign that names them
+    /// (src/pill.mjs). Main thread.
+    var current: Int?
+    var owner: Int?
+    /// The last owner whose sign the person pressed Stop on: nothing more is done or shown for that one. Another session's act in an app of its own goes on.
+    var stoppedOwner = 0
+
+    func note(_ line: String) {
+        guard line.contains("\"stop_act\""), let data = line.data(using: .utf8),
+              let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any], message["cmd"] as? String == "stop_act" else { return }
+        lock.lock()
+        ids.formUnion((message["acts"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue })
+        lock.unlock()
+    }
+    func forget(_ over: [Int]) {
+        lock.lock()
+        ids.subtract(over)
+        lock.unlock()
+    }
+    func begin(_ id: Int?, _ whose: Int?) {
+        current = id
+        owner = whose
+    }
+    /// Its answer is on its way: a press that comes now has nothing left to end. (While a picture is taken another request can have begun.)
+    func end(_ id: Int?) {
+        guard current == id else { return }
+        current = nil
+        owner = nil
+    }
+    /// Another client: its numbers begin anew, and nothing that was stopped before is its.
+    func clear() {
+        lock.lock()
+        ids.removeAll()
+        lock.unlock()
+        (current, owner, stoppedOwner) = (nil, nil, 0)
+    }
+    var now: Bool {
+        if let owner, owner <= stoppedOwner { return true }
+        guard let current else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return ids.contains(current)
+    }
+}
+let stoppedActs = StoppedActs()
+
+/// Holds a key or a button for this long, or until its call is stopped.
+func hold(_ seconds: Double) {
+    let end = ProcessInfo.processInfo.systemUptime + seconds
+    while !stoppedActs.now {
+        let left = end - ProcessInfo.processInfo.systemUptime
+        if left <= 0 { return }
+        pump(min(left, 0.05))
     }
 }
 
@@ -1670,6 +2020,7 @@ func waitUntil(bound: Double, poll: Double, now: () -> Double, done: () -> Bool,
 }
 
 final class AxSignal {
+    var changed: ((AXUIElement, String) -> Void)?
     var fired = 0
 }
 
@@ -1689,9 +2040,11 @@ final class AxWatch {
     func watch(_ element: AXUIElement, _ notifications: [String]) -> Bool {
         if observer == nil {
             var created: AXObserver?
-            let callback: AXObserverCallback = { _, _, _, refcon in
+            let callback: AXObserverCallback = { _, source, name, refcon in
                 guard let refcon else { return }
-                Unmanaged<AxSignal>.fromOpaque(refcon).takeUnretainedValue().fired += 1
+                let signal = Unmanaged<AxSignal>.fromOpaque(refcon).takeUnretainedValue()
+                signal.fired += 1
+                signal.changed?(source, name as String)
             }
             let error = spanned(.ax) { AXObserverCreate(pid, callback, &created) }
             guard error == .success, let created else { return false }
@@ -1836,64 +2189,299 @@ func buttonKind(_ name: String) -> (CGMouseButton, CGEventType, CGEventType) {
     }
 }
 
+/// A click on something in a row of a list, such as a file's name, selects that row alone, as the person's click does.
+/// true when the row is selected afterwards; false when there is no such row or it does not take it.
+@discardableResult
+func selectRowAround(_ element: AXUIElement) -> Bool {
+    var row = element
+    for _ in 0..<5 where roleName(row) != "AXRow" {
+        guard let parent = axParent(row) else { return false }
+        row = parent
+    }
+    guard roleName(row) == "AXRow" else { return false }
+    var list = row
+    for _ in 0..<4 {
+        guard let parent = axParent(list) else { break }
+        list = parent
+        if attributeSettable(list, "AXSelectedRows") {
+            _ = AXUIElementSetAttributeValue(list, "AXSelectedRows" as CFString, [row] as CFArray)
+            break
+        }
+    }
+    if boolAttr(row, AX.selected) != true { _ = AXUIElementSetAttributeValue(row, AX.selected as CFString, kCFBooleanTrue) }
+    pump(0.02)
+    return boolAttr(row, AX.selected) == true
+}
+
 func performedAccessibilityClick(_ message: [String: Any], _ tree: ActionTree) throws -> Bool {
     guard let rawIndex = number(message["elementIndex"]) else { return false }
     let (eventFlags, keys) = combo(from: message)
     if !eventFlags.isEmpty || !keys.isEmpty { return false }
-    let element = try elementAt(tree, Int(rawIndex))
+    return try clickElement(try elementAt(tree, Int(rawIndex)), tree.pid, text(message["button"]) ?? "left", max(Int(number(message["count"]) ?? 1), 1))
+}
+
+/// The action a click means for an element with these actions. Opening takes a double click, as for the person.
+func clickAction(_ names: [String], _ button: String, _ count: Int) -> String? {
+    if button == "right" || button == "r" { return names.contains("AXShowMenu") ? "AXShowMenu" : nil }
+    guard button == "left" || button == "l" else { return nil }
+    if count > 1 && names.contains("AXOpen") { return "AXOpen" }
+    return ["AXPress", "AXConfirm"].first { names.contains($0) }
+}
+
+/// Clicks an element through accessibility. false when it does not take one that way.
+func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ count: Int) throws -> Bool {
     let names = rawActions(element)
-    let button = text(message["button"]) ?? "left"
-    let count = max(Int(number(message["count"]) ?? 1), 1)
-    if (button == "left" || button == "l") && isTextEntry(element) {
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
+    let left = button == "left" || button == "l"
+    let opens = count > 1 && names.contains("AXOpen")
+    // The field that was clicked is where typing goes, also when the app gives up its focus as it goes behind again.
+    lastSelectedText = nil
+    if left && !opens && isTextEntry(element) {
+        lastSelectedText = element
+        let selected = selectRowAround(element)
         let focused = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue) == .success
         var pressed = false
         if names.contains("AXPress") {
             pressed = AXUIElementPerformAction(element, "AXPress" as CFString) == .success
         }
-        if focused || pressed { return true }
-        return false
+        return focused || pressed || selected
     }
-    let action: String?
-    if button == "right" || button == "r" {
-        action = names.contains("AXShowMenu") ? "AXShowMenu" : nil
-    } else if button == "left" || button == "l" {
-        action = ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
-    } else {
-        action = nil
+    guard let action = clickAction(names, button, count) else {
+        // A mouse click does not reach the list of an app that is not in front; its row can still be selected.
+        let behind = NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+        return behind && left && count == 1 && selectRowAround(element)
     }
-    guard let action else { return false }
-    for _ in 0..<count {
+    for _ in 0..<(action == "AXOpen" ? 1 : count) {
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         let error = AXUIElementPerformAction(element, action as CFString)
         if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
     }
     if roleName(element) == "AXMenuBarItem" {
-        rememberMenu(element, tree.pid)
+        rememberMenu(element, pid)
         waitForMenu(element)
     }
     return true
 }
 
-func clickAction(_ names: [String], _ button: String) -> String? {
-    if button == "right" || button == "r" {
-        return names.contains("AXShowMenu") ? "AXShowMenu" : nil
-    }
-    if button == "left" || button == "l" {
-        return ["AXPress", "AXConfirm", "AXOpen"].first { names.contains($0) }
-    }
-    return nil
+/// What a window shows, in grey, a value for each point.
+struct WindowLook {
+    var width: Int, height: Int, grey: [UInt8]
 }
 
-func elementAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String) -> (AXUIElement, String)? {
+func windowLook(_ wid: CGWindowID) -> WindowLook? {
+    guard CGPreflightScreenCaptureAccess(), let image = captureWindowBacking(wid, nominal: true), image.width > 0, image.height > 0 else { return nil }
+    var grey = [UInt8](repeating: 0, count: image.width * image.height)
+    let drawn = grey.withUnsafeMutableBytes { raw -> Bool in
+        guard let context = CGContext(data: raw.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return true
+    }
+    return drawn ? WindowLook(width: image.width, height: image.height, grey: grey) : nil
+}
+
+// A bounding box around two distant changes may include the target even when
+// nothing near it moved. Check the actual tiles. Large unrelated motion is inconclusive.
+enum LookChange: Equatable { case still, local, uncertain }
+
+func lookChange(_ before: WindowLook, _ after: WindowLook, at point: CGPoint, ignoring moving: inout Set<Int>) -> LookChange {
+    let whole = CGRect(x: 0, y: 0, width: after.width, height: after.height)
+    guard before.width == after.width, before.height == after.height else { return .uncertain }
+    // In squares of eight points. Rows that are the same, which is nearly all of them, are passed over whole.
+    let side = 8, columns = (after.width + side - 1) / side, rows = (after.height + side - 1) / side
+    var differs = [Bool](repeating: false, count: columns * rows)
+    before.grey.withUnsafeBufferPointer { old in
+        after.grey.withUnsafeBufferPointer { new in
+            for y in 0..<after.height {
+                let row = y * after.width
+                if memcmp(old.baseAddress! + row, new.baseAddress! + row, after.width) == 0 { continue }
+                for x in 0..<after.width where abs(Int(old[row + x]) - Int(new[row + x])) > 6 { differs[y / side * columns + x / side] = true }
+            }
+        }
+    }
+    var changed = 0, local = false
+    var distant = Set<Int>()
+    for index in differs.indices where differs[index] {
+        let square = CGRect(x: index % columns * side, y: index / columns * side, width: side, height: side).intersection(whole)
+        changed += Int(square.width * square.height)
+        if square.insetBy(dx: -40, dy: -40).contains(point) { local = true }
+        else { distant.insert(index) }
+        if changed * 100 >= after.width * after.height { return .uncertain }
+    }
+    if local { return .local }
+    moving.formUnion(distant)
+    return .still
+}
+
+// Keep a small opaque comparison token per unanswered target. Exclude only the
+// distant tiles already seen moving (a clock, for example). No images survive the act.
+struct QuietWindow {
+    let wid: CGWindowID
+    let moving: Set<Int>
+    let digest: Int
+    func matches(_ id: CGWindowID, _ look: WindowLook) -> Bool {
+        wid == id && digest == quietDigest(look, moving)
+    }
+}
+
+func quietDigest(_ look: WindowLook, _ moving: Set<Int>) -> Int {
+    var hash = Hasher()
+    hash.combine(look.width)
+    hash.combine(look.height)
+    let columns = (look.width + 7) / 8
+    look.grey.withUnsafeBytes { bytes in
+        if moving.isEmpty { hash.combine(bytes: bytes); return }
+        // Hash each stable run in bulk rather than comparing the pixels one at a time.
+        let skip = Dictionary(grouping: moving.sorted(), by: { $0 / columns })
+        var start = 0
+        for row in skip.keys.sorted() {
+            let tiles = skip[row]!
+            for y in row * 8..<min(look.height, row * 8 + 8) {
+                for tile in tiles {
+                    let x = tile % columns * 8
+                    let end = y * look.width + x
+                    if start < end { hash.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[start..<end])) }
+                    start = y * look.width + min(x + 8, look.width)
+                }
+            }
+        }
+        if start < bytes.count { hash.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[start...])) }
+    }
+    return hash.finalize()
+}
+
+var quietWindows: [String: QuietWindow] = [:]
+var quietOrder: [String] = []
+let clickAnswerWait = 1.0
+
+// A composited page may change without a change in its window backing. A changed
+// title rules out a "nothing changed" report. It does not prove which act did it.
+struct WindowTitles: Equatable {
+    let window: String
+    let page: String
+
+    init(_ window: AXUIElement, _ page: AXUIElement?) {
+        self.window = axString(window, AX.title)
+        self.page = page.map { axString($0, AX.title) + "\n" + axString($0, AX.description) } ?? ""
+    }
+}
+
+// A text selection can be drawn in its own layer. Compare only the range
+// in the text area at the start of this drag, never its contents.
+func dragSelection(_ message: [String: Any], _ window: AXUIElement) -> (() -> Bool)? {
+    guard let x = number(message["fromX"]), let y = number(message["fromY"]) else { return nil }
+    let pid = elementPid(window)
+    guard let read = publishedWindowByPid[pid], CFEqual(read, window),
+          let area = publishedByPid[pid]?.first(where: {
+              $0.role == "AXTextArea" && axFrame($0.element)?.contains(CGPoint(x: x, y: y)) == true
+          })?.element else { return nil }
+    func range() -> NSRange? {
+        guard let raw = axCopy(area, AX.selectedTextRange), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var r = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &r) else { return nil }
+        return NSRange(location: r.location, length: r.length)
+    }
+    guard let before = range() else { return nil }
+    return {
+        guard let after = range() else { return false }
+        return after.length > 0 && after != before
+    }
+}
+
+func lookingFor(_ message: [String: Any], _ window: AXUIElement?, _ point: CGPoint, page: AXUIElement?, _ act: () throws -> Void) rethrows -> [String: Any]? {
+    let began = ProcessInfo.processInfo.systemUptime
+    let prior = text(message["quiet"])
+    guard message["look"] as? Bool == true || prior != nil, let window, let wid = axWindowID(window), let before = windowLook(wid),
+          let frame = cgBounds(cgWindowRecord(wid)?[kCGWindowBounds as String]) else { try act(); return nil }
+    if let prior, quietWindows[prior]?.matches(wid, before) == true {
+        try act()
+        trace("lookedFor", "unchanged target wid=\(wid) looks=0")
+        return nil
+    }
+    let titles = WindowTitles(window, page)
+    let selected = dragSelection(message, window)
+    let sent = ProcessInfo.processInfo.systemUptime
+    try act()
+    let acted = ProcessInfo.processInfo.systemUptime
+    var firstLook = acted, looks = 0
+    var moving = Set<Int>()
+    var change = LookChange.still
+    var windowTitleChanged = false, pageTitleChanged = false
+    func ms(_ from: Double, _ to: Double) -> Int { Int(((to - from) * 1000).rounded()) }
+    let at = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+    pump(0.016)
+    _ = waitUntil(bound: clickAnswerWait, poll: 0.06, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        guard !stoppedActs.now, let after = windowLook(wid) else { change = .uncertain; return true }
+        looks += 1
+        if looks == 1 { firstLook = ProcessInfo.processInfo.systemUptime }
+        change = lookChange(before, after, at: at, ignoring: &moving)
+        if change == .still && looks == 1 && selected?() == true { change = .local }
+        if change == .still && (looks == 1 || page != nil) {
+            let current = WindowTitles(window, page)
+            windowTitleChanged = current.window != titles.window
+            pageTitleChanged = current.page != titles.page
+            if windowTitleChanged || pageTitleChanged { change = .uncertain }
+        }
+        return change != .still
+    }, idle: { pump(min($0, looks < 4 ? 0.016 : 0.06)) })
+    if change == .still {
+        let current = WindowTitles(window, page)
+        windowTitleChanged = current.window != titles.window
+        pageTitleChanged = current.page != titles.page
+        if windowTitleChanged || pageTitleChanged || axWindowID(window) != wid { change = .uncertain }
+        else if selected?() == true { change = .local }
+    }
+    trace("lookedFor", "wid=\(wid) titleChanged=\(windowTitleChanged) webTitleChanged=\(pageTitleChanged) farTiles=\(moving.count)")
+    trace("lookedFor", "result=\(change) wid=\(wid) before=\(ms(began, sent)) afterFirst=\(ms(acted, firstLook)) looks=\(looks) all=\(ms(began, ProcessInfo.processInfo.systemUptime)) size=\(before.width)x\(before.height)")
+    switch change {
+    case .uncertain: return ["ok": true, "repainted": true]
+    case .local: return ["ok": true, "changed": true]
+    case .still:
+        let token = UUID().uuidString
+        quietWindows[token] = QuietWindow(wid: wid, moving: moving, digest: quietDigest(before, moving))
+        quietOrder.append(token)
+        if quietOrder.count > 128 { quietWindows.removeValue(forKey: quietOrder.removeFirst()) }
+        return ["ok": true, "changed": false, "quiet": token, "repainted": prior != nil]
+    }
+}
+
+/// Each route uses its own event sender. A stopped drag releases at its last step.
+func dragSteps(_ from: CGPoint, _ to: CGPoint, steps: Int, edge: Double, interval: Double, send: (CGEventType, CGPoint) -> Void) {
+    if stoppedActs.now { return }
+    var at = from
+    send(.leftMouseDown, at)
+    defer { send(.leftMouseUp, at) }
+    hold(edge)
+    for step in 1...steps {
+        if stoppedActs.now { return }
+        let part = CGFloat(step) / CGFloat(steps)
+        at = CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part)
+        send(.leftMouseDragged, at)
+        hold(interval)
+    }
+    hold(edge)
+}
+
+private func dragInApp(_ from: CGPoint, _ to: CGPoint, _ address: WindowAddress, _ pointer: AppPointer?) {
+    dragSteps(from, to, steps: 12, edge: 0.05, interval: 0.015) { kind, point in
+        pointer?.drag(point, up: kind == .leftMouseUp)
+        mouse(kind, point, .left, address)
+    }
+}
+
+/// The smallest element under a point that takes a click is clicked.
+func clickAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String, _ count: Int) throws -> Bool {
     var matches: [(AXUIElement, CGFloat)] = []
     for element in tree.elements {
         guard let frame = axFrame(element), frame.width > 0, frame.height > 0, frame.contains(point) else { continue }
         matches.append((element, frame.width * frame.height))
     }
     matches.sort { $0.1 < $1.1 }
-    for (element, _) in matches {
-        if let action = clickAction(rawActions(element), button) { return (element, action) }
+    for (element, _) in matches where clickAction(rawActions(element), button, count) != nil || isTextEntry(element) {
+        return try clickElement(element, tree.pid, button, count)
     }
-    return nil
+    guard let smallest = matches.first?.0 else { return false }
+    return try clickElement(smallest, tree.pid, button, count)
 }
 
 func isTypingName(_ name: String) -> Bool {
@@ -1982,24 +2570,9 @@ func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
     earlyHidden = appIsHidden(app)
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
-    var lines: [String] = []
-    var chosen: AXUIElement?
-    var chosenRead: (MinimizedRead, CGWindowID, String)?
-    for window in windows {
-        let read = shelvedRead(window, front)
-        lines.append(read.2)
-        if read.0.minimized && chosenRead?.0.minimized != true {
-            chosen = window
-            chosenRead = read
-        } else if chosen == nil && read.0.reason == "parked" {
-            chosen = window
-            chosenRead = read
-        }
-    }
-    if chosen == nil, let focused = focusedWindow(elementApp(app)) {
-        chosen = focused
-        chosenRead = shelvedRead(focused, front)
-    }
+    let lines = traceCachedOn ? windows.map { shelvedRead($0, front).2 } : []
+    let chosen = focusedWindow(elementApp(app))
+    let chosenRead = chosen.map { shelvedRead($0, front) }
     if let read = chosenRead {
         earlyMinimized = read.0.minimized
         earlyMinimizedWid = read.1
@@ -2018,14 +2591,11 @@ func rememberShelved(_ app: NSRunningApplication) -> AXUIElement? {
     return chosen
 }
 
+/// The window that is read is the one that is brought back. Another window the person has put away stays away.
 func windowForRestore(_ app: NSRunningApplication) -> AXUIElement? {
     let windows = cfChildren(axCopy(elementApp(app), AX.windows)).filter { !isDesktopWindow($0) }
     if earlyMinimizedWid != 0, let match = windows.first(where: { axWindowID($0) == earlyMinimizedWid }) {
         return match
-    }
-    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-    if let shelved = windows.first(where: { shelvedRead($0, front).0.reason == "parked" || shelvedRead($0, front).0.minimized }) {
-        return shelved
     }
     return focusedWindow(elementApp(app))
 }
@@ -2235,8 +2805,13 @@ var undoDue: TimeInterval = 0
 struct StagedCapture {
     var window: SCWindow
     var element: AXUIElement
+    var pid: pid_t
     var wid: CGWindowID
     var at: Date
+}
+
+func matchesStage(_ stagedPid: pid_t, _ stagedId: CGWindowID, _ pid: pid_t, _ wid: CGWindowID?) -> Bool {
+    stagedPid == pid && stagedId != 0 && stagedId == wid
 }
 
 var stagedCapture: StagedCapture?
@@ -2334,6 +2909,7 @@ func restoreMinimizedWindow(_ window: AXUIElement, _ settle: Bool = true, _ earl
     // Raise first. On a parked window this orders it below the active app and changes nothing visible.
     _ = AXUIElementPerformAction(window, "AXRaise" as CFString)
     if let button = stripButton(containing: wid) {
+        stagedWindow = window
         _ = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
         // Minimised into the strip: that app is already front, so this does not run and it stays front.
         // Parked by switching apps: another app is front, and AXAddToStage steals focus; hand it back.
@@ -2381,6 +2957,23 @@ func stripButton(containing wid: CGWindowID) -> AXUIElement? {
         }
     }
     return nil
+}
+
+/// The window last brought back from Stage Manager's strip. Its pile there holds all windows of the app, and another of them
+/// can come out in front; the one that was read stays the one in hand.
+var stagedWindow: AXUIElement?
+
+func keepStagedWindow() {
+    guard let window = stagedWindow else { return }
+    let settled = Date().addingTimeInterval(0.2)
+    while undoArmed && Date() < settled { pump(0.01) }
+    stagedWindow = nil
+    let root = AXUIElementCreateApplication(elementPid(window))
+    guard axFrame(window) != nil, let now = focusedWindow(root), !CFEqual(now, window) else { return }
+    _ = AXUIElementSetAttributeValue(window, "AXMain" as CFString, kCFBooleanTrue)
+    let deadline = Date().addingTimeInterval(0.3)
+    while let now = focusedWindow(root), !CFEqual(now, window), Date() < deadline { pump(0.01) }
+    trace("keepStagedWindow", "kept=\(focusedWindow(root).map { CFEqual($0, window) } ?? false)")
 }
 
 func reactivatePrevious(_ app: NSRunningApplication) {
@@ -2613,10 +3206,12 @@ func raiseMinimized(_ window: AXUIElement) {
     }
 }
 
-func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws {
-    raiseMinimized(try tree.keyWindow().element)
+/// Raw mouse events can also return an observation of the window.
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws -> [String: Any]? {
+    let window = try tree.keyWindow().element
+    let address = try tree.pointerAddress()
     clearRecentCaret()
-    if try performedAccessibilityClick(message, tree) { return }
+    if try performedAccessibilityClick(message, tree) { return nil }
     if message["accessibilityOnly"] as? Bool == true {
         try fail("action_failed", "The element did not accept an accessibility press")
     }
@@ -2630,43 +3225,35 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
     let pid = app.processIdentifier
     if eventFlags.isEmpty && codes.isEmpty {
         // A point names no element, so the window is walked to find what is under it.
-        if let (element, action) = elementAtPoint(try tree.full(), point, name) {
-            for _ in 0..<count {
-                let error = AXUIElementPerformAction(element, action as CFString)
-                if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
-            }
-            return
-        }
+        let current = try tree.full()
+        try address.checkBeforePress()
+        if try clickAtPoint(current, point, name, count) { return nil }
     }
     if !codes.isEmpty || !eventFlags.isEmpty {
         guard mayPostKeyEvents(app) else {
             try fail("no_focused_element", "Refusing to send keys to a background app")
         }
     }
-    for code in codes {
-        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
-        event?.flags = eventFlags
-        postKeyEvent(event, pid)
-    }
-    let mapped = buttonKind(name)
-    if duration > 0 {
-        mouse(mapped.1, point, mapped.0, pid)
-        pump(duration)
-        mouse(mapped.2, point, mapped.0, pid)
-        for _ in 1..<count {
-            mouse(mapped.1, point, mapped.0, pid)
-            mouse(mapped.2, point, mapped.0, pid)
+    return try lookingFor(message, window, point, page: tree.observedPage()) {
+        try beforeMouseDown(address)
+        if stoppedActs.now { return }
+        for code in codes {
+            let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+            event?.flags = eventFlags
+            postKeyEvent(event, pid)
         }
-    } else {
-        for _ in 0..<count {
-            mouse(mapped.1, point, mapped.0, pid)
-            mouse(mapped.2, point, mapped.0, pid)
+        let mapped = buttonKind(name)
+        for click in 1...count {
+            if stoppedActs.now { break }
+            mouse(mapped.1, point, mapped.0, address, clicks: click)
+            if click == 1 && duration > 0 { hold(duration) }
+            mouse(mapped.2, point, mapped.0, address, clicks: click)
         }
-    }
-    for code in codes.reversed() {
-        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
-        event?.flags = eventFlags
-        postKeyEvent(event, pid)
+        for code in codes.reversed() {
+            let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
+            event?.flags = eventFlags
+            postKeyEvent(event, pid)
+        }
     }
 }
 
@@ -2748,7 +3335,20 @@ func valueWithInsert(_ before: String, _ location: Int, _ length: Int, _ typed: 
     return ns.replacingCharacters(in: NSRange(location: loc, length: len), with: typed)
 }
 
+let secureFieldSubrole = "AXSecureTextField"
+
+func isSecureField(_ element: AXUIElement?) -> Bool {
+    guard let element else { return false }
+    return axString(element, "AXSubrole") == secureFieldSubrole
+}
+
+/// Password fields are left to the person, whichever way the text would get there.
+func refuseSecureField(_ element: AXUIElement?) throws {
+    if isSecureField(element) { try fail("secure_field", "A password field is filled in by the person") }
+}
+
 func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool = false) throws -> Bool {
+    try refuseSecureField(element)
     guard valueIsSettable(element) else { return false }
     let rawValue = axCopy(element, AX.value)
     if !(rawValue is String || (rawValue == nil && isTextEntry(element))) { return false }
@@ -2759,9 +3359,11 @@ func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool
     let replacesAll = ns.length == 0 || (range.location == 0 && range.length >= ns.length)
     let updated = replacesAll ? value : valueWithInsert(current, range.location, range.length, value)
     let atRead = valueWithInsert(current, rawRange.location, rawRange.length, value)
+    var bySelection = false
     if replacesAll {
         if AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString) != .success { return false }
     } else if attributeSettable(element, AX.selectedText) {
+        bySelection = true
         if AXUIElementSetAttributeValue(element, AX.selectedText as CFString, value as CFString) != .success {
             if AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString) != .success { return false }
         }
@@ -2785,9 +3387,15 @@ func insertText(_ element: AXUIElement, _ value: String, _ acceptAnyChange: Bool
             }
             return true
         }
+        // A page can take the text for its selection and leave the field as it was; the field's value is written then.
+        if bySelection && !changed && Date() >= deadline.addingTimeInterval(-0.35) {
+            bySelection = false
+            _ = AXUIElementSetAttributeValue(element, AX.value as CFString, updated as CFString)
+        }
         if Date() >= deadline { break }
         pump(0.05)
     }
+    trace("insertText", "current=\(current.count) updated=\(updated.count) range=\(range) raw=\(rawRange) now=\((axCopy(element, AX.value) as? String)?.count ?? -1)")
     try fail("type_failed", "Typed text did not appear in the focused element")
 }
 
@@ -2878,6 +3486,7 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
     let watch = pressWatch(tree.pid)
     defer { watch?.stop() }
     for element in presses {
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         // A notification from the previous press that arrived after its settle ended is
         // handled here, before the count is taken, so it cannot end this press's wait.
         if watch != nil { drainRunLoop() }
@@ -2891,7 +3500,12 @@ func pressButtons(_ tree: ActionTree, _ value: String) throws -> Bool {
 }
 
 func postChunks(_ value: String, _ app: NSRunningApplication) throws {
-    for character in value {
+    for (typed, character) in value.enumerated() {
+        if stoppedActs.now { try fail("stopped", "The call was stopped after \(typed) of \(value.count) characters were typed.") }
+        // The app is in front only for this; a person who starts to work meanwhile goes first.
+        if broughtForward && personIsActiveNow() {
+            try fail("interrupted", "The person started to use the mouse or keyboard after \(typed) of \(value.count) characters were typed. Look before typing the rest.")
+        }
         if character == "\n" || character == "\r" {
             try postKey(36, true, [], app)
             try postKey(36, false, [], app)
@@ -2963,8 +3577,10 @@ func focusWebText(_ element: AXUIElement, _ app: NSRunningApplication) {
     if elementIsFocused(element, app) { return }
     if let frame = axFrame(element), frame.width > 2, frame.height > 2 {
         let point = CGPoint(x: frame.midX, y: frame.midY)
-        mouse(.leftMouseDown, point, .left, app.processIdentifier)
-        mouse(.leftMouseUp, point, .left, app.processIdentifier)
+        guard let window = attachedWindow(elementApp(app)), let address = WindowAddress(app.processIdentifier, window),
+              address.frame.contains(point), !stoppedActs.now, typingPauseMs(address.pid) == 0 else { return }
+        mouse(.leftMouseDown, point, .left, address)
+        mouse(.leftMouseUp, point, .left, address)
         pump(0.05)
     }
 }
@@ -3114,6 +3730,7 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Act
         saved = candidate
     }
     if ownedFocusedText(app) == nil, let saved {
+        try refuseSecureField(saved)
         if webAncestor(saved) != nil {
             focusWebText(saved, app)
         } else if !elementIsFocused(saved, app) {
@@ -3121,11 +3738,23 @@ func typeText(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Act
         }
     }
     let focusedTarget = ownedFocusedText(app) ?? saved
+    try refuseSecureField(focusedTarget ?? focusedBelongsToApp(app))
     if let focused = focusedTarget, !isAddressField(focused) {
         if webAncestor(focused) != nil { focusWebText(focused, app) }
+        let beforeInsert = attributeText(axCopy(focused, AX.value)) ?? ""
         if (try? insertText(focused, value)) == true { return }
         let afterInsert = attributeText(axCopy(focused, AX.value)) ?? ""
         if !value.isEmpty && afterInsert.contains(value) { return }
+        // A field of a page that takes no value from outside, such as an editor that draws its own text, takes real keys. Its
+        // app comes forward for them. What such an editor holds can't be read back.
+        if webAncestor(focused) != nil, afterInsert == beforeInsert, !appIsFrontmost(app) {
+            try briefly(app) {
+                if !elementIsFocused(focused, app) { focusWebText(focused, app) }
+                guard elementIsFocused(focused, app) else { try fail("no_focused_element", "The field did not take the focus; nothing was typed") }
+                try postChunks(value, app)
+            }
+            return
+        }
         if webAncestor(focused) != nil, mayPostKeyEvents(app) {
             let beforeKeys = afterInsert
             try postChunks(value, app)
@@ -3542,6 +4171,7 @@ func deliverCharacter(_ app: NSRunningApplication, _ keys: [(String, Int?)], _ f
     if !flags.intersection([.maskCommand, .maskControl]).isEmpty { return false }
     let name = keys[0].0
     guard let glyph = keyGlyph(name) else { return false }
+    try refuseSecureField(focusedBelongsToApp(app))
     let explicit = !flags.intersection([.maskShift, .maskAlternate]).isEmpty
     let produced: String
     let send: () throws -> Void
@@ -3627,6 +4257,7 @@ func waitForOwnedText(_ app: NSRunningApplication) -> AXUIElement? {
 }
 
 func deliverPaste(_ app: NSRunningApplication) throws {
+    try refuseSecureField(focusedBelongsToApp(app))
     let rich = pasteboardHTML()
     if !rich.isEmpty {
         guard let focused = waitForOwnedText(app) else {
@@ -3652,10 +4283,43 @@ func deliverPaste(_ app: NSRunningApplication) throws {
     try fail("type_failed", "Paste did not appear in the focused element")
 }
 
+/// Whether the app in front is there only for the act under way.
+var broughtForward = false
+
+/// Keys reach an app through macOS only while it is in front. For one that is not, it comes forward for this moment and the
+/// person's window is put back; not while the person is using the mouse or keyboard, or a question of macOS is open.
+func briefly(_ app: NSRunningApplication, _ act: () throws -> Void) throws {
+    if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    if systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; no key was sent.") }
+    let previous = NSWorkspace.shared.frontmostApplication
+    actBehind = nil
+    lastActHow = "brief"
+    broughtForward = true
+    defer { broughtForward = false }
+    func inFront(_ one: NSRunningApplication) -> Bool {
+        let deadline = Date().addingTimeInterval(1.5)
+        while !appIsFrontmost(one) && !one.isTerminated && Date() < deadline { pump(0.01) }
+        return appIsFrontmost(one)
+    }
+    defer {
+        if let previous, previous.processIdentifier != app.processIdentifier, !previous.isTerminated {
+            reactivatePrevious(previous)
+            if !inFront(previous) { trace("briefly", "the window in front was not put back") }
+        }
+    }
+    reactivatePrevious(app)
+    guard inFront(app) else { try fail("no_focused_element", "The app did not come forward; no key was sent") }
+    let deadline = Date().addingTimeInterval(0.5)
+    while focusedBelongsToApp(app) == nil && Date() < deadline { pump(0.01) }
+    try act()
+    pump(0.1)
+}
+
 func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     let (eventFlags, keys) = combo(from: message)
     let names = keys.map { $0.0 }
     if names.contains(where: isNavigationKey) { clearRecentCaret() }
+    if names.contains(where: { $0.lowercased() == "tab" }) { lastSelectedText = nil }
     let (resolvedFlags, codes) = try resolvedKeys(message)
     if codes.isEmpty && eventFlags.isEmpty && !names.contains(where: isTypingName) {
         try fail("key_not_found", "keyNotFound(\"\")")
@@ -3684,17 +4348,28 @@ func pressKey(_ message: [String: Any], _ app: NSRunningApplication) throws {
     }
     if try deliverCharacter(app, keys, eventFlags) { return }
     if codes.isEmpty && resolvedFlags.isEmpty { return }
+    let duration = number(message["duration"]) ?? 0
+    if appIsFrontmost(app) { try postChord(app, resolvedFlags, codes, duration) } else {
+        try briefly(app) { try postChord(app, resolvedFlags, codes, duration) }
+    }
+}
+
+/// How the act of this request reached its app: "background", or "brief" when the app came forward for a moment. nil for a
+/// request that is no act.
+var lastActHow: String?
+
+func postChord(_ app: NSRunningApplication, _ resolvedFlags: CGEventFlags, _ codes: [CGKeyCode], _ duration: Double) throws {
     guard mayPostKeyEvents(app) else {
         try fail("no_focused_element", "No focused element in the target app")
     }
-    let duration = number(message["duration"]) ?? 0
+    if stoppedActs.now { return }
     let pid = app.processIdentifier
     for code in codes {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
         event?.flags = resolvedFlags
         postKeyEvent(event, pid)
     }
-    if duration > 0 { pump(min(duration, 10)) }
+    if duration > 0 { hold(min(duration, 10)) }
     for code in codes.reversed() {
         let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false)
         event?.flags = resolvedFlags
@@ -3712,6 +4387,7 @@ func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
+    try refuseSecureField(element)
     guard valueIsSettable(element) else {
         try fail("not_editable", "Element value is not settable")
     }
@@ -4140,6 +4816,7 @@ func cgWindowTitle(_ record: [String: Any]) -> String {
 }
 
 func isIgnoredCover(_ record: [String: Any], _ frame: CGRect) -> Bool {
+    if pointers.numbers.contains(Int(cgWindowID(record))) { return true }
     let owner = cgOwnerName(record).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let name = cgWindowTitle(record).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if owner == "dock" || name == "dock" { return true }
@@ -4265,11 +4942,13 @@ func captureConfigured(_ window: SCWindow, _ pixelW: Int, _ pixelH: Int, _ displ
 
 @MainActor
 func captureDisplayCrop(_ display: SCDisplay, _ window: SCWindow, _ rect: CGRect, _ pixelW: Int, _ pixelH: Int, _ flipY: Bool, _ windowOnly: Bool) async throws -> CGImage {
+    if !windowOnly { pointers.beginPicture() }
+    defer { if !windowOnly { pointers.endPicture() } }
     let filter: SCContentFilter
     if windowOnly {
         filter = SCContentFilter(display: display, including: [window])
     } else {
-        filter = SCContentFilter(display: display, excludingWindows: [])
+        filter = SCContentFilter(display: display, excludingWindows: try await signWindows())
     }
     let config = SCStreamConfiguration()
     config.preservesAspectRatio = true
@@ -4843,6 +5522,29 @@ func runSelfTest() -> Bool {
         print("self-test \(condition ? "pass" : "FAIL") \(name)")
         if !condition { ok = false }
     }
+    check("only the same process and window can reuse a staged picture", matchesStage(88, 31, 88, 31)
+        && !matchesStage(88, 31, 89, 31) && !matchesStage(88, 31, 88, 32) && !matchesStage(88, 31, 88, nil))
+    let observed: [String: Any] = ["pid": 88, "id": 31, "screenX": 100, "screenY": 80, "width": 320, "height": 200, "sheet": ""]
+    var moved = observed
+    moved["screenX"] = -410
+    moved["screenY"] = -10
+    let requested: [String: Any] = ["windowRef": observed, "x": 160, "y": 262, "fromX": 160, "fromY": 262, "toX": 200, "toY": 272]
+    let translated = try? aimedInput(requested, moved)
+    check("both drag ends and a click follow the same moved window",
+          number(translated?["x"]) == -350 && number(translated?["y"]) == 172 &&
+          number(translated?["fromX"]) == -350 && number(translated?["fromY"]) == 172 &&
+          number(translated?["toX"]) == -310 && number(translated?["toY"]) == 182)
+    for field in ["pid", "id", "width", "height", "sheet"] {
+        var changed = moved
+        changed[field] = field == "sheet" ? "another" as Any : 42 as Any
+        check("a changed window refuses input: " + field, (try? aimedInput(requested, changed)) == nil)
+    }
+    let crop = SCStreamConfiguration()
+    let secondary: [String: Any] = ["x": -1440, "y": -100, "width": 1440, "height": 900,
+        "area": ["x": 51, "y": 17, "width": 300, "height": 200], "output": ["width": 600, "height": 400]]
+    configureScreenPicture(crop, secondary)
+    check("display-local source, sharp output", crop.sourceRect == CGRect(x: 51, y: 17, width: 300, height: 200)
+        && crop.width == 600 && crop.height == 400 && crop.showsCursor && !crop.capturesAudio)
     // A fake clock. `idle` sleeps its full slice unless an event (the window) comes first,
     // the way pump returns early on a notification.
     func windowWait(appearsAt: Double?) -> (ready: Bool, at: Double, checks: Int) {
@@ -4856,6 +5558,83 @@ func runSelfTest() -> Bool {
         })
         return (ready, clock, checks)
     }
+    let blank = WindowLook(width: 400, height: 300, grey: [UInt8](repeating: 40, count: 120_000))
+    func painted(_ x: Int, _ y: Int, _ w: Int, _ h: Int) -> WindowLook {
+        var look = blank
+        for row in y..<(y + h) { for column in x..<(x + w) { look.grey[row * 400 + column] = 200 } }
+        return look
+    }
+    var movingTiles = Set<Int>()
+    let hit = CGPoint(x: 60, y: 200)
+    let clock = painted(360, 4, 24, 10)
+    check("the same picture twice is no change", lookChange(blank, blank, at: hit, ignoring: &movingTiles) == .still)
+    check("a clock far from the click is no answer to it", lookChange(blank, clock, at: hit, ignoring: &movingTiles) == .still)
+    let quiet = QuietWindow(wid: 11, moving: movingTiles, digest: quietDigest(blank, movingTiles))
+    check("an unchanged target skips the wait through clock ticks", quiet.matches(11, clock) && !quiet.matches(12, blank))
+    let small = painted(56, 196, 8, 8)
+    check("a change near the click ends the quiet period", !quiet.matches(11, small) && lookChange(blank, small, at: hit, ignoring: &movingTiles) == .local)
+    check("a video far from the click is inconclusive", lookChange(blank, painted(200, 0, 200, 60), at: hit, ignoring: &movingTiles) == .uncertain)
+    var sides = painted(0, 0, 40, 80)
+    for i in 119_200..<120_000 { sides.grey[i] = 200 }
+    check("two far changes around a still target are inconclusive", lookChange(blank, sides, at: hit, ignoring: &movingTiles) == .uncertain)
+    check("the place in a window can be given to an event", setWindowLocation != nil)
+    check("a person typing now is active", personIsActive(sinceAny: 0.2, sinceOwn: .infinity))
+    check("a person who stopped a second ago is not", !personIsActive(sinceAny: 1.0, sinceOwn: .infinity))
+    check("the helper's own click is not the person", !personIsActive(sinceAny: 0.3, sinceOwn: 0.3))
+    check("a person who moves after the helper's click is active", personIsActive(sinceAny: 0.1, sinceOwn: 0.6))
+    let wide = CGRect(x: 0, y: 0, width: 1512, height: 982), pillSize = CGSize(width: 275, height: 36)
+    let home = pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [])
+    check("the pill is at the top centre", home == CGRect(x: 619, y: 41, width: 275, height: 36))
+    check("the pill goes below the host's card", pillPlace(display: wide, top: 41, size: pillSize, card: CGRect(x: 556, y: 0, width: 400, height: 180), points: [])?.minY == 188)
+    check("a card elsewhere moves nothing", pillPlace(display: wide, top: 41, size: pillSize, card: CGRect(x: 0, y: 0, width: 300, height: 180), points: []) == home)
+    let under = CGPoint(x: 850, y: 60)
+    check("the pill stands off an act's place", pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [under])?.contains(under) == false)
+    let narrow = CGRect(x: 0, y: 0, width: 640, height: 480), ends = [CGPoint(x: 320, y: 26), CGPoint(x: 460, y: 146)]
+    let clear = pillPlace(display: narrow, top: 8, size: CGSize(width: 360, height: 36), card: nil, points: ends)
+    check("on a narrow display the pill is off both ends of a drag", clear != nil && !ends.contains { clear!.insetBy(dx: -12, dy: -12).contains($0) })
+    check("where no place is clear of them it stays away", pillPlace(display: narrow, top: 8, size: CGSize(width: 620, height: 36), card: nil, points: ends) == nil)
+    check("the pill stays for an act elsewhere", pillPlace(display: wide, top: 41, size: pillSize, card: nil, points: [CGPoint(x: 700, y: 500)]) == home)
+    for color in ["#A97715", "#EC421E", "#1981E7", "#2E906A", "#8B68EE", "#198E97", "#708A27", "#BE54CE", "#D15F0C", "#5F70E2", "#141414", "#FAFAFA", "#1767D2", "#FFFF00", "nothing"] {
+        let (ground, ink) = pillColors(color)
+        let one = luminance(ground), other = luminance(ink.usingColorSpace(.sRGB)!)
+        check("the pill's words are read on \(color)", (max(one, other) + 0.05) / (min(one, other) + 0.05) >= 4.5)
+    }
+    stoppedActs.current = 7
+    let heldFrom = ProcessInfo.processInfo.systemUptime
+    hold(0.12)
+    check("a hold lasts as long as it was asked to", ProcessInfo.processInfo.systemUptime - heldFrom >= 0.12 && !stoppedActs.now)
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { stoppedActs.note("{\"id\":8,\"cmd\":\"stop_act\",\"acts\":[7]}") }
+    let stoppedFrom = ProcessInfo.processInfo.systemUptime
+    hold(5)
+    check("a stopped call lets go of what it holds", ProcessInfo.processInfo.systemUptime - stoppedFrom < 1 && stoppedActs.now)
+    stoppedActs.current = 9
+    check("another call's act goes on", !stoppedActs.now)
+    stoppedActs.note("{\"id\":10,\"cmd\":\"type_text\",\"text\":\"stop_act\",\"acts\":[9]}")
+    check("a text about stopping stops nothing", !stoppedActs.now)
+    var dragEvents: [CGEventType] = [], dragPoints: [CGPoint] = []
+    dragSteps(.zero, CGPoint(x: 160, y: 80), steps: 16, edge: 0, interval: 0) { kind, point in
+        dragEvents.append(kind)
+        dragPoints.append(point)
+        if kind == .leftMouseDragged { stoppedActs.note("{\"cmd\":\"stop_act\",\"acts\":[9]}") }
+    }
+    check("Stop releases a drag at the last point", dragEvents == [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        && dragPoints == [.zero, CGPoint(x: 10, y: 5), CGPoint(x: 10, y: 5)])
+    stoppedActs.begin(6, 100)
+    stoppedActs.stoppedOwner = 100
+    check("the person's Stop ends the act of the one it named", stoppedActs.now)
+    stoppedActs.begin(11, 101)
+    check("and not the one's after it, nor a background act", !stoppedActs.now && { stoppedActs.begin(12, nil); return !stoppedActs.now }())
+    stoppedActs.end(12)
+    stoppedActs.clear()
+    stoppedActs.begin(6, 100)
+    check("another client's requests are its own", !stoppedActs.now)
+    stoppedActs.end(6)
+    check("command-v writes text, command-c does not", writesText(.maskCommand, [("v", 9)]) && !writesText(.maskCommand, [("c", 8)]))
+    check("a letter writes text, Return does not", writesText([], [("a", 0)]) && !writesText([], [("return", 36)]))
+    check("an app is identified without being opened", identifyApp("com.apple.TextEdit")?["id"] as? String == "com.apple.TextEdit")
+    check("name, path and case are the same app", ["TextEdit", "textedit", "/System/Applications/TextEdit.app", "/system/applications/textedit.app", "/System/Library/../Applications/TextEdit.app"].allSatisfy { identifyApp($0)?["id"] as? String == "com.apple.TextEdit" })
+    check("an app that is not there is not identified", identifyApp("com.example.missing") == nil && identifyApp("/Applications/Missing.app") == nil && identifyApp("/etc/hosts") == nil)
+
     let late = windowWait(appearsAt: 1.0)
     check("a window that appears after 1 s is waited for and read at 1 s", late.ready && abs(late.at - 1.0) < 0.000_001)
     let never = windowWait(appearsAt: nil)
@@ -5560,6 +6339,15 @@ func captureLiveWindowBody(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
     }
 }
 
+// A successful picture owns its own geometry. A restored or animating window can
+// have a different size from the AX list. Such a picture cannot target a larger frame.
+func pictureReply(_ path: String, _ width: Int, _ height: Int, _ reference: [String: Any]) -> [String: Any] {
+    var ref = reference
+    ref["width"] = width
+    ref["height"] = height
+    return ["path": path, "width": width, "height": height, "fileWritten": true, "mimeType": "image/jpeg", "windowRef": ref]
+}
+
 @MainActor
 func screenshot(_ message: [String: Any], _ app: NSRunningApplication, _ tree: BuiltTree) async -> [String: Any] {
     await spannedMain(.capture) { await screenshotBody(message, app, tree) }
@@ -5583,6 +6371,7 @@ func screenshotBody(_ message: [String: Any], _: NSRunningApplication, _ tree: B
         return screenshotError("Screen Recording is not granted to this helper.", width, height)
     }
     let frame = tree.window
+    let reference = windowReference(tree.windowElement, frame, wid)
     let restoreShot = message["restore"] as? Bool != false
     if restoreShot && windowIsParked(tree.windowElement) {
         // Un-park first. The size is the CG frame once the request is in, and the capture scales into it.
@@ -5599,7 +6388,7 @@ func screenshotBody(_ message: [String: Any], _: NSRunningApplication, _ tree: B
             } catch {
                 return screenshotError("Could not write the screenshot.", shot.1, shot.2)
             }
-            return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+            return pictureReply(path, shot.1, shot.2, reference)
         }
     }
     let (data, captureMessage, shotW, shotH) = await captureIndependentWindow(wid, frame)
@@ -5611,7 +6400,7 @@ func screenshotBody(_ message: [String: Any], _: NSRunningApplication, _ tree: B
     } catch {
         return screenshotError("Could not write the screenshot.", width, height)
     }
-    return ["path": path, "width": shotW, "height": shotH, "fileWritten": true, "mimeType": "image/jpeg"]
+    return pictureReply(path, shotW, shotH, reference)
 }
 
 func framesDiffer(_ before: CGRect?, _ after: CGRect?) -> Bool {
@@ -5755,6 +6544,7 @@ func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: St
     }
     guard let area, let areaFrame = axFrame(area) else { return false }
     let vertical = direction == "up" || direction == "down"
+    trace("scrollArea", "frame=\(areaFrame) bar=\(scrollBar(area, vertical) != nil) value=\(String(describing: scrollBar(area, vertical).flatMap(scrollValue)))")
     guard let bar = scrollBar(area, vertical), let current = scrollValue(bar) else { return false }
     let forward = direction == "down" || direction == "right"
     let viewport = Double(max(vertical ? areaFrame.height : areaFrame.width, 1))
@@ -5794,6 +6584,87 @@ func scrollByAccessibility(_ tree: ActionTree, _ point: CGPoint, _ direction: St
         let atEnd = fractional && ((forward && current >= 0.999) || (!forward && current <= 0.001))
         if atEnd { return true }
         try fail("scroll_failed", "The scroll bar did not move")
+    }
+    return true
+}
+
+/// Scrolls a web page that shows no scroll bar, by bringing the element about that many pages further into view. false when
+/// there is none or the page did not move.
+func scrollWebPage(_ tree: ActionTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+    let vertical = direction == "up" || direction == "down"
+    let forward = direction == "down" || direction == "right"
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != tree.pid, let view = try webView(tree, point) else { return false }
+    func middle(_ frame: CGRect) -> CGFloat { vertical ? frame.midY : frame.midX }
+    let span = vertical ? view.frame.height : view.frame.width
+    let goal = middle(view.frame) + (forward ? 1 : -1) * CGFloat(pages) * span * 0.9
+    var best: (element: AXUIElement, frame: CGRect)?
+    var left = 1500
+    func look(_ element: AXUIElement) {
+        for child in children(element) {
+            left -= 1
+            if left < 0 { return }
+            if let frame = axFrame(child), frame.width > 0, frame.height > 0, (vertical ? frame.height : frame.width) < span {
+                let further = forward ? middle(frame) > (vertical ? view.frame.maxY : view.frame.maxX) : middle(frame) < (vertical ? view.frame.minY : view.frame.minX)
+                if further, abs(middle(frame) - goal) < abs((best.map { middle($0.frame) } ?? .greatestFiniteMagnitude) - goal) { best = (child, frame) }
+            }
+            look(child)
+        }
+    }
+    look(view.page)
+    trace("scrollWebPage", "view=\(view.frame) goal=\(goal) best=\(String(describing: best?.frame)) looked=\(1500 - left)")
+    guard let best else { return false }
+    let status = AXUIElementPerformAction(best.element, "AXScrollToVisible" as CFString)
+    let did = status == .success && moved(best.element, from: best.frame)
+    trace("scrollWebPage", "status=\(status.rawValue) moved=\(did) now=\(String(describing: axFrame(best.element)))")
+    return did
+}
+
+/// The web page under a point and the part of the screen it is seen through.
+func webView(_ tree: ActionTree, _ point: CGPoint) throws -> (page: AXUIElement, frame: CGRect)? {
+    let window = try tree.window
+    for page in try tree.elements(role: "AXWebArea") {
+        guard let frame = axFrame(page), let seen = enclosingScrollArea(page).flatMap(axFrame) ?? Optional(frame) else { continue }
+        let visible = seen.intersection(window)
+        if visible.contains(point) { return (page, visible) }
+    }
+    return nil
+}
+
+func moved(_ element: AXUIElement, from before: CGRect) -> Bool {
+    let deadline = Date().addingTimeInterval(0.5)
+    while Date() < deadline {
+        if let now = axFrame(element), abs(now.minX - before.minX) > 1 || abs(now.minY - before.minY) > 1 { pump(0.08); return true }
+        pump(0.02)
+    }
+    return false
+}
+
+/// Some browsers take a wheel turn from the real pointer only. The app comes forward for a moment and the page is scrolled
+/// with its keys: whole pages with Page Up and Page Down, less than one with the arrows.
+func scrollWebBriefly(_ app: NSRunningApplication, _ tree: ActionTree, _ point: CGPoint, _ direction: String, _ pages: Double) throws -> Bool {
+    guard !appIsFrontmost(app), let view = try webView(tree, point) else { return false }
+    let vertical = direction == "up" || direction == "down"
+    let byPage = vertical && pages >= 0.75
+    let span = Double(vertical ? view.frame.height : view.frame.width)
+    let code: CGKeyCode
+    switch direction {
+    case "up": code = byPage ? 116 : 126
+    case "left": code = 123
+    case "right": code = 124
+    default: code = byPage ? 121 : 125
+    }
+    let times = max(1, min(Int((byPage ? pages : pages * span / 40).rounded()), 200))
+    try briefly(app) {
+        // The keys go to the page, also when the address field had them.
+        if let focused = focusedBelongsToApp(app), webAncestor(focused) == nil, roleName(focused) != "AXWebArea" {
+            _ = AXUIElementSetAttributeValue(view.page, "AXFocused" as CFString, kCFBooleanTrue)
+        }
+        for _ in 0..<times {
+            if stoppedActs.now { return }
+            try postChord(app, [], [code], 0)
+            pump(0.03)
+        }
+        pump(0.15)
     }
     return true
 }
@@ -5866,17 +6737,19 @@ func scrollWheel(_ message: [String: Any], _ app: NSRunningApplication, _ tree: 
     let x = number(message["x"]) ?? Double(window.midX)
     let y = number(message["y"]) ?? Double(window.midY)
     event?.location = CGPoint(x: x, y: y)
+    let address = try tree.pointerAddress()
+    try address.checkBeforePress()
     guard let bar, let before else {
         // Nothing accessible shows a wheel scroll here (no scroll area under the point, as
         // over Calculator's keypad, or a bar without a value), so the fixed 80 ms stays.
-        post(event, app.processIdentifier)
+        post(event, address)
         pump(0.08)
         return
     }
     let watch = AxWatch(app.processIdentifier)
     watch.watch(bar, ["AXValueChanged"])
     defer { watch.stop() }
-    post(event, app.processIdentifier)
+    post(event, address)
     // At most the old 80 ms; ends once the bar's value has moved and then held still for
     // scrollQuietSeconds, so a smooth scroll is not read half-way. At the end of the content
     // it never moves, and the wait is the 80 ms as before.
@@ -6128,10 +7001,1430 @@ func setOverlay(_ active: Bool) {
     overlayPanel?.orderFrontRegardless()
 }
 
+// MARK: - The attached pointer
+
+private func pointerPoint(_ raw: Any?) -> CGPoint? {
+    guard let pair = raw as? [NSNumber], pair.count == 2 else { return nil }
+    return CGPoint(x: pair[0].doubleValue, y: pair[1].doubleValue)
+}
+
+private struct PointerFrame {
+    let ms: Int
+    let x, y, angle, size, stretch, progress, arc, turn, tip: CGFloat
+    let layers: [(Int, CGFloat)]
+
+    init(_ row: [String: Any]) {
+        ms = whole(row["ms"]) ?? 0
+        x = number(row["x"]) ?? 0
+        y = number(row["y"]) ?? 0
+        angle = number(row["angle"]) ?? 0
+        size = number(row["size"]) ?? 1
+        stretch = number(row["stretch"]) ?? 0
+        progress = number(row["progress"]) ?? 1
+        arc = number(row["arc"]) ?? 0
+        turn = number(row["turn"]) ?? 0
+        tip = number(row["tip"]) ?? 0
+        layers = (row["layers"] as? [[NSNumber]] ?? []).compactMap {
+            $0.count == 2 ? ($0[0].intValue, CGFloat($0[1].doubleValue)) : nil
+        }
+    }
+
+    func offset(_ delta: CGPoint) -> CGPoint {
+        CGPoint(x: delta.x * progress - delta.y * arc, y: delta.y * progress + delta.x * arc)
+    }
+}
+
+private final class PointerPaint {
+    var tracks: [String: [PointerFrame]] = [:]
+    var slots: [Int: [CGImage]] = [:]
+
+    func install(_ event: [String: Any]) {
+        if let motion = event["motion"] as? [String: [[String: Any]]] {
+            tracks = motion.mapValues { $0.map(PointerFrame.init) }
+        }
+        for (slot, pictures) in event["install"] as? [String: [String]] ?? [:] {
+            guard let index = Int(slot), (0..<16).contains(index), pictures.count == 20 else { continue }
+            let images = pictures.compactMap { encoded -> CGImage? in
+                guard let data = Data(base64Encoded: encoded),
+                      let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+            }
+            slots[index] = images.count == pictures.count ? images : nil
+        }
+    }
+}
+
+private let pointerPaint = PointerPaint()
+
+private final class PointerView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
+    var images: [CGImage] = []
+    var pose = PointerFrame([:])
+    var delta = CGPoint.zero
+    var kind = "rest"
+    var reduce = false
+    var clip = CGRect(x: -52, y: -52, width: 104, height: 104)
+    var flipX: CGFloat = 1, flipY: CGFloat = 1
+    var tip = CGPoint(x: 52, y: 52)
+
+    // Return the next change, including the end of a static hold.
+    func sample(_ ms: Int) -> Int? {
+        let action = kind == "move" ? (hypot(delta.x, delta.y) < 150 ? "short" : "long") : kind
+        let key = (reduce ? "quiet-" : "") + action
+        guard let rows = pointerPaint.tracks[key], let i = rows.lastIndex(where: { $0.ms <= ms }) else { return nil }
+        pose = rows[i]
+        return i+1 < rows.count ? rows[i+1].ms : nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let c = NSGraphicsContext.current?.cgContext else { return }
+        c.clear(bounds)
+        c.saveGState()
+        c.translateBy(x: tip.x, y: tip.y)
+        c.clip(to: clip)
+        c.scaleBy(x: flipX, y: flipY)
+        stamp(c, window?.backingScaleFactor ?? 1)
+        c.restoreGState()
+    }
+
+    // Quartz can sample an unscaled, rotated image at the nearest pixel
+    // even at high interpolation quality. Give just the moving rim four
+    // samples per pixel. Reuse this surface and the same cached paintings.
+    private var turnBuffer: CGContext?
+    func stamp(_ c: CGContext, _ scale: CGFloat) {
+        if pose.angle != 0 || pose.stretch != 0 || pose.tip != 0 || pose.turn != 0 {
+            let pixels = Int(ceil(104 * scale * 2))
+            if turnBuffer?.width != pixels {
+                turnBuffer = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            }
+            if let buffer = turnBuffer {
+                let side = CGFloat(pixels)
+                buffer.clear(CGRect(x: 0, y: 0, width: side, height: side))
+                buffer.saveGState()
+                buffer.translateBy(x: side/2, y: side/2)
+                buffer.scaleBy(x: side/104, y: -side/104)
+                paint(buffer, scale * 2)
+                buffer.restoreGState()
+                if let image = buffer.makeImage() {
+                    c.scaleBy(x: 1, y: -1)
+                    c.interpolationQuality = .high
+                    c.draw(image, in: CGRect(x: -52, y: -52, width: 104, height: 104))
+                    return
+                }
+            }
+        }
+        paint(c, scale)
+    }
+
+    private func paint(_ c: CGContext, _ scale: CGFloat) {
+        let dir = atan2(delta.y, delta.x)
+        let turn = dir + .pi * 0.75
+        let rotation = max(-1.15, min(1.15, 0.62 * atan2(sin(turn), cos(turn))))
+        c.translateBy(x: pose.x, y: pose.y)
+        if pose.stretch != 0 {
+            c.rotate(by: dir)
+            c.scaleBy(x: 1 + pose.stretch, y: 1 - 0.7 * pose.stretch)
+            c.rotate(by: -dir)
+        }
+        c.rotate(by: pose.angle + pose.turn * rotation + (delta.x < 0 ? -pose.tip : pose.tip))
+        c.scaleBy(x: pose.size, y: -pose.size)
+        c.interpolationQuality = .high
+        let base = 5 * max(0, min(2, Int(ceil(scale)) - 1))
+        for (layer, alpha) in pose.layers {
+            let image = layer < 5 ? base + layer : layer
+            guard images.indices.contains(image) else { continue }
+            c.setAlpha(alpha)
+            let rect = layer < 5 ? CGRect(x: -3, y: -29, width: 32, height: 32) : CGRect(x: -16, y: -40, width: 56, height: 56)
+            c.draw(images[image], in: rect)
+        }
+    }
+}
+
+private final class PointerPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    override func isAccessibilityElement() -> Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+private final class AppPointer {
+    let id: String
+    let wid: CGWindowID
+    let pid: pid_t
+    let view = PointerView(frame: CGRect(x: 0, y: 0, width: 104, height: 104))
+    let panel: PointerPanel
+    private let watch: AxWatch
+    private var observers: [NSObjectProtocol] = []
+    private var menuObservers: [NSObjectProtocol] = []
+    private var frameCommit: Timer?
+    private var tick: Timer?
+    private var expiry: Timer?
+    private var started = 0.0
+    private var point: CGPoint?
+    private var departure: CGPoint?
+    private var frame = CGRect.zero
+    private var reported = CGSize.zero
+    private var shelved = false
+    private var closed = false
+    private var shown = false
+    private var menu = false
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    init(_ id: String, _ pid: pid_t, _ wid: CGWindowID, _ element: AXUIElement) {
+        self.id = id
+        self.pid = pid
+        self.wid = wid
+        watch = AxWatch(pid)
+        // connectWindowServer already made this an accessory. This passive
+        // window never needs the application's interactive launch sequence.
+        panel = PointerPanel(contentRect: view.bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isMovable = false
+        panel.level = .normal
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.contentView = view
+        // Track the actual window, never the next key window of this app.
+        watch.signal.changed = { [weak self] source, name in
+            if CFEqual(element, source) {
+                if name == "AXUIElementDestroyed" { pointers.remove(id); return }
+                if name == "AXWindowMiniaturized" { self?.shelved = true }
+                if name == "AXWindowDeminiaturized" { self?.shelved = false }
+            }
+            if name == "AXMenuOpened" || name == "AXMenuClosed" {
+                self?.trackingMenu(name == "AXMenuOpened")
+                return
+            }
+            self?.place(reorder: name == "AXMainWindowChanged")
+            self?.afterWindowChange()
+        }
+        // AppKit announces a window move separately from an element move.
+        // Some toolkits only publish the notification on the application.
+        let geometry = ["AXWindowMoved", "AXWindowResized", "AXWindowMiniaturized", "AXWindowDeminiaturized"]
+        watch.watch(element, geometry + ["AXMoved", "AXResized", "AXUIElementDestroyed"])
+        watch.watch(AXUIElementCreateApplication(pid), geometry + ["AXMenuOpened", "AXMenuClosed", "AXMainWindowChanged"])
+        // Some standard menus are tracked by the system before the app
+        // publishes their accessibility elements. Only inspect the stack
+        // for the active app and require its own menu at the arrow's tip.
+        for phase in ["begin", "end"] {
+            let name = Notification.Name("com.apple.HIToolbox.\(phase)MenuTrackingNotification")
+            menuObservers.append(DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.trackingMenu(phase == "begin")
+            })
+        }
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
+                     NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
+                     NSWorkspace.didTerminateApplicationNotification, NSWorkspace.accessibilityDisplayOptionsDidChangeNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.place(reorder: true)
+                self?.afterWindowChange()
+            })
+        }
+    }
+
+    // An AX notification describes the app's new geometry. WindowServer
+    // can still be composing the preceding frame, especially when a menu
+    // closes during a move. Coalesce each burst into one final placement.
+    // There is no repeating observer or window query while at rest.
+    private func afterWindowChange(menuClosing: Bool = false) {
+        guard !closed else { return }
+        frameCommit?.invalidate()
+        let settle = menuClosing ? 0.18 : 1.0 / 30
+        frameCommit = Timer.scheduledTimer(withTimeInterval: settle, repeats: false) { [weak self] _ in
+            self?.place(reorder: true)
+        }
+    }
+
+    private func trackingMenu(_ opened: Bool) {
+        guard !closed, menu || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        menu = opened
+        trace("pointerMenu", "wid=\(wid) opened=\(opened)")
+        place(reorder: true)
+        afterWindowChange(menuClosing: !opened)
+    }
+
+    func close() {
+        closed = true
+        tick?.invalidate()
+        expiry?.invalidate()
+        frameCommit?.invalidate()
+        for observer in menuObservers { DistributedNotificationCenter.default().removeObserver(observer) }
+        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        watch.stop()
+        panel.orderOut(nil)
+        panel.close()
+    }
+
+    func place(reorder: Bool = false) {
+        guard !closed else { return }
+        if pointers.deferPlacement(id) { return }
+        guard !shelved, let record = cgWindowRecord(wid), (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              cgOnScreen(record), let bounds = cgBounds(record[kCGWindowBounds as String]), !bounds.isEmpty,
+              !stripThumbnail(Int(bounds.width), Int(bounds.height), Int(reported.width), Int(reported.height)),
+              !NSScreen.screens.isEmpty else {
+            panel.orderOut(nil)
+            shown = false
+            return
+        }
+        frame = bounds
+        view.reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if point == nil { point = CGPoint(x: bounds.width / 2, y: bounds.height / 2) }
+        position(reorder: reorder)
+    }
+
+    private func position(reorder: Bool = false) {
+        guard let point, let main = NSScreen.screens.first, !closed, !pointers.deferPlacement(id) else { return }
+        let at = CGPoint(x: frame.minX + point.x, y: frame.minY + point.y)
+        // A menu can extend outside the app frame. Only its own visible
+        // popup at the tip, during menu tracking, can change our level.
+        var above = wid, visible = frame
+        if menu, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+           let list = CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow, wid) as? [[String: Any]],
+           let item = list.first(where: { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+               (cgLayer($0) ?? 0) >= NSWindow.Level.popUpMenu.rawValue && cgBounds($0[kCGWindowBounds as String])?.contains(at) == true }),
+           let bounds = cgBounds(item[kCGWindowBounds as String]) {
+            above = cgWindowID(item)
+            visible = bounds
+        }
+        guard visible.contains(at) else { panel.orderOut(nil); shown = false; return }
+        let origin = CGPoint(x: floor(at.x) - 52, y: main.frame.maxY - floor(at.y) - 52)
+        view.tip = CGPoint(x: 52 + at.x - floor(at.x), y: 52 + at.y - floor(at.y))
+        view.clip = visible.offsetBy(dx: -at.x, dy: -at.y)
+        view.flipX = view.clip.maxX < 42 && view.clip.minX <= -42 ? -1 : 1
+        view.flipY = view.clip.maxY < 42 && view.clip.minY <= -42 ? -1 : 1
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+        view.display()
+        if shown && !menu && !reorder { return }
+        // Normal level, immediately above the target. Windows in front cover
+        // even part of the drawing without any sampling of their contents.
+        let level: NSWindow.Level = above == wid ? .normal : NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+        if panel.level != level { panel.level = level }
+        if above == wid {
+            panel.order(.above, relativeTo: Int(wid))
+        } else {
+            trace("pointerMenu", "wid=\(wid) above=\(above)")
+            panel.orderFrontRegardless()
+        }
+        shown = true
+    }
+
+    func update(_ event: [String: Any], window: [String: Any]? = nil) {
+        guard !closed, let kind = text(event["kind"]) else { return }
+        if let window {
+            reported = CGSize(width: number(window["width"]) ?? 0, height: number(window["height"]) ?? 0)
+            if kind != "think" { shelved = false }
+        }
+        let dark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if let slot = whole(event[dark ? "night" : "day"]), let art = pointerPaint.slots[slot] { view.images = art }
+        guard !view.images.isEmpty else { return }
+        expiry?.invalidate()
+        if kind != "done" {
+            expiry = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in self?.update(["kind": "done"]) }
+        }
+        // A read immediately following input must not cut off a press or a refusal.
+        if kind == "think" && shown && tick != nil && view.kind != "done" { return }
+        tick?.invalidate()
+        tick = nil
+        departure = nil
+        view.delta = .zero
+        view.reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if let next = pointerPoint(event["at"]) {
+            if kind == "move", let point, shown, !view.reduce, hypot(point.x - next.x, point.y - next.y) > 2 {
+                departure = point
+                view.delta = CGPoint(x: next.x - point.x, y: next.y - point.y)
+            } else { point = next }
+        }
+        view.kind = !shown && kind == "think" && !view.reduce ? "appear" : kind == "move" && departure == nil ? "rest" : kind
+        started = now
+        draw(first: true)
+    }
+
+    // Only the live drag advances the pointer. Neither a dropped frame nor a
+    // stopped act can leave a second, queued drag playing behind the real one.
+    func drag(_ at: CGPoint, up: Bool) {
+        guard !closed, view.kind == "drag" else { return }
+        let next = CGPoint(x: at.x - frame.minX, y: at.y - frame.minY)
+        point = next
+        if up { update(["kind": "drop"]); return }
+        if shown && !view.reduce { position() }
+    }
+
+    private func draw(first: Bool = false) {
+        guard !closed else { return }
+        tick = nil
+        let ms = max(0, Int((now - started) * 1000))
+        let next = view.sample(ms)
+        if let from = departure {
+            let offset = view.pose.offset(view.delta)
+            point = CGPoint(x: min(frame.width - 1, max(0, from.x + offset.x)),
+                            y: min(frame.height - 1, max(0, from.y + offset.y)))
+        }
+        if next == nil && view.kind == "done" { pointers.remove(id); return }
+        if first { place() }
+        else if departure != nil { position() }
+        else if shown { view.display() }
+        if let next {
+            let delay = shown ? max(1.0 / 60, Double(next - ms) / 1000) : 1.5
+            tick = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in self?.draw() }
+            return
+        }
+        departure = nil
+        if !view.reduce && ["appear", "click", "double", "move", "drop"].contains(view.kind) {
+            view.kind = "think"
+            view.delta = .zero
+            started = now
+            tick = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: false) { [weak self] _ in self?.draw() }
+        } else if !["drag", "wait"].contains(view.kind) { view.kind = "rest" }
+    }
+}
+
+private final class AppPointers {
+    private var items: [String: AppPointer] = [:]
+    // A read can be suspended while a later input or a release arrives on
+    // the same connection. Only its newest request may draw for a session.
+    private var reading: [String: Int] = [:]
+    func begin(_ message: [String: Any]) {
+        guard let event = message["pointer"] as? [String: Any], let id = text(event["id"]) else { return }
+        pointerPaint.install(event)
+        reading[id] = text(message["cmd"]) == "pointer" ? nil : whole(message["id"])
+    }
+    func finish(_ message: [String: Any]) {
+        guard let event = message["pointer"] as? [String: Any], let id = text(event["id"]) else { return }
+        if reading[id] == whole(message["id"]) { reading[id] = nil }
+    }
+    // A display capture's exclusion list is a snapshot. Don't order a new
+    // pointer onto the display between taking that list and getting pixels.
+    private var pictures = 0
+    private var pending = Set<String>()
+    func beginPicture() { pictures += 1 }
+    func deferPlacement(_ id: String) -> Bool {
+        guard pictures > 0 else { return false }
+        pending.insert(id)
+        return true
+    }
+    func endPicture() {
+        pictures -= 1
+        if pictures == 0 {
+            for id in pending { items[id]?.place() }
+            pending.removeAll()
+        }
+    }
+    var numbers: [Int] { items.values.map { $0.panel.windowNumber } }
+    func remove(_ id: String) { items.removeValue(forKey: id)?.close() }
+    func clear() { reading.removeAll(); for id in Array(items.keys) { remove(id) } }
+
+    @discardableResult
+    func show(_ message: [String: Any], _ element: AXUIElement, _ reference: Any?, at: CGPoint? = nil) -> AppPointer? {
+        guard var event = message["pointer"] as? [String: Any], let id = text(event["id"]),
+              reading[id] == whole(message["id"]),
+              let ref = reference as? [String: Any], let wid = (ref["id"] as? NSNumber)?.uint32Value, wid != 0,
+              let pid = (ref["pid"] as? NSNumber)?.int32Value, pid > 0 else { return nil }
+        if items[id]?.wid != wid || items[id]?.pid != pid {
+            remove(id)
+            items[id] = AppPointer(id, pid, wid, element)
+        }
+        if let at { event["at"] = [at.x - (number(ref["screenX"]) ?? 0), at.y - (number(ref["screenY"]) ?? 0)] }
+        items[id]?.update(event, window: ref)
+        return items[id]
+    }
+
+    func signal(_ message: [String: Any]) {
+        guard let event = message["pointer"] as? [String: Any], let id = text(event["id"]) else { return }
+        if let ref = event["window"] as? [String: Any],
+           items[id]?.wid != (ref["id"] as? NSNumber)?.uint32Value || items[id]?.pid != (ref["pid"] as? NSNumber)?.int32Value { return }
+        if text(event["kind"]) == "hide" { remove(id) }
+        else { items[id]?.update(event) }
+    }
+}
+private let pointers = AppPointers()
+
+private func editingTree(_ message: [String: Any], _ app: NSRunningApplication) throws -> ActionTree {
+    let tree = try ActionTree.forAction(app)
+    if let event = message["pointer"] as? [String: Any], let ref = event["window"] as? [String: Any],
+       let window = try? tree.keyWindow(), let wid = axWindowID(window.element),
+       Int(wid) == whole(ref["id"]), Int(app.processIdentifier) == whole(ref["pid"]) {
+        pointers.show(message, window.element, ref)
+    }
+    return tree
+}
+
+// Sample the live renderer with a deterministic clock in a bitmap, without
+// touching a display. The proof runner supplies geometry and sample times.
+private func pointerPictures(_ folder: String) throws {
+    let proof = try JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as! [String: Any]
+    pointerPaint.install(proof)
+    for (i, event) in (proof["cells"] as! [[String: Any]]).enumerated() {
+        let view = PointerView(frame: .zero)
+        view.images = pointerPaint.slots[whole(event["day"])!]!
+        view.kind = text(event["kind"])!
+        view.reduce = event["reduce"] as? Bool ?? false
+        view.delta = pointerPoint(event["delta"]) ?? .zero
+        _ = view.sample(whole(event["ms"])!)
+        let offset = view.pose.offset(view.delta)
+        let s = whole(event["scale"])!, width = whole(event["width"])!, height = whole(event["height"])!
+        let c = CGContext(data: nil, width: width*s, height: height*s, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        c.translateBy(x: 0, y: CGFloat(height*s))
+        c.scaleBy(x: CGFloat(s), y: -CGFloat(s))
+        c.translateBy(x: number(event["x"])! + offset.x, y: number(event["y"])! + offset.y)
+        c.scaleBy(x: number(event["flip"]) ?? 1, y: 1)
+        view.stamp(c, CGFloat(s))
+        let bitmap = NSBitmapImageRep(cgImage: c.makeImage()!)
+        try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent("frame-\(i).png"))
+    }
+}
+
+// MARK: - The pill: who is using this computer
+
+/// Who the pill names, and in what colour. The host hands over both; without them it is OpenSky, in blue.
+struct PillWho {
+    var name = "OpenSky"
+    var color = "#1767D2"
+    /// The colour where the system is dark, when it is another one.
+    var darkColor: String?
+}
+
+func pillColor(_ hex: String) -> NSColor? {
+    let digits = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+    guard digits.count == 6, let value = UInt32(digits, radix: 16) else { return nil }
+    return NSColor(srgbRed: CGFloat(value >> 16 & 255) / 255, green: CGFloat(value >> 8 & 255) / 255, blue: CGFloat(value & 255) / 255, alpha: 1)
+}
+
+func luminance(_ color: NSColor) -> Double {
+    func part(_ value: CGFloat) -> Double { value <= 0.04045 ? Double(value) / 12.92 : pow((Double(value) + 0.055) / 1.055, 2.4) }
+    return 0.2126 * part(color.redComponent) + 0.7152 * part(color.greenComponent) + 0.0722 * part(color.blueComponent)
+}
+
+/// The pill's ground and its words: white words, on the colour made as much darker as they need to be read (4.5 to 1), or dark words on a colour
+/// that is nearly white.
+func pillColors(_ hex: String) -> (ground: NSColor, words: NSColor) {
+    let given = pillColor(hex) ?? pillColor(PillWho().color)!
+    if luminance(given) > 0.7 { return (given, NSColor(white: 0.08, alpha: 1)) }
+    var ground = given
+    var keep: CGFloat = 1
+    while 1.05 / (luminance(ground) + 0.05) < 4.5, keep > 0 {
+        keep -= 0.02
+        ground = NSColor(srgbRed: given.redComponent * keep, green: given.greenComponent * keep, blue: given.blueComponent * keep, alpha: 1)
+    }
+    return (ground, .white)
+}
+
+/// "Maple using your computer" and its Stop, with the shadow they cast.
+final class PillView: NSView {
+    static let height: CGFloat = 36
+    /// Room for the shadow on every side.
+    static let around: CGFloat = 24
+    static let widestName: CGFloat = 240
+    static let stopInset: CGFloat = 4
+    static let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+    var who = PillWho() { didSet { needsDisplay = true } }
+    var dark = false { didSet { needsDisplay = true } }
+    var pointerOnStop = false { didSet { needsDisplay = true } }
+
+    private static func words(_ text: String, _ color: NSColor) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
+    }
+
+    private static func width(_ text: String) -> CGFloat { ceil(words(text, .white).size().width) }
+    /// The name, cut where a very long one would make the pill too wide.
+    private var name: String {
+        guard Self.width(who.name) > Self.widestName else { return who.name }
+        var kept = who.name
+        while !kept.isEmpty, Self.width(kept + "…") > Self.widestName { kept.removeLast() }
+        return kept.trimmingCharacters(in: .whitespaces) + "…"
+    }
+    private static let restWidth = width(" using your computer")
+    private static let stopWidth = 12 + 10 + 7 + width("Stop") + 12
+
+    /// The whole pill's size, without its shadow.
+    var pillSize: NSSize { NSSize(width: 16 + Self.width(name) + Self.restWidth + 14 + Self.stopWidth + Self.stopInset, height: Self.height) }
+    var sizeWithShadow: NSSize { NSSize(width: pillSize.width + 2 * Self.around, height: pillSize.height + 2 * Self.around) }
+    /// Where Stop is, in this view.
+    var stopFrame: NSRect {
+        NSRect(x: Self.around + pillSize.width - Self.stopInset - Self.stopWidth, y: Self.around + Self.stopInset, width: Self.stopWidth, height: Self.height - 2 * Self.stopInset)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let colors = pillColors(dark ? who.darkColor ?? who.color : who.color)
+        let body = NSRect(origin: NSPoint(x: Self.around, y: Self.around), size: pillSize)
+        let shape = NSBezierPath(roundedRect: body, xRadius: Self.height / 2, yRadius: Self.height / 2)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor(white: 0, alpha: dark ? 0.5 : 0.28)
+        shadow.shadowBlurRadius = 14
+        shadow.shadowOffset = NSSize(width: 0, height: -4)
+        shadow.set()
+        colors.ground.setFill()
+        shape.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        // A fine line keeps a dark pill apart from a dark ground.
+        colors.words.withAlphaComponent(0.16).setStroke()
+        let line = NSBezierPath(roundedRect: body.insetBy(dx: 0.5, dy: 0.5), xRadius: Self.height / 2 - 0.5, yRadius: Self.height / 2 - 0.5)
+        line.lineWidth = 1
+        line.stroke()
+
+        // The letters' own middle (half their capitals' height) lies on the pill's.
+        let baseline = body.midY - Self.font.capHeight / 2
+        func put(_ text: String, x: CGFloat, width: CGFloat) {
+            let lineHeight = ceil(Self.font.ascender - Self.font.descender + Self.font.leading)
+            Self.words(text, colors.words).draw(with: NSRect(x: x, y: baseline + Self.font.descender, width: width, height: lineHeight), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+        put(name, x: body.minX + 16, width: Self.width(name) + 1)
+        put(" using your computer", x: body.minX + 16 + Self.width(name), width: Self.restWidth + 1)
+
+        let stop = stopFrame
+        // Towards black, so that white words on it are read even better than on the pill; on a pill that is nearly black itself, towards white.
+        NSColor(white: luminance(colors.ground) < 0.03 ? 1 : 0, alpha: pointerOnStop ? 0.34 : 0.18).setFill()
+        NSBezierPath(roundedRect: stop, xRadius: stop.height / 2, yRadius: stop.height / 2).fill()
+        colors.words.setFill()
+        NSBezierPath(roundedRect: NSRect(x: stop.minX + 12, y: stop.midY - 5, width: 10, height: 10), xRadius: 2.5, yRadius: 2.5).fill()
+        put("Stop", x: stop.minX + 12 + 10 + 7, width: Self.stopWidth)
+    }
+}
+
+/// Where the pill stands, in the screen's own points (y goes down): at the top centre, `top` below the display's edge, or below the host's card that is
+/// open there. Where an act is about to press, it stands aside; nil where there is no place clear of that.
+func pillPlace(display: CGRect, top: CGFloat, size: CGSize, card: CGRect?, points: [CGPoint]) -> CGRect? {
+    var home = CGRect(x: (display.midX - size.width / 2).rounded(), y: display.minY + top, width: size.width, height: size.height)
+    if let card, home.insetBy(dx: -8, dy: -8).intersects(card) { home.origin.y = card.maxY + 8 }
+    let places = [0, 120].flatMap { down in [home.minX, display.minX + 16, display.maxX - 16 - size.width].map { CGRect(x: $0, y: home.minY + down, width: size.width, height: size.height) } }
+    return places.first { place in !points.contains { place.insetBy(dx: -12, dy: -12).contains($0) } }
+}
+
+/// Whether the app in front fills its screen the macOS way, with its own bar at the top.
+func frontIsFullScreen() -> Bool {
+    guard let app = NSWorkspace.shared.frontmostApplication, let window = focusedWindow(elementApp(app)) else { return false }
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &value) == .success && (value as? Bool) == true
+}
+
+/// The pill's Stop, which takes the pointer where the pill's words let it through.
+final class StopView: NSView {
+    let pill: PillView
+    var pressed: () -> Void = {}
+    private var down = false
+
+    init(_ pill: PillView) {
+        self.pill = pill
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Stop")
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        // Only Stop itself: outside of its round ends the pill below shows.
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).addClip()
+        context.translateBy(x: -pill.stopFrame.minX, y: -pill.stopFrame.minY)
+        pill.draw(pill.bounds)
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityPerformPress() -> Bool { pressed(); return true }
+    override func updateTrackingAreas() {
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+        super.updateTrackingAreas()
+    }
+    private func point(_ over: Bool) {
+        pill.pointerOnStop = over
+        needsDisplay = true
+    }
+    override func mouseEntered(with event: NSEvent) { point(true) }
+    override func mouseExited(with event: NSEvent) { point(false) }
+
+    /// A press this helper sent itself is the agent's, not the person's.
+    private func isThePersons(_ event: NSEvent) -> Bool { event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) }
+    override func mouseDown(with event: NSEvent) { down = isThePersons(event) }
+    override func mouseUp(with event: NSEvent) {
+        defer { down = false }
+        if down, isThePersons(event), bounds.contains(convert(event.locationInWindow, from: nil)) { pressed() }
+    }
+}
+
+/// A panel that stays where it is put: its shadow may lie over the menu bar, and macOS would push the whole window down for that.
+final class PillPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+/// The pill on the screen the agent works on. Its words let every click through; its Stop doesn't. It never takes the focus, and it is in no picture.
+final class Pill {
+    private let view = PillView(frame: .zero)
+    private lazy var stopView = StopView(view)
+    private var words: NSPanel?
+    private var stop: NSPanel?
+    private var display: CGDirectDisplayID?
+    private var card: CGRect?
+    private var points: [CGPoint] = []
+    private var until: TimeInterval = 0
+    private var ticks: Timer?
+    /// Whose name it shows, and the newest word about that: an older one changes nothing.
+    private var owner = 0
+    private var newest = 0
+    private(set) var shown = false
+    /// There is no place for it that is clear of the act that runs.
+    private var away = false
+
+    /// The two windows' numbers, for a picture to leave them out.
+    var numbers: [Int] { shown || (words?.isVisible ?? false) ? [words, stop].compactMap { $0?.windowNumber } : [] }
+
+    private func panel(_ content: NSView, letsThrough: Bool) -> NSPanel {
+        let panel = PillPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = "\(helperName): Stop"
+        panel.isFloatingPanel = true
+        // Over every app's windows, under the menu bar and what opens from it.
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.ignoresMouseEvents = letsThrough
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.contentView = content
+        return panel
+    }
+
+    private var screen: NSScreen? {
+        NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display } ?? NSScreen.screens.first
+    }
+
+    /// Puts both windows where they belong now; says whether they moved.
+    @discardableResult
+    private func place() -> Bool {
+        guard let words, let stop, let screen, let main = NSScreen.screens.first else { return false }
+        let bounds = CGRect(x: screen.frame.minX, y: main.frame.maxY - screen.frame.maxY, width: screen.frame.width, height: screen.frame.height)
+        let bar = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
+        guard let at = pillPlace(display: bounds, top: bar + (frontIsFullScreen() ? 60 : 8), size: view.pillSize, card: card, points: points) else {
+            away = true
+            stop.orderOut(nil)
+            words.orderOut(nil)
+            return false
+        }
+        defer {
+            if away {
+                away = false
+                words.orderFrontRegardless()
+                stop.orderFrontRegardless()
+            }
+        }
+        let whole = NSRect(x: at.minX - PillView.around, y: main.frame.maxY - at.maxY - PillView.around, width: view.sizeWithShadow.width, height: view.sizeWithShadow.height)
+        guard whole != words.frame else { return false }
+        view.setFrameSize(whole.size)
+        words.setFrame(whole, display: true)
+        let part = view.stopFrame
+        stop.setFrame(NSRect(x: whole.minX + part.minX, y: whole.minY + part.minY, width: part.width, height: part.height), display: true)
+        stopView.updateTrackingAreas()
+        return true
+    }
+
+    /// Who uses the screen now, or nobody.
+    func isNow(_ message: [String: Any]) -> [String: Any] {
+        let word = whole(message["number"]) ?? 0, owner = whole(message["owner"]) ?? 0
+        if word > 0, word <= newest { return ["applied": false] }
+        newest = word
+        let stopped = owner > 0 && owner <= stoppedActs.stoppedOwner
+        guard owner > 0, !stopped, let name = text(message["name"]), let seconds = number(message["seconds"]), seconds > 0 else {
+            hide()
+            return ["applied": owner == 0, "stopped": stopped]
+        }
+        self.owner = owner
+        let display = number(message["display"]).map { CGDirectDisplayID($0) }
+        show(PillWho(name: name, color: text(message["color"]) ?? PillWho().color, darkColor: text(message["darkColor"])), seconds: seconds, on: display, card: pillCard(message["card"]))
+        return ["applied": true, "windows": numbers]
+    }
+
+    private func show(_ who: PillWho, seconds: Double, on display: CGDirectDisplayID?, card: CGRect?) {
+        if words == nil {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            NSApplication.shared.finishLaunching()
+            words = panel(view, letsThrough: true)
+            stop = panel(stopView, letsThrough: false)
+            stopView.pressed = { [weak self] in self?.press() }
+        }
+        view.who = who
+        view.dark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        stopView.needsDisplay = true
+        self.card = card
+        if let display { self.display = display }
+        until = ProcessInfo.processInfo.systemUptime + seconds
+        place()
+        if ticks == nil {
+            let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(timer, forMode: .common)
+            ticks = timer
+        }
+        guard !shown else { return }
+        shown = true
+        for window in [words, stop].compactMap({ $0 }) {
+            window.alphaValue = 0
+            if !away { window.orderFrontRegardless() }
+        }
+        fade(to: 1)
+    }
+
+    /// The host's card opened or closed.
+    func cardIs(_ rect: CGRect?) {
+        card = rect
+        if shown { place() }
+    }
+
+    private func fade(to alpha: CGFloat, then: @escaping () -> Void = {}) {
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.18
+            words?.animator().alphaValue = alpha
+            stop?.animator().alphaValue = alpha
+        }, completionHandler: then)
+    }
+
+    func hide(atOnce: Bool = false) {
+        guard shown else { return }
+        shown = false
+        points = []
+        view.pointerOnStop = false
+        let away = { [weak self] in
+            guard let self, !self.shown else { return }
+            self.ticks?.invalidate()
+            self.ticks = nil
+            self.stop?.orderOut(nil)
+            self.words?.orderOut(nil)
+        }
+        // From here on nothing presses it any more, also while it fades.
+        stop?.orderOut(nil)
+        if atOnce { away() } else { fade(to: 0, then: away) }
+    }
+
+    /// The act is over: a pill that found no place is there again.
+    func back() {
+        guard shown, away else { return }
+        points = []
+        place()
+    }
+
+    /// An act is about to look up or press these places: the pill is off them, on the screen itself too, when this returns, or not there at all while it lasts.
+    func standClear(of points: [CGPoint]) {
+        guard shown else { return }
+        self.points = points
+        guard place(), !away, let stop, let main = NSScreen.screens.first else { return }
+        let wanted = CGPoint(x: stop.frame.minX, y: main.frame.maxY - stop.frame.maxY)
+        for _ in 0..<20 {
+            let record = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(stop.windowNumber)) as? [[String: Any]])?.first
+            if let now = record.flatMap({ cgBounds($0[kCGWindowBounds as String]) }), abs(now.minX - wanted.x) < 1, abs(now.minY - wanted.y) < 1 { return }
+            pump(0.01)
+        }
+    }
+
+    private func press() {
+        guard shown else { return }
+        stoppedActs.stoppedOwner = max(stoppedActs.stoppedOwner, owner)
+        hide(atOnce: true)
+        tell("stop_pressed", ["owner": owner])
+    }
+
+    /// Another client: nobody's sign, and its words count from the beginning.
+    func clear() {
+        hide(atOnce: true)
+        newest = 0
+        stoppedActs.clear()
+    }
+
+    private func tick() {
+        hearThePerson()
+        if shown, ProcessInfo.processInfo.systemUptime >= until { hide() }
+    }
+
+    /// The helper's main loop is a plain run loop, so while the pill is there what the window server sends is taken here. A request may begin inside of it;
+    /// that one's own waits (`pump`) come here again, so the Stop is heard during a long act too.
+    func hearThePerson() {
+        guard ticks != nil, Thread.isMainThread else { return }
+        while let event = NSApplication.shared.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
+            NSApplication.shared.sendEvent(event)
+        }
+    }
+}
+let pill = Pill()
+
+/// A card's place as the client says it, in the screen's own points.
+func pillCard(_ value: Any?) -> CGRect? {
+    guard let place = value as? [String: Any], let x = number(place["x"]), let y = number(place["y"]), let width = number(place["width"]), let height = number(place["height"]) else { return nil }
+    return CGRect(x: x, y: y, width: width, height: height)
+}
+
+/// All our signs including the attached pointers. The caller only needs
+/// this list for the display fallback, never for a single-window capture.
+@MainActor
+func signWindows() async throws -> [SCWindow] {
+    let numbers = pill.numbers + pointers.numbers
+    guard !numbers.isEmpty else { return [] }
+    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    return content.windows.filter { numbers.contains(Int($0.windowID)) }
+}
+
+/// OPENSKY_PILL_PICTURES=<folder>: the pill as it is drawn, at two pixels a point, with no window. The list on standard input says which:
+/// [{ file, name?, color?, darkColor?, dark?, pointer? }].
+func drawPillPictures(into folder: String) -> Bool {
+    guard let list = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [[String: Any]] else { return false }
+    for one in list {
+        let view = PillView(frame: .zero)
+        view.who = PillWho(name: one["name"] as? String ?? PillWho().name, color: one["color"] as? String ?? PillWho().color, darkColor: one["darkColor"] as? String)
+        view.dark = one["dark"] as? Bool ?? false
+        view.pointerOnStop = one["pointer"] as? Bool ?? false
+        let size = view.sizeWithShadow
+        view.setFrameSize(size)
+        guard let file = one["file"] as? String,
+              let picture = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2, bitsPerSample: 8, samplesPerPixel: 4,
+                  hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = { picture.size = size; return NSGraphicsContext(bitmapImageRep: picture) }() else { return false }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        view.draw(view.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = picture.representation(using: .png, properties: [:]) else { return false }
+        do { try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(file)) } catch { return false }
+    }
+    return true
+}
+
+// MARK: - Foreground mode: the person's own mouse and keyboard
+
+/// How long the person must have left the mouse and keyboard alone before foreground input is sent.
+let personQuietSeconds = 0.8
+/// Input this helper posts reaches the same counter as the person's; anything later than this is theirs.
+let ownInputMargin = 0.15
+var foregroundHeld: [(CGKeyCode, Bool)] = []
+
+/// Whether the last input on this Mac was the person's and is recent. `sinceAny` is seconds since any input,
+/// `sinceOwn` seconds since this helper last posted some.
+func personIsActive(sinceAny: Double, sinceOwn: Double) -> Bool {
+    sinceAny < personQuietSeconds && sinceAny < sinceOwn - ownInputMargin
+}
+
+func personIsActiveNow() -> Bool {
+    guard let any = CGEventType(rawValue: ~0) else { return false }
+    let sinceAny = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)
+    let sinceOwn = lastOwnInput < 0 ? .infinity : ProcessInfo.processInfo.systemUptime - lastOwnInput
+    return personIsActive(sinceAny: sinceAny, sinceOwn: sinceOwn)
+}
+
+/// The person may be working in the very app an act is for; then the act is not sent.
+func leaveAppToPerson(_ app: NSRunningApplication) throws {
+    if appIsFrontmost(app) && personIsActiveNow() { try fail("person_active", "The person is using this app") }
+    lastActHow = "background"
+    let front = NSWorkspace.shared.frontmostApplication
+    actBehind = front.flatMap { $0.processIdentifier == app.processIdentifier ? nil : ActBehind(pid: app.processIdentifier, front: $0) }
+}
+
+/// An act in an app that is not in front, and the app that has to stay there.
+struct ActBehind {
+    var pid: pid_t
+    var front: NSRunningApplication
+    var until = TimeInterval.infinity
+}
+var actBehind: ActBehind?
+
+/// Some apps come to the front by themselves when they are acted on; Safari does when a field of a page gets the focus. The
+/// window the person had in front goes back there, unless the person made the switch with a click or a Command key.
+func keepBehind(_ app: NSRunningApplication) {
+    guard let act = actBehind, app.processIdentifier == act.pid, ProcessInfo.processInfo.systemUptime < act.until, !act.front.isTerminated else { return }
+    func since(_ type: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type) }
+    if since(.leftMouseDown) < 0.6 || since(.flagsChanged) < 0.3 { return }
+    if act.until == .infinity { lastActHow = "brief" }
+    reactivatePrevious(act.front)
+    trace("keepBehind", "pid=\(act.pid)")
+}
+
+func postForeground(_ event: CGEvent?) {
+    event?.post(tap: .cghidEventTap)
+    noteOwnInput()
+}
+
+func rectDictionary(_ rect: CGRect) -> [String: Any] {
+    ["x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)]
+}
+
+func screenScale(_ id: CGDirectDisplayID) -> Double {
+    guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return 1 }
+    return Double(mode.pixelWidth) / Double(mode.width)
+}
+
+func screenStillThere(_ place: [String: Any]) -> Bool {
+    let id = CGDirectDisplayID(number(place["id"]) ?? 0)
+    let frame = CGDisplayBounds(id)
+    return CGDisplayIsActive(id) != 0 && number(place["x"]) == Double(frame.minX) && number(place["y"]) == Double(frame.minY)
+        && number(place["width"]) == Double(frame.width) && number(place["height"]) == Double(frame.height)
+        && (number(place["scale"]) ?? 1) == screenScale(id)
+}
+
+func screenInfo() -> [String: Any] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
+    let displays = ids.prefix(Int(count)).map { id -> [String: Any] in
+        var entry = rectDictionary(CGDisplayBounds(id))
+        entry["id"] = Int(id)
+        entry["scale"] = screenScale(id)
+        entry["main"] = CGDisplayIsMain(id) != 0
+        return entry
+    }
+    var info: [String: Any] = ["displays": displays, "front": NSNull()]
+    if let app = NSWorkspace.shared.frontmostApplication {
+        var front = publicApp(app)
+        if let window = focusedWindow(elementApp(app)), let frame = axFrame(window) { front["window"] = rectDictionary(frame) }
+        info["front"] = front
+    }
+    return info
+}
+
+/// The app that would get a click at this point.
+func appAt(_ point: CGPoint) -> NSRunningApplication? {
+    var hit: AXUIElement?
+    let wide = AXUIElementCreateSystemWide()
+    if AXUIElementCopyElementAtPosition(wide, Float(point.x), Float(point.y), &hit) == .success, let hit {
+        if elementPid(hit) != getpid(), let app = NSRunningApplication(processIdentifier: elementPid(hit)) { return app }
+    }
+    for record in cgWindowList() where cgOnScreen(record) && cgLayer(record) == 0 {
+        if pointers.numbers.contains(Int(cgWindowID(record))) { continue }
+        guard let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.contains(point) else { continue }
+        if let pid = record[kCGWindowOwnerPID as String] as? pid_t { return NSRunningApplication(processIdentifier: pid) }
+    }
+    return nil
+}
+
+/// What a picture of a whole display shows: everything on it but the windows with these numbers, which the host named as its own small window over
+/// the person's screen, and the pill's. A number no window has now is no window.
+func screenFilter(_ display: SCDisplay, _ content: SCShareableContent, leavingOut numbers: [Int]) -> SCContentFilter {
+    let out = Set(numbers + pill.numbers + pointers.numbers)
+    return SCContentFilter(display: display, excludingWindows: content.windows.filter { out.contains(Int($0.windowID)) })
+}
+
+func configureScreenPicture(_ config: SCStreamConfiguration, _ place: [String: Any]) {
+    let output = place["output"] as? [String: Any] ?? place
+    config.width = Int(number(output["width"]) ?? 0)
+    config.height = Int(number(output["height"]) ?? 0)
+    config.showsCursor = true
+    config.capturesAudio = false
+    if let area = place["area"] as? [String: Any] {
+        // ScreenCaptureKit takes points relative to this display, even on a display left of the main one.
+        config.sourceRect = CGRect(x: number(area["x"]) ?? 0, y: number(area["y"]) ?? 0,
+            width: number(area["width"]) ?? 0, height: number(area["height"]) ?? 0)
+        config.scalesToFit = true
+        config.preservesAspectRatio = false
+    }
+}
+
+@MainActor
+func screenPicture(_ message: [String: Any]) async -> [String: Any] {
+    pointers.beginPicture()
+    defer { pointers.endPicture() }
+    let place = message["display"] as? [String: Any] ?? [:]
+    let path = text(message["path"]) ?? defaultScreenshotPath()
+    let width = Int(number(place["width"]) ?? 0)
+    let height = Int(number(place["height"]) ?? 0)
+    do {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let id = CGDirectDisplayID(number(place["id"]) ?? 0)
+        guard let display = content.displays.first(where: { $0.displayID == id }), width > 0, height > 0 else {
+            return ["error": "That display is no longer there."]
+        }
+        let config = SCStreamConfiguration()
+        guard screenStillThere(place) else { return ["error": "Display changed. Look at the screen again."] }
+        configureScreenPicture(config, place)
+        let filter = screenFilter(display, content, leavingOut: (message["leaveOut"] as? [NSNumber] ?? []).map(\.intValue))
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        guard let data = jpegEncoded(image) else { return ["error": "Could not encode the picture of the screen."] }
+        try data.write(to: URL(fileURLWithPath: path))
+        return ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg", "area": place["area"] != nil]
+    } catch {
+        return ["error": captureFailure(error)]
+    }
+}
+
+func releaseForegroundKeys() {
+    for (code, _) in foregroundHeld.reversed() {
+        postForeground(CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: false))
+    }
+    foregroundHeld.removeAll()
+}
+
+func modifierCodes(_ flags: CGEventFlags) -> [(CGKeyCode, CGEventFlags)] {
+    [(55, .maskCommand), (56, .maskShift), (58, .maskAlternate), (59, .maskControl)].filter { flags.contains($0.1) }
+}
+
+/// Holds the modifiers (and keys) as a person does, runs `body`, and lets them go again.
+func holdingKeys(_ flags: CGEventFlags, _ codes: [CGKeyCode], _ body: () throws -> Void) rethrows {
+    var down = CGEventFlags()
+    defer { releaseForegroundKeys() }
+    for (code, flag) in modifierCodes(flags) {
+        if stoppedActs.now { return }
+        down.insert(flag)
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = down
+        foregroundHeld.append((code, true))
+        postForeground(event)
+    }
+    for code in codes {
+        if stoppedActs.now { return }
+        let event = CGEvent(keyboardEventSource: source(), virtualKey: code, keyDown: true)
+        event?.flags = flags
+        foregroundHeld.append((code, false))
+        postForeground(event)
+    }
+    try body()
+}
+
+func foregroundMouse(_ kind: CGEventType, _ point: CGPoint, _ button: CGMouseButton, _ flags: CGEventFlags = [], clicks: Int = 1) {
+    let event = CGEvent(mouseEventSource: source(), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
+    event?.flags = flags
+    event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+    postForeground(event)
+}
+
+func foregroundType(_ value: String) {
+    for character in value {
+        if stoppedActs.now { return }
+        let code: CGKeyCode? = character == "\n" || character == "\r" ? 36 : (character == "\t" ? 48 : nil)
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: source(), virtualKey: code ?? 0, keyDown: down)
+            if code == nil {
+                var units = Array(String(character).utf16)
+                event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+            }
+            postForeground(event)
+        }
+        pump(0.008)
+    }
+}
+
+/// Whether this key chord would put a character, or the clipboard, into the focused field.
+func writesText(_ flags: CGEventFlags, _ keys: [(String, Int?)]) -> Bool {
+    if flags.contains(.maskCommand) { return keys.contains { $0.0.lowercased() == "v" } }
+    if flags.contains(.maskControl) { return false }
+    return keys.contains { keyGlyph($0.0) != nil }
+}
+
+/// The programs that show macOS's own permission and password windows (src/app-rules.mjs holds the rule).
+let systemPromptBundles: Set<String> = ["com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "com.apple.LocalAuthentication.UIAgent", "com.apple.accessibility.universalAccessAuthWarn", "com.apple.coreservices.uiagent"]
+
+/// Whether such a window is on the screen. It can take the keys without its program being the one in front.
+func systemPromptShows() -> Bool {
+    cgWindowList().contains { record in
+        guard cgOnScreen(record), let pid = record[kCGWindowOwnerPID as String] as? pid_t,
+              let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.width > 60, bounds.height > 60 else { return false }
+        return systemPromptBundles.contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
+    }
+}
+
+/// What this program is called where the person sees it: the name the host gave it, its app's own, or OpenSky Helper.
+let helperName: String = {
+    let given = [ProcessInfo.processInfo.environment["OPENSKY_HELPER_NAME"], text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName")), text(Bundle.main.object(forInfoDictionaryKey: "CFBundleName"))]
+    return given.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty && $0.count <= 60 } ?? "OpenSky Helper"
+}()
+
+func screenInput(_ message: [String: Any]) throws {
+    if let display = message["display"] as? [String: Any], !screenStillThere(display) {
+        try fail("display_changed", "Display changed. Look at the screen again.")
+    }
+    guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
+    let kind = text(message["kind"]) ?? ""
+    let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
+    let onKeys = kind == "typeText" || kind == "pressKey"
+    if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    if onKeys && systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; nothing was typed.") }
+    if !onKeys { pill.standClear(of: kind == "drag" ? [point, CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)] : [point]) }
+    // The answer was given for the app that was there a moment ago.
+    let there = onKeys ? NSWorkspace.shared.frontmostApplication : appAt(point)
+    if let expected = text(message["expect"]), there.map(appIdentifier) != expected {
+        try fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
+    }
+    let (eventFlags, keys) = combo(from: message)
+    if kind == "typeText" || (kind == "pressKey" && writesText(eventFlags, keys)) {
+        let focused = there.flatMap(focusedBelongsToApp)
+        try refuseSecureField(focused)
+        if focused == nil && IsSecureEventInputEnabled() { try fail("secure_field", "A password field may have the focus") }
+    }
+    switch kind {
+    case "move":
+        foregroundMouse(.mouseMoved, point, .left)
+    case "click":
+        let (flags, codes) = try resolvedKeys(message)
+        let mapped = buttonKind(text(message["button"]) ?? "left")
+        let count = max(Int(number(message["count"]) ?? 1), 1)
+        let held = min(number(message["duration"]) ?? 0, 10)
+        foregroundMouse(.mouseMoved, point, .left)
+        pump(0.03)
+        holdingKeys(flags, codes) {
+            for click in 1...count where !stoppedActs.now {
+                foregroundMouse(mapped.1, point, mapped.0, flags, clicks: click)
+                hold(max(held, 0.02))
+                foregroundMouse(mapped.2, point, mapped.0, flags, clicks: click)
+                if click < count { pump(0.05) }
+            }
+        }
+    case "drag":
+        let end = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
+        foregroundMouse(.mouseMoved, point, .left)
+        hold(0.05)
+        dragSteps(point, end, steps: 16, edge: 0.1, interval: 0.012) { kind, at in
+            foregroundMouse(kind, at, .left)
+        }
+    case "scroll":
+        let direction = text(message["direction"]) ?? "down"
+        let vertical = direction == "up" || direction == "down"
+        let frame = there.flatMap { focusedWindow(elementApp($0)) }.flatMap(axFrame)
+        let span = Double(vertical ? frame?.height ?? 600 : frame?.width ?? 800) * 0.8
+        let pixels = Int32(max(1, min(((number(message["pages"]) ?? 1) * span).rounded(), 100_000)))
+        let signed = direction == "up" || direction == "left" ? pixels : -pixels
+        foregroundMouse(.mouseMoved, point, .left)
+        pump(0.03)
+        if stoppedActs.now { return }
+        let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: vertical ? signed : 0, wheel2: vertical ? 0 : signed, wheel3: 0)
+        event?.location = point
+        postForeground(event)
+    case "typeText":
+        foregroundType(text(message["text"]) ?? "")
+    case "pressKey":
+        let (flags, codes) = try resolvedKeys(message)
+        if codes.isEmpty {
+            for key in keys { foregroundType(keyGlyph(key.0) ?? key.0) }
+            return
+        }
+        holdingKeys(flags, codes) { hold(max(min(number(message["duration"]) ?? 0, 10), 0.02)) }
+    default:
+        try fail("unknown_command", "Unknown screen input \(kind)")
+    }
+}
+
+// MOSS asks on each operation. Notifications only invalidate previous reads
+// (including a lock and unlock between calls). The dictionary decides every time.
+private final class LoginChanges {
+    private let mutex = NSLock()
+    private var last: Bool?
+    private var stamp = UUID().uuidString
+    private var observers: [NSObjectProtocol] = []
+
+    init() {
+        for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            observers.append(DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name(name), object: nil, queue: nil
+            ) { [weak self] _ in _ = self?.observe(locked) })
+        }
+    }
+
+    func observe(_ locked: Bool) -> String {
+        mutex.lock(); defer { mutex.unlock() }
+        if last != locked { last = locked; stamp = UUID().uuidString }
+        return stamp
+    }
+}
+
+private let loginChanges = LoginChanges()
+private var lastLoginStamp: String?
+
+private func currentLogin() throws -> (locked: Bool, stamp: String) {
+    guard let info = CGSessionCopyCurrentDictionary() as? [String: Any],
+          (info["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue != false else {
+        try fail("no_session", "This Mac session is not on the screen. Nothing was done.")
+    }
+    let locked = (info["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+    let stamp = loginChanges.observe(locked)
+    if lastLoginStamp != stamp {
+        // A previous foreground claim (including its 30-second tail) has ended.
+        if locked || lastLoginStamp != nil { pill.hide(atOnce: true); pointers.clear() }
+        lastLoginStamp = stamp
+        publishedByPid.removeAll()
+        publishedWindowByPid.removeAll()
+        lastSheet.removeAll()
+        recentMenus.removeAll()
+        stagedWindow = nil
+        stagedCapture = nil
+        stageWindowPending = false
+        warmFrontRestore = false
+        preStreamMain = nil
+        earlyMinimized = nil
+        stageFetch = nil
+        captureWarm = nil
+        retireLiveCapture()
+    }
+    return (locked, stamp)
+}
+
+private func requireLogin(_ locked: Bool, _ stamp: String) throws {
+    let now = try currentLogin()
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
+    guard now.locked == locked, now.stamp == stamp else {
+        try fail("lock_changed", "The Mac's lock state changed. Read the app again before acting.")
+    }
+}
+
+// Only descend from the app's own menu bar. AXWindows/AXChildren on the
+// application itself can lead back to the application while locked.
+private func visitAppMenus(_ app: NSRunningApplication, path: [Int]? = nil,
+                           visit: ([Int], [String], Bool, AXUIElement) throws -> Void) rethrows {
+    guard let bar = axElement(elementApp(app), AX.menuBar), roleName(bar) == "AXMenuBar" else { return }
+    let deadline = Date().addingTimeInterval(3)
+    var left = 900
+    func walk(_ parent: AXUIElement, _ at: [Int], _ names: [String]) throws {
+        guard at.count < 12 else { return }
+        for (index, child) in children(parent).enumerated() {
+            guard left > 0, !stoppedActs.now, Date() < deadline else { return }
+            let next = at + [index]
+            if let path, !path.starts(with: next) { continue }
+            left -= 1
+            guard elementPid(child) == app.processIdentifier else { continue }
+            let role = roleName(child)
+            if role == "AXMenu" { try walk(child, next, names); continue }
+            guard role == "AXMenuBarItem" || role == "AXMenuItem" else { continue }
+            let name = axString(child, AX.title)
+            guard !name.isEmpty, !(role == "AXMenuBarItem" && name == "Apple") else { continue }
+            let labels = names + [name]
+            if role == "AXMenuItem" && children(child).isEmpty {
+                try visit(next, labels, boolAttr(child, AX.enabled) == true, child)
+            } else {
+                try walk(child, next, labels)
+            }
+        }
+    }
+    try walk(bar, [], [])
+}
+
+private func pressLockedMenu(_ message: [String: Any], _ stamp: String) throws -> [String: Any] {
+    guard let id = text(message["query"]), let pid = message["pid"] as? Int,
+          let app = firstRunning(where: { $0.processIdentifier == pid_t(pid) && appIdentifier($0) == id }),
+          let item = message["item"] as? [String: Any], let path = item["path"] as? [Int],
+          let names = item["names"] as? [String] else { try fail("menu_changed", "Read the app's menus again.") }
+    var pressed = false
+    try visitAppMenus(app, path: path) { at, labels, enabled, element in
+        guard enabled, at == path, labels == names else { return }
+        try leaveAppToPerson(app)
+        try requireLogin(true, stamp)
+        guard AXUIElementPerformAction(element, "AXPress" as CFString) == .success else {
+            try fail("menu_refused", "The app did not accept the menu press.")
+        }
+        pressed = true
+    }
+    guard pressed else { try fail("menu_changed", "The menu changed. Read the app's menus again.") }
+    return ["ok": true]
+}
+
+private func lockedWindow(_ pid: pid_t) -> [String: Any]? {
+    var largest: [String: Any]?
+    var area: CGFloat = 0
+    for row in cgWindowList() where cgLayer(row) == 0 && cgWindowID(row) != 0 {
+        guard (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              let frame = cgBounds(row[kCGWindowBounds as String]), frame.width * frame.height > area else { continue }
+        area = frame.width * frame.height
+        largest = row
+    }
+    return largest
+}
+
+// Some sleeping displays never answer. Don't await cancellation of a stuck
+// ScreenCaptureKit request. Only the caller, while still current, may write.
+@MainActor
+private func lockedPicture(_ pid: pid_t, _ wid: CGWindowID, _ stamp: String) async throws -> CapturedShot {
+    guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else {
+        try fail("display_asleep", "No window picture while the display is asleep. The app's menus are still available.")
+    }
+    let box = CapturedShot()
+    let task = Task { @MainActor in
+        defer { box.done = true }
+        guard let content = await prefetchShareableWindows(), !Task.isCancelled,
+              let window = content.windows.first(where: { $0.windowID == wid && $0.windowLayer == 0 && $0.owningApplication?.processID == pid }),
+              (try? requireLogin(true, stamp)) != nil else { return }
+        let w = Int(window.frame.width.rounded()), h = Int(window.frame.height.rounded())
+        guard let image = try? await captureConfigured(window, w, h, nil, false),
+              !Task.isCancelled, !imageIsBlank(image) else { return }
+        box.width = image.width
+        box.height = image.height
+        box.data = jpegEncoded(image)
+    }
+    defer { task.cancel() }
+    let deadline = Date().addingTimeInterval(5)
+    while !box.done && !stoppedActs.now && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+    try requireLogin(true, stamp)
+    guard box.done else { try fail("capture_timeout", "Window picture timed out. The display may be asleep. The app's menus are still available.") }
+    return box
+}
+
+@MainActor
+private func lockedAppState(_ message: [String: Any], _ stamp: String) async throws -> [String: Any] {
+    guard let query = text(message["query"]), let id = text(message["appId"]),
+          let known = identifyApp(query), known["id"] as? String == id,
+          message["pid"] == nil || known["pid"] as? Int == message["pid"] as? Int else {
+        try fail("app_changed", "The app changed. Read it again.")
+    }
+    let app = try resolve(query, launch: true, lockedStamp: stamp)
+    guard appIdentifier(app) == id, !backgroundBundles.contains(id) else { try fail("app_changed", "The app changed. Read it again.") }
+    let pid = app.processIdentifier
+    let start = Date()
+    var window = lockedWindow(pid)
+    while window == nil && known["isRunning"] as? Bool == false && Date().timeIntervalSince(start) < 4 {
+        try requireLogin(true, stamp)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        window = lockedWindow(pid)
+    }
+    try requireLogin(true, stamp)
+    var menus: [[String: Any]] = []
+    if message["pictureOnly"] as? Bool != true {
+        visitAppMenus(app) { path, names, enabled, _ in menus.append(["path": path, "names": names, "enabled": enabled]) }
+    }
+    var result: [String: Any] = ["app": publicApp(app), "stamp": stamp, "menus": menus, "title": window.map(cgWindowTitle) ?? ""]
+    try requireLogin(true, stamp)
+    if let file = text(message["path"]) {
+        guard let window else { try fail("no_window", "The app has no window to show. Its menus are still available.") }
+        let wid = cgWindowID(window)
+        let picture = try await lockedPicture(pid, wid, stamp)
+        guard let data = picture.data, !app.isTerminated,
+              (cgWindowRecord(wid)?[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else {
+            try fail("capture_failed", "Could not capture this app's window. The display may be asleep. The app's menus are still available.")
+        }
+        try data.write(to: URL(fileURLWithPath: file))
+        result["fileWritten"] = true
+        result["width"] = picture.width
+        result["height"] = picture.height
+    }
+    return result
+}
+
 @MainActor
 func handle(_ message: [String: Any]) async throws -> [String: Any] {
     let cmd = text(message["cmd"]) ?? ""
+    if stoppedActs.now { try fail("stopped", "The call was stopped.") }
+    if cmd == "app_lock" {
+        let state = try currentLogin()
+        return ["locked": state.locked, "stamp": state.stamp]
+    }
+    if cmd == "locked_app_state" || cmd == "locked_menu" {
+        let stamp = text(message["stamp"]) ?? ""
+        try requireLogin(true, stamp)
+        if cmd == "locked_menu" { return try pressLockedMenu(message, stamp) }
+        return try await lockedAppState(message, stamp)
+    }
+    if let stamp = text(message["openStamp"]) { try requireLogin(false, stamp) }
+    if message["query"] != nil { keepStagedWindow() }
     switch cmd {
+    case "pointer":
+        pointers.signal(message)
+        return [:]
+    case "pill":
+        return pill.isNow(message)
+    case "pill_card":
+        pill.cardIs(pillCard(message["card"]))
+        return [:]
     case "overlay":
         setOverlay(message["active"] as? Bool ?? false)
         return ["ok": true, "main": driverIsMainThread()]
@@ -6172,8 +8465,32 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let runningOnly = message["runningOnly"] as? Bool ?? true
         return ["apps": await listApps(runningOnly)]
     case "ensure_app":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let query = text(message["query"]) ?? ""
+        // An act on an app that was read and has quit since says so; it does not open it again.
+        if message["launch"] as? Bool == false, firstRunning(where: { match($0, query) }) == nil {
+            try fail("app_not_running", "\(applicationURL(query)?.deletingPathExtension().lastPathComponent ?? query) is not running, so nothing was done. Reading it again opens it.")
+        }
+        let app = try resolve(query, launch: true)
+        pointers.signal(message)
         return ["app": publicApp(app)]
+    case "identify_app":
+        return ["app": identifyApp(text(message["query"]) ?? "") ?? NSNull()]
+    case "app_icon":
+        return ["png": appIcon(text(message["query"]) ?? "") ?? NSNull()]
+    case "screen_info":
+        return screenInfo()
+    case "person_idle":
+        guard let any = CGEventType(rawValue: ~0) else { return ["seconds": NSNull()] }
+        return ["seconds": CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)]
+    case "screen_app_at":
+        let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
+        pill.standClear(of: [point])
+        return ["app": appAt(point).map(publicApp) ?? NSNull()]
+    case "screen_picture":
+        return await screenPicture(message)
+    case "screen_input":
+        try screenInput(message)
+        return ["ok": true]
     case "lookup_running":
         let query = text(message["query"]) ?? ""
         if let app = firstRunning(where: { match($0, query) }) {
@@ -6241,6 +8558,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         }
         let built = try buildTree(app)
         publishTree(built)
+        pointers.show(message, built.windowElement, built.snapshot["windowRef"])
         if requested && captureWarm == nil, let window = focusedWindow(elementApp(app)),
            let wid = axWindowID(window) {
             let listed: SCShareableContent?
@@ -6264,7 +8582,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                 trace("windowList", "ready=\(listed != nil)")
                 let wid = axWindowID(window)
                 if let listed, let wid, let scWindow = shareableWindow(listed, wid) {
-                    stagedCapture = StagedCapture(window: scWindow, element: window, wid: wid, at: Date())
+                    stagedCapture = StagedCapture(window: scWindow, element: window, pid: app.processIdentifier, wid: wid, at: Date())
                     trace("scWindow", "hit=1")
                 } else {
                     trace("scWindow", "hit=0")
@@ -6341,29 +8659,38 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let restoreShot = message["restore"] as? Bool != false
         let requested = text(message["path"]) ?? defaultScreenshotPath()
         let path = requested.hasSuffix(".png") ? String(requested.dropLast(4)) + ".jpeg" : requested
-        if let staged = stagedCapture, Date().timeIntervalSince(staged.at) < 2 {
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        let stagedCandidate = stagedCapture
+        stagedCapture = nil
+        if let staged = stagedCandidate, Date().timeIntervalSince(staged.at) < 2,
+           let current = attachedWindow(elementApp(app)), CFEqual(current, staged.element),
+           matchesStage(staged.pid, staged.wid, app.processIdentifier, axWindowID(current)),
+           staged.window.owningApplication?.processID == app.processIdentifier,
+           staged.window.windowID == staged.wid {
             let stagedWindow = staged.window
             let stagedElement = staged.element
             let stagedWid = staged.wid
-            stagedCapture = nil
             let axBox = axFrame(stagedElement)
+            let reference = windowReference(stagedElement, axBox ?? .zero, stagedWid)
+            pointers.show(message, stagedElement, reference)
             let fixed = lockShotSize(stagedWid, Int(axBox?.width.rounded() ?? 1), Int(axBox?.height.rounded() ?? 1))
             trace("handoff", "staged=1" + msSinceAddToStage())
             if let shot = await captureLiveWindow(stagedWindow, stagedElement, stagedWid, fixed) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
-                    return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+                    return pictureReply(path, shot.1, shot.2, reference)
                 } catch {
                     return screenshotError("Could not write the screenshot.", shot.1, shot.2)
                 }
             }
         }
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        if let window = focusedWindow(elementApp(app)), let wid = axWindowID(window) {
+        if let window = attachedWindow(elementApp(app)), let wid = axWindowID(window) {
             if restoreShot && windowIsParked(window) {
                 _ = restoreMinimizedWindow(window, false)
             }
             let axBox = axFrame(window)
+            let reference = windowReference(window, axBox ?? .zero, wid)
+            pointers.show(message, window, reference)
             let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
             trace("handoff", "fresh=1" + msSinceAddToStage())
             let listed = await takeStageWindows()
@@ -6371,7 +8698,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                let shot = await captureLiveWindow(scWindow, window, wid, fixed) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
-                    return ["path": path, "width": shot.1, "height": shot.2, "fileWritten": true, "mimeType": "image/jpeg"]
+                    return pictureReply(path, shot.1, shot.2, reference)
                 } catch {
                     return screenshotError("Could not write the screenshot.", shot.1, shot.2)
                 }
@@ -6385,67 +8712,87 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         }
         return ["ok": true]
     case "click":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try click(message, app, try ActionTree.forAction(app))
-        return ["ok": true]
+        let (app, tree, aimed) = try pointerTarget(message)
+        let address = try tree.pointerAddress()
+        // While typing, show the press only if the app actually took it
+        // through accessibility. The initial move can still start at once.
+        let deferPress = message["pointer"] != nil && typingPauseMs(address.pid) > 0
+        if !deferPress { pointers.show(aimed, address.element, aimed["windowRef"]) }
+        let changed = try click(aimed, app, tree)
+        if deferPress { pointers.show(aimed, address.element, aimed["windowRef"]) }
+        return changed ?? ["ok": true]
     case "drag":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        let pid = app.processIdentifier
-        let from = CGPoint(x: number(message["fromX"]) ?? 0, y: number(message["fromY"]) ?? 0)
-        let to = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
-        mouse(.leftMouseDown, from, .left, pid)
-        mouse(.leftMouseDragged, to, .left, pid)
-        mouse(.leftMouseUp, to, .left, pid)
-        return ["ok": true]
+        let (_, tree, aimed) = try pointerTarget(message)
+        let address = try tree.pointerAddress()
+        let from = CGPoint(x: number(aimed["fromX"]) ?? 0, y: number(aimed["fromY"]) ?? 0)
+        let to = CGPoint(x: number(aimed["toX"]) ?? 0, y: number(aimed["toY"]) ?? 0)
+        let changed = try lookingFor(aimed, address.element, to, page: tree.observedPage()) {
+            try beforeMouseDown(address)
+            let pointer = pointers.show(aimed, address.element, aimed["windowRef"])
+            dragInApp(from, to, address, pointer)
+        }
+        return changed ?? ["ok": true]
     case "scroll":
-        let app = try resolve(text(message["query"]) ?? "", launch: true)
-        let tree = try ActionTree.forAction(app)
+        let (app, tree, input) = try pointerTarget(message)
         let window = try tree.window
-        var point = CGPoint(x: number(message["x"]) ?? Double(window.midX), y: number(message["y"]) ?? Double(window.midY))
-        let direction = text(message["direction"]) ?? "down"
-        let pages = number(message["pages"]) ?? 1
-        if let rawIndex = number(message["elementIndex"]) {
+        var point = CGPoint(x: number(input["x"]) ?? Double(window.midX), y: number(input["y"]) ?? Double(window.midY))
+        let direction = text(input["direction"]) ?? "down"
+        let pages = number(input["pages"]) ?? 1
+        let elementWindow = try tree.pointerAddress().element
+        if input["elementIndex"] == nil { pointers.show(input, elementWindow, input["windowRef"], at: point) }
+        if let rawIndex = number(input["elementIndex"]) {
             let index = Int(rawIndex)
             // The index names the last read's element, resolved (and refused) like every
             // other action's index.
             do {
                 let element = try elementAt(tree, index)
                 point = visiblePoint(element, window, point)
+                pointers.show(input, elementWindow, input["windowRef"], at: point)
                 if let area = enclosingScrollArea(element) ?? (roleName(element) == "AXScrollArea" ? element : nil) {
                     if try scrollByAccessibility(tree, CGPoint(x: point.x, y: point.y), direction, pages) {
                         return ["ok": true]
                     }
                     if roleName(element) == "AXWebArea" || roleName(area) == "AXScrollArea" {
-                        var aimed = message
+                        var aimed = input
                         aimed["x"] = point.x
                         aimed["y"] = point.y
-                        try scrollWheel(aimed, app, tree)
+                        if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
+                            try scrollWheel(aimed, app, tree)
+                        }
                         return ["ok": true]
                     }
                 }
             }
         }
         if try scrollByAccessibility(tree, point, direction, pages) { return ["ok": true] }
-        try scrollWheel(message, app, tree)
+        if try !scrollWebPage(tree, point, direction, pages), try !scrollWebBriefly(app, tree, point, direction, pages) {
+            try scrollWheel(input, app, tree)
+        }
         return ["ok": true]
     case "type_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try typeText(message, app, try ActionTree.forAction(app))
+        try leaveAppToPerson(app)
+        try typeText(message, app, try editingTree(message, app))
         return ["ok": true]
     case "press_key":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
+        if message["pointer"] != nil { _ = try? editingTree(message, app) }
         try pressKey(message, app)
         return ["ok": true, "targeted": true]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try setValue(message, try ActionTree.forAction(app))
+        try leaveAppToPerson(app)
+        try setValue(message, try editingTree(message, app))
         return ["ok": true]
     case "select_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        return try selectText(message, try ActionTree.forAction(app))
+        try leaveAppToPerson(app)
+        return try selectText(message, try editingTree(message, app))
     case "secondary":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
-        try secondary(message, try ActionTree.forAction(app))
+        try leaveAppToPerson(app)
+        try secondary(message, try editingTree(message, app))
         return ["ok": true]
     case "clipboard_get":
         return clipboardGet()
@@ -6455,7 +8802,11 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "is_loading":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         return ["loading": cheapLoading(app)]
+    case "stop_act":
+        stoppedActs.forget((message["acts"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue })
+        return ["ok": true]
     case "release_keys":
+        releaseForegroundKeys()
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let pids = keyedPids
         keyedPids.removeAll()
@@ -6466,6 +8817,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
         }
         return ["ok": true]
+    case "typing_pause":
+        guard let pid = (message["pid"] as? NSNumber)?.int32Value, pid > 0 else { try fail("invalid_argument", "A target app is required.") }
+        return ["ms": typingPauseMs(pid)]
     case "cursor":
         let point = CGEvent(source: nil)?.location ?? .zero
         return ["X": Int(point.x), "Y": Int(point.y)]
@@ -6498,6 +8852,9 @@ func argumentValue(_ name: String) -> String? {
 func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Double = 0) async {
     // A client that just left has its held keys released first; this client's commands wait for it.
     if let release = releaseTask { await release.value }
+    // The main loop may have taken the disconnect between receiving this
+    // line and starting its task. Leave the departed client's signs down.
+    guard generation == clientGeneration else { return }
     let startedUptime = ProcessInfo.processInfo.systemUptime
     let overlappedAtStart = requestsInFlight > 0
     requestsInFlight += 1
@@ -6518,13 +8875,25 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     let handleStarted = spanNowNs()
     var result: [String: Any]? = nil
     var failure: [String: Any]? = nil
+    let asked = (message["id"] as? NSNumber)?.intValue
+    pointers.begin(message)
+    defer { pointers.finish(message) }
     do {
+        lastActHow = nil
+        stoppedActs.begin(asked, cmd == "screen_input" ? whole(message["owner"]) : nil)
         result = try await handle(message)
+        if let how = lastActHow { result?["how"] = how }
     } catch let error as DriverError {
         failure = ["code": error.code, "message": error.message]
+        if let typing = error.typing {
+            failure?["typingInFront"] = ["pid": Int(typing.pid), "ms": typing.ms]
+        }
     } catch {
         failure = ["code": "driver_error", "message": error.localizedDescription]
     }
+    stoppedActs.end(asked)
+    if cmd == "screen_input" { pill.back() }
+    if actBehind?.until == .infinity { actBehind?.until = ProcessInfo.processInfo.systemUptime + 1 }
     var timing: [String: Any]? = nil
     if timingReplies || traceCachedOn {
         let handleNs = spanNowNs() - handleStarted
@@ -6552,6 +8921,9 @@ for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTermin
     NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
         invalidateSpotlightCache()
     }
+}
+NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { note in
+    if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { keepBehind(app) }
 }
 NSWorkspace.shared.notificationCenter.addObserver(
     forName: NSWorkspace.didTerminateApplicationNotification,
@@ -6598,6 +8970,14 @@ if ProcessInfo.processInfo.environment["OPENSKY_SELF_TEST"] == "1" {
 
 if ProcessInfo.processInfo.environment["OPENSKY_FRAME_FILTER_TEST"] == "1" {
     exit(runFrameFilterSelfTest() ? 0 : 1)
+}
+
+if let folder = ProcessInfo.processInfo.environment["OPENSKY_PILL_PICTURES"] {
+    exit(drawPillPictures(into: folder) ? 0 : 1)
+}
+if let folder = ProcessInfo.processInfo.environment["OPENSKY_POINTER_PICTURES"] {
+    try pointerPictures(folder)
+    exit(0)
 }
 
 let mainLoop = CFRunLoopGetMain()
@@ -6662,6 +9042,7 @@ func armExitSignal(_ sig: Int32) -> DispatchSourceSignal {
 let exitSignals = [armExitSignal(SIGTERM), armExitSignal(SIGINT), armExitSignal(SIGHUP)]
 
 func dispatchLine(_ line: String) {
+    stoppedActs.note(line)
     let receivedUptime = ProcessInfo.processInfo.systemUptime
     CFRunLoopPerformBlock(mainLoop, mainMode) {
         // The generation is read here, on the main thread in arrival order, so a reply
@@ -6814,6 +9195,8 @@ if let path = socketPath {
             CFRunLoopPerformBlock(mainLoop, mainMode) {
                 clientGeneration += 1
                 outputFd = -1
+                pill.clear()
+                pointers.clear()
                 close(client)
                 releaseTask = Task { @MainActor in
                     _ = try? await handle(["cmd": "release_keys"])
@@ -6842,4 +9225,8 @@ if let path = socketPath {
     }
 }
 traceBoot("ready")
-CFRunLoopRun()
+// AppKit stops this loop now and then while it handles an event of the pill's; the helper goes on.
+while true {
+    CFRunLoopRun()
+    usleep(1_000)
+}

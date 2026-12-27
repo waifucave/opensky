@@ -1,15 +1,20 @@
 import { appendFileSync, existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { checkLogin, desktopOperation, lockedRefusal, menuText } from "./locked-apps.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
+import { AttachedPointer } from "./pointer.mjs";
+import { calls, refuseStopped } from "./call-context.mjs";
+import { ScreenView, sameDisplay } from "./screen-view.mjs";
 import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
 import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
-import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole } from "./tree.mjs";
+import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole, renderTreeRead } from "./tree.mjs";
 
 function traceJs(event) {
   if (process.env.OPENSKY_TRACE !== "1" && !process.env.OPENSKY_TRACE_FILE) return;
@@ -51,6 +56,43 @@ const DIRECTIONS = new Map([
   ["right", "right"], ["r", "right"],
 ]);
 
+const PERSON_WAIT_MS = 400;
+const PERSON_WAIT_TURNS = 8;
+const BACKGROUND_WAIT_MS = 15_000;
+
+// Only an unsent Mac mouse-down can ask for this. Wait outside the
+// driver so unrelated apps can proceed. A Stop cancels even a quiet-time
+// query whose reply hasn't arrived; only the original action can post.
+export async function waitForTyping({ error, deadline, signal, pause, now = () => performance.now() }) {
+  const { pid, ms } = error.details.typingInFront;
+  let timer, limit, abort;
+  const stopped = new Promise((_, reject) => {
+    abort = () => reject(new SkyError("stopped", "This call was stopped."));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+    limit = setTimeout(() => reject(error), Math.max(0, deadline - now()));
+  });
+  try {
+    let remaining = ms;
+    while (remaining > 0) {
+      await Promise.race([stopped, new Promise((resolve) => { timer = setTimeout(resolve, remaining); })]);
+      if (now() >= deadline) throw error;
+      remaining = await Promise.race([stopped, pause(pid)]);
+    }
+    if (now() >= deadline) throw error;
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(limit);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+function clipboardPayload(text, format) {
+  if (format === "md") return { text: markdownToPlain(text), format, markdown: text, html: preserveEdgeSpaces(markdownToHtml(text)) };
+  if (format === "html") return { text: htmlToPlain(text), format, html: preserveEdgeSpaces(text) };
+  return { text, format };
+}
+
 function required(value, name) {
   if (value == null || value === "") throw new SkyError("missing_argument", `${name} is required`);
   return value;
@@ -60,9 +102,16 @@ function menuRole(role) {
   return /menu/i.test(String(role ?? ""));
 }
 
+/** Another input that is part of the same act: it keeps whose it is, and the app it is for. */
+const keyOf = (act, key) => ({ kind: "pressKey", ...key, app: act.app, ...(act.owner == null ? {} : { owner: act.owner }) });
+
+/** The app took the text and made something else of it: what the field holds now, for the caller to read. */
+const madeOf = (done) => (typeof done?.holds === "string" ? { holds: done.holds } : undefined);
+
 export class Sky {
   constructor(backend, options = {}) {
     this.backend = backend;
+    this.pointer = new AttachedPointer(backend);
     this.target = backend.platform === "macos" ? "mac" : backend.platform;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -76,15 +125,29 @@ export class Sky {
     this.captureOrdinal = 0;
     this.usage = new Map();
     this.trees = new Map();
+    // A picture-only read can show a different window from the last numbered list.
+    this.pointWindows = new Map();
+    this.readWindows = new WeakMap();
     this.idTables = new Map();
     this.previousTextRead = new Map();
+    this.readApps = new Map();
+    this.lockedMenus = new Map();
+    this.needsFreshRead = new Set();
     this.captureFailures = 0;
     this.forceScreenshotError = options.forceScreenshotError ?? null;
     this.lastActionAt = new Map();
     this.clickedFocus = new Map();
+    // Per-target observations contain only driver tokens, never window pixels.
+    this.unanswered = new Map();
     this.clipboardDirty = null;
     this.heldKeys = [];
     this.turnEvents = [];
+    this.acting = new Set();
+    this.screenViews = new Map();
+    /** The display the last picture or reading of the screen was of, by the driver's id. */
+    this.screenDisplay = undefined;
+    /** Set where the host wants the sign: takes the person's keyboard for the call that runs, on this display, and returns `{ owner, release }` (cua.mjs). */
+    this.takeKeyboard = null;
   }
 
   setPolicyHook(hook) {
@@ -109,14 +172,21 @@ export class Sky {
     return path.join(this.captureRoot, String(this.captureOrdinal));
   }
 
-  resetSession() {
+  resetSession(session = this.currentCallMeta?.["moss/session"]) {
+    this.pointer.end();
+    this.lockedMenus.clear();
+    this.needsFreshRead.clear();
     this.trees.clear();
+    this.pointWindows.clear();
     this.idTables.clear();
     this.previousTextRead.clear();
     this.lastActionAt.clear();
     this.clickedFocus?.clear();
+    this.unanswered?.clear();
     this.clipboardDirty = null;
     this.heldKeys = [];
+    this.screenViews.get(session ?? null)?.clear("runtime reset");
+    this.screenTree = null;
   }
 
   remembersApp(query) {
@@ -126,6 +196,50 @@ export class Sky {
     const folded = needle.toLowerCase();
     if (cached.id === needle || cached.path === needle || String(cached.displayName ?? "").toLowerCase() === folded) return cached;
     return null;
+  }
+
+  // Only a change of login state invalidates the session's ordinary app and
+  // screen targets. Keep the high-water marks so an old number cannot be reused.
+  observeLogin(stamp) {
+    if (this.loginStamp === stamp) return;
+    this.loginStamp = stamp;
+    for (const id of this.readApps.keys()) this.needsFreshRead.add(id);
+    this.resolvedApp = null;
+    this.screenDisplay = undefined;
+    this.trees.clear();
+    this.pointWindows.clear();
+    this.previousTextRead.clear();
+    this.clickedFocus.clear();
+    this.unanswered.clear();
+    this.lastActionAt.clear();
+    this.lockedMenus.clear();
+    for (const table of this.idTables.values()) table.byKey.clear();
+    this.endScreen(this.currentCallMeta?.["moss/session"] ?? null, "lock changed");
+  }
+
+  async #lockedState(query, capture, pictureOnly = false) {
+    const op = desktopOperation();
+    if (!op?.app) throw lockedRefusal();
+    await checkLogin(this);
+    if (!pictureOnly) this.lockedMenus.delete(op.app.id);
+    let file;
+    if (capture) {
+      const dir = this.#captureDir({ count: !pictureOnly });
+      await mkdir(dir, { recursive: true });
+      file = path.join(dir, `Window ${randomUUID()}.jpeg`);
+    }
+    this.refuseStopped();
+    // This read can launch an app. Stop must reach its request in the driver.
+    const result = await this.#track(this.backend.lockedState(query, op.app, op.stamp, file, pictureOnly));
+    await checkLogin(this);
+    const app = result.app;
+    if (result.stamp !== op.stamp || app?.id !== op.app.id || (op.app.pid && op.app.pid !== app.pid)) throw windowChanged();
+    this.lastResolvedAppId = this.touchAppId = app.id;
+    this.readApps.set(app.id, { id: app.id, path: app.path, displayName: app.displayName });
+    this.#noteUse(app.id);
+    const screenshot = { url: file && result.fileWritten ? pathToFileURL(file).href : null, width: result.width, height: result.height, error: result.error };
+    if (pictureOnly) return screenshot;
+    return { app: app.path || app.id, screenshot, text: menuText(this, result, Boolean(screenshot.url), this.#idTable(app.id)) };
   }
 
   // The name cache is a snapshot. After quit it still says isRunning, so ask the driver
@@ -177,9 +291,24 @@ export class Sky {
       return found;
     }
     if (needle.startsWith("/") || /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(needle)) {
-      return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false };
+      return { id: needle, displayName: needle, path: needle.startsWith("/") ? needle : "", isRunning: false, guessed: true };
     }
     return null;
+  }
+
+  // The one installed or running app a name, path or identifier means, without opening it; null when there is none.
+  async identifyApp(query) {
+    if (typeof this.backend.identifyApp === "function") {
+      const app = await this.backend.identifyApp(query);
+      return app?.id ? app : null;
+    }
+    const found = await this.lookupApp(query);
+    return found && !found.guessed ? found : null;
+  }
+
+  // An app's own icon as a small PNG in base64, or null where the system gives none.
+  async appIcon(id) {
+    return typeof this.backend.appIcon === "function" ? (await this.backend.appIcon(id)) || null : null;
   }
 
   async setOverlay(active) {
@@ -211,6 +340,8 @@ export class Sky {
   async get_app_state(args) {
     const query = required(args?.app, "app");
     const capture = args?.capture !== false;
+    if (desktopOperation()?.locked) return this.#lockedState(query, capture);
+    if (desktopOperation()) await checkLogin(this);
     const macos = this.backend.platform === "macos" && this.backend.restoreMinimized;
     // A state read with capture:false (getApp / getAXState) walks the tree, then unparks.
     // The walk is recorded before any capture stream, so a minimized getAXState keeps the
@@ -218,13 +349,14 @@ export class Sky {
     // and, after the unpark, wait for a frame that shows the window has moved.
     // Front-app getApp still warms after the unpark. Plain get_app_state does not unpark.
     const restoreTail = args?.capture === false ? (args?.hold === true ? "auto" : "list") : "";
-    let app = this.remembersApp(query);
-    if (!app || app.isRunning === false) {
+    let app = await this.forgetIfQuit(query);
+    if (!app) {
       app = await this.backend.ensureApp(query, { background: true });
     }
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
+    this.readApps.set(app.id, { id: app.id, path: app.path, displayName: app.displayName });
     await this.#settle(app.id);
     // Only this restoring read omits the focus line, and only when AXMain was false
     // before the restore. A later getAXState keeps the line. getScreenshot does not
@@ -273,10 +405,14 @@ export class Sky {
         deferFocus = omitFocus;
       }
     }
-    const previous = this.previousTextRead.get(app.id);
-    const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus };
+    this.refuseStopped();
+    const last = this.previousTextRead.get(app.id);
+    const old = last?.snapshot?.windowRef;
+    const previous = old && (!raw.windowRef || !sameWindow(old, raw.windowRef)) ? null : last;
+    if (raw.windowRef) this.pointWindows.set(app.id, raw.windowRef);
+    const treeOptions = { showBounds: Boolean(args?.showBounds), omitFocus: deferFocus, offset: args?.offset };
     const shelved = raw.minimized || raw.parked;
-    if (deferFocus && previous?.snapshot && !args?.disableDiff) {
+    if (deferFocus && previous?.snapshot && !args?.disableDiff && args?.offset === undefined) {
       const rendered = diffTrees(
         { ...previous.snapshot, focusedIndex: null },
         { ...previous.snapshot, focusedIndex: null },
@@ -284,22 +420,12 @@ export class Sky {
       );
       return this.#stateFrom(app, previous.snapshot, rendered, args, previous.fullText, Boolean(previous.read), shotAhead);
     }
-    const forceFull = previous ? !previous.read : false;
     const snapshot = assignStableIds(raw, this.#idTable(app.id));
     if (!deferFocus && !Number.isInteger(snapshot.focusedIndex) && Number.isInteger(previous?.snapshot?.focusedIndex)) {
       snapshot.focusedIndex = previous.snapshot.focusedIndex;
     }
     this.trees.set(app.id, snapshot);
-    const full = formatTree(snapshot, treeOptions);
-    const same = Boolean(previous?.fullText) && normalizeTree(previous.fullText) === normalizeTree(full);
-    let rendered;
-    if (!previous || args?.disableDiff || forceFull) {
-      rendered = { kind: "full", text: full };
-    } else if (same) {
-      rendered = diffTrees(snapshot, snapshot, treeOptions);
-    } else {
-      rendered = diffTrees(previous.snapshot, snapshot, treeOptions);
-    }
+    const { rendered, full, same } = renderTreeRead(previous, snapshot, { ...treeOptions, disableDiff: args?.disableDiff });
     return this.#stateFrom(app, snapshot, rendered, args, full, Boolean(previous?.read) && same, shotAhead);
   }
 
@@ -314,6 +440,9 @@ export class Sky {
       app: app.path || app.id,
       screenshot,
     };
+    if (desktopOperation()) await checkLogin(this);
+    if (snapshot.windowRef) this.readWindows.set(state, snapshot.windowRef);
+    this.checkPicture(state, screenshot);
     let read = Boolean(initialRead);
     Object.defineProperty(state, "text", {
       enumerable: true,
@@ -322,6 +451,8 @@ export class Sky {
         return rendered.text;
       },
     });
+    const last = this.previousTextRead.get(app.id);
+    if (last && last.fullText !== fullText) this.unanswered.delete(app.id);
     this.previousTextRead.set(app.id, {
       snapshot,
       fullText: fullText ?? rendered.text,
@@ -330,12 +461,22 @@ export class Sky {
       },
     });
     this.#noteUse(app.id);
+    this.needsFreshRead.delete(app.id);
     return state;
   }
 
-  async click(args) {
-    const app = await this.#app(args?.app);
-    await this.backend.unminimize?.(app);
+  async click(args, { look = true } = {}) {
+    const op = desktopOperation();
+    if (op?.locked) {
+      const menu = op.menu;
+      if (!menu || this.lockedMenus.get(op.app.id)?.get(args.element_index) !== menu) throw lockedRefusal();
+      await this.#guard("click", args);
+      this.lockedMenus.delete(op.app.id);
+      await this.#unlessPerson(() => this.backend.pressLockedMenu(op.app.id, menu));
+      return;
+    }
+    const app = await this.#app(args?.app, true);
+    if (!app.windowRef) await this.backend.unminimize?.(app);
     await this.#guard("click", args);
     const button = args.mouse_button ?? "left";
     if (!BUTTONS.has(button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${button}`);
@@ -345,9 +486,12 @@ export class Sky {
     }
     const node = args.element_index == null ? null : this.#node(app, args.element_index);
     const accessibilityOnly = node != null && (menuRole(node.role) || !this.#insideWindow(app, node));
-    const point = accessibilityOnly ? { screenX: 0, screenY: 0 } : this.#point(app, args, true);
-    await this.backend.click({
+    const point = accessibilityOnly ? { screenX: 0, screenY: 0, windowRef: app.windowRef } : this.#point(app, args, true);
+    const target = this.#observation(app, point.windowRef, look,
+      ["click", point.x, point.y, args.element_index, button, count, args.key, args.duration]);
+    const seen = await this.#unlessPerson(() => this.backend.click({
       app,
+      windowRef: point.windowRef,
       x: point.screenX,
       y: point.screenY,
       button,
@@ -356,24 +500,49 @@ export class Sky {
       accessibilityOnly,
       key: args.key ? (this.target === "mac" ? args.key : toXdotoolCombo(args.key)) : undefined,
       duration: durationSeconds(args.duration),
-    });
+      look: target.look,
+      quiet: target.quiet,
+    }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
+    if (look) return this.#answered(app, target.key, seen);
   }
 
-  async drag(args) {
-    const app = await this.#app(args?.app);
+  async drag(args, { look = true } = {}) {
+    const app = await this.#app(args?.app, true);
     await this.#guard("drag", args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
-    await this.backend.drag({
+    const target = this.#observation(app, from.windowRef, look, ["drag", from.x, from.y, to.x, to.y]);
+    const seen = await this.#unlessPerson(() => this.backend.drag({
       app,
+      windowRef: from.windowRef,
       fromX: from.screenX,
       fromY: from.screenY,
       toX: to.screenX,
       toY: to.screenY,
-    });
+      look: target.look,
+      quiet: target.quiet,
+    }));
     this.#markAction(app.id);
+    if (look) return this.#answered(app, target.key, seen);
+  }
+
+  #observation(app, ref, look, action) {
+    if (!look) return { look: false };
+    const key = JSON.stringify([ref?.pid, ref?.id, ref?.sheet, ref?.width, ref?.height, ...action]);
+    const known = this.unanswered.get(app.id);
+    return { key, look: !known?.has(key), quiet: known?.get(key) };
+  }
+
+  #answered(app, key, seen) {
+    if (seen?.changed === true || seen?.repainted) this.unanswered.delete(app.id);
+    if (seen?.changed !== false) return undefined;
+    const known = this.unanswered.get(app.id) ?? new Map();
+    known.set(key, seen.quiet);
+    if (known.size > 64) known.delete(known.keys().next().value);
+    this.unanswered.set(app.id, known);
+    return { changed: false };
   }
 
   async paste(args) {
@@ -384,26 +553,28 @@ export class Sky {
       throw new SkyError("invalid_argument", "format must be text, md, or html");
     }
     required(args.text, "text");
-    const saved = await this.backend.clipboardGet();
-    this.clipboardDirty = saved;
-    const payload = { text: args.text, format };
-    if (format === "md") {
-      payload.markdown = args.text;
-      payload.html = preserveEdgeSpaces(markdownToHtml(args.text));
-      payload.text = markdownToPlain(args.text);
-    } else if (format === "html") {
-      payload.html = preserveEdgeSpaces(args.text);
-      payload.text = htmlToPlain(args.text);
-    }
-    try {
-      await this.backend.clipboardSet(payload);
+    let done;
+    await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
-      await this.backend.pressKey({ app, key: combo, duration: 0 });
+      done = await this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys }));
+    }));
+    this.#markAction(app.id);
+    return madeOf(done);
+  }
+
+  async #withClipboard(text, format, paste) {
+    this.refuseStopped();
+    const saved = await this.backend.clipboardGet();
+    this.refuseStopped();
+    this.clipboardDirty = saved;
+    try {
+      await this.backend.clipboardSet(clipboardPayload(text, format), { initial: true });
+      this.refuseStopped();
+      await paste();
     } finally {
       await this.backend.clipboardSet(saved);
       this.clipboardDirty = null;
     }
-    this.#markAction(app.id);
   }
 
   async perform_secondary_action(args) {
@@ -420,7 +591,7 @@ export class Sky {
         { actions: available },
       );
     }
-    await this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted });
+    await this.#unlessPerson(() => this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted }));
     this.#markAction(app.id);
   }
 
@@ -432,16 +603,18 @@ export class Sky {
     toMacCombo(this.target === "mac" ? raw : key);
     const duration = durationSeconds(args.duration);
     this.heldKeys.push({ app: app.id, key });
+    let done;
     try {
-      await this.backend.pressKey({ app, key, duration });
+      done = await this.#typing((keys) => this.backend.pressKey({ app, key, duration, keys }));
     } finally {
       this.heldKeys = this.heldKeys.filter((item) => item.key !== key || item.app !== app.id);
     }
     this.#markAction(app.id);
+    return madeOf(done);
   }
 
   async scroll(args) {
-    const app = await this.#app(args?.app);
+    const app = await this.#app(args?.app, true);
     await this.#guard("scroll", args);
     const direction = DIRECTIONS.get(args?.direction);
     if (!direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
@@ -453,15 +626,16 @@ export class Sky {
       ? (node?.bounds?.height || app.window?.height || 400)
       : (node?.bounds?.width || app.window?.width || 400);
     const clicks = Math.max(1, Math.round((pages * span) / 100));
-    await this.backend.scroll({
+    await this.#unlessPerson(() => this.backend.scroll({
       app,
+      windowRef: point.windowRef,
       x: point.screenX,
       y: point.screenY,
       direction,
       clicks,
       pages,
       elementIndex: node == null ? undefined : driverIndex(node),
-    });
+    }));
     this.#markAction(app.id);
   }
 
@@ -474,14 +648,14 @@ export class Sky {
     if (!["text", "cursor_before", "cursor_after"].includes(selectionType)) {
       throw new SkyError("invalid_argument", "selection_type must be text, cursor_before, or cursor_after");
     }
-    const selected = await this.backend.selectText({
+    const selected = await this.#unlessPerson(() => this.backend.selectText({
       app,
       elementIndex: driverIndex(node),
       text,
       prefix: args.prefix,
       suffix: args.suffix,
       selectionType,
-    });
+    }));
     this.#markAction(app.id);
     if (!selected) return null;
     return { caret: selected.caret, end: selected.end, start: selected.start };
@@ -492,21 +666,308 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
-    await this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value) });
+    const done = await this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys }));
     this.#markAction(app.id);
+    return madeOf(done);
   }
 
   async type_text(args) {
     const app = await this.#app(args?.app);
     await this.#guard("type_text", args);
     if (typeof args.text !== "string") throw new SkyError("missing_argument", "text is required");
-    await this.backend.typeText({ app, text: args.text });
+    const done = await this.#typing((keys) => this.backend.typeText({ app, text: args.text, keys }));
     this.#markAction(app.id);
+    return madeOf(done);
   }
 
-  async turnEnded(payload = {}) {
+  // Foreground mode. Keep only picture geometry, never pixels.
+  screenView(session = this.currentCallMeta?.["moss/session"]) {
+    const key = typeof session === "string" && session ? session : null;
+    if (!this.screenViews.has(key)) this.screenViews.set(key, new ScreenView());
+    return this.screenViews.get(key);
+  }
+
+  endScreen(session, reason = "screen use ended") {
+    this.pointer.end(reason === "screen use ended" ? "done" : "hide");
+    const view = this.screenViews.get(session);
+    if (!view) return;
+    view.end(reason);
+    if (!view.notice) this.screenViews.delete(session);
+    if (view === this.screenTree?.view) this.screenTree = null;
+  }
+
+  async screenFront() {
+    return (await this.backend.screenInfo()).front ?? null;
+  }
+
+  #display(info, wanted) {
+    const displays = info.displays ?? [];
+    if (wanted != null) {
+      const found = displays[wanted];
+      if (!Number.isInteger(wanted) || !found) throw new SkyError("invalid_argument", `There is no display ${wanted}; there are ${displays.length}, counted from 0`);
+      return found;
+    }
+    const window = info.front?.window;
+    const holds = (display) => window && window.x + window.width / 2 >= display.x && window.x + window.width / 2 < display.x + display.width
+      && window.y + window.height / 2 >= display.y && window.y + window.height / 2 < display.y + display.height;
+    return displays.find(holds) ?? displays.find((display) => display.main) ?? displays[0];
+  }
+
+  async screen_state(front, view = this.screenView(), offset) {
+    const info = await this.backend.screenInfo();
+    if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
+    const display = this.#display(info);
+    if (!display) throw new SkyError("no_display", "There is no display to work on.");
+    this.screenDisplay = display.id;
+    view.state(info.displays, display);
+    this.screenTree = null;
+    const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.`];
+    if (!info.front) return { text: `${lines[0]} No app is in front.` };
+    lines.push(`In front: ${info.front.displayName} (${info.front.id}).`);
+    let raw = null;
+    try {
+      raw = await this.backend.tree(info.front);
+    } catch (error) {
+      lines.push(`Its window could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (raw) {
+      const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
+      this.screenTree = { appId: info.front.id, snapshot, view, display: display.id };
+      lines.push(formatTree(snapshot, { screen: true, offset }));
+    }
+    return { text: lines.join("\n") };
+  }
+
+  async screen_picture(options = {}, view = this.screenView()) {
+    const revision = view.revision;
+    const info = await this.backend.screenInfo();
+    this.refuseStopped();
+    if (revision !== view.revision) throw new SkyError("screen_changed", "The view changed. Look again.");
+    view.checkLayout(info.displays);
+    const fallback = this.#display(info, options.display);
+    if (!fallback) throw new SkyError("no_display", "There is no display to work on.");
+    const plan = view.plan(info.displays, fallback, options);
+    const display = plan.source;
+    this.screenDisplay = display.id;
+    const shotDir = this.#captureDir();
+    await mkdir(shotDir, { recursive: true });
+    const ext = this.target === "mac" ? "jpeg" : "png";
+    const file = path.join(shotDir, `Screen ${screenshotStamp(this.now())} ${this.now()}.${ext}`);
+    const image = await this.backend.screenPicture({ display, path: file, leaveOut: options.leaveOut ?? [] });
+    if (image?.error) return { url: null, error: image.error };
+    if (image?.bytes) await writeFile(file, image.bytes);
+    return {
+      url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height,
+      ...(Array.isArray(image.sign) ? { sign: image.sign } : {}),
+      publish: () => { this.refuseStopped(); return plan.publish(image); },
+    };
+  }
+
+  #screenPoint(target, view) {
+    if (Number.isInteger(target)) {
+      const tree = this.screenTree;
+      if (!tree || tree.view !== view) throw new SkyError("missing_argument", "Read the screen with cua.screen.getState() before using element numbers");
+      const node = findNode(tree.snapshot, target);
+      if (!node) throw new SkyError("element_not_found", `No element_index ${target} in the latest tree for the screen`);
+      const window = tree.snapshot.window;
+      return {
+        x: window.screenX + node.bounds.x + Math.floor(node.bounds.width / 2),
+        y: window.screenY + node.bounds.y + Math.floor(node.bounds.height / 2),
+        appId: tree.appId,
+      };
+    }
+    if (!Array.isArray(target) || !Number.isFinite(target[0]) || !Number.isFinite(target[1])) {
+      throw new SkyError("invalid_argument", "A target on the screen is an element number or a point [x, y]");
+    }
+    return view.point(target);
+  }
+
+  // Works out an act and the app it lands in, before anything is asked or sent.
+  async screenAct(method, payload) {
+    const act = { kind: method };
+    let endElementApp;
+    const view = this.screenView();
+    const frames = [];
+    const point = (target) => {
+      const at = this.#screenPoint(target, view);
+      if (at.frame) frames.push(at.frame);
+      return at;
+    };
+    if (method === "click" || method === "move" || method === "scroll") {
+      const at = point(payload.target);
+      act.x = at.x;
+      act.y = at.y;
+      if (at.appId) act.elementApp = at.appId;
+    }
+    if (method === "click") {
+      act.button = payload.mouseButton ?? "left";
+      act.count = payload.clickCount ?? 1;
+      if (!BUTTONS.has(act.button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${act.button}`);
+      if (!Number.isInteger(act.count) || act.count < 1 || act.count > 10) throw new SkyError("invalid_argument", "clickCount must be an integer from 1 to 10");
+      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+      if (payload.key) act.modifiers = payload.key;
+    } else if (method === "drag") {
+      const from = point(payload.from);
+      const to = point(payload.to);
+      if (from.appId) act.elementApp = from.appId;
+      endElementApp = to.appId;
+      Object.assign(act, { x: from.x, y: from.y, toX: to.x, toY: to.y });
+    } else if (method === "scroll") {
+      act.direction = DIRECTIONS.get(payload.direction);
+      act.pages = payload.pages == null ? 1 : Number(payload.pages);
+      if (!act.direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
+      if (!Number.isFinite(act.pages) || act.pages <= 0) throw new SkyError("invalid_argument", "pages must be a positive number");
+    } else if (method === "typeText" || method === "paste") {
+      if (typeof payload.text !== "string" || !payload.text) throw new SkyError("missing_argument", "text is required");
+      act.text = payload.text;
+      if (method === "paste") {
+        act.format = payload.format;
+        if (!["text", "md", "html"].includes(act.format)) throw new SkyError("invalid_argument", "format must be text, md, or html");
+      }
+    } else if (method === "pressKey") {
+      act.key = this.target === "mac" ? required(payload.key, "key") : normalizeKeySpec(required(payload.key, "key"));
+      toMacCombo(act.key);
+      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+    }
+    const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
+    const places = onKeys ? [] : [[act.x, act.y], ...(method === "drag" ? [[act.toX, act.toY]] : [])];
+    if (frames.length) {
+      act.display = frames[0].display;
+      if (frames.length === 2 && !sameDisplay(frames[1].display, act.display)) {
+        Object.defineProperty(act, "spansDisplays", { value: true });
+      }
+      Object.defineProperty(act, "checkView", { value: () => frames.forEach((frame) => view.check(frame)) });
+    }
+    // Keys go to the app in front, on the display it is on.
+    const info = onKeys ? await this.backend.screenInfo() : null;
+    act.app = onKeys ? info.front ?? null : await this.backend.screenAppAt({ x: act.x, y: act.y });
+    const shownOn = onKeys ? this.#display(info)?.id : frames[0]?.display.id ?? this.screenTree?.display;
+    Object.defineProperty(act, "shownOn", { value: shownOn });
+    // (What covers it is said with it, and where: the host's own small window can step aside.)
+    const uncovered = (element, there) => {
+      if (element && there?.id !== element) throw new SkyError("front_changed", "Something else covers that element now. Nothing was done; read the screen again.", { covered: there, places });
+    };
+    uncovered(act.elementApp, act.app);
+    // Every app the act touches, for the rules about particular apps.
+    const landsIn = [act.app];
+    if (method === "drag") {
+      const end = await this.backend.screenAppAt({ x: act.toX, y: act.toY });
+      uncovered(endElementApp, end);
+      landsIn.push(end);
+    }
+    // The driver checks the start by itself, where an app is there. A drag can cross apps, a point can lie on the bare desktop, and what is there can change
+    // while waiting for the person.
+    if (places.length === 2 || (places.length === 1 && !act.app)) {
+      const ids = landsIn.map((app) => app?.id);
+      Object.defineProperty(act, "checkPlaces", { value: async () => {
+        for (const [index, [x, y]] of places.entries()) {
+          if ((await this.backend.screenAppAt({ x, y }))?.id === ids[index]) continue;
+          throw new SkyError("front_changed", places.length === 2 ? "The app at one end of the drag changed. Nothing was done. Look at the screen again." : "Another app is there now. Nothing was done; look at the screen again.");
+        }
+      } });
+    }
+    // A drag into another app touches both, so neither app's own answer is enough.
+    if (landsIn.length === 2 && landsIn[1]?.id !== act.app?.id) act.app = null;
+    // Kept off the act itself, which is what the driver is sent.
+    Object.defineProperty(act, "landsIn", { value: landsIn.filter(Boolean), enumerable: false });
+    return act;
+  }
+
+  // Sends an act with the person's own mouse and keyboard. The person comes first: while they are using them the
+  // act waits a little and then gives up, with nothing done.
+  async screen_input(act) {
+    const send = async () => {
+      if (act.checkPlaces) {
+        await act.checkPlaces();
+        this.refuseStopped();
+      }
+      if (act.spansDisplays) {
+        const info = await this.backend.screenInfo();
+        this.refuseStopped();
+        this.screenView().checkLayout(info.displays);
+      }
+      act.checkView?.();
+      if (act.kind !== "paste") return this.backend.screenInput(act);
+      return this.#withClipboard(act.text, act.format, () =>
+        this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0 })));
+    };
+    await this.#unlessPerson(send);
+    this.screenTree = null;
+  }
+
+  // Text and keys for an attached app. Where the app takes them in no other way it has to come forward and be typed into with the person's keyboard: the
+  // driver says so with nothing in the field changed (`needs_screen`), and does it once the screen is this session's, under its name, for as long as that
+  // lasts. What it tried in the background isn't tried again then.
+  async #typing(send) {
+    const take = this.takeKeyboard?.();
+    try {
+      return await this.#unlessPerson(() => send(take ? "ask" : undefined));
+    } catch (error) {
+      if (!take || error?.code !== "needs_screen") throw error;
+      const { owner, release } = await take(error.details?.display);
+      try {
+        return await this.#unlessPerson(() => send(owner));
+      } finally {
+        release();
+      }
+    }
+  }
+
+  // The person at the keyboard comes first: a driver refuses an act (`person_active`, with nothing sent) while they are
+  // using the app it is for. The act waits a little for them to stop and then gives up.
+  async #unlessPerson(send) {
+    let deadline, turn = 0;
+    for (;;) {
+      this.refuseStopped();
+      try {
+        return await this.#track(send());
+      } catch (error) {
+        if (error?.code !== "person_active") throw error;
+        if (error.details?.typingInFront && this.backend.typingPause) {
+          deadline ??= performance.now() + BACKGROUND_WAIT_MS;
+          this.pointer.signal("wait");
+          await waitForTyping({ error, deadline, signal: calls.getStore()?.abort?.signal, pause: this.backend.typingPause });
+          continue;
+        }
+        if (turn++ >= PERSON_WAIT_TURNS) throw error;
+        this.pointer.signal("wait");
+        await this.sleep(PERSON_WAIT_MS);
+      }
+    }
+  }
+
+  async #track(act) {
+    this.acting.add(act);
+    try {
+      return await act;
+    } catch (error) {
+      // Stopped with a part of it done: its caller reads what the field was left with.
+      const call = calls.getStore();
+      if (call && typeof error?.details?.holds === "string" &&
+          (error.code === "stopped" || (call.stopped && error.code === "not_editable"))) call.left = error.message;
+      throw error;
+    } finally {
+      this.acting.delete(act);
+    }
+  }
+
+  get currentCallMeta() {
+    return calls.getStore()?.meta;
+  }
+
+  refuseStopped() {
+    refuseStopped();
+  }
+
+  /** Once what was already sent when the call was stopped has ended. */
+  async actsEnded() {
+    await Promise.allSettled([...this.acting]);
+  }
+
+  async turnEnded(payload = {}, { releaseKeys = true } = {}) {
+    if (payload.hook_event_name !== "js_call_end") this.pointer.end("done");
     this.turnEvents.push({ ...payload, at: this.now() });
-    await this.backend.releaseKeys?.();
+    if (releaseKeys) await this.backend.releaseKeys?.();
     if (this.clipboardDirty) {
       await this.backend.clipboardSet(this.clipboardDirty);
       this.clipboardDirty = null;
@@ -520,15 +981,29 @@ export class Sky {
     };
   }
 
-  async #app(query) {
-    const app = await this.backend.ensureApp(required(query, "app"), { background: true });
+  async #app(query, pointer = false) {
+    // An app that was read and has quit since is not opened again by an act: what the act was meant for is gone.
+    const wasRead = this.#wasRead(required(query, "app"));
+    let app;
+    try {
+      app = await this.backend.ensureApp(query, { background: true, launch: !wasRead });
+    } catch (error) {
+      if (pointer && wasRead && ["app_not_running", "app_not_found", "no_window"].includes(error.code)) throw windowChanged();
+      throw error;
+    }
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
     if (!this.trees.has(app.id)) {
       this.trees.set(app.id, assignStableIds(await this.backend.tree(app), this.#idTable(app.id)));
     }
     app.window = this.trees.get(app.id).window;
+    app.windowRef = this.trees.get(app.id).windowRef;
     return app;
+  }
+
+  #wasRead(query) {
+    const name = String(query).toLowerCase();
+    return [...this.readApps.values()].some((app) => (this.trees.has(app.id) || this.pointWindows.has(app.id)) && [app.id, app.path, app.displayName].some((known) => String(known ?? "").toLowerCase() === name));
   }
 
   #node(app, index) {
@@ -557,7 +1032,7 @@ export class Sky {
       const node = this.#node(app, args.element_index);
       const x = node.bounds.x + Math.floor(node.bounds.width / 2);
       const y = node.bounds.y + Math.floor(node.bounds.height / 2);
-      return this.#windowPoint(app, x, y);
+      return this.#windowPoint(app, x, y, app.windowRef);
     }
     if (args.x == null || args.y == null) {
       throw new SkyError("missing_argument", "Provide element_index or both x and y");
@@ -576,18 +1051,19 @@ export class Sky {
       x = Math.min(Math.max(x, 0), maxX);
       y = Math.min(Math.max(y, 0), maxY);
     }
-    return this.#windowPoint(app, x, y);
+    return this.#windowPoint(app, x, y, app.windowRef);
   }
 
-  #windowPoint(app, x, y) {
-    const window = this.trees.get(app.id)?.window;
+  #windowPoint(app, x, y, windowRef = this.pointWindows.get(app.id) ?? app.windowRef) {
+    const window = windowRef ?? app.window;
     if (!window) throw new SkyError("no_window", `No key window for ${app.id}`);
-    if (x < 0 || y < 0 || x >= window.width || y >= window.height) {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= window.width || y >= window.height) {
       throw new SkyError("out_of_bounds", `Coordinate ${x},${y} is outside ${window.width}x${window.height}`);
     }
     return {
       x,
       y,
+      windowRef,
       screenX: window.screenX + x,
       screenY: window.screenY + y,
     };
@@ -634,6 +1110,7 @@ export class Sky {
       }
     };
     if (!(await loadingNow())) return;
+    this.pointer.signal("wait");
     const start = this.now();
     while (this.now() - start < SETTLE_CAP_MS) {
       await this.sleep(SETTLE_POLL_MS);
@@ -651,6 +1128,8 @@ export class Sky {
   }
 
   async captureFresh(query, options = {}) {
+    if (desktopOperation()?.locked) return this.#lockedState(query, true, true);
+    if (desktopOperation()) await checkLogin(this);
     traceJs("captureFresh");
     const app = await this.forgetIfQuit(query) ?? await this.backend.ensureApp(query, { background: true });
     this.resolvedApp = app;
@@ -660,7 +1139,15 @@ export class Sky {
       const state = await this.get_app_state({ app: app.id, capture: true });
       return state.screenshot;
     }
-    return this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
+    const shot = await this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
+    if (desktopOperation()) await checkLogin(this);
+    return shot;
+  }
+
+  checkPicture(state, picture) {
+    const listed = this.readWindows.get(state);
+    const pictured = this.readWindows.get(picture);
+    if (listed && pictured && !sameWindow(listed, pictured)) throw windowChanged();
   }
 
   async #screenshot(app, snapshot, options = {}) {
@@ -714,13 +1201,31 @@ export class Sky {
         error: freshScreenshotError(image.error),
       };
     }
+    this.refuseStopped();
+    if (image?.windowRef && app.pid != null && image.windowRef.pid !== app.pid) throw windowChanged();
     if (image?.bytes && !image.fileWritten) await writeFile(file, image.bytes);
-    return {
+    this.refuseStopped();
+    if (image.windowRef) {
+      if (snapshot.windowRef && !sameWindow(snapshot.windowRef, image.windowRef)) throw windowChanged();
+      this.pointWindows.set(app.id, image.windowRef);
+      this.readApps.set(app.id, { id: app.id, path: app.path, displayName: app.displayName });
+    }
+    const picture = {
       url: pathToFileURL(image?.path ?? file).href,
       width: image.width,
       height: image.height,
     };
+    if (image.windowRef) this.readWindows.set(picture, image.windowRef);
+    return picture;
   }
+}
+
+function sameWindow(a, b) {
+  return ["pid", "id", "sheet", "width", "height"].every((key) => a[key] === b[key]);
+}
+
+function windowChanged() {
+  return new SkyError("window_changed", "The window changed or closed. Look again before acting.");
 }
 
 function freshScreenshotError(value) {
@@ -731,12 +1236,6 @@ function freshScreenshotError(value) {
 }
 
 const COCOA_EPOCH_MS = Date.UTC(2001, 0, 1);
-
-function normalizeTree(text) {
-  return String(text ?? "")
-    .replace(/\n+The focused UI element is[\s\S]*$/, "")
-    .replace(/(^|\n)(\t*)\d+\s/g, "$1$2");
-}
 
 function cocoaDay(value) {
   if (value == null || value === "") return null;

@@ -1,0 +1,93 @@
+name: The pill
+
+# The sign that says who uses the computer: its pictures as the helper draws them, and the thing itself on a runner's own screen.
+on:
+  workflow_call:
+  push:
+    branches: ["lane/using-pill", "lane/step-two", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers"]
+  pull_request:
+    paths: ["drivers/macos/**", "scripts/pill/**", "src/pill.mjs", ".github/workflows/pill.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/build-helper.mjs --out "$RUNNER_TEMP/app"
+      - name: As it is drawn
+        run: |
+          mkdir -p "$RUNNER_TEMP/pill"
+          OPENSKY_PILL_PICTURES="$RUNNER_TEMP/pill" "$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" < test/fixtures/pill/pictures.json
+      - name: On the runner's own screen
+        run: OPENSKY_DRIVER="$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" node scripts/pill/run.mjs "$RUNNER_TEMP/screen"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pill
+          path: |
+            ${{ runner.temp }}/pill/*.png
+            ${{ runner.temp }}/screen/*.png
+            ${{ runner.temp }}/screen/*.jpeg
+            ${{ runner.temp }}/screen/*.jsonl
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/pill/run.mjs screen
+      - name: Two sessions
+        if: always()
+        run: node scripts/pill/two.mjs two
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pill-windows
+          path: |
+            screen/*.png
+            screen/*.jsonl
+            two/*.jsonl
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        compositor: [with, without]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb openbox picom xdotool xclip x11-utils libxss1 dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 fonts-inter >/dev/null
+      - run: |
+          cat > "$RUNNER_TEMP/session.sh" <<'S'
+          openbox >/dev/null 2>&1 &
+          if [ "$COMPOSITOR" = with ]; then picom --backend xrender >/dev/null 2>&1 & fi
+          sleep 2
+          node scripts/pill/run.mjs screen; one=$?
+          node scripts/pill/two.mjs two; two=$?
+          exit $((one + two))
+          S
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/session.sh"
+        env:
+          COMPOSITOR: ${{ matrix.compositor }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pill-linux-${{ matrix.compositor }}
+          path: |
+            screen/*.png
+            screen/*.jsonl

@@ -7047,7 +7047,14 @@ private final class PointerPaint {
             let images = pictures.compactMap { encoded -> CGImage? in
                 guard let data = Data(base64Encoded: encoded),
                       let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-                return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+                guard let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+                      let provider = image.dataProvider, let space = image.colorSpace else { return nil }
+                // A PNG can default to nearest-neighbour sampling on a turn,
+                // even in a high-quality context. Retain the decoded pixels.
+                return CGImage(width: image.width, height: image.height, bitsPerComponent: image.bitsPerComponent,
+                               bitsPerPixel: image.bitsPerPixel, bytesPerRow: image.bytesPerRow, space: space,
+                               bitmapInfo: image.bitmapInfo, provider: provider, decode: nil, shouldInterpolate: true,
+                               intent: image.renderingIntent)
             }
             slots[index] = images.count == pictures.count ? images : nil
         }

@@ -39,11 +39,27 @@ const pixel = (picture, x, y) => JSON.parse(person("pixel", picture, x + 6, y + 
 const orange = ([r,g,b]) => r > 165 && r >= g && g > b + 32 && r > b + 100 && b < 110;
 try {
   await client.request("ping", {}, 60000);
-  // Ping enables accessibility. The first app lookup also brings up the
-  // AT-SPI registry that GTK connects to when the fixture starts.
-  if (!windows) await client.request("lookup_running", { query: tool("stage.py") });
-  stage = windows ? spawn(file("tools.exe"), ["stage", log, "button"]) : spawn("python3", [tool("stage.py"), log, "button"], { stdio: "inherit" });
-  if (!await until(() => last()?.key)) throw new Error("The stage did not open");
+  if (windows) stage = spawn(file("tools.exe"), ["stage", log, "button"]);
+  else {
+    // Bootstrap the isolated bus explicitly. A lookup alone can return while
+    // GTK is still discovering the bus through the root window. Use a short-
+    // lived registry client, so it cannot block the app during registration.
+    const address = execFileSync("python3", ["-c", `
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, Gio
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+address = bus.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress",
+                        None, None, Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+Atspi.get_desktop(0).get_child_count()
+print(address)
+`], { encoding:"utf8" }).trim();
+    if (!address.startsWith("unix:")) throw new Error("Missing accessibility bus");
+    stage = spawn("python3", [tool("stage.py"), log, "button"], {
+      stdio:"inherit", env:{ ...process.env, GDK_BACKEND:"x11", GTK_USE_PORTAL:"0", AT_SPI_BUS_ADDRESS:address },
+    });
+  }
+  if (!await until(() => last()?.key)) throw new Error("The stage did not open " + JSON.stringify({ exit:stage.exitCode, last:last() }));
   const { displays: [display] } = await client.request("screen_info");
   const query = windows ? "tools" : tool("stage.py");
   const id = "first", color = "#E96214";

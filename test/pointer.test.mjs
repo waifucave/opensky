@@ -10,7 +10,7 @@ import { paintings, pointerWire } from "../src/pointer-art.mjs";
 import { pose, timeline } from "../src/pointer-motion.mjs";
 import { pngSize } from "../src/png.mjs";
 import { inflateSync } from "node:zlib";
-import { withPointer } from "../src/pointer.mjs";
+import { pointerKind, withPointer } from "../src/pointer.mjs";
 import { createMossSessions } from "../src/repl/moss-sessions.mjs";
 
 function setup(platform = "macos") {
@@ -173,6 +173,12 @@ test("the host ends one of two attached sessions and switches off the other on i
     assert.equal(events.at(-1).pointer.id, two.id);
     assert.equal(events.at(-1).pointer.kind, "hide");
   } finally { await sessions.close(); }
+});
+
+test("either mouse button or the attached menu command uses the same press", () => {
+  for (const button of ["left","right","r"]) assert.equal(pointerKind("click",{button,count:1}),"click");
+  assert.equal(pointerKind("secondary",{action:"show menu"}),"click");
+  assert.equal(pointerKind("scroll",{direction:"up"}),"rest");
 });
 
 test("the two dips, one sway, straight and curved travel and blurred ends follow the same clock", () => {

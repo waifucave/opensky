@@ -1685,6 +1685,30 @@ def pointer_stamp(c, images, pose, delta, scale):
         c.restore()
 
 
+def pointer_shape(surface):
+    # A bare X server has one bit of opacity per pixel. Preserve soft light
+    # by its coverage, without ever sampling the window or desktop underneath.
+    # Convert the retained premultiplied colours back to opaque X pixels.
+    levels = ((8, 136, 40, 168), (200, 72, 232, 104), (56, 184, 24, 152), (248, 120, 216, 88))
+    surface.flush()
+    data = surface.get_data()
+    alpha = 3 if sys.byteorder == "little" else 0
+    stride = surface.get_stride()
+    for y in range(surface.get_height()):
+        row = levels[y % 4]
+        start = stride*y
+        for i in range(start, start + 4*surface.get_width(), 4):
+            a = data[i+alpha]
+            if a == 0 or a == 255:
+                continue
+            if a <= row[(i-start)//4 % 4]:
+                data[i:i+4] = b"\0\0\0\0"
+            else:
+                for j in range(i, i+4):
+                    data[j] = min(255, (255*data[j] + a//2)//a)
+    surface.mark_dirty()
+
+
 def pointer_pictures(folder):
     import cairo
     proof = json.load(sys.stdin)
@@ -1878,6 +1902,7 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             c.scale(self.sx, self.sy)
             pointer_stamp(c, self.images, self.pose, self.delta, scale)
             if not composited:
+                pointer_shape(self.surface)
                 self.popup.get_window().shape_combine_region(Gdk.cairo_region_create_from_surface(self.surface), 0, 0)
             self.popup.queue_draw()
 

@@ -26,7 +26,7 @@ export const JS_RESET_DESCRIPTION = "Start the JavaScript runtime over: every na
 /** The descriptions of the `js` tool's input fields. */
 export const CODE_FIELD = "JavaScript to run. Top-level await is allowed. Print results with nodeRepl.write.";
 export const TIMEOUT_FIELD = "Milliseconds this call may run before it is stopped; 30000 if left out. A stopped call restarts the runtime and loses kept names.";
-export const TITLE_FIELD = "A few words on what this call does, for a host app to show.";
+export const TITLE_FIELD = "What you are doing, in a few plain words for the person and in their language, such as \"Writing in Notes\". No code.";
 
 /** One short phrase per confirmation category id in ../policy.mjs (CONFIRMATION_CATEGORIES). */
 export const CATEGORY_LABELS = {

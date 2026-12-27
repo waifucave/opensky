@@ -22,6 +22,9 @@ const person = (...args) => execFileSync(windows ? file("tools.exe") : "python3"
 const last = () => existsSync(log) && JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1));
 const client = windows ? new DriverClient("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.resolve("drivers/windows/driver.ps1")])
   : new DriverClient("python3", ["-u", path.resolve("drivers/linux/driver.py")]);
+execFileSync(client.command, client.args, {
+  env: { ...process.env, OPENSKY_POINTER_PICTURES: out }, input: gallery(), timeout: 60000,
+});
 const problems = [];
 function check(what, ok, more = "") {
   console.log(ok ? "ok" : "NOT", what, more);
@@ -33,7 +36,7 @@ async function until(test) {
   return Boolean(test());
 }
 const pixel = (picture, x, y) => JSON.parse(person("pixel", picture, x + 6, y + 10));
-const orange = ([r,g,b]) => r > 165 && g < 145 && b < 100;
+const orange = ([r,g,b]) => r > 165 && r >= g && g > b + 32 && r > b + 100 && b < 110;
 try {
   await client.request("ping", {}, 60000);
   // Ping enables accessibility. The first app lookup also brings up the
@@ -44,7 +47,7 @@ try {
   const { displays: [display] } = await client.request("screen_info");
   const query = windows ? "tools" : tool("stage.py");
   const id = "first", color = "#E96214";
-  const pointer = { id, ...pointerArt("think", undefined, color), at: [202,153] };
+  const pointer = { id, ...pointerArt("think", color), at: [202,153] };
   const mouse = await client.request("cursor");
   const { snapshot } = await client.request("tree", { query, pointer });
   const window = snapshot.windowRef;
@@ -53,7 +56,7 @@ try {
   const x = window.screenX + 202, y = window.screenY + 153;
   const signal = (event) => client.request("pointer", { pointer: { id, ...event } });
   const state = async (name) => windows ? client.request("pointer_picture", { pointerId: id, path: file(name + ".png") })
-    : { number: (await signal({ kind: "rest", mark: [] })).windows[id]?.[0] };
+    : { number: (await signal({ kind: "rest" })).windows[id]?.[0] };
   const where = (id) => JSON.parse(person("windows", id))[0];
   const drawn = await state("think");
   const at = where(drawn.number);
@@ -84,7 +87,7 @@ try {
   for (let n = 0; n < 22; n++) {
     for (const index of n % 2 ? [1, 0] : [0, 1]) {
       const start = now();
-      await client.request("click", index ? { ...input, pointer: { id, ...pointerArt("click", undefined, color), window, at: to } } : input);
+      await client.request("click", index ? { ...input, pointer: { id, ...pointerArt("click", color), window, at: to } } : input);
       if (n >= 2) samples[index].push(now() - start);
     }
   }
@@ -95,17 +98,10 @@ try {
   const clicked = where(drawn.number);
   check("the pointer landed at Save", clicked && clicked.x + clicked.width / 2 === Math.round(input.x) &&
     clicked.y + clicked.height / 2 === Math.round(input.y), { clicked, to });
-  await signal({ ...pointerArt("rest", undefined, color), at: [202,153], window });
+  await signal({ ...pointerArt("rest", color), at: [202,153], window });
   await sleep(100);
   person("click", x + 6, y + 10);
   check("the person can click through it", await until(() => last().presses > 0));
-  for (const event of gallery) {
-    if (event.kind === "done") continue;
-    await signal({ ...pointerArt(event.kind, "down", color), at: [202,153], window });
-    await sleep(140);
-    if (windows) await state(event.kind);
-    else person("photo", file(event.kind + ".png"));
-  }
   if (windows) writeFileSync(log + ".move", "");
   else execFileSync("xdotool", ["windowmove", String(window.id), "0", "76"]);
   check("it follows a moved window", await until(() => where(drawn.number)?.y === at.y + 76), where(drawn.number));

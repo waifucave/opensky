@@ -417,6 +417,11 @@ namespace OpenSky {
       try { Native.SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
       var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
       output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+      var pictures = Environment.GetEnvironmentVariable("OPENSKY_POINTER_PICTURES");
+      if (!String.IsNullOrEmpty(pictures)) {
+        Attached.Pictures(pictures, (Dictionary<string, object>)Json.DeserializeObject(input.ReadToEnd()));
+        return;
+      }
       var lines = new BlockingCollection<string>();
       new Thread(() => {
         string read;
@@ -432,6 +437,7 @@ namespace OpenSky {
           currentAct = id == null ? -1 : Convert.ToInt32(id);
           currentOwner = Text(message, "cmd") == "screen_input" ? (long)Number(message, "owner", 0) : KeysOf(message);
           editOwner = Text(message, "keys") == "ask" ? (long)Number(message, "editOwner", 0) : 0;
+          Attached.Prepare(message);
           reply["result"] = Handle(message);
           reply["ok"] = true;
         } catch (Exception raw) {
@@ -725,12 +731,13 @@ namespace OpenSky {
       readonly Forms.Timer timer = new Forms.Timer();
       readonly Native.WindowEvent changed;
       readonly List<IntPtr> hooks = new List<IntPtr>();
-      Dictionary<string, object> art, state;
+      static Dictionary<string, object> tracks;
+      static readonly Bitmap[][] slots = new Bitmap[16][];
+      Bitmap[] art;
       PointF? point;
-      PointF from, to;
-      double travel;
+      PointF from, delta;
       Bitmap last;
-      int started, appeared;
+      int started, touched;
       bool disposed, animate;
       string kind;
 
@@ -760,12 +767,34 @@ namespace OpenSky {
         layer.DestroyHandle();
         if (last != null) last.Dispose();
       }
+      static Bitmap Decode(string data) {
+        using (var stream = new MemoryStream(Convert.FromBase64String(data)))
+        using (var source = new Bitmap(stream)) {
+          return source.Clone(new Rectangle(0, 0, source.Width, source.Height), PixelFormat.Format32bppPArgb);
+        }
+      }
+      static void Install(Dictionary<string, object> data) {
+        if (Has(data, "motion")) tracks = (Dictionary<string, object>)data["motion"];
+        if (!Has(data, "install")) return;
+        foreach (var pair in (Dictionary<string, object>)data["install"]) {
+          int i = Int32.Parse(pair.Key);
+          var pictures = (IList)pair.Value;
+          if (i < 0 || i >= slots.Length || pictures.Count != 20) continue;
+          var previous = slots[i];
+          slots[i] = pictures.Cast<string>().Select(Decode).ToArray();
+          if (previous != null && !live.Values.Any(p => p.art == previous)) foreach (var image in previous) image.Dispose();
+        }
+      }
+      public static void Prepare(Dictionary<string, object> message) {
+        if (!Has(message, "pointer")) return;
+        var drawing = (Dictionary<string, object>)message["pointer"];
+        if (Has(drawing, "install")) try { Pill.OnThread(() => Install(drawing)); } catch (Exception) { }
+      }
       public static void Show(Dictionary<string, object> message, AppInfo app = null, PointF? at = null) {
         if (!Has(message, "pointer")) return;
         var drawing = (Dictionary<string, object>)message["pointer"];
         string id = Text(drawing, "id"), kind = Text(drawing, "kind");
         if (id.Length == 0) return;
-        // A missing drawing capability must never change how an app is used.
         try { Pill.OnThread(() => {
           Attached one;
           live.TryGetValue(id, out one);
@@ -773,28 +802,33 @@ namespace OpenSky {
               Text((Dictionary<string, object>)drawing["window"], "id") != one.target.ToInt64().ToString())) return;
           if (app != null && one != null && one.target != app.Window) { one.Dispose(); one = null; }
           if (kind == "hide") { if (one != null) one.Dispose(); return; }
+          var images = Has(drawing, "day") ? slots[(int)Number(drawing, Has(drawing, "darkColor") && Pill.Dark() ? "night" : "day", 0)] : null;
           if (one == null) {
-            if (app == null || app.Window == IntPtr.Zero || !Has(drawing, "outline")) return;
+            if (app == null || app.Window == IntPtr.Zero || images == null) return;
             live[id] = one = new Attached(id, app.Window);
             if (!one.layer.Excluded) { one.Dispose(); return; }
           }
-          if (kind == "think" && one.art != null && MsSince(one.started) < 480 && one.kind != "wait" && one.kind != "rest") return;
-          if (one.art == null) one.appeared = Environment.TickCount;
-          if (Has(drawing, "outline")) one.art = drawing;
-          one.state = drawing;
+          bool fresh = one.art == null;
+          if (images != null) one.art = images;
+          one.touched = Environment.TickCount;
+          if (kind == "think" && !fresh && one.kind != "wait" && one.kind != "rest" && one.kind != "done") return;
           int enabled;
           one.animate = Native.SystemParametersInfo(0x1042, 0, out enabled, 0) && enabled != 0;
-          one.kind = kind;
+          one.kind = fresh && kind == "think" && one.animate ? "appear" : kind;
           one.started = Environment.TickCount;
-          one.travel = 0;
-          if (at.HasValue) one.point = at;
-          else if (Has(drawing, "at")) {
-            var xy = (IList)drawing["at"];
-            var next = new PointF(Convert.ToSingle(xy[0]), Convert.ToSingle(xy[1]));
+          one.delta = PointF.Empty;
+          if (at.HasValue) {
+            one.point = at;
+            if (kind == "drag") one.kind = "drop";
+          } else if (Has(drawing, "at")) {
+            var next = Pair(drawing, "at");
             if (kind == "move" && one.animate && one.point.HasValue && one.point.Value != next) {
-              one.from = one.point.Value; one.to = next;
-              one.travel = Math.Min(320, 100 + Math.Sqrt(Math.Pow(next.X - one.from.X, 2) + Math.Pow(next.Y - one.from.Y, 2)) / 2.6);
-            } else one.point = next;
+              one.from = one.point.Value;
+              one.delta = new PointF(next.X - one.from.X, next.Y - one.from.Y);
+            } else {
+              one.point = next;
+              if (kind == "move") one.kind = "rest";
+            }
           }
           one.Paint();
         }); } catch (Exception) { }
@@ -812,20 +846,75 @@ namespace OpenSky {
         return result;
       }
 
-      static GraphicsPath Lines(Dictionary<string, object> data, string key, bool closed) {
-        var path = new GraphicsPath(FillMode.Alternate);
-        if (Has(data, key)) foreach (IList line in (IList)data[key]) {
-          var points = new PointF[line.Count / 2];
-          for (int i = 0; i < points.Length; i++) points[i] = new PointF(Convert.ToSingle(line[2*i]), Convert.ToSingle(line[2*i+1]));
-          if (points.Length < 2) continue;
-          path.StartFigure();
-          path.AddLines(points);
-          if (closed) path.CloseFigure();
-        }
-        return path;
+      static PointF Pair(Dictionary<string, object> item, string key) {
+        if (!Has(item, key)) return PointF.Empty;
+        var xy = (IList)item[key];
+        return new PointF(Convert.ToSingle(xy[0]), Convert.ToSingle(xy[1]));
       }
-      static Pen Stroke(Color color, float width) {
-        return new Pen(color, width) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
+      static Dictionary<string, object> Sample(string action, int ms, bool reduce, PointF d, out int next) {
+        if (action == "move") action = d.X*d.X + d.Y*d.Y < 150*150 ? "short" : "long";
+        var rows = (IList)tracks[(reduce ? "quiet-" : "") + action];
+        int i = rows.Count - 1;
+        next = -1;
+        while (i > 0) {
+          int time = (int)Number((Dictionary<string, object>)rows[i], "ms", 0);
+          if (time <= ms) break;
+          next = time;
+          i--;
+        }
+        return (Dictionary<string, object>)rows[i];
+      }
+      static PointF Offset(Dictionary<string, object> pose, PointF d) {
+        double k = Number(pose, "progress", 1), arc = Number(pose, "arc", 0);
+        return new PointF((float)(d.X*k - d.Y*arc), (float)(d.Y*k + d.X*arc));
+      }
+      static void Stamp(Graphics g, Bitmap[] images, Dictionary<string, object> pose, PointF d, float scale) {
+        const double degrees = 180/Math.PI;
+        double dir = Math.Atan2(d.Y, d.X), turn = dir + .75*Math.PI;
+        double rotation = Math.Max(-1.15, Math.Min(1.15, .62*Math.Atan2(Math.Sin(turn), Math.Cos(turn))));
+        float stretch = (float)Number(pose, "stretch", 0), size = (float)Number(pose, "size", 1);
+        g.TranslateTransform((float)Number(pose, "x", 0), (float)Number(pose, "y", 0));
+        if (stretch != 0) {
+          g.RotateTransform((float)(dir*degrees));
+          g.ScaleTransform(1+stretch, 1-.7f*stretch);
+          g.RotateTransform((float)(-dir*degrees));
+        }
+        double angle = Number(pose, "angle", 0) + Number(pose, "turn", 0)*rotation + (d.X < 0 ? -1 : 1)*Number(pose, "tip", 0);
+        g.RotateTransform((float)(angle*degrees));
+        g.ScaleTransform(size, size);
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        int offset = 5*Math.Max(0, Math.Min(2, (int)Math.Ceiling(scale)-1));
+        foreach (IList layer in (IList)pose["layers"]) {
+          int index = Convert.ToInt32(layer[0]);
+          var bitmap = images[index < 5 ? index + offset : index];
+          var rect = index < 5 ? new Rectangle(-3,-3,32,32) : new Rectangle(-16,-16,56,56);
+          float alpha = Convert.ToSingle(layer[1]);
+          if (alpha >= 1) g.DrawImage(bitmap, rect);
+          else using (var attr = new ImageAttributes()) {
+            attr.SetColorMatrix(new ColorMatrix { Matrix33 = alpha });
+            g.DrawImage(bitmap, rect, 0, 0, bitmap.Width, bitmap.Height, GraphicsUnit.Pixel, attr);
+          }
+        }
+      }
+      public static void Pictures(string folder, Dictionary<string, object> proof) {
+        Install(proof);
+        int i = 0;
+        foreach (Dictionary<string, object> cell in (IList)proof["cells"]) {
+          int next, s = (int)Number(cell, "scale", 1);
+          var d = Pair(cell, "delta");
+          var pose = Sample(Text(cell, "kind"), (int)Number(cell, "ms", 0), Text(cell, "reduce") == "True", d, out next);
+          var p = Offset(pose, d);
+          using (var picture = new Bitmap((int)Number(cell, "width", 0)*s, (int)Number(cell, "height", 0)*s, PixelFormat.Format32bppPArgb)) {
+            using (var g = Graphics.FromImage(picture)) {
+              g.ScaleTransform(s, s);
+              g.TranslateTransform((float)Number(cell,"x",0)+p.X, (float)Number(cell,"y",0)+p.Y);
+              g.ScaleTransform((float)Number(cell, "flip", 1), 1);
+              Stamp(g, slots[(int)Number(cell, "day", 0)], pose, d, s);
+            }
+            picture.Save(Path.Combine(folder, "frame-" + i++ + ".png"), ImageFormat.Png);
+          }
+        }
       }
       void Paint() {
         if (disposed || art == null) return;
@@ -833,26 +922,24 @@ namespace OpenSky {
       }
       void Draw() {
         timer.Stop();
-        int age = MsSince(started);
-        if (PidOf(target) != pid || !Native.IsWindow(target) || age >= 30000 || (kind == "done" && (age >= 180 || !animate))) { Dispose(); return; }
+        int age = MsSince(started), idle = MsSince(touched), next;
+        if (PidOf(target) != pid || !Native.IsWindow(target) || idle >= 30000) { Dispose(); return; }
         var box = Frame(target);
         var p = point ?? new PointF((float)box.Width / 2, (float)box.Height / 2);
-        if (travel > 0) {
-          double dx = to.X - from.X, dy = to.Y - from.Y, distance = Math.Sqrt(dx * dx + dy * dy);
-          double t = 1 - Math.Pow(Math.Max(0, 1 - age / travel), 3);
-          double bow = distance < 120 ? 0 : Math.Min(0.3, 120 / distance) * t * (1 - t);
-          p = new PointF((float)Math.Max(0, Math.Min(box.Width - 1, from.X + dx * t - dy * bow)),
-                         (float)Math.Max(0, Math.Min(box.Height - 1, from.Y + dy * t + dx * bow)));
-          if (t >= 1) travel = 0;
+        var pose = Sample(kind, age, !animate, delta, out next);
+        if (kind == "move") {
+          var step = Offset(pose, delta);
+          p = new PointF((float)Math.Max(0, Math.Min(box.Width-1, from.X+step.X)), (float)Math.Max(0, Math.Min(box.Height-1, from.Y+step.Y)));
         }
         point = p;
         bool visible = Native.IsWindowVisible(target) && !Native.IsIconic(target) && !Cloaked(target) && p.X >= 0 && p.Y >= 0 && p.X < box.Width && p.Y < box.Height;
-        int hold = (kind == "think" || kind == "type") ? 1400 : (kind == "click" || kind == "double" || kind == "drop") ? 550 : 900;
-        bool active = age < hold, pressed = kind == "click" || kind == "double" || kind == "right" || kind == "drop";
-        bool settle = !active && age < hold + 1400 && (pressed || kind == "type" || kind == "key" || kind == "scroll" || kind == "drag");
-        int sinceAppearance = MsSince(appeared);
-        bool changing = animate && visible && (travel > 0 || settle || sinceAppearance < 150 || kind == "done" || (active && (pressed || kind == "think")));
-        timer.Interval = changing ? 16 : Math.Max(1, (kind == "done" ? 180 : active ? hold : 30000) - age);
+        int delay = 30000 - idle;
+        if (next >= 0) delay = visible ? Math.Max(16, next-age) : 1500;
+        else if (kind == "done") { Dispose(); return; }
+        else if (animate && (kind == "appear" || kind == "move" || kind == "click" || kind == "double" || kind == "drop")) {
+          kind = "think"; started = Environment.TickCount; delay = visible ? 16 : 1400;
+        } else if (kind != "wait" && kind != "drag") kind = "rest";
+        timer.Interval = Math.Max(1, delay);
         timer.Start();
         if (!visible) { Native.SetWindowPos(layer.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x97); return; }
         int x = (int)Math.Round(box.X + p.X), y = (int)Math.Round(box.Y + p.Y);
@@ -862,57 +949,14 @@ namespace OpenSky {
         int half = (int)Math.Ceiling(52 * s);
         if (last != null) last.Dispose();
         last = new Bitmap(2 * half, 2 * half, PixelFormat.Format32bppPArgb);
-        string hex = Text(art, "color");
-        bool dark = Has(art, "darkColor") && Pill.Dark();
-        if (dark) hex = Text(art, "darkColor");
-        Color fill = ColorTranslator.FromHtml(hex);
-        Color ink = Forms.SystemInformation.HighContrast ? Color.Black : ColorTranslator.FromHtml(Text(art, dark ? "darkEdgeColor" : "edgeColor"));
-        float rim = (float)Number(art, "rim", 1.25) + (Forms.SystemInformation.HighContrast ? 0.5f : 0f);
-        using (var g = Graphics.FromImage(last))
-        using (var shape = Lines(art, "outline", true))
-        using (var detail = Lines(art, "accent", true))
-        using (var mark = Lines(state, "mark", false))
-        using (var edge = Stroke(ink, 2 * (rim + (float)Number(art, "edge", 0.65))))
-        using (var white = Stroke(Color.White, 2 * rim))
-        using (var tint = new SolidBrush(fill)) {
-          g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var g = Graphics.FromImage(last)) {
           g.TranslateTransform(half, half);
           g.ScaleTransform(s, s);
           g.SetClip(new RectangleF(-p.X/s, -p.Y/s, (float)box.Width/s, (float)box.Height/s));
-          if (active && pressed) using (var line = Stroke(fill, 2)) {
-            if (kind == "right") line.DashStyle = DashStyle.Dash;
-            for (int i = 0; i < (kind == "double" ? 2 : 1); i++) {
-              if (animate && age < i*110) continue;
-              float r = (i == 0 ? 17 : 11) * (animate ? Math.Min(1, 0.2f + (age - i*110) / 400f) : 0.8f);
-              g.DrawEllipse(white, -r, -r, 2*r, 2*r);
-              g.DrawEllipse(line, -r, -r, 2*r, 2*r);
-            }
-          }
-          var saved = g.Save();
           g.ScaleTransform(sx, sy);
-          var pose = (Dictionary<string, object>)art["pose"];
-          double size = Number(pose, "rest", 1);
-          if (animate && (active || settle)) {
-            double thinking = settle ? age - hold : age;
-            if (kind == "think" || settle) g.RotateTransform((float)(Number(pose, "thinkDegrees", 0) * Math.Sin(thinking * Math.PI / 700) * (1 - thinking / 1400.0)));
-            if (kind == "wait") { g.RotateTransform((float)Number(pose, "waitDegrees", 0)); size = Number(pose, "wait", size); }
-            if (active && kind == "drag") size = Number(pose, "drag", size);
-            int touch = kind == "double" && age >= 110 ? age - 110 : age;
-            if (pressed && touch < 180) size += (Number(pose, "press", 1) - size) * Math.Sin(touch * Math.PI / 180);
-          }
-          g.ScaleTransform((float)size, (float)size);
-          g.DrawPath(edge, shape); g.DrawPath(white, shape); g.FillPath(tint, shape);
-          if (detail.PointCount > 0) using (var light = new SolidBrush(Color.FromArgb((int)(255 * Number(art, "light", 1)), Color.White))) g.FillPath(light, detail);
-          g.Restore(saved);
-          if (active && mark.PointCount > 0) using (var line = Stroke(Color.White, 1.9f)) {
-            g.TranslateTransform(sx * 30, sy * 26);
-            g.FillEllipse(kind == "refused" ? Brushes.Firebrick : Brushes.Black, -10, -10, 20, 20);
-            g.DrawEllipse(Pens.White, -10, -10, 20, 20);
-            g.DrawPath(line, mark);
-          }
+          Stamp(g, art, pose, delta, s);
         }
-        var alpha = kind == "done" ? 255 - age * 255 / 180 : animate ? Math.Min(255, 115 + sinceAppearance * 140 / 150) : 255;
-        layer.Draw(last, x - half, y - half, (byte)alpha);
+        layer.Draw(last, x - half, y - half, 255);
         var before = Native.GetWindow(target, 3); // GW_HWNDPREV
         Native.SetWindowPos(layer.Handle, before, 0, 0, 0, 0, 0x53u | (before == layer.Handle ? 4u : 0u));
       }

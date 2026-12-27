@@ -4,6 +4,7 @@ import Carbon
 import Carbon.HIToolbox
 import CoreGraphics
 import CoreVideo
+import ImageIO
 import ScreenCaptureKit
 
 // Start-up timing for the `boot` trace line: wall time at the first top-level statement.
@@ -7002,133 +7003,112 @@ func setOverlay(_ active: Bool) {
 
 // MARK: - The attached pointer
 
-private func pointerPath(_ raw: Any?, closed: Bool) -> CGPath {
-    let path = CGMutablePath()
-    for line in raw as? [[NSNumber]] ?? [] where line.count >= 4 && line.count.isMultiple(of: 2) {
-        path.move(to: CGPoint(x: line[0].doubleValue, y: line[1].doubleValue))
-        for i in stride(from: 2, to: line.count, by: 2) {
-            path.addLine(to: CGPoint(x: line[i].doubleValue, y: line[i+1].doubleValue))
-        }
-        if closed { path.closeSubpath() }
-    }
-    return path
-}
-
 private func pointerPoint(_ raw: Any?) -> CGPoint? {
     guard let pair = raw as? [NSNumber], pair.count == 2 else { return nil }
     return CGPoint(x: pair[0].doubleValue, y: pair[1].doubleValue)
 }
 
+private struct PointerFrame {
+    let ms: Int
+    let x, y, angle, size, stretch, progress, arc, turn, tip: CGFloat
+    let layers: [(Int, CGFloat)]
+
+    init(_ row: [String: Any]) {
+        ms = whole(row["ms"]) ?? 0
+        x = number(row["x"]) ?? 0
+        y = number(row["y"]) ?? 0
+        angle = number(row["angle"]) ?? 0
+        size = number(row["size"]) ?? 1
+        stretch = number(row["stretch"]) ?? 0
+        progress = number(row["progress"]) ?? 1
+        arc = number(row["arc"]) ?? 0
+        turn = number(row["turn"]) ?? 0
+        tip = number(row["tip"]) ?? 0
+        layers = (row["layers"] as? [[NSNumber]] ?? []).compactMap {
+            $0.count == 2 ? ($0[0].intValue, CGFloat($0[1].doubleValue)) : nil
+        }
+    }
+
+    func offset(_ delta: CGPoint) -> CGPoint {
+        CGPoint(x: delta.x * progress - delta.y * arc, y: delta.y * progress + delta.x * arc)
+    }
+}
+
+private final class PointerPaint {
+    var tracks: [String: [PointerFrame]] = [:]
+    var slots: [Int: [CGImage]] = [:]
+
+    func install(_ event: [String: Any]) {
+        if let motion = event["motion"] as? [String: [[String: Any]]] {
+            tracks = motion.mapValues { $0.map(PointerFrame.init) }
+        }
+        for (slot, pictures) in event["install"] as? [String: [String]] ?? [:] {
+            guard let index = Int(slot), (0..<16).contains(index), pictures.count == 20 else { continue }
+            let images = pictures.compactMap { encoded -> CGImage? in
+                guard let data = Data(base64Encoded: encoded),
+                      let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+            }
+            slots[index] = images.count == pictures.count ? images : nil
+        }
+    }
+}
+
+private let pointerPaint = PointerPaint()
+
 private final class PointerView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func isAccessibilityElement() -> Bool { false }
-    var outline: CGPath = CGMutablePath(), accent: CGPath = CGMutablePath(), mark: CGPath = CGMutablePath()
-    var color = NSColor.black
-    var outlineColor = NSColor.black
-    var edge: CGFloat = 0, rim: CGFloat = 0
-    var pose: [String: Double] = [:]
-    var light = 1.0
+    var images: [CGImage] = []
+    var pose = PointerFrame([:])
+    var delta = CGPoint.zero
     var kind = "rest"
-    var reduce = false, contrast = false
-    var age = 0.0
-    var trail = CGPoint.zero
+    var reduce = false
     var clip = CGRect(x: -52, y: -52, width: 104, height: 104)
     var flipX: CGFloat = 1, flipY: CGFloat = 1
     var tip = CGPoint(x: 52, y: 52)
 
-    func setArt(_ event: [String: Any], dark: Bool) {
-        outline = pointerPath(event["outline"], closed: true)
-        accent = pointerPath(event["accent"], closed: true)
-        edge = CGFloat(number(event["edge"]) ?? 0.65)
-        rim = CGFloat(number(event["rim"]) ?? 1.25)
-        light = number(event["light"]) ?? 1
-        pose = event["pose"] as? [String: Double] ?? [:]
-        let ink = (dark ? text(event["darkColor"]) : nil) ?? text(event["color"]) ?? PillWho().color
-        color = pillColor(ink) ?? pillColor(PillWho().color)!
-        let outside = (dark ? text(event["darkEdgeColor"]) : nil) ?? text(event["edgeColor"]) ?? ""
-        outlineColor = pillColor(outside) ?? .black
+    // Return the next change, including the end of a static hold.
+    func sample(_ ms: Int) -> Int? {
+        let action = kind == "move" ? (hypot(delta.x, delta.y) < 150 ? "short" : "long") : kind
+        let key = (reduce ? "quiet-" : "") + action
+        guard let rows = pointerPaint.tracks[key], let i = rows.lastIndex(where: { $0.ms <= ms }) else { return nil }
+        pose = rows[i]
+        return i+1 < rows.count ? rows[i+1].ms : nil
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         c.clear(bounds)
         c.saveGState()
-        defer { c.restoreGState() }
         c.translateBy(x: tip.x, y: tip.y)
         c.clip(to: clip)
-        c.setLineCap(.round)
-        c.setLineJoin(.round)
-        let black = NSColor(white: 0.075, alpha: 1).cgColor
-        let white = NSColor.white.cgColor
-        let ink = color.cgColor
-        let pressed = ["click", "double", "right", "drop"].contains(kind)
-        func stroke(_ path: CGPath, _ color: CGColor, _ width: CGFloat) {
-            c.addPath(path)
-            c.setStrokeColor(color)
-            c.setLineWidth(width)
-            c.strokePath()
-        }
-        if !reduce && age < 0.18 && trail != .zero {
-            // A short wake curls into the new point. The tip is already there.
-            let fraction = 1 - age / 0.18
-            let path = CGMutablePath()
-            path.move(to: .zero)
-            path.addQuadCurve(to: CGPoint(x: trail.x * fraction, y: trail.y * fraction),
-                              control: CGPoint(x: (trail.x * 0.5 - trail.y * 0.14) * fraction, y: (trail.y * 0.5 + trail.x * 0.14) * fraction))
-            c.setAlpha(0.7 * fraction)
-            stroke(path, white, 3.5)
-            stroke(path, ink, 2)
-            c.setAlpha(1)
-        }
-        if pressed {
-            func ripple(_ t: Double, _ end: CGFloat) {
-                guard t >= 0 && t < 0.42 else { return }
-                let p = reduce ? 0.6 : t / 0.42
-                let r = 3 + (end - 3) * (1 - pow(1 - p, 2))
-                let ring = CGPath(ellipseIn: CGRect(x: -r, y: -r, width: 2*r, height: 2*r), transform: nil)
-                c.setAlpha(reduce ? 1 : 1 - p * p)
-                if kind == "right" { c.setLineDash(phase: 0, lengths: [3, 4]) }
-                stroke(ring, white, contrast ? 5 : 3.6)
-                stroke(ring, ink, contrast ? 3 : 2)
-                c.setLineDash(phase: 0, lengths: [])
-                c.setAlpha(1)
-            }
-            ripple(age, 18)
-            if kind == "double" { ripple(reduce ? age : age - 0.11, 12) }
-        }
-        c.saveGState()
         c.scaleBy(x: flipX, y: flipY)
-        var scale = pose["rest"] ?? 1
-        if !reduce {
-            if kind == "think" { c.rotate(by: sin(age * .pi * 2 / 1.4) * (pose["thinkDegrees"] ?? 0) * .pi / 180 * (1 - age / 1.4)) }
-            if kind == "wait" { c.rotate(by: (pose["waitDegrees"] ?? 0) * .pi / 180); scale = pose["wait"] ?? scale }
-            if kind == "drag" { scale = pose["drag"] ?? scale }
-            let press = kind == "double" && age >= 0.11 ? age - 0.11 : age
-            if pressed && press < 0.18 { scale += ((pose["press"] ?? 1) - scale) * sin(press * .pi / 0.18) }
-            if age < 0.18 { c.rotate(by: -trail.x * flipX * 0.003 * (1 - age / 0.18)) }
-        }
-        c.scaleBy(x: scale, y: scale)
-        let border = contrast ? rim + 0.5 : rim
-        stroke(outline, contrast ? black : outlineColor.cgColor, 2 * (edge + border))
-        stroke(outline, white, 2 * border)
-        c.addPath(outline)
-        c.setFillColor(ink)
-        c.fillPath(using: .evenOdd)
-        c.addPath(accent)
-        c.setAlpha(light)
-        c.setFillColor(white)
-        c.fillPath(using: .evenOdd)
+        stamp(c, window?.backingScaleFactor ?? 1)
         c.restoreGState()
-        if !mark.isEmpty {
-            c.translateBy(x: flipX * 30, y: flipY * 26)
-            let badge = CGRect(x: -10, y: -10, width: 20, height: 20)
-            c.setFillColor(kind == "refused" ? NSColor(srgbRed: 0.74, green: 0.15, blue: 0.22, alpha: 1).cgColor : black)
-            c.fillEllipse(in: badge)
-            c.setStrokeColor(white)
-            c.setLineWidth(contrast ? 2 : 1.25)
-            c.strokeEllipse(in: badge)
-            stroke(mark, white, contrast ? 2.4 : 1.9)
+    }
+
+    func stamp(_ c: CGContext, _ scale: CGFloat) {
+        let dir = atan2(delta.y, delta.x)
+        let turn = dir + .pi * 0.75
+        let rotation = max(-1.15, min(1.15, 0.62 * atan2(sin(turn), cos(turn))))
+        c.translateBy(x: pose.x, y: pose.y)
+        if pose.stretch != 0 {
+            c.rotate(by: dir)
+            c.scaleBy(x: 1 + pose.stretch, y: 1 - 0.7 * pose.stretch)
+            c.rotate(by: -dir)
+        }
+        c.rotate(by: pose.angle + pose.turn * rotation + (delta.x < 0 ? -pose.tip : pose.tip))
+        c.scaleBy(x: pose.size, y: -pose.size)
+        c.interpolationQuality = .high
+        let base = 5 * max(0, min(2, Int(ceil(scale)) - 1))
+        for (layer, alpha) in pose.layers {
+            let image = layer < 5 ? base + layer : layer
+            guard images.indices.contains(image) else { continue }
+            c.setAlpha(alpha)
+            let rect = layer < 5 ? CGRect(x: -3, y: -29, width: 32, height: 32) : CGRect(x: -16, y: -40, width: 56, height: 56)
+            c.draw(images[image], in: rect)
         }
     }
 }
@@ -7154,7 +7134,7 @@ private final class AppPointer {
     private var expiry: Timer?
     private var started = 0.0
     private var point: CGPoint?
-    private var journey: (from: CGPoint, to: CGPoint, duration: Double)?
+    private var departure: CGPoint?
     private var frame = CGRect.zero
     private var reported = CGSize.zero
     private var shelved = false
@@ -7268,7 +7248,6 @@ private final class AppPointer {
         }
         frame = bounds
         view.reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        view.contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         if point == nil { point = CGPoint(x: bounds.width / 2, y: bounds.height / 2) }
         position(reorder: reorder)
     }
@@ -7315,41 +7294,29 @@ private final class AppPointer {
             reported = CGSize(width: number(window["width"]) ?? 0, height: number(window["height"]) ?? 0)
             if kind != "think" { shelved = false }
         }
-        if event["outline"] != nil {
-            view.setArt(event, dark: NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
-        }
+        let dark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if let slot = whole(event[dark ? "night" : "day"]), let art = pointerPaint.slots[slot] { view.images = art }
+        guard !view.images.isEmpty else { return }
         expiry?.invalidate()
         if kind != "done" {
             expiry = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in self?.update(["kind": "done"]) }
         }
-        if kind == "think" && shown && now - started < 0.48 && !["think", "wait", "rest", "done"].contains(view.kind) { return }
+        // A read immediately following input must not cut off a press or a refusal.
+        if kind == "think" && shown && tick != nil && view.kind != "done" { return }
         tick?.invalidate()
-        journey = nil
-        view.trail = .zero
+        tick = nil
+        departure = nil
+        view.delta = .zero
+        view.reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if let next = pointerPoint(event["at"]) {
-            if let point, shown {
-                let dx = point.x - next.x, dy = point.y - next.y
-                let s = min(1, 38 / max(1, hypot(dx, dy)))
-                view.trail = CGPoint(x: dx * s, y: dy * s)
-                if kind == "move" && !view.reduce && hypot(dx, dy) > 2 {
-                    journey = (point, next, min(0.32, 0.10 + hypot(dx, dy) / 2600))
-                }
-            }
-            if journey == nil { point = next }
+            if kind == "move", let point, shown, !view.reduce, hypot(point.x - next.x, point.y - next.y) > 2 {
+                departure = point
+                view.delta = CGPoint(x: next.x - point.x, y: next.y - point.y)
+            } else { point = next }
         }
-        view.kind = kind
-        view.mark = pointerPath(event["mark"], closed: false)
+        view.kind = !shown && kind == "think" && !view.reduce ? "appear" : kind == "move" && departure == nil ? "rest" : kind
         started = now
-        view.age = 0
-        let appear = !shown
-        panel.alphaValue = kind == "done" ? 1 : appear ? 0.45 : 1
-        if journey == nil { place() }
-        if kind == "wait" && event["hold"] as? Bool == true {
-            panel.alphaValue = 1
-            tick = nil
-            return
-        }
-        draw(appear, placed: journey == nil)
+        draw(first: true)
     }
 
     // Only the live drag advances the pointer. Neither a dropped frame nor a
@@ -7362,47 +7329,32 @@ private final class AppPointer {
         if shown && !view.reduce { position() }
     }
 
-    private func draw(_ appear: Bool, placed: Bool = false) {
+    private func draw(first: Bool = false) {
         guard !closed else { return }
-        let t = now - started
-        view.age = t
-        let travelling = journey != nil
-        if let trip = journey {
-            let p = view.reduce ? 1 : 1 - pow(max(0, 1 - t / trip.duration), 3)
-            let dx = trip.to.x - trip.from.x, dy = trip.to.y - trip.from.y
-            let length = hypot(dx, dy)
-            let arc = length < 120 ? 0 : min(0.3, 120 / length) * p * (1 - p)
-            point = CGPoint(x: min(frame.width - 1, max(0, trip.from.x + dx * p - dy * arc)),
-                            y: min(frame.height - 1, max(0, trip.from.y + dy * p + dx * arc)))
-            if shown { position() }
-            if p >= 1 { journey = nil }
+        tick = nil
+        let ms = max(0, Int((now - started) * 1000))
+        let next = view.sample(ms)
+        if let from = departure {
+            let offset = view.pose.offset(view.delta)
+            point = CGPoint(x: min(frame.width - 1, max(0, from.x + offset.x)),
+                            y: min(frame.height - 1, max(0, from.y + offset.y)))
         }
-        let done = view.kind == "done"
-        let duration = done ? 0.2 : view.kind == "think" || view.kind == "type" ? 1.4 : view.kind == "double" ? 0.54 : view.mark.isEmpty ? 0.42 : 0.9
-        if t >= duration {
-            if done { pointers.remove(id); return }
-            if !view.reduce && !["think", "wait", "refused", "rest", "drag"].contains(view.kind) {
-                view.kind = "think"
-                view.mark = CGMutablePath()
-                view.trail = .zero
-                started = now
-                draw(false)
-                return
-            }
-            view.mark = CGMutablePath()
-            view.kind = "rest"
-            view.trail = .zero
-            panel.alphaValue = 1
-            if shown { view.display() }
-            tick = nil
+        if next == nil && view.kind == "done" { pointers.remove(id); return }
+        if first { place() }
+        else if departure != nil { position() }
+        else if shown { view.display() }
+        if let next {
+            let delay = shown ? max(1.0 / 60, Double(next - ms) / 1000) : 1.5
+            tick = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in self?.draw() }
             return
         }
-        panel.alphaValue = done ? 1 - t / duration : appear ? min(1, 0.45 + t * 4) : 1
-        if shown && !placed && !travelling { view.display() }
-        let pulse = ["click", "right", "drop", "double"].contains(view.kind)
-        let changes = done || (appear && t < 0.15) || journey != nil || (!view.reduce && (view.kind == "think" || t < 0.18 && view.trail != .zero || pulse && t < (view.kind == "double" ? 0.54 : 0.42)))
-        let delay = shown && changes ? 1.0 / 60 : duration - t
-        tick = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in self?.draw(appear) }
+        departure = nil
+        if !view.reduce && ["appear", "click", "double", "move", "drop"].contains(view.kind) {
+            view.kind = "think"
+            view.delta = .zero
+            started = now
+            tick = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: false) { [weak self] _ in self?.draw() }
+        } else if !["drag", "wait"].contains(view.kind) { view.kind = "rest" }
     }
 }
 
@@ -7413,6 +7365,7 @@ private final class AppPointers {
     private var reading: [String: Int] = [:]
     func begin(_ message: [String: Any]) {
         guard let event = message["pointer"] as? [String: Any], let id = text(event["id"]) else { return }
+        pointerPaint.install(event)
         reading[id] = text(message["cmd"]) == "pointer" ? nil : whole(message["id"])
     }
     func finish(_ message: [String: Any]) {
@@ -7475,50 +7428,29 @@ private func editingTree(_ message: [String: Any], _ app: NSRunningApplication) 
     return tree
 }
 
-// The same view and paths as the live pointer, at two pixels per point.
-// The fixture supplies the state names, ink and sample time, never an app.
+// Sample the live renderer with a deterministic clock in a bitmap, without
+// touching a display. The proof runner supplies geometry and sample times.
 private func pointerPictures(_ folder: String) throws {
-    let events = try JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as! [[String: Any]]
-    let size = CGSize(width: 5 * 124, height: 128 * ((events.count + 4) / 5))
-    for variant in ["light", "dark", "reduced", "contrast"] {
-        let dark = variant == "dark"
-        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2, bitsPerSample: 8,
-                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-        bitmap.size = size
-        NSGraphicsContext.saveGraphicsState()
-        let context = NSGraphicsContext(bitmapImageRep: bitmap)!
-        NSGraphicsContext.current = context
-        let c = context.cgContext
-        let ground = NSColor(white: dark ? 0.13 : 0.96, alpha: 1)
-        ground.setFill()
-        CGRect(origin: .zero, size: size).fill()
-        for (i, event) in events.enumerated() {
-            let view = PointerView(frame: CGRect(x: 0, y: 0, width: 104, height: 104))
-            view.setArt(event, dark: dark)
-            view.kind = text(event["kind"])!
-            view.reduce = variant == "reduced"
-            view.contrast = variant == "contrast"
-            view.mark = pointerPath(event["mark"], closed: false)
-            view.age = number(event["age"]) ?? 0.17
-            if view.kind == "move" { view.trail = CGPoint(x: -38, y: 20) }
-            let x = CGFloat(i % 5) * 124, y = size.height - CGFloat(i / 5 + 1) * 128
-            c.saveGState()
-            c.translateBy(x: x + 4, y: y + 122)
-            c.scaleBy(x: 1, y: -1)
-            c.setAlpha(view.kind == "appear" ? 0.60 : view.kind == "done" ? 0.32 : 1)
-            view.draw(view.bounds)
-            c.restoreGState()
-            let label = (text(event["label"]) ?? view.kind) as NSString
-            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium),
-                                                        .foregroundColor: NSColor(white: dark ? 0.92 : 0.21, alpha: 1)]
-            label.draw(at: CGPoint(x: x + 62 - label.size(withAttributes: attrs).width / 2, y: y + 9), withAttributes: attrs)
-        }
-        // Composite the transparent cells over the chosen ground.
-        c.setBlendMode(.destinationOver)
-        ground.setFill()
-        CGRect(origin: .zero, size: size).fill()
-        NSGraphicsContext.restoreGraphicsState()
-        try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent(variant + ".png"))
+    let proof = try JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as! [String: Any]
+    pointerPaint.install(proof)
+    for (i, event) in (proof["cells"] as! [[String: Any]]).enumerated() {
+        let view = PointerView(frame: .zero)
+        view.images = pointerPaint.slots[whole(event["day"])!]!
+        view.kind = text(event["kind"])!
+        view.reduce = event["reduce"] as? Bool ?? false
+        view.delta = pointerPoint(event["delta"]) ?? .zero
+        _ = view.sample(whole(event["ms"])!)
+        let offset = view.pose.offset(view.delta)
+        let s = whole(event["scale"])!, width = whole(event["width"])!, height = whole(event["height"])!
+        let c = CGContext(data: nil, width: width*s, height: height*s, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        c.translateBy(x: 0, y: CGFloat(height*s))
+        c.scaleBy(x: CGFloat(s), y: -CGFloat(s))
+        c.translateBy(x: number(event["x"])! + offset.x, y: number(event["y"])! + offset.y)
+        c.scaleBy(x: number(event["flip"]) ?? 1, y: 1)
+        view.stamp(c, CGFloat(s))
+        let bitmap = NSBitmapImageRep(cgImage: c.makeImage()!)
+        try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent("frame-\(i).png"))
     }
 }
 
@@ -8754,10 +8686,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let address = try tree.pointerAddress()
         // While typing, show the press only if the app actually took it
         // through accessibility. The initial move can still start at once.
-        let deferMark = message["pointer"] != nil && typingPauseMs(address.pid) > 0
-        if !deferMark { pointers.show(aimed, address.element, aimed["windowRef"]) }
+        let deferPress = message["pointer"] != nil && typingPauseMs(address.pid) > 0
+        if !deferPress { pointers.show(aimed, address.element, aimed["windowRef"]) }
         let changed = try click(aimed, app, tree)
-        if deferMark { pointers.show(aimed, address.element, aimed["windowRef"]) }
+        if deferPress { pointers.show(aimed, address.element, aimed["windowRef"]) }
         return changed ?? ["ok": true]
     case "drag":
         let (_, tree, aimed) = try pointerTarget(message)

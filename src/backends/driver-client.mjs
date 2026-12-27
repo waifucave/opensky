@@ -4,6 +4,7 @@ import readline from "node:readline";
 import { performance } from "node:perf_hooks";
 import { SkyError } from "../errors.mjs";
 import { calls, refuseStopped } from "../call-context.mjs";
+import { pointerWire } from "../pointer-art.mjs";
 import { signLost } from "../pill.mjs";
 
 // Measurement hook. A client whose `onReply` is a function calls it once per reply with
@@ -145,7 +146,7 @@ export class DriverClient {
           reject(error);
         },
       });
-      input.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
+      input.write(`${JSON.stringify({ id, cmd, ...pointerWire(input, params) })}\n`);
     });
   }
 
@@ -418,7 +419,7 @@ export class SocketClient {
           reject(new SkyError("driver_dropped", "The OpenSky helper connection dropped"));
           return;
         }
-        socket.write(`${JSON.stringify({ id, cmd, ...params })}\n`);
+        socket.write(`${JSON.stringify({ id, cmd, ...pointerWire(socket, params) })}\n`);
       });
     });
   }

@@ -1430,6 +1430,18 @@ class Pill:
         self.window = 0
         self.off = False
         self.pointers = {}
+        self.paintings = {}
+        self.motion = None
+        self.sent_slots = set()
+
+    def prepare_pointer(self, event):
+        if not isinstance(event, dict):
+            return
+        if "motion" in event:
+            self.motion = event.pop("motion")
+        for slot, pictures in event.pop("install", {}).items():
+            self.paintings[slot] = pictures
+            self.sent_slots.discard(slot)
 
     def start(self):
         if wayland():
@@ -1438,6 +1450,7 @@ class Pill:
             if self.child is not None:
                 self.exited(self.child)
             self.answers = queue.Queue()
+            self.sent_slots.clear()
             # Out of the accessibility tree: the pill is no app's window, and is never found as one.
             self.child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--pill"], env={**os.environ, "NO_AT_BRIDGE": "1"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             threading.Thread(target=self.listen, args=(self.child, self.answers), daemon=True).start()
@@ -1535,9 +1548,15 @@ class Pill:
             if self.child is None and (not importlib.util.find_spec("Xlib") or not importlib.util.find_spec("cairo")):
                 return
             if self.start():
+                missing = {str(event[key]) for key in ("day", "night") if key in event} - self.sent_slots
+                if missing:
+                    event = {**event, "install": {slot: self.paintings[slot] for slot in missing}}
+                    if not self.sent_slots:
+                        event["motion"] = self.motion
                 reply = self.tell(pointer=event)
                 if reply.startswith("{"):
                     self.pointers = json.loads(reply)
+                    self.sent_slots.update(missing)
         except (OSError, ValueError):
             pass
 
@@ -1616,12 +1635,78 @@ def pill_colors(given):
     return ground, (255, 255, 255), light(ground)
 
 
+def pointer_plates(encoded):
+    import cairo
+    from io import BytesIO
+    return [cairo.ImageSurface.create_from_png(BytesIO(base64.b64decode(image))) for image in encoded]
+
+
+def pointer_sample(tracks, kind, ms, reduce, delta):
+    import math
+    if kind == "move":
+        kind = "short" if math.hypot(*delta) < 150 else "long"
+    rows = tracks[("quiet-" if reduce else "") + kind]
+    change = None
+    for row in reversed(rows):
+        if row["ms"] <= ms:
+            return row, change
+        change = row["ms"]
+    return rows[0], change
+
+
+def pointer_offset(pose, delta):
+    dx, dy = delta
+    k, arc = pose.get("progress", 1), pose.get("arc", 0)
+    return dx*k - dy*arc, dy*k + dx*arc
+
+
+def pointer_stamp(c, images, pose, delta, scale):
+    import math
+    direction = math.atan2(delta[1], delta[0])
+    turn = direction + math.pi*.75
+    rotation = max(-1.15, min(1.15, .62*math.atan2(math.sin(turn), math.cos(turn))))
+    c.translate(pose.get("x", 0), pose.get("y", 0))
+    stretch = pose.get("stretch", 0)
+    if stretch:
+        c.rotate(direction)
+        c.scale(1+stretch, 1-.7*stretch)
+        c.rotate(-direction)
+    c.rotate(pose.get("angle", 0) + pose.get("turn", 0)*rotation + (-1 if delta[0] < 0 else 1)*pose.get("tip", 0))
+    c.scale(*([pose.get("size", 1)]*2))
+    base = 5*max(0, min(2, math.ceil(scale)-1))
+    for layer, alpha in pose["layers"]:
+        image = images[layer + base if layer < 5 else layer]
+        origin, width = (-3, 32) if layer < 5 else (-16, 56)
+        c.save()
+        c.translate(origin, origin)
+        c.scale(width/image.get_width(), width/image.get_height())
+        c.set_source_surface(image)
+        c.paint_with_alpha(alpha)
+        c.restore()
+
+
+def pointer_pictures(folder):
+    import cairo
+    proof = json.load(sys.stdin)
+    art = {int(i): pointer_plates(data) for i, data in proof["install"].items()}
+    for i, cell in enumerate(proof["cells"]):
+        s, delta = cell["scale"], cell.get("delta", [0, 0])
+        pose, _ = pointer_sample(proof["motion"], cell["kind"], cell["ms"], cell.get("reduce"), delta)
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, cell["width"]*s, cell["height"]*s)
+        c = cairo.Context(surface)
+        c.scale(s, s)
+        dx, dy = pointer_offset(pose, delta)
+        c.translate(cell["x"]+dx, cell["y"]+dy)
+        c.scale(cell.get("flip", 1), 1)
+        pointer_stamp(c, art[cell["day"]], pose, delta, s)
+        surface.write_to_png(os.path.join(folder, f"frame-{i}.png"))
+
+
 # X11 can put a popup immediately above the window manager's frame. Observe
 # that frame as well as the client inside it: either can move or disappear.
 # The same GTK process that owns the sign runs these short-lived drawings.
 def pointer_windows(Gdk, GLib, Gtk, dark):
     import cairo
-    import math
     from Xlib import X, display as xdisplay, error
     gi.require_foreign("cairo")
     link = xdisplay.Display()
@@ -1632,14 +1717,7 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
     live = {}
     paused = False
 
-    def path(c, lines, closed=True):
-        c.new_path()
-        for line in lines:
-            c.move_to(*line[:2])
-            for i in range(2, len(line), 2):
-                c.line_to(*line[i:i+2])
-            if closed:
-                c.close_path()
+    slots, tracks = {}, {}
 
     class Pointer:
         def __init__(self, owner, ref):
@@ -1673,8 +1751,8 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             self.timer = self.expiry = 0
             self.kind = "rest"
             self.start = 0
-            self.appeared = time.monotonic()
-            self.art = {}
+            self.images = None
+            self.delta = (0, 0)
             self.surface = None
             self.place = None
 
@@ -1696,25 +1774,30 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
 
         def update(self, event):
             kind = event["kind"]
-            if kind == "think" and time.monotonic() - self.start < 0.48 and self.kind not in ("think", "wait", "rest"):
+            fresh = self.images is None
+            if "day" in event:
+                self.images = slots[event["night" if event.get("darkColor") and dark() else "day"]]
+            if self.expiry:
+                GLib.source_remove(self.expiry)
+            self.expiry = GLib.timeout_add_seconds(30, self.expire)
+            if kind == "think" and self.timer and self.kind != "done":
                 return
             if self.timer:
                 GLib.source_remove(self.timer)
                 self.timer = 0
-            if self.expiry:
-                GLib.source_remove(self.expiry)
-            self.expiry = GLib.timeout_add_seconds(30, self.expire)
-            self.kind, self.start = kind, time.monotonic()
-            self.art.update(event)
             self.animate = Gtk.Settings.get_default().get_property("gtk-enable-animations")
-            self.trip = None
+            if fresh and kind == "think" and self.animate:
+                kind = "appear"
+            self.delta = (0, 0)
             if kind == "move" and self.animate and self.place and self.at != event.get("at"):
-                x, y = self.at
-                self.trip = (x, y, event["at"][0] - x, event["at"][1] - y)
+                self.departure = self.at
+                self.delta = (event["at"][0]-self.at[0], event["at"][1]-self.at[1])
             else:
                 self.at = event.get("at", self.at)
-            self.position()
-            self.tick()
+                if kind == "move":
+                    kind = "rest"
+            self.kind, self.start = kind, time.monotonic()
+            self.tick(first=True)
 
         def position(self):
             if paused:
@@ -1757,37 +1840,32 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
                 c.paint()
             return True
 
-        def tick(self):
+        def tick(self, first=False):
             self.timer = 0
             if self.owner not in live:
                 return False
-            t = time.monotonic() - self.start
-            if self.trip:
-                x, y, dx, dy = self.trip
-                length = math.hypot(dx, dy)
-                u = 1 - max(0, 1 - t / min(0.32, 0.1 + length/2600))**3
-                bow = 0 if length < 120 else min(0.3, 120/length)*u*(1-u)
-                self.at = [max(0, min(self.ref["width"]-1, x + dx*u - dy*bow)),
-                           max(0, min(self.ref["height"]-1, y + dy*u + dx*bow))]
+            ms = int(1000*(time.monotonic()-self.start))
+            self.pose, change = pointer_sample(tracks, self.kind, ms, not self.animate, self.delta)
+            if self.kind == "move":
+                dx, dy = pointer_offset(self.pose, self.delta)
+                x, y = self.departure
+                self.at = [max(0, min(self.ref["width"]-1, x+dx)), max(0, min(self.ref["height"]-1, y+dy))]
+            if change is None and self.kind == "done":
+                self.close()
+                return False
+            if first or self.kind == "move":
                 self.position()
-                if u >= 1:
-                    self.trip = None
-            duration = {"done": 0.18, "think": 1.4, "type": 1.4, "double": 0.55, "click": 0.42}.get(self.kind, 0.9)
-            if t >= duration:
-                if self.kind == "done":
-                    self.close()
-                    return False
-                if self.animate and self.kind in ("click", "double", "right", "drop", "drag", "type", "key", "scroll"):
-                    self.kind = "think"
-                    self.start = time.monotonic()
-                    self.art["mark"] = []
-                    return self.tick()
-                self.kind = "rest"
-            else:
-                moving = self.animate and self.place and (time.monotonic() - self.appeared < 0.15 or self.trip or self.kind in ("click", "double", "right", "think", "done"))
-                self.timer = GLib.timeout_add(16 if moving else max(1, math.ceil((duration - t)*1000)), self.tick)
-            if self.place:
+            elif self.place and not paused:
                 self.render()
+            if self.owner not in live:
+                return False
+            if change is not None:
+                self.timer = GLib.timeout_add(max(16, change-ms) if self.place else 1500, self.tick)
+            elif self.animate and self.kind in ("appear", "click", "double", "move", "drop"):
+                self.kind, self.start = "think", time.monotonic()
+                self.timer = GLib.timeout_add(16 if self.place else 1400, self.tick)
+            elif self.kind not in ("wait", "drag"):
+                self.kind = "rest"
             return False
 
         def render(self):
@@ -1797,71 +1875,10 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             c.translate(52, 52)
             c.rectangle(*self.clip)
             c.clip()
-            c.set_line_join(cairo.LINE_JOIN_ROUND)
-            c.set_line_cap(cairo.LINE_CAP_ROUND)
-            c.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
-            ink, white = (0.08,)*3, (1,)*3
-            night = dark() and self.art.get("darkColor")
-            def rgb(hex_color):
-                return tuple(int(hex_color[i:i+2], 16)/255 for i in (1, 3, 5))
-            color = rgb(night or self.art["color"])
-            edge = rgb(self.art["darkEdgeColor" if night else "edgeColor"])
-            age = time.monotonic() - self.start
-
-            def stroke(rgb, width):
-                c.set_source_rgb(*rgb)
-                c.set_line_width(width)
-                c.stroke_preserve()
-
-            if self.kind in ("click", "double", "right", "drop"):
-                if self.kind == "right":
-                    c.set_dash([3, 4])
-                for i, size in enumerate([18, 12] if self.kind == "double" else [18]):
-                    t = (age - 0.11*i) / 0.42 if self.animate else 0.7
-                    if 0 <= t <= 1:
-                        c.new_path()
-                        c.arc(0, 0, 3 + (size-3)*t, 0, math.tau)
-                        stroke(white, 3.6)
-                        stroke(color, 2)
-                c.set_dash([])
-            c.save()
             c.scale(self.sx, self.sy)
-            pose = self.art["pose"]
-            size = pose["rest"]
-            if self.animate:
-                if self.kind == "think":
-                    c.rotate(math.radians(pose["thinkDegrees"]) * math.sin(age * math.tau / 1.4) * (1 - age / 1.4))
-                elif self.kind == "wait":
-                    c.rotate(math.radians(pose["waitDegrees"]))
-                    size = pose["wait"]
-                elif self.kind == "drag":
-                    size = pose["drag"]
-                elif self.kind in ("click", "double", "right", "drop"):
-                    touch = age - 0.11 if self.kind == "double" and age >= 0.11 else age
-                    if touch < 0.18:
-                        size += (pose["press"] - size) * math.sin(touch * math.pi / 0.18)
-            c.scale(size, size)
-            path(c, self.art["outline"])
-            stroke(edge, 2*(self.art["rim"] + self.art["edge"]))
-            stroke(white, 2*self.art["rim"])
-            c.set_source_rgb(*color)
-            c.fill()
-            path(c, self.art["accent"])
-            c.set_source_rgba(*white, self.art["light"])
-            c.fill()
-            c.restore()
-            if self.kind != "rest" and self.art["mark"]:
-                c.translate(self.sx*30, self.sy*26)
-                c.arc(0, 0, 10, 0, math.tau)
-                c.set_source_rgb(*((0.74, 0.15, 0.22) if self.kind == "refused" else ink))
-                c.fill_preserve()
-                stroke(white, 1.25)
-                path(c, self.art["mark"], False)
-                stroke(white, 1.9)
+            pointer_stamp(c, self.images, self.pose, self.delta, scale)
             if not composited:
                 self.popup.get_window().shape_combine_region(Gdk.cairo_region_create_from_surface(self.surface), 0, 0)
-            elif self.animate:
-                self.popup.set_opacity(max(0, 1 - age/0.18) if self.kind == "done" else min(1, 0.45 + (time.monotonic() - self.appeared)*4))
             self.popup.queue_draw()
 
     def changed(*_):
@@ -1888,6 +1905,10 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
                 elif not composited:
                     p.popup.hide()
         else:
+            if "motion" in event:
+                tracks.update(event["motion"])
+            for index, encoded in event.get("install", {}).items():
+                slots[int(index)] = pointer_plates(encoded)
             owner, ref = event["id"], event.get("window")
             p = live.get(owner)
             if kind == "move" and p and p.ref["id"] != ref["id"]:
@@ -1895,7 +1916,7 @@ def pointer_windows(Gdk, GLib, Gtk, dark):
             if p and (kind == "hide" or (ref and p.ref["id"] != ref["id"])):
                 p.close()
                 p = None
-            if not p and ref and str(ref["id"]).isdigit() and "outline" in event:
+            if not p and ref and str(ref["id"]).isdigit() and event.get("day") in slots:
                 live[owner] = p = Pointer(owner, ref)
             if p:
                 p.update(event)
@@ -2401,7 +2422,7 @@ def handle(message):
     elif cmd == "drag":
         how = drag(app, message)
         if pointer:
-            pill.pointer({**pointer, "at": pointer["to"]}, message.get("windowRef"))
+            pill.pointer({**pointer, "kind": "drop", "at": pointer["to"]}, message.get("windowRef"))
     elif cmd == "scroll":
         how = scroll(app, message)
     elif cmd == "type_text":
@@ -2445,6 +2466,8 @@ def read_lines(lines):
 
 
 def main():
+    if os.environ.get("OPENSKY_POINTER_PICTURES"):
+        return pointer_pictures(os.environ["OPENSKY_POINTER_PICTURES"])
     if "--pill" in sys.argv:
         return pill_process()
     ready()
@@ -2459,6 +2482,7 @@ def main():
             continue
         begin_act(message)
         try:
+            pill.prepare_pointer(message.get("pointer"))
             result = handle(message)
             require_sign()
             reply(message.get("id"), True, result)

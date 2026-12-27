@@ -120,7 +120,7 @@ A host that starts OpenSky with `--host moss` can say more:
 
 ### The pointer in an attached app
 
-Each session has a coloured arrow in the window it is using. It appears near the middle on the first read, follows clicks, scrolling and drags, and marks typing and shortcuts without showing what was typed. A short animation settles to a still arrow. It lets clicks through. A window in front covers it. Switching to foreground mode, resetting the session or stopping ends that session's pointer. Send the same `notifications/opensky/screen-ended` at turn end for attached work too. There is also a 30-second idle limit.
+Each session has a coloured arrow in the window it is using. It appears near the middle on the first read, follows clicks, scrolling and drags, and settles after a single sway. Only the glass arrow and its glow are drawn. A press lights the tip. A refusal turns both red and briefly rocks the arrow. Reduce Motion keeps the colour changes and removes the movement. It lets clicks through. A window in front covers it. Switching to foreground mode, resetting the session or stopping ends that session's pointer. Send the same `notifications/opensky/screen-ended` at turn end for attached work too. There is also a 30-second idle limit.
 
 The arrow is on by default and takes `color` and optional `darkColor` from the sign. To turn it off, include `pointer: false` in `_meta["opensky/who"]` on each call. This leaves the foreground sign and Stop alone.
 
@@ -128,7 +128,7 @@ On macOS this uses the existing helper and permissions. Windows requires display
 
 In an attached app too, an act waits and then gives up while the person is using the mouse or keyboard in that same app. Reading goes on.
 
-On a Mac, pressing a control through accessibility can continue while you type in another window. A background click or drag that needs a posted mouse-down can use a 300 ms pause in typing. A second press in that same pause waits for 800 ms of quiet. The arrow shows an hourglass during the wait. Stop cancels it immediately. After 15 seconds without a suitable pause OpenSky reports that you're busy and leaves the press unsent. Foreground input keeps its own timing.
+On a Mac, pressing a control through accessibility can continue while you type in another window. A background click or drag that needs a posted mouse-down can use a 300 ms pause in typing. A second press in that same pause waits for 800 ms of quiet. The light inside the arrow changes while it waits. Stop cancels it immediately. After 15 seconds without a suitable pause OpenSky reports that you're busy and leaves the press unsent. Foreground input keeps its own timing.
 
 Password fields are never read or typed into, in an attached app or in the foreground, on any system.
 

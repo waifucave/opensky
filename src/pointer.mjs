@@ -2,7 +2,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { calls } from "./call-context.mjs";
 import { WHO_META, whoOf } from "./pill.mjs";
-import { arrow, drawing, edgeColor, mark } from "./pointer-art.mjs";
 
 // Each runtime owns a pointer. The driver connection, like the desktop, is shared.
 // A screen tree goes through the very same backend as an attached tree, so only
@@ -12,17 +11,15 @@ const attached = new AsyncLocalStorage();
 export function pointerKind(cmd, input) {
   switch (cmd) {
     case "tree": case "screenshot": return "think";
-    case "click": return ["right", "r"].includes(input.button) ? "right" : input.count > 1 ? "double" : "click";
-    case "secondary": return input.action === "show menu" ? "right" : "click";
-    case "type_text": case "set_value": case "select_text": return "type";
-    case "press_key": return "key";
-    case "drag": case "scroll": return cmd;
+    case "click": return input.count > 1 ? "double" : "click";
+    case "secondary": return "click";
+    case "type_text": case "set_value": case "select_text": case "press_key": case "scroll": return "rest";
+    case "drag": return "drag";
   }
 }
 
-export function pointerArt(kind, direction, color = drawing.color, darkColor) {
-  return { kind, ...arrow, mark: mark(kind, direction), color, darkColor, edgeColor: edgeColor(color),
-    darkEdgeColor: darkColor && edgeColor(darkColor) };
+export function pointerArt(kind, color = "#1767D2", darkColor) {
+  return { kind, color, darkColor };
 }
 
 // No extra request on an act. Send window-local points so following a window
@@ -40,14 +37,14 @@ export function withPointer(cmd, params) {
     const at = box ? [box.x + Math.floor(box.width / 2), box.y + Math.floor(box.height / 2)] : [x ?? from_x, y ?? from_y];
     const ref = tree?.windowRef;
     if (ref && at.every(Number.isFinite) && at[0] >= 0 && at[1] >= 0 && at[0] < ref.width && at[1] < ref.height) {
-      return { ...params, pointer: { id: op.id, kind: "move", mark: [], at, window: ref } };
+      return { ...params, pointer: { id: op.id, kind: "move", at, window: ref } };
     }
     return params;
   }
   const kind = pointerKind(cmd, params);
   if (!kind) return params;
   const { id, color, darkColor, sky } = op;
-  const pointer = { id, ...pointerArt(kind, params.direction, color, darkColor) };
+  const pointer = { id, ...pointerArt(kind, color, darkColor) };
   if (kind !== "think") {
     const tree = sky.trees.get(params.query);
     const ref = params.windowRef ?? tree?.windowRef;
@@ -74,8 +71,8 @@ export class AttachedPointer {
 
   // Only for state changes without an input or a read. Never start a driver
   // just to take down a drawing, or make an app depend on presentation.
-  signal(kind, options) {
-    if (this.#sent) void this.backend.pointer({ id: this.#id, kind, mark: mark(kind), ...options }).catch(() => {});
+  signal(kind) {
+    if (this.#sent) void this.backend.pointer({ id: this.#id, kind }).catch(() => {});
   }
 
   end(kind = "hide") {

@@ -26,7 +26,7 @@ async function until(test) {
   return Boolean(test());
 }
 const binary = process.env.OPENSKY_DRIVER;
-execFileSync(binary, [], { env: { ...process.env, OPENSKY_POINTER_PICTURES: out }, input: JSON.stringify(gallery) });
+execFileSync(binary, [], { env: { ...process.env, OPENSKY_POINTER_PICTURES: out }, input: gallery() });
 execFileSync("swiftc", ["scripts/pointer/stage.swift", "-o", file("Maple")], { stdio: "inherit" });
 copyFileSync(file("Maple"), file("Fig"));
 execFileSync("swiftc", ["scripts/pill/person.swift", "-o", file("person")], { stdio: "inherit" });
@@ -54,8 +54,8 @@ const photo = (name) => {
   execFileSync("screencapture", ["-x", "-t", "png", to]);
   return to;
 };
-const orange = ([r,g,b]) => r > 165 && g < 145 && b < 105;
-const green = ([r,g,b]) => g > 120 && g > r + 60 && b < 150;
+const orange = ([r,g,b]) => r > 165 && r >= g && g > b + 32 && r > b + 100 && b < 110;
+const green = ([r,g,b]) => g > 105 && g > r + 55 && g > b + 20 && b < 160;
 const session = (sky, appId, color, dispatch = createDispatch, context = calls) => {
   const cua = dispatch(sky, { host: "codex", elicit: async () => true });
   const run = (name, args, pointer = true, abort) => context.run({ abort, get stopped() { return abort?.signal.aborted; }, meta: { "opensky/who": { color, darkColor: color, pointer } } }, () => cua.dispatch(name, args));
@@ -118,7 +118,7 @@ async function typing(label, agent, maple, fig) {
     const abort = new AbortController();
     const signal = backend.pointer;
     let waiting = false;
-    backend.pointer = (e) => { if (e.kind === "wait" && e.hold) waiting = true; return signal(e); };
+    backend.pointer = (e) => { if (e.kind === "wait") waiting = true; return signal(e); };
     const stopped = agent.click(93, 120, true, abort).then(() => "sent", (e) => e.code);
     const sawWait = await until(() => waiting);
     backend.pointer = signal;
@@ -264,7 +264,7 @@ try {
   const moved = photo("moved");
   check("it goes with the window without another act", orange(pixel(moved, tip())) && !orange(pixel(moved, old)), pixel(moved, tip()));
   await second.end();
-  await pause(400);
+  await pause(500);
   const alone = photo("one");
   check("one agent ending leaves the other", !green(pixel(alone, otherTip)) && orange(pixel(alone, tip())));
   const before = maple.events.length;

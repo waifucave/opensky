@@ -1,72 +1,151 @@
-// One drawing for all drivers. Absolute SVG commands in a 32 × 32 square,
-// y down. The first point is the tip. This is the provisional arrow.
-export const drawing = {
-  hotspot: [3, 3], rim: 1.25, edge: 0.65, color: "#1767D2",
-  path: "M3 3 Q3.8 2.3 5.4 3.2 L25.8 14.3 Q28.8 16.1 25.3 17.1 L18.7 18.2 Q17.7 18.4 18.2 19.3 L21.4 25.1 Q22.4 27 20.4 27.9 L18 29 Q16 29.8 15 28 L11.5 21.6 Q11.1 20.8 10.3 21.5 L6.6 25.2 Q3.9 27.8 3.7 24.1 L2.4 5.2 Q2.3 3.6 3 3 Z",
-  accent: "M5.2 6.5 Q5.1 5.4 6.1 5.9 L16 11.6 Q10.8 9.5 7.6 9 Q6 8.6 5.8 14 Z",
-  light: 0.22, edgeTint: [6, 33, 61], edgeMix: 0.67,
-  // Angles in degrees, scales relative to the 32-point drawing. Every
-  // transform pivots on the same hot spot, including the small press.
-  pose: { rest: 1, thinkDegrees: 5.5, press: 0.86, drag: 0.91, wait: 0.96, waitDegrees: -5 },
-};
+import { inflateSync } from "node:zlib";
+import { encodePng } from "./png.mjs";
+import { glass } from "./pointer-glass.mjs";
+import { hsv, rgb } from "./pointer-color.mjs";
+import { timeline } from "./pointer-motion.mjs";
 
-// Flatten just once. Each closed contour becomes one list of x,y pairs
-// relative to the tip. The drivers fill them together with the even-odd rule.
-export function contours(path, [ox, oy]) {
-  const tokens = path.match(/[MLQCZ]|-?(?:\d*\.)?\d+/g) ?? [];
-  const paths = [];
-  let line;
-  for (let i = 0; i < tokens.length;) {
-    const op = tokens[i++];
-    if (op === "Z") continue;
-    if (op === "M") paths.push(line = []);
-    const pair = () => [+tokens[i++] - ox, +tokens[i++] - oy];
-    if (op === "M" || op === "L") line.push(...pair());
-    else {
-      if (op !== "C" && op !== "Q") throw new Error("Expected an absolute pointer path command");
-      const points = [line.slice(-2), pair(), ...(op === "C" ? [pair()] : []), pair()];
-      for (let step = 1; step <= 8; step++) {
-        let curve = points;
-        const t = step / 8;
-        while (curve.length > 1) curve = curve.slice(1).map(([x, y], j) =>
-          [curve[j][0] * (1 - t) + x * t, curve[j][1] * (1 - t) + y * t]);
-        line.push(...curve[0].map((v) => Math.round(v * 100) / 100));
+// A palette contains five paintings at 1x, 2x and 3x, two glows and
+// three soft-focus exposures. No tint, resampling or blur on an act.
+const sources = [], cache = new Map(), streams = new WeakMap();
+const source = (i) => sources[i] ??= inflateSync(Buffer.from(glass[i], "base64"));
+const png = (n, data) => encodePng(n, n, (x, y) => {
+  const i = 4*(y*n+x);
+  return [data[i], data[i+1], data[i+2], data[i+3]];
+}).toString("base64");
+
+function palette(hex) {
+  const [h,s,v] = hsv(...hex.slice(1).match(/../g).map((part) => parseInt(part,16)));
+  const warm = h < .18 || h > .93;
+  const exact = hex === "#1767D2" || hex === "#E96214";
+  const glow = exact ? warm ? [255,140,50] : [58,150,255] : rgb(h, s, Math.max(100, v));
+  const nearRed = (h < .045 || h > .945) && s > .32;
+  // Leave the clear rim and neutral reflections alone. Rotate the coloured
+  // facets around the chosen hue, retaining the relative shade within each
+  // facet. Even graphite and pearl need a dark edge and a bright highlight.
+  function tint(index) {
+    const refused = index === 4;
+    const data = source(refused ? 8 : index + (warm ? 4 : 0));
+    if (refused ? !nearRed : exact) return data;
+    const out = Buffer.from(data);
+    for (let i = 0; i < out.length; i += 4) {
+      if (!out[i+3]) continue;
+      const [hue,sat,value] = hsv(out[i],out[i+1],out[i+2]);
+      if (sat < .06) continue;
+      if (refused) {
+        // A red agent still has a visible change with motion disabled.
+        out.set(rgb(hue, sat*.62, value + (255-value)*.55), i);
+        continue;
       }
+      const offset = ((hue - (warm ? .075 : .6) + 1.5)%1 - .5);
+      const tint = h + offset * (warm ? .67 : .82);
+      const shade = Math.pow(value/255, 1.65);
+      const depth = Math.max(.18, Math.min(1, v/222));
+      const shine = (1-sat)**2;
+      const light = value*(depth+(1-depth)*shine);
+      // Desaturating pure blue directly would turn most of the glass flat
+      // white. Carry its shade into neutral colours as luminance instead.
+      const neutral = (48 + 192*shade - 76*sat) * (.28+.72*v/255);
+      const level = Math.max(0, Math.min(255, light + (neutral-light)*(1-s)*sat));
+      out.set(rgb(tint, sat*Math.min(1, s/.9), level), i);
+    }
+    return out;
+  }
+  return { glow, tint };
+}
+
+// Integrate the 3x plate, including fractional edge pixels at 2x.
+function resize(data, n) {
+  if (n === 96) return data;
+  const out = Buffer.alloc(n*n*4), step = 96/n;
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    const x0 = x*step, y0 = y*step, x1 = x0+step, y1 = y0+step;
+    let a = 0, r = 0, g = 0, b = 0;
+    for (let v = Math.floor(y0); v < y1; v++) for (let u = Math.floor(x0); u < x1; u++) {
+      const i = 4*(v*96+u);
+      const w = data[i+3]*(Math.min(x1,u+1)-Math.max(x0,u))*(Math.min(y1,v+1)-Math.max(y0,v));
+      a += w;
+      r += data[i]*w; g += data[i+1]*w; b += data[i+2]*w;
+    }
+    if (a) out.set([Math.round(r/a),Math.round(g/a),Math.round(b/a),Math.round(a/(step*step))],4*(y*n+x));
+  }
+  return out;
+}
+
+function halo(color, strength) {
+  return encodePng(112,112,(x,y) => {
+    const t = Math.max(0, Math.min(1, (Math.hypot((x+.5)/2-26,(y+.5)/2-27)-2)/23));
+    const a = t < .55 ? .36-.23*t/.55 : .13*(1-t)/.45;
+    return [...color,Math.round(a*strength*255)];
+  }).toString("base64");
+}
+
+function soft(data, sigma) {
+  const radius = Math.ceil(3*sigma);
+  const weights = Array.from({ length: 2*radius+1 }, (_,i) => Math.exp(-.5*((i-radius)/sigma)**2));
+  const sum = weights.reduce((a,b) => a+b);
+  const rows = new Float32Array(56*32*4), out = Buffer.alloc(56*56*4);
+  for (let y = 0; y < 32; y++) for (let x = 0; x < 56; x++) {
+    const dest = 4*(56*y+x);
+    for (let k = -radius; k <= radius; k++) {
+      const u = x-13+k;
+      if (u < 0 || u >= 32) continue;
+      const i = 4*(32*y+u), w = weights[k+radius]*data[i+3]/sum;
+      for (let c = 0; c < 3; c++) rows[dest+c] += data[i+c]*w;
+      rows[dest+3] += w;
     }
   }
-  return paths;
+  for (let y = 0; y < 56; y++) for (let x = 0; x < 56; x++) {
+    let a = 0, r = 0, g = 0, b = 0;
+    for (let k = -radius; k <= radius; k++) {
+      const v = y-13+k;
+      if (v < 0 || v >= 32) continue;
+      const i = 4*(56*v+x), w = weights[k+radius]/sum;
+      r += rows[i]*w; g += rows[i+1]*w; b += rows[i+2]*w; a += rows[i+3]*w;
+    }
+    if (a) out.set([Math.round(r/a), Math.round(g/a), Math.round(b/a), Math.round(a)],4*(56*y+x));
+  }
+  return png(56,out);
 }
 
-export const arrow = {
-  outline: contours(drawing.path, drawing.hotspot), accent: contours(drawing.accent, drawing.hotspot),
-  rim: drawing.rim, edge: drawing.edge, light: drawing.light, pose: drawing.pose,
-};
-
-// Strokes centred in a 20-point disc. Never display typed text or key values.
-const dots = (xs, ys) => ys.flatMap((y) => xs.map((x) => [x - 0.35, y, x + 0.35, y]));
-const marks = {
-  think: dots([-4, 0, 4], [0]),
-  wait: [[-4,-5, 4,-5], [-4,5, 4,5], [-3,-5, -3,-3, 3,3, 3,5], [3,-5, 3,-3, -3,3, -3,5]],
-  right: [[-4,-4, 4,-4], [-4,0, 4,0], [-4,4, 4,4]],
-  type: [[-3,-5, 0,-4, 3,-5], [0,-4, 0,4], [-3,5, 0,4, 3,5]],
-  key: [[-5,-4, 5,-4, 6,-3, 6,3, 5,4, -5,4, -6,3, -6,-3, -5,-4], ...dots([-3,0,3], [-1.4]), [-2,1.5, 2,1.5]],
-  drag: dots([-2, 2], [-4, 0, 4]),
-  refused: [[-3.5,-3.5, 3.5,3.5], [3.5,-3.5, -3.5,3.5]],
-  scroll: [[-4,-4, 0,0, 4,-4], [-4,1, 0,5, 4,1]],
-};
-
-// Tint the outside edge towards deep navy, keeping the white rim distinct
-// even on a light surface. Interpolate the three sRGB channels separately.
-export function edgeColor(hex) {
-  const mix = (dark, i) => Math.round(dark * drawing.edgeMix + Number.parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16) * (1 - drawing.edgeMix));
-  return "#" + drawing.edgeTint.map(mix).map((v) => v.toString(16).padStart(2, "0")).join("");
+export function paintings(color) {
+  const hex = color.toUpperCase();
+  if (cache.has(hex)) return cache.get(hex);
+  const { glow, tint } = palette(hex);
+  const art = [0,1,2,3,4].map(tint);
+  const small = art.map((data) => resize(data,32));
+  const images = [...small.map((data) => png(32,data)), ...art.map((data) => png(64,resize(data,64))),
+    ...art.map((data) => png(96,data)), halo(glow,1), halo([255,32,48],2.3),
+    ...[1,2.5,5].map((s) => soft(small[0],s))];
+  if (cache.size >= 16) cache.delete(cache.keys().next().value);
+  cache.set(hex,images);
+  return images;
 }
 
-export function mark(kind, direction) {
-  const lines = marks[kind] ?? [];
-  if (kind !== "scroll" || !direction || direction === "down") return lines;
-  return lines.map((line) => line.map((value, i) => {
-    if (direction === "up") return -value;
-    return line[i ^ 1] * ((i % 2 === 0) === (direction === "right") ? 1 : -1);
-  }));
+// The one ordered connection owns sixteen slots. A replacement only changes
+// future lookups. Live pointers retain their own decoded images. Reconnecting
+// starts with an empty set, including after a driver crash.
+export function pointerWire(stream, params) {
+  const event = params.pointer;
+  if (!event?.color) return params;
+  if (process.platform === "linux" && (process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === "wayland")) return params;
+  const slots = streams.get(stream) ?? new Map();
+  const pointer = { ...event };
+  if (!slots.size) pointer.motion = timeline();
+  function slot(color, reserved) {
+    const hex = color.toUpperCase();
+    if (slots.has(hex)) return slots.get(hex);
+    let id = slots.size;
+    if (id >= 16) {
+      const [old, reuse] = [...slots].find(([,index]) => index !== reserved);
+      slots.delete(old);
+      id = reuse;
+    }
+    (pointer.install ??= {})[id] = paintings(hex);
+    slots.set(hex,id);
+    return id;
+  }
+  pointer.day = slot(event.color);
+  pointer.night = event.darkColor ? slot(event.darkColor,pointer.day) : pointer.day;
+  streams.set(stream,slots);
+  return { ...params, pointer };
 }

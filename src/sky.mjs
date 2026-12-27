@@ -925,7 +925,7 @@ export class Sky {
         if (error?.code !== "person_active") throw error;
         if (error.details?.typingInFront && this.backend.typingPause) {
           deadline ??= performance.now() + BACKGROUND_WAIT_MS;
-          this.pointer.signal("wait", { hold: true });
+          this.pointer.signal("wait");
           await waitForTyping({ error, deadline, signal: calls.getStore()?.abort?.signal, pause: this.backend.typingPause });
           continue;
         }

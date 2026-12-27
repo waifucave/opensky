@@ -121,13 +121,16 @@ export function paintings(color) {
   return images;
 }
 
+/** A Wayland session draws no pointer, and OpenSky has none there. */
+export const waylandHere = () => process.platform === "linux" && Boolean(process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === "wayland");
+
 // The one ordered connection owns sixteen slots. A replacement only changes
 // future lookups. Live pointers retain their own decoded images. Reconnecting
 // starts with an empty set, including after a driver crash.
 export function pointerWire(stream, params) {
   const event = params.pointer;
   if (!event?.color) return params;
-  if (process.platform === "linux" && (process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === "wayland")) return params;
+  if (waylandHere()) return params;
   const slots = streams.get(stream) ?? new Map();
   const pointer = { ...event };
   if (!slots.size) pointer.motion = timeline();

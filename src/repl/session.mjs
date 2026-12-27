@@ -227,6 +227,7 @@ export async function createReplSession(sky, options = {}) {
     askAside: (request) => options.askAside?.(request),
     whenFree: (who) => options.whenFree?.(who),
     acted: (session, id) => options.acted?.(session, id),
+    looked: (session, look) => options.looked?.(session, look),
     signs: () => options.signs?.() === true,
     claimScreen: (display) => options.claimScreen(calls.getStore(), display),
     holdKeyboard: () => options.resources?.keyboard(calls.getStore()),

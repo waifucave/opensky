@@ -59,6 +59,8 @@ export function withPointer(cmd, params) {
       const box = tree?.nodes.find((node) => (node.driverIndex ?? node.index) === params.elementIndex)?.bounds;
       if (box) pointer.at = [box.x + box.width / 2, box.y + box.height / 2];
     }
+    // Where it now is, for the host's word (look.mjs).
+    if (pointer.at) sky.pointerAt = { app: params.query, at: pointer.to ?? pointer.at, window: ref };
   }
   op.sent();
   return { ...params, pointer };

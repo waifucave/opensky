@@ -260,3 +260,30 @@ test("each driver receives the paintings once, reusing them across agents and re
   assert.ok(pointerWire({},input).pointer.install);
   assert.deepEqual(pointerWire(stream,{ pointer:{kind:"hide"} }),{ pointer:{kind:"hide"} });
 });
+
+for (const platform of ["macos", "windows", "linux"]) test(platform + " tells a host that asks where the pointer is in the window's picture", async () => {
+  const { session, app } = setup(platform);
+  const { sky } = session();
+  const told = [];
+  const cua = createDispatch(sky, { elicit: async () => true, hostTakes: (kind) => kind === "look", looked: (_session, look) => told.push(look) });
+  const run = (name, args) => calls.run({ meta: { "moss/session": "s_1" } }, () => cua.dispatch(name, args));
+  await run("getApp", { target: app.id });
+  await run("app", { appId: app.id, method: "click", payload: { x: 125, y: 150 } });
+  assert.deepEqual(told.at(-1), { app: "Fixture", pointer: { x: 0.25, y: 0.5 } });
+  await run("app", { appId: app.id, method: "drag", payload: { from_x: 0, from_y: 0, to_x: 250, to_y: 75 } });
+  assert.deepEqual(told.at(-1).pointer, { x: 0.5, y: 0.25 }, "where the drag ended");
+});
+
+test("a Wayland session has no pointer to tell of", { skip: process.platform !== "linux" }, async () => {
+  const was = process.env.XDG_SESSION_TYPE;
+  process.env.XDG_SESSION_TYPE = "wayland";
+  try {
+    const { session, app } = setup("linux");
+    const told = [];
+    const cua = createDispatch(session().sky, { elicit: async () => true, hostTakes: (kind) => kind === "look", looked: (_session, look) => told.push(look) });
+    const run = (name, args) => calls.run({ meta: { "moss/session": "s_1" } }, () => cua.dispatch(name, args));
+    await run("getApp", { target: app.id });
+    await run("app", { appId: app.id, method: "click", payload: { x: 125, y: 150 } });
+    assert.equal(told.at(-1).pointer, undefined);
+  } finally { if (was === undefined) delete process.env.XDG_SESSION_TYPE; else process.env.XDG_SESSION_TYPE = was; }
+});

@@ -486,7 +486,7 @@ function assignStableIdsAt(snapshot, previous) {
   };
 }
 
-function windowTitle(snapshot) {
+export function windowTitle(snapshot) {
   if (snapshot.windowTitle) return snapshot.windowTitle;
   const found = (snapshot.nodes ?? []).find((node) => humanRole(node.role) === "standard window");
   return found?.name ?? "";

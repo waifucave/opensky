@@ -37,6 +37,11 @@
 //                    then ([x, y] on the desktop, two for a drag). The host moves the small window off those points and answers `accept`, with its window
 //                    number as `content.window` where a picture leaves it out by that (a Mac); `decline` when it has none. What is off limits stays so:
 //                    an act that would still land in a window of the host's is refused.
+//     look: true     the host hears what a session just looked at or did, in the notification `notifications/opensky/look` with
+//                    { version, kind: "look", session, app, title, display, pointer, image } under the same name in `_meta` (look.mjs):
+//                    the app and its window's title, or the number of the display when it is the whole screen; where the session's
+//                    own pointer is, as parts of the picture's width and height; and the picture in base64 when one was taken.
+//                    What isn't known is left out. It comes after the script has its answer, at most once a second for a session.
 // - The host may ask back for the app's icon with the request `opensky/icon` { id }: { png } is a small PNG in base64,
 //   or null where the system gives none (the mouse and keyboard, the person's own browser, an app that is gone).
 // - The host answers `accept`, `decline`, or `cancel` for "no answer yet" (its card stays open).
@@ -90,7 +95,7 @@ export const CONNECT_REQUEST = "opensky/browser";
 /** Which of the further kinds this host takes, and whether it hears of the connection to the person's browser. */
 export function hostTakes(capabilities) {
   const declared = hostAsksForAccess(capabilities) ? capabilities.experimental[ACCESS_META] : {};
-  return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true, [KIND_ASIDE]: declared.aside === true, connect: declared.connect === true, stopped: declared.stopped === true };
+  return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true, [KIND_ASIDE]: declared.aside === true, connect: declared.connect === true, stopped: declared.stopped === true, look: declared.look === true };
 }
 
 export function accessRequest({ kind, id, name, system, action, session, app, note, also, why, points, locked }) {

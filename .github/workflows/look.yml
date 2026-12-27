@@ -1,0 +1,75 @@
+name: What the host hears
+
+on:
+  push:
+    branches: ["lane/tell-the-host"]
+  pull_request:
+    paths: ["src/look.mjs", "scripts/look/**", ".github/workflows/look.yml"]
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Node
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm test
+  bun:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/bun.yml
+  desktop:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/desktop.yml
+  pill:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/pill.yml
+  proof:
+    name: The place and the time · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          ref: f72dd881005444795eb4a76ebe9afc0efe3e745f
+          path: before
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb openbox picom xdotool xclip x11-utils libxss1 libxcomposite1 dbus-x11 at-spi2-core python3-gi python3-gi-cairo python3-xlib gir1.2-atspi-2.0 gir1.2-gtk-3.0 >/dev/null
+          cat > "$RUNNER_TEMP/session.sh" <<'S'
+          openbox >/dev/null 2>&1 &
+          picom --backend xrender >/dev/null 2>&1 &
+          sleep 2
+          node scripts/look/proof.mjs "$RUNNER_TEMP/look" before
+          S
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/session.sh"
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: node scripts/look/proof.mjs "$RUNNER_TEMP/look" before
+      # One driver for all three: the drivers are the same in both versions.
+      - if: runner.os == 'macOS'
+        run: |
+          node scripts/build-helper.mjs --out "$RUNNER_TEMP/helper"
+          export OPENSKY_DRIVER="$RUNNER_TEMP/helper/OpenSky Helper.app/Contents/MacOS/opensky-helper"
+          node scripts/look/proof.mjs "$RUNNER_TEMP/look" before
+      - name: The told pictures, in the log
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: for f in "$RUNNER_TEMP"/look/look-*; do [ -f "$f" ] || continue; echo "@@BEGIN $(basename "$f")"; base64 < "$f" | fold -w 76 | sed 's/^/@@D /'; echo "@@END"; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: look-${{ matrix.os }}
+          path: ${{ runner.temp }}/look/*.json

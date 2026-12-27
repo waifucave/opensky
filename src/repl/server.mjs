@@ -4,6 +4,7 @@ import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { createMossSessions } from "./moss-sessions.mjs";
 import { calls } from "../call-context.mjs";
+import { KIND_LOOK, LOOK_NOTICE, createLooks } from "../look.mjs";
 import { desktopOperation } from "../locked-apps.mjs";
 import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
@@ -113,6 +114,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     hostTakes: (kind) => takes[kind] === true,
     whenFree: (who) => watch.start(who),
     acted: (session, id) => watch.stop(session, id),
+    looked: (who, look) => looks.note(who, look),
     signs,
     editOwner: pill.editOwner,
     claimScreen: (call, display) => pill.claim(call, display, desktopOperation()?.stamp),
@@ -126,6 +128,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     idle: () => sky.backend.personIdle(),
     tell: ({ id, name, session: who, through }) => send({ jsonrpc: "2.0", method: FREE_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, id, name, session: who, ...(through ? { through: true } : {}) } } } }),
   });
+  const looks = createLooks({ send: (look) => send({ jsonrpc: "2.0", method: LOOK_NOTICE, params: { _meta: { [ACCESS_META]: { version: ACCESS_VERSION, kind: KIND_LOOK, ...look } } } }) });
   // The person's browser connects only after the host opened the door for it, which it does once the person asked for that. The host
   // hears of every change, and once at the beginning.
   const connection = (hello = extensionLink.hello) => ({ version: ACCESS_VERSION, open: extensionLink.server?.listening === true, connected: Boolean(hello), extension: hello?.extensionVersion ?? null, browser: hello?.browser ?? null });
@@ -208,6 +211,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       const owner = sessionOf(message);
       session.endScreen(owner);
       stoppedThere.delete(owner);
+      looks.end(owner);
       pill.ended(owner);
       return;
     }
@@ -381,6 +385,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   let closing = null;
   async function shutdown() {
     watch.close();
+    looks.close();
     // Let go of held keys and restore the clipboard, then stop the runtime.
     closing ??= (async () => {
       if (moss) await session.close();
@@ -399,6 +404,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     shutdown,
     close() {
       watch.close();
+      looks.close();
       session.close();
     },
   };

@@ -5,6 +5,7 @@ import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND
 import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
 import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
+import { lookOf } from "./look.mjs";
 import { checkLogin, desktopCall, desktopOperation, lockedMenu, lockedNotAllowed, lockedRefusal } from "./locked-apps.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
@@ -458,8 +459,12 @@ export function createDispatch(sky, hooks = {}) {
     async dispatch(name, args = {}) {
       try {
         const invoke = () => sky.pointer.run(sky, name, args, () => run(name, args));
-        if (moss && !hooks.browserOnly) return await desktopCall(sky, name, args, invoke);
-        return await invoke();
+        const result = await (moss && !hooks.browserOnly ? desktopCall(sky, name, args, invoke) : invoke());
+        if (hooks.hostTakes?.("look")) {
+          const look = lookOf(sky, name, args, result);
+          if (look) hooks.looked?.(callerKey(), look);
+        }
+        return result;
       } catch (error) {
         const app = { getApp: args.target, app: args.appId, computer: args.payload?.app, screen: FOREGROUND_ID }[name];
         if (app == null) throw error;
@@ -735,6 +740,7 @@ export function createDispatch(sky, hooks = {}) {
       if (view.revision !== revision) throw new Error("The view changed. Look again.");
       act.owner = await claimScreen(act.shownOn ?? sky.screenDisplay);
       await sky.screen_input(act);
+      if (Number.isFinite(act.x)) sky.screenPointer = { view, x: act.toX ?? act.x, y: act.toY ?? act.y };
       hooks.acted?.(callerKey(), FOREGROUND_ID);
       return { value: null };
     } catch (error) {

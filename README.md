@@ -117,6 +117,7 @@ A host that starts OpenSky with `--host moss` can say more:
 - with each call, who makes it: `_meta["opensky/who"]: { "name": "Maple", "color": "#D15F0C" }`, and `darkColor` where the colour is another one in dark. Without it the sign says OpenSky.
 - `notifications/opensky/screen-card` with `params: { "card": { "x": 0, "y": 0, "width": 0, "height": 0 } }` where the host shows something of its own at the top of the screen, and `{ "card": null }` once it is gone: the sign goes below it.
 - `stopped: true` beside its other words in `opensky/access`: then the sign is shown, and it hears `notifications/opensky/screen-stopped` when the person pressed Stop. Any other host gets no sign.
+- `look: true` there: it hears `notifications/opensky/look` after a look or an act, at most once a second for a session: the app and its window's title (or the display's number for the whole screen), where the session's own pointer is as parts of the picture's width and height, and the picture when one was taken anyway. Nothing is captured for it, the script has its answer first, and typed text is never in it. A Wayland session has no pointer to tell of.
 
 ### The pointer in an attached app
 

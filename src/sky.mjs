@@ -717,7 +717,7 @@ export class Sky {
     const ends = view.ends;
     const info = await this.backend.screenInfo();
     this.refuseStopped();
-    if (view.ends !== ends) throw windowChanged();
+    view.checkUse(ends);
     if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
     const display = this.#display(info);
     if (!display) throw new SkyError("no_display", "There is no display to work on.");
@@ -734,7 +734,7 @@ export class Sky {
       lines.push(`Its window could not be read: ${error instanceof Error ? error.message : String(error)}`);
     }
     this.refuseStopped();
-    if (view.ends !== ends) throw windowChanged();
+    view.checkUse(ends);
     if (raw) {
       const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
       this.screenTree = { appId: info.front.id, snapshot, view, display: display.id };

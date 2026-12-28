@@ -55,6 +55,10 @@ export class ScreenView {
     this.numbered = false;
   }
 
+  checkUse(ends) {
+    if (this.ends !== ends) throw new Error("The use of the screen was ended meanwhile. Look again if you still need it.");
+  }
+
   // A state read can supply the initial display. It must never silently turn a crop point
   // back into a full-display point. Numbered elements use the tree, independently of this.
   state(displays, display) {

@@ -39,6 +39,17 @@ test("a late list cannot bring back a screen number after Stop", async () => {
   await assert.rejects(sky.screenAct("click", { target: 2 }), /getState/);
 });
 
+test("a host ending a read keeps the end-of-use explanation", async () => {
+  const { b, sky } = front();
+  const tree = b.tree;
+  b.tree = async (...args) => {
+    sky.endScreen(null);
+    return tree(...args);
+  };
+  await assert.rejects(sky.screen_state(), /was ended meanwhile/);
+  assert.equal(sky.screenTree, null);
+});
+
 test("a new list during a wait invalidates an already planned screen number", async () => {
   const { sky, b } = front();
   await sky.screen_state();

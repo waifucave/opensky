@@ -688,7 +688,7 @@ export function createDispatch(sky, hooks = {}) {
     // A look that took its time names nobody when the host has ended this use of the screen meanwhile.
     const looked = async () => {
       if (desktopOperation()) await beforeClaim();
-      if (view.ends !== ends) throw new Error("The use of the screen was ended meanwhile. Look again if you still need it.");
+      view.checkUse(ends);
       await claimScreen(sky.screenDisplay);
     };
     try {

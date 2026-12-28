@@ -138,7 +138,8 @@ function writeValue(value) {
 function pushEmits(emits) {
   for (const item of emits ?? []) {
     if (item?.type === "image") {
-      const image = { type: "image", bytes: item.bytes, mimeType: item.mimeType ?? "image/jpeg" };
+      const image = { type: "image", mimeType: item.mimeType ?? "image/jpeg",
+        ...(item.hostImage == null ? { bytes: item.bytes } : { hostImage: item.hostImage }) };
       state.images.push(image);
       state.output.push(image);
     } else if (item?.text != null) {

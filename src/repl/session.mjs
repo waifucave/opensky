@@ -252,10 +252,22 @@ export async function createReplSession(sky, options = {}) {
       const asked = worker;
       const answer = (reply) => { if (asked === worker) worker?.postMessage(reply); };
       if (!cell || cell.stopped) return;
+      const own = cell;
       const run = () => dispatch.dispatch(msg.name, msg.args);
       calls.run(cell, () => options.resources ? options.resources.dispatch(sky, msg.name, msg.args, run) : run()).then(
         (value) => {
           try {
+            // The script gets the pixels in value.value. For automatic output
+            // it only needs to tell us where to put our original in the answer.
+            if (own === cell && !own.stopped && (msg.name === "app" || msg.name === "screen")) {
+              for (const item of value.emits ?? []) {
+                if (item.type !== "image") continue;
+                const pictures = own.pictures ??= new Map();
+                item.hostImage = pictures.size;
+                pictures.set(item.hostImage, item.bytes);
+                delete item.bytes;
+              }
+            }
             answer({ op: "host-result", id: msg.id, ok: true, value });
           } catch {
             // The worker may already have been reset after a timeout.
@@ -279,6 +291,16 @@ export async function createReplSession(sky, options = {}) {
     if (msg.op === "result" || msg.op === "reset-done") {
       const item = pending.get(msg.id);
       if (!item) return;
+      if (cell?.pictures) {
+        for (const parts of [msg.images, msg.output]) {
+          for (const part of parts ?? []) {
+            if (part.type !== "image" || part.hostImage == null) continue;
+            part.bytes = cell.pictures.get(part.hostImage);
+            delete part.hostImage;
+          }
+        }
+        cell.pictures.clear();
+      }
       pending.delete(msg.id);
       item.resolve(msg);
     }

@@ -1138,10 +1138,9 @@ export class Sky {
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
-    if (this.backend.platform !== "macos") {
-      const state = await this.get_app_state({ app: app.id, capture: true });
-      return state.screenshot;
-    }
+    // The picture has its own window reference. Walking a list the caller
+    // never sees here would replace the numbers of the last visible read.
+    if (this.backend.platform !== "macos") await this.#settle(app.id);
     const shot = await this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
     if (desktopOperation()) await checkLogin(this);
     return shot;

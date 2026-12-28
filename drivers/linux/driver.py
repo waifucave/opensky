@@ -499,18 +499,19 @@ def save_picture(source, rect, path):
 
 def screenshot(app, path):
     Gdk, GdkX11 = gdk()
-    tree = build_tree(app)
-    window = tree["windowId"]
-    if not window:
+    # A picture only needs the frame. Leave the controls for a list read.
+    frame = frame_of(app)
+    place = extents(frame)
+    window = window_of(app, safe(frame.get_name))
+    if not window or not place:
         fail("screenshot_failed", "The app has no window on this screen")
     keep_contents(window)
     source = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(window))
     if source is None:
         fail("screenshot_failed", "The window is gone")
     _, left, top = source.get_origin()
-    place = tree["window"]
-    picture = save_picture(source, (place["screenX"] - left, place["screenY"] - top, place["width"], place["height"]), path)
-    picture["windowRef"] = tree["windowRef"]
+    picture = save_picture(source, (place["x"] - left, place["y"] - top, place["width"], place["height"]), path)
+    picture["windowRef"] = window_ref(app, frame, window, place)
     return picture
 
 

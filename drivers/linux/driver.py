@@ -1261,7 +1261,6 @@ def scroll(app, message):
     direction, pages = message.get("direction") or "down", float(message.get("pages") or 1)
     x, y = message.get("x") or 0, message.get("y") or 0
     vertical = direction in ("up", "down")
-    items = walk_tree(app)
     start = element_at(app, int(message["elementIndex"])) if message.get("elementIndex") is not None else None
     # The scroll bar of the innermost scrolled area that holds the element or the point.
     areas = []
@@ -1270,6 +1269,7 @@ def scroll(app, message):
         areas.append(node)
         node = safe(node.get_parent)
     if start is None:
+        items = walk_tree(app)
         inside = [item for item, _, _ in items if (rect := extents(item)) and rect["width"] > 0 and rect["x"] <= x < rect["x"] + rect["width"] and rect["y"] <= y < rect["y"] + rect["height"]]
         areas = list(reversed(inside))
     for area in areas:

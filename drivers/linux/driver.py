@@ -367,7 +367,7 @@ def awake(entry):
 
     if not until(built, 10):
         fail("app_unreadable", f"{entry['displayName']} is open, but it was started before accessibility was on, so it can't be read. Once the person has closed and opened it again, it can.")
-    until(lambda: not is_loading(build_tree(found[0])), 2)
+    until(lambda: not is_loading(found[0]), 2)
     return found[0]
 
 
@@ -402,7 +402,7 @@ def launch_entry(entry):
                 break
     if found is None:
         fail("launch_failed", f"Started {entry['displayName']} but it did not appear in AT-SPI")
-    until(lambda: not is_loading(build_tree(found)), 2)
+    until(lambda: not is_loading(found), 2)
     # A window manager gives a new window the focus; the person's window gets it back.
     if before and active_window() != before:
         run(["xdotool", "windowactivate", "--sync", before], check=False)
@@ -584,7 +584,7 @@ def open_up(app):
         return len(walk_tree(app)) > 1
 
     if until(filled, 5):
-        until(lambda: not is_loading(build_tree(app)), 2)
+        until(lambda: not is_loading(app), 2)
 
 
 def way_to_page(node, depth=0):
@@ -709,8 +709,10 @@ def element_at(app, index):
     return items[index][0]
 
 
-def is_loading(tree):
-    return any(node["role"] in LOADING_ROLES or "busy" in node["states"] for node in tree["nodes"])
+def is_loading(app):
+    # Same controls as a list, without fetching their text, actions or geometry.
+    return any(safe(node.get_role_name) in LOADING_ROLES or safe(lambda: node.get_state_set().contains(Atspi.StateType.BUSY))
+               for node, _, _ in walk_tree(app))
 
 
 # ---- the real pointer and keyboard
@@ -2377,7 +2379,7 @@ def handle(message):
         return {"terminated": find_running(query) is None}
     if cmd == "is_loading":
         app = find_running(query)
-        return {"loading": bool(app) and is_loading(build_tree(app))}
+        return {"loading": bool(app) and is_loading(app)}
     if cmd == "release_keys":
         release_keys()
         give_back()

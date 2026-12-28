@@ -714,7 +714,10 @@ export class Sky {
   }
 
   async screen_state(front, view = this.screenView(), offset) {
+    const ends = view.ends;
     const info = await this.backend.screenInfo();
+    this.refuseStopped();
+    if (view.ends !== ends) throw windowChanged();
     if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
     const display = this.#display(info);
     if (!display) throw new SkyError("no_display", "There is no display to work on.");
@@ -730,6 +733,8 @@ export class Sky {
     } catch (error) {
       lines.push(`Its window could not be read: ${error instanceof Error ? error.message : String(error)}`);
     }
+    this.refuseStopped();
+    if (view.ends !== ends) throw windowChanged();
     if (raw) {
       const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
       this.screenTree = { appId: info.front.id, snapshot, view, display: display.id };
@@ -793,7 +798,13 @@ export class Sky {
       if (at.frame) frames.push(at.frame);
       // All numbers come from the same front window, even at the far
       // end of a drag. A picture point alone belongs to the display.
-      if (at.appId) act.windowRef = this.screenTree.snapshot.windowRef;
+      if (at.appId && !act.checkList) {
+        const listed = this.screenTree;
+        act.windowRef = listed.snapshot.windowRef;
+        Object.defineProperty(act, "checkList", { value: () => {
+          if (this.screenTree !== listed) throw windowChanged();
+        } });
+      }
       return at;
     };
     if (method === "click" || method === "move" || method === "scroll") {
@@ -890,6 +901,7 @@ export class Sky {
         this.screenView().checkLayout(info.displays);
       }
       act.checkView?.();
+      act.checkList?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
       return this.#withClipboard(act.text, act.format, () =>
         this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0 })));

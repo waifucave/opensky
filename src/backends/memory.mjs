@@ -175,6 +175,11 @@ export function createMemoryBackend() {
         screen.personActive -= 1;
         throw new SkyError("person_active", "The person is using the mouse or keyboard");
       }
+      if (act.windowRef) {
+        const front = resolve(screen.front);
+        const delta = front?.isRunning && translation(front, act.windowRef);
+        if (!delta || delta.dx || delta.dy) throw new SkyError("window_changed", "The window changed or closed. Look again before acting.");
+      }
       const target = act.app ? resolve(act.app.id) : null;
       if (act.kind === "typeText" && target?.nodes[target.focusedIndex]?.secure) throw new SkyError("secure_field", "A password field has the focus");
       const { app, ...rest } = act;

@@ -1045,6 +1045,7 @@ namespace OpenSky {
           || live.Height != Number(source, "height", -1)) throw WindowChanged();
       var dx = live.X - Number(source, "screenX", 0);
       var dy = live.Y - Number(source, "screenY", 0);
+      if (Text(message, "cmd") == "screen_input" && (dx != 0 || dy != 0)) throw WindowChanged();
       foreach (var k in new[] { "x", "fromX", "toX" }) if (Has(message, k)) message[k] = Number(message, k, 0) + dx;
       foreach (var k in new[] { "y", "fromY", "toY" }) if (Has(message, k)) message[k] = Number(message, k, 0) + dy;
       message["windowRef"] = WindowRef(app, live);
@@ -1886,6 +1887,11 @@ namespace OpenSky {
       if (Has(message, "display")) CheckDisplay((Dictionary<string, object>)message["display"]);
       var there = onKeys ? Front() : AppAt(x, y);
       if (Has(message, "expect") && (there == null || !Same(there.Id, Text(message, "expect")))) throw new DriverError("front_changed", "Another app is there now. Nothing was done; look at the screen again.");
+      if (Has(message, "windowRef")) {
+        var front = Front();
+        if (front == null) throw WindowChanged();
+        AimAtWindow(message, front);
+      }
       if (kind == "typeText" || (kind == "pressKey" && Writes(message))) RefuseSecure(AutomationElement.FocusedElement);
       if (kind == "move") MoveTo(x, y);
       else if (kind == "click") ClickReal(message, x, y);

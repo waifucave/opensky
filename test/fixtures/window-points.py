@@ -13,6 +13,13 @@ message = dict(windowRef=ref, x=160, y=262, fromX=160, fromY=262, toX=200, toY=2
 aimed = state["aim_at_window"](app, message)
 assert [aimed[k] for k in ("x", "y", "fromX", "fromY", "toX", "toY")] == [-350, 172, -350, 172, -310, 182]
 assert state["aim_at_window"](app, aimed) == aimed
+assert state["aim_at_window"](app, dict(aimed, cmd="screen_input"))["x"] == -350
+try:
+    state["aim_at_window"](app, dict(message, cmd="screen_input"))
+except state["DriverError"] as error:
+    assert error.error["code"] == "window_changed", error
+else:
+    raise AssertionError("the screen point moved")
 for key, value in (("id", "32"), ("pid", 45), ("sheet", "/frame/2"), ("width", 500), ("height", 150)):
     try:
         state["aim_at_window"](app, dict(message, windowRef={**ref, key: value}))

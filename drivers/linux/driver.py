@@ -686,6 +686,8 @@ def aim_at_window(app, message):
         fail("window_changed", "The window changed or closed. Look again before acting.")
     aimed = {**message, "windowRef": live}
     for axis, keys in (("screenX", ("x", "fromX", "toX")), ("screenY", ("y", "fromY", "toY"))):
+        if message.get("cmd") == "screen_input" and live[axis] != ref[axis]:
+            fail("window_changed", "The window moved. Look again before acting.")
         for key in keys:
             if key in aimed:
                 aimed[key] += live[axis] - ref[axis]
@@ -2206,6 +2208,12 @@ def screen_input(message):
     there = app_for_window(active_window()) if kind in ("typeText", "pressKey") else app_at(x, y)
     if message.get("expect") and (there is None or there["id"] != message["expect"]):
         fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
+    if message.get("windowRef"):
+        window = active_window()
+        front = app_for_window(window)
+        if not front or window != message["windowRef"]["id"]:
+            fail("window_changed", "The window changed or closed. Look again before acting.")
+        aim_at_window(front, message)
     if there and there.get("atspi") is not None and (kind == "typeText" or (kind == "pressKey" and writes_text(message.get("combo")))):
         for node, _, _ in walk_tree(there):
             if is_secure(node) and "focused" in state_names(node):

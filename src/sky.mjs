@@ -791,6 +791,9 @@ export class Sky {
     const point = (target) => {
       const at = this.#screenPoint(target, view);
       if (at.frame) frames.push(at.frame);
+      // All numbers come from the same front window, even at the far
+      // end of a drag. A picture point alone belongs to the display.
+      if (at.appId) act.windowRef = this.screenTree.snapshot.windowRef;
       return at;
     };
     if (method === "click" || method === "move" || method === "scroll") {

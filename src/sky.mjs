@@ -1103,21 +1103,24 @@ export class Sky {
   }
 
   async #settle(appId) {
-    const acted = this.lastActionAt.get(appId);
-    if (acted == null) return;
-    const loadingNow = async () => {
+    this.refuseStopped();
+    if (!this.lastActionAt.delete(appId)) return;
+    // Only the first read after an act waits. Count the checks themselves
+    // and don't start a further one when the last sleep used up the budget.
+    const until = this.now() + SETTLE_CAP_MS;
+    for (let waited = 0; waited < SETTLE_CAP_MS && this.now() < until; waited += SETTLE_POLL_MS) {
+      let loading;
       try {
-        return Boolean(await this.backend.isLoading?.(appId));
+        loading = await this.backend.isLoading?.(appId);
       } catch {
-        return false;
+        loading = false;
       }
-    };
-    if (!(await loadingNow())) return;
-    this.pointer.signal("wait");
-    const start = this.now();
-    while (this.now() - start < SETTLE_CAP_MS) {
-      await this.sleep(SETTLE_POLL_MS);
-      if (!(await loadingNow())) return;
+      this.refuseStopped();
+      const left = until - this.now();
+      if (!loading || left <= 0) return;
+      if (!waited) this.pointer.signal("wait");
+      await this.sleep(Math.min(SETTLE_POLL_MS, left));
+      this.refuseStopped();
     }
   }
 
@@ -1140,7 +1143,7 @@ export class Sky {
     this.touchAppId = app.id;
     // The picture has its own window reference. Walking a list the caller
     // never sees here would replace the numbers of the last visible read.
-    if (this.backend.platform !== "macos") await this.#settle(app.id);
+    await this.#settle(app.id);
     const shot = await this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
     if (desktopOperation()) await checkLogin(this);
     return shot;

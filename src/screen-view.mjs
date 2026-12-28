@@ -59,6 +59,12 @@ export class ScreenView {
   // back into a full-display point. Numbered elements use the tree, independently of this.
   state(displays, display) {
     this.checkLayout(displays);
+    if (this.frame && !sameDisplay(this.frame.display, display)) {
+      // The list names another display. Keep pictures and locks, but don't
+      // send an ambiguous bare pair to the previous display.
+      if (!this.numbered) this.revision++;
+      this.numbered = true;
+    }
     if (!this.frame && this.changedDisplay(display)) this.numbered = true;
     if (!this.frame && !this.numbered) this.frame = { display: { ...display }, index: displays.indexOf(display), ...pictureSize(display) };
   }

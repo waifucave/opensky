@@ -13,6 +13,17 @@ function front() {
   return { b, sky: new Sky(b) };
 }
 
+test("a list on a second display never sends a bare pair to the first", async () => {
+  const { b, sky } = front();
+  await sky.screen_state();
+  const shot = (await sky.screen_picture()).publish();
+  b.configure("Notes", { window: { ...b.snapshot("Notes").window, screenX: -700 } });
+  assert.match((await sky.screen_state()).text, /display 1/);
+  await assert.rejects(sky.screenAct("click", { target: [160, 262] }), /view/);
+  assert.equal((await sky.screenAct("click", { target: [160, 262, shot.id] })).x, 160);
+  assert.equal((await sky.screenAct("click", { target: 2 })).x, -640);
+});
+
 test("a late list cannot bring back a screen number after Stop", async () => {
   const { b, sky } = front();
   const call = { abort: new AbortController() };

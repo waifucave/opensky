@@ -1580,52 +1580,32 @@ func liveRole(_ element: AXUIElement) -> String? {
     return value as? String ?? ""
 }
 
-func sameIdentity(_ element: AXUIElement, _ item: PublishedElement) -> Bool {
-    if roleName(element) != item.role { return false }
-    if !item.identifier.isEmpty { return axString(element, AX.identifier) == item.identifier }
-    if !item.name.isEmpty {
-        if axString(element, AX.title) != item.name { return false }
-        if !item.subrole.isEmpty && axString(element, "AXSubrole") != item.subrole { return false }
-        return true
-    }
-    return item.subrole.isEmpty || axString(element, "AXSubrole") == item.subrole
-}
-
 enum IndexResolution<E> {
     case found(E)
-    /// The read's element is gone and nothing with its identity is in the window now.
+    /// The read's element is gone.
     case changed
     /// The index is in neither the read nor a fresh walk.
     case missing
 }
 
 /// The element an action's index names. The index comes from the last read, so that read's own
-/// reference is used while it is alive with the same role: then no walk is needed. Otherwise the
-/// window is walked again and searched for the same identity nearest the index. When nothing
-/// with that identity is there, the window changed: whatever now sits at the index may be a
-/// different control, so nothing is acted on. Without a read for the index, the fresh walk's
-/// own index is used. Generic over the element so the self-test can run it on fakes.
+/// reference is used while it is alive with the same role. Once it is gone the window changed: another
+/// control of the same role and name, as the Delete of another row, may not be the one that was
+/// meant, so nothing is acted on. Without a read for the index, a fresh walk's own index is used.
+/// Generic over the element so the self-test can run it on fakes.
 func resolveIndexed<E, P>(
     _ index: Int,
     published: [P]?,
     reference: (P) -> E,
     role: (P) -> String,
     liveRole: (E) -> String?,
-    walk: () throws -> [E],
-    sameIdentity: (E, P) -> Bool
+    walk: () throws -> [E]
 ) rethrows -> IndexResolution<E> {
     if let published, index >= 0, index < published.count {
         let item = published[index]
         if let live = liveRole(reference(item)), live == role(item) {
             return .found(reference(item))
         }
-        let fresh = try walk()
-        var best: (E, Int)?
-        for (offset, candidate) in fresh.enumerated() where sameIdentity(candidate, item) {
-            let distance = abs(offset - index)
-            if best == nil || distance < best!.1 { best = (candidate, distance) }
-        }
-        if let best { return .found(best.0) }
         return .changed
     }
     let fresh = try walk()
@@ -1738,8 +1718,7 @@ func elementAt(_ tree: ActionTree, _ index: Int) throws -> AXUIElement {
         reference: { $0.element },
         role: { $0.role },
         liveRole: liveRole,
-        walk: { try tree.full().elements },
-        sameIdentity: sameIdentity
+        walk: { try tree.full().elements }
     )
     switch found {
     case .found(let element):
@@ -5729,33 +5708,29 @@ func runSelfTest() -> Bool {
     let stuck = stillSettle([(0, 0)], cap: 0.08)
     check("a scroll that never moves waits the cap", abs(stuck.at - 0.08) < 0.000_001)
 
-    // Index resolution on fake elements: an Int id, a role per id (nil = gone), a name per id.
-    struct Ref { var id: Int; var role: String; var name: String }
-    func resolve(_ index: Int, published: [Ref]?, live: [Int: String], fresh: [Int], names: [Int: String]) -> (found: Int?, walks: Int, changed: Bool) {
+    // Index resolution on fake elements: an Int id, a role per id (nil = gone).
+    struct Ref { var id: Int; var role: String }
+    func resolve(_ index: Int, published: [Ref]?, live: [Int: String], fresh: [Int]) -> (found: Int?, walks: Int, changed: Bool) {
         var walks = 0
         let outcome = resolveIndexed(index, published: published, reference: { $0.id }, role: { $0.role },
-                                   liveRole: { live[$0] }, walk: { walks += 1; return fresh },
-                                   sameIdentity: { live[$0] == $1.role && names[$0] == $1.name })
+                                   liveRole: { live[$0] }, walk: { walks += 1; return fresh })
         switch outcome {
         case .found(let id): return (id, walks, false)
         case .changed: return (nil, walks, true)
         case .missing: return (nil, walks, false)
         }
     }
-    let read = [Ref(id: 10, role: "AXButton", name: "Seven"), Ref(id: 11, role: "AXButton", name: "Eight"), Ref(id: 12, role: "AXTextArea", name: "")]
-    let alive = resolve(1, published: read, live: [10: "AXButton", 11: "AXButton", 12: "AXTextArea"], fresh: [10, 11, 12], names: [10: "Seven", 11: "Eight"])
+    let read = [Ref(id: 10, role: "AXButton"), Ref(id: 11, role: "AXButton"), Ref(id: 12, role: "AXTextArea")]
+    let alive = resolve(1, published: read, live: [10: "AXButton", 11: "AXButton", 12: "AXTextArea"], fresh: [10, 11, 12])
     check("a live reference with its role is used without a walk", alive.found == 11 && alive.walks == 0)
-    // Element 11 is gone; the walk now has a title row first, so Eight is at index 2 as element 21.
-    let stale = resolve(1, published: read, live: [10: "AXButton", 20: "AXStaticText", 21: "AXButton", 12: "AXTextArea"], fresh: [20, 10, 21, 12], names: [10: "Seven", 21: "Eight"])
-    check("a stale reference falls back to one walk and finds the same element", stale.found == 21 && stale.walks == 1)
-    let swapped = resolve(1, published: read, live: [10: "AXButton", 11: "AXGroup", 31: "AXButton", 12: "AXTextArea"], fresh: [10, 31, 12], names: [10: "Seven", 31: "Eight"])
-    check("a live reference whose role changed is not used; the walk finds the same identity", swapped.found == 31 && swapped.walks == 1)
-    // Eight is gone and a different button now sits at index 1: it must not be pressed.
-    let gone = resolve(1, published: read, live: [10: "AXButton", 30: "AXButton", 12: "AXTextArea"], fresh: [10, 30, 12], names: [10: "Seven", 30: "Clear"])
-    check("a stale reference with no same element in the window acts on nothing (window changed)", gone.found == nil && gone.changed && gone.walks == 1)
-    let none = resolve(5, published: read, live: [:], fresh: [40, 41], names: [:])
+    // Element 11 is gone. Another button of its name, as in another row of a list, may not be the one that was meant.
+    let gone = resolve(1, published: read, live: [10: "AXButton", 21: "AXButton", 12: "AXTextArea"], fresh: [10, 21, 12])
+    check("an element that is gone is not replaced by a like one: nothing is acted on (window changed)", gone.found == nil && gone.changed && gone.walks == 0)
+    let swapped = resolve(1, published: read, live: [10: "AXButton", 11: "AXGroup", 12: "AXTextArea"], fresh: [10, 11, 12])
+    check("a live reference whose role changed is not used either", swapped.found == nil && swapped.changed)
+    let none = resolve(5, published: read, live: [:], fresh: [40, 41])
     check("an index past the read is looked up in one walk, and past both resolves to nothing (element_not_found)", none.found == nil && none.walks == 1)
-    let unpublished = resolve(1, published: nil, live: [50: "AXButton", 51: "AXButton"], fresh: [50, 51], names: [:])
+    let unpublished = resolve(1, published: nil, live: [50: "AXButton", 51: "AXButton"], fresh: [50, 51])
     check("with no published read the walk's own index is used", unpublished.found == 51 && unpublished.walks == 1)
     return ok
 }

@@ -730,13 +730,16 @@ test("a card made of plain parts is a row like any other, also around a list of 
     const card = (number, press) => [[make("div", {}, span("Order"), number), inner(press)], press];
     assert.match(after([card(id, control), card(span("1002"), button("Pay"))], () => { id.textContent = "1002"; }, "div", "div"), /^button "Pay" in "Order 1001.*" -> button "Pay" in "Order 1002.*"$/);
   }
+  // A lone one.
+  const order = span("Order 1001"), pay = button("Pay");
+  assert.equal(after([[[order, pay], pay]], () => { order.textContent = "Order 1002"; }, "div", "div"), 'button "Pay" in "Order 1001" -> button "Pay" in "Order 1002"');
   // The card is the link itself.
   const id = span("1001"), link = make("a", {}, span("Order"), id);
   assert.equal(after([[[link], link], [[make("a", {}, span("Order"), span("1002"))], null]], () => { id.textContent = "1002"; }, "div", "div"), 'a "Order 1001" -> a "Order 1002"');
   // One good of one order, once the order is another one.
-  const order = span("Order 1001"), remove = button("Remove");
+  const bought = span("Order 1001"), remove = button("Remove");
   const goods = (press) => make("ul", {}, make("li", {}, "Milk", press), make("li", {}, "Eggs", button("Remove")));
-  assert.equal(after([[[order, goods(remove)], remove], [[span("Order 1002"), make("ul", {}, make("li", {}, "Bread", button("Remove")))], null]], () => { order.textContent = "Order 1003"; }), 'button "Remove" in "Order 1001" -> button "Remove" in "Order 1003"');
+  assert.equal(after([[[bought, goods(remove)], remove], [[span("Order 1002"), make("ul", {}, make("li", {}, "Bread", button("Remove")))], null]], () => { bought.textContent = "Order 1003"; }), 'button "Remove" in "Order 1001" -> button "Remove" in "Order 1003"');
 });
 
 test("a link that is only a picture is where it leads and what it shows", () => {

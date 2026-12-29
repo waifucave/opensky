@@ -430,7 +430,8 @@ export function collectNodes(onlyIndex, from) {
     }
     return lists.get(list).get(base) > 1;
   };
-  // The rows around a control: a list's or a table's, and parts of the page that have one made alike beside them.
+  // The rows around a control: a list's or a table's, and parts of the page that have one made alike beside them. Where there is none, the nearest part around
+  // it that says something has to keep its name: a lone card.
   const kin = new Map();
   const listed = (element) => element.tagName === "TR" || element.tagName === "LI" || /^(row|listitem|option|treeitem)$/.test(element.getAttribute("role") || "");
   const alike = (element) => {
@@ -446,6 +447,12 @@ export function collectNodes(onlyIndex, from) {
   const rowsOf = (control) => {
     const rows = [];
     for (let one = above(control), depth = 0; one && one !== root && depth < 10; one = above(one), depth += 1) if (listed(one) || alike(one)) rows.push(one);
+    if (rows.length) return rows;
+    const { tokens, ranges } = seen(), [start, end] = ranges.get(control) ?? [0, 0];
+    for (let one = above(control), depth = 0; one && one !== root && depth < 10; one = above(one), depth += 1) {
+      const [from, to] = ranges.get(one) ?? [0, 0];
+      if ([...tokens.slice(from, start), ...tokens.slice(end, to)].some((token) => token.kind === "text" && token.base)) return [one];
+    }
     return rows;
   };
   const identify = (control, rows = rowsOf(control)) => {
@@ -470,7 +477,7 @@ export function collectNodes(onlyIndex, from) {
     });
     // Once a row is known by a text that no part of the page around it has too, those around it have to keep their name and no more.
     const outside = parts.slice(1);
-    let known = false;
+    let known = rows.length === 1 && !listed(rows[0]) && !alike(rows[0]);
     outside.forEach((part, at) => { if (!part) return; part.outer = known; known = known || (part.name != null && !rows.slice(at + 1).some((row) => elsewhere(row, part.base))); });
     return { parts, rows, named: outside.some((part) => part && part.name != null && !part.shared) };
   };

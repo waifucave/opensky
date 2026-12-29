@@ -45,6 +45,22 @@ function finitePair(value, label) {
   return { x: value[0], y: value[1] };
 }
 
+// A call on a tab that names no place, or no text, would go to the page as nothing at all and come back as if it had worked.
+function checkTabCall(method, payload) {
+  const wrong = (says) => { throw new Error(`${says} Nothing was done.`); };
+  const target = payload?.target;
+  if (method === "click" && !(typeof target?.selector === "string" && target.selector) && !Number.isInteger(target?.element_index) && !(Number.isFinite(target?.x) && Number.isFinite(target?.y))) {
+    wrong("click takes { selector }, an element's number from the last snapshot, or { x, y }.");
+  }
+  if (method === "type" && typeof payload.text !== "string" && typeof payload.text !== "number") wrong("type takes the text first: type(text, { selector }).");
+  if (method === "paste" || method === "typeText") {
+    if (typeof payload.text !== "string" || (payload.elementIndex != null && !Number.isInteger(payload.elementIndex))) wrong(`${method} takes the element's number first, then the text. type(text, { selector }) takes the text first.`);
+  }
+  if (method === "pressKey" && payload.elementIndex != null && !Number.isInteger(payload.elementIndex)) wrong("pressKey takes the element's number first, then the key. press(key) takes the key alone.");
+  if (method === "scroll" && (payload == null || typeof payload !== "object")) wrong("scroll takes an object, such as { deltaY: 600 }.");
+  if (method === "wait" && typeof payload !== "number" && (payload == null || typeof payload !== "object")) wrong("wait takes { selector } or { ms }.");
+}
+
 async function readShot(screenshot) {
   if (!screenshot?.url) {
     throw new Error(screenshot?.error || "Could not capture the window.");
@@ -812,6 +828,9 @@ export function createDispatch(sky, hooks = {}) {
       return { value: null };
     }
     if (!page) throw new Error("This tab has no page behind it; open a tab with browser.tabs.new(url) first.");
+    checkTabCall(method, payload);
+    // These three name their element first, by its number; without one they go where the focus is.
+    if ((method === "paste" || method === "typeText" || method === "pressKey") && payload.elementIndex != null) await page.click({ element_index: payload.elementIndex });
     if (method === "goto") {
       if (typeof page.goto !== "function") throw new Error("This tab cannot navigate; goto(url) is not available on it.");
       const landed = await page.goto(payload.url);
@@ -837,7 +856,7 @@ export function createDispatch(sky, hooks = {}) {
       await page.scroll(payload);
     } else if (method === "wait") {
       if (typeof page.wait !== "function") throw new Error("This tab cannot wait.");
-      await page.wait(payload);
+      await page.wait(typeof payload === "number" ? { ms: payload } : payload);
     } else if (method === "screenshot") {
       if (typeof page.screenshot !== "function") throw new Error("This tab cannot be pictured.");
       const shot = await page.screenshot();

@@ -1309,3 +1309,25 @@ test("a tab whose first page doesn't come is still the session's own", () => {
     assert.match((await mcp.js("nodeRepl.write((await cua.listTabs()).map((tab) => tab.id).join())")).text, new RegExp(id + "$"));
   });
 });
+
+test("a call on a tab that names no place or no text says so, and the forms that name an element go there", () => {
+  const calls = [];
+  const page = { info: () => ({ url: "https://example.com/", title: "" }), async goto() {}, async close() {} };
+  for (const name of ["click", "type", "press", "scroll", "wait"]) page[name] = async (...args) => { calls.push([name, ...args]); };
+  return using({ person: () => "session", openBrowser: async () => ({ tabs: { new: async () => page, list: async () => [] } }) }, async (mcp) => {
+    await mcp.js("const browser = await cua.browsers.get('builtin');\nconst tab = await browser.tabs.new('https://example.com/')");
+    for (const [code, says] of [
+      ["tab.click('#go')", /click takes \{ selector \}/], ["tab.click()", /click takes/], ["tab.click({ x: 4 })", /click takes/], ["tab.scroll('up')", /scroll takes an object/],
+      ["tab.type({ selector: '#q' }, 'hi')", /text first/], ["tab.type()", /text first/], ["tab.typeText('hi', 5)", /number first/], ["tab.pressKey('Enter', 'a')", /number first/], ["tab.wait('#done')", /wait takes/],
+    ]) {
+      const refused = await mcp.js("await " + code);
+      assert.equal(refused.error, true, code);
+      assert.match(refused.text, says, code);
+      assert.match(refused.text, /Nothing was done\./, code);
+    }
+    assert.deepEqual(calls, []);
+    const done = await mcp.js("await tab.click(3); await tab.typeText(5, 'hi'); await tab.pressKey(null, 'Enter'); await tab.wait(20); await tab.scroll({ deltaY: 50 })");
+    assert.equal(done.error, false, done.text);
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["click", { element_index: 3 }], ["click", { element_index: 5 }], ["type", "hi"], ["press", "Enter"], ["wait", { ms: 20 }], ["scroll", { deltaY: 50 }]]);
+  });
+});

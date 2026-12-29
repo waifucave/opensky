@@ -480,7 +480,7 @@ function makeTab(info) {
       await callHost("tab", { tabId, method: "paste", payload: { elementIndex, text, format: opts.format } });
     },
     async pressKey(elementIndex, key, opts = {}) {
-      context.__checkPressKey(key);
+      checks.pressKey(key);
       await callHost("tab", { tabId, method: "pressKey", payload: { elementIndex, key, durationMs: opts.durationMs } });
     },
     async typeText(elementIndex, text) {

@@ -345,8 +345,8 @@ export function collectNodes(onlyIndex) {
       height: Math.round(item.rect.height),
     },
   });
-  // A number belongs to the element the last snapshot of this document gave it to, whatever came, went or was scrolled since. (The attaches run this in a
-  // world of their own, which the page can't see.)
+  // A number belongs to the element the last snapshot of this document gave it to, whatever came, went or was scrolled since. (MOSS's browser
+  // and the extension run this in a world of their own, which the page can't see; the Playwright one in the page's.)
   if (onlyIndex !== undefined) {
     const item = Number.isInteger(onlyIndex) ? globalThis.openskyNumbered?.[onlyIndex] : undefined;
     if (!item || item.element.isConnected === false) return [];

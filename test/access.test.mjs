@@ -1318,7 +1318,7 @@ test("a call on a tab that names no place or no text says so, and the forms that
     await mcp.js("const browser = await cua.browsers.get('builtin');\nconst tab = await browser.tabs.new('https://example.com/')");
     for (const [code, says] of [
       ["tab.click('#go')", /click takes \{ selector \}/], ["tab.click()", /click takes/], ["tab.click({ x: 4 })", /click takes/], ["tab.scroll('up')", /scroll takes an object/],
-      ["tab.type({ selector: '#q' }, 'hi')", /text first/], ["tab.type()", /text first/], ["tab.typeText('hi', 5)", /number first/], ["tab.pressKey('Enter', 'a')", /number first/], ["tab.wait('#done')", /wait takes/],
+      ["tab.type({ selector: '#q' }, 'hi')", /text first/], ["tab.type()", /text first/], ["tab.typeText('hi', 5)", /number first/], ["tab.pressKey(5, 'Enter')", /click a field first, then press/], ["tab.wait('#done')", /wait takes/],
     ]) {
       const refused = await mcp.js("await " + code);
       assert.equal(refused.error, true, code);

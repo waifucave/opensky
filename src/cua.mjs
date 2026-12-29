@@ -56,7 +56,8 @@ function checkTabCall(method, payload) {
   if (method === "paste" || method === "typeText") {
     if (typeof payload.text !== "string" || (payload.elementIndex != null && !Number.isInteger(payload.elementIndex))) wrong(`${method} takes the element's number first, then the text. type(text, { selector }) takes the text first.`);
   }
-  if (method === "pressKey" && payload.elementIndex != null && !Number.isInteger(payload.elementIndex)) wrong("pressKey takes the element's number first, then the key. press(key) takes the key alone.");
+  // (A click to give it the focus would press a button by itself.)
+  if (method === "pressKey" && payload.elementIndex != null) wrong("A key goes to what has the focus: click a field first, then press(key).");
   if (method === "scroll" && (payload == null || typeof payload !== "object")) wrong("scroll takes an object, such as { deltaY: 600 }.");
   if (method === "wait" && typeof payload !== "number" && (payload == null || typeof payload !== "object")) wrong("wait takes { selector } or { ms }.");
 }
@@ -829,8 +830,8 @@ export function createDispatch(sky, hooks = {}) {
     }
     if (!page) throw new Error("This tab has no page behind it; open a tab with browser.tabs.new(url) first.");
     checkTabCall(method, payload);
-    // These three name their element first, by its number; without one they go where the focus is.
-    if ((method === "paste" || method === "typeText" || method === "pressKey") && payload.elementIndex != null) await page.click({ element_index: payload.elementIndex });
+    // These two name their field first, by its number, and click it as app.typeText does; without one they go where the focus is.
+    if ((method === "paste" || method === "typeText") && payload.elementIndex != null) await page.click({ element_index: payload.elementIndex });
     if (method === "goto") {
       if (typeof page.goto !== "function") throw new Error("This tab cannot navigate; goto(url) is not available on it.");
       const landed = await page.goto(payload.url);

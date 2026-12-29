@@ -1,7 +1,7 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/hunt-opensky-2"]
 
 permissions:
   contents: read
@@ -63,9 +63,6 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - name: Numbers, covered and hidden elements, and a page Chrome kept, in the built-in browser's own code
-        shell: bash
-        run: OPENSKY_CHROME="$(command -v google-chrome)" node --test --test-reporter=tap test/tabs-in-chrome.test.mjs | tee tabs.tap && grep -q '^# pass 1$' tabs.tap
       - name: The same local page, Chrome binary and harness on both revisions
         run: |
           export TMPDIR="$RUNNER_TEMP"

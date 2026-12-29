@@ -1262,6 +1262,31 @@ test("the last fifty picture maps are session-local and a changed old display le
   assert.equal(mcp.events("screen").length, 1);
 }));
 
+test("a call with a wrong value does nothing at all and says which one", () => using({ person: () => "session" }, async (mcp) => {
+  await mcp.js("const app = await cua.getApp('Notes')");
+  for (const [code, says] of [
+    ["app.setValue(1, { text: 'hi' })", /value must be text, a number, or true or false/],
+    ["app.typeText({ text: 'hi' }, 2)", /Pass non-empty text as a string/],
+    ["app.typeText(undefined, 2)", /Pass non-empty text as a string/],
+    ["cua.computer.click({ app: 'Notes', x: '60', y: '182' })", /x and y must be numbers/],
+  ]) {
+    const refused = await mcp.js("await " + code);
+    assert.equal(refused.error, true, code);
+    assert.match(refused.text, says, code);
+  }
+  for (const type of ["click", "type", "set_value"]) assert.equal(mcp.events(type).length, 0, type);
+  assert.equal((await mcp.js("await app.setValue(1, 7)")).error, false);
+  assert.equal(mcp.events("set_value")[0].value, "7");
+}));
+
+test("a key or a button asked to be held for a minute is held for the longest time there is", () => using({ person: () => "session" }, async (mcp) => {
+  assert.equal((await mcp.js("const app = await cua.getApp('Notes'); await app.pressKey('a', { durationMs: 60000 }); await app.click(2, { durationMs: 60000 }); await app.click(2, { durationMs: 1500 })")).error, false);
+  assert.deepEqual([mcp.events("key")[0].duration, ...mcp.events("click").map((one) => one.duration)], [10, 10, 1.5]);
+  mcp.backend.screen.front = "Notes";
+  assert.equal((await mcp.js("await cua.screen.getState(); await cua.screen.click(2, { durationMs: 45000 }); await cua.screen.pressKey('a', { durationMs: 45000 })")).error, false);
+  assert.deepEqual(mcp.events("screen").map((one) => one.duration), [10, 10]);
+}));
+
 test("a tab whose first page doesn't come is still the session's own", () => {
   const page = { info: () => ({ url: "about:blank", title: "" }), async goto() { throw new Error("The page could not be reached."); }, async close() {} };
   return using({ person: () => "session", openBrowser: async () => ({ tabs: { new: async () => page, list: async () => [] } }) }, async (mcp) => {

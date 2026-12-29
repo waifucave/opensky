@@ -7,6 +7,7 @@ import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { lookOf } from "./look.mjs";
 import { checkLogin, desktopCall, desktopOperation, lockedMenu, lockedNotAllowed, lockedRefusal } from "./locked-apps.mjs";
+import { SkyError } from "./errors.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
@@ -632,6 +633,8 @@ export function createDispatch(sky, hooks = {}) {
     if (method === "paste") return typed(await callSky("paste", { app, ...payload }, app, true));
     if (method === "pressKey") return typed(await callSky("press_key", { app, ...payload }, app, true));
     if (method === "typeText") {
+      // Known before the field is clicked: a call that can't type does nothing at all.
+      if (typeof payload.text !== "string") throw plainError(new SkyError("missing_argument", "text is required"));
       if (payload.element_index != null) await callSky("click", { app, element_index: payload.element_index }, app, true);
       return typed(await callSky("type_text", { app, text: payload.text }, app, true));
     }

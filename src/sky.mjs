@@ -9,7 +9,7 @@ import { SkyError } from "./errors.mjs";
 import { AttachedPointer } from "./pointer.mjs";
 import { calls, refuseStopped } from "./call-context.mjs";
 import { ScreenView, sameDisplay } from "./screen-view.mjs";
-import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
+import { durationSeconds, secondsOf, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
@@ -666,6 +666,8 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
+    // Anything else would stand in the field as "[object Object]".
+    if (!["string", "number", "boolean"].includes(typeof args.value)) throw new SkyError("invalid_argument", "value must be text, a number, or true or false");
     const done = await numbered(node, this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys })));
     this.#markAction(app.id);
     return madeOf(done);
@@ -829,7 +831,7 @@ export class Sky {
       act.count = payload.clickCount ?? 1;
       if (!BUTTONS.has(act.button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${act.button}`);
       if (!Number.isInteger(act.count) || act.count < 1 || act.count > 10) throw new SkyError("invalid_argument", "clickCount must be an integer from 1 to 10");
-      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+      act.duration = durationSeconds(secondsOf(payload.durationMs));
       if (payload.key) act.modifiers = payload.key;
     } else if (method === "drag") {
       const from = point(payload.from);
@@ -852,7 +854,7 @@ export class Sky {
     } else if (method === "pressKey") {
       act.key = this.target === "mac" ? required(payload.key, "key") : normalizeKeySpec(required(payload.key, "key"));
       toMacCombo(act.key);
-      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+      act.duration = durationSeconds(secondsOf(payload.durationMs));
     }
     const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
     const places = onKeys ? [] : [[act.x, act.y], ...(method === "drag" ? [[act.toX, act.toY]] : [])];
@@ -1087,7 +1089,8 @@ export class Sky {
   #windowPoint(app, x, y, windowRef = this.pointWindows.get(app.id) ?? app.windowRef) {
     const window = windowRef ?? app.window;
     if (!window) throw new SkyError("no_window", `No key window for ${app.id}`);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= window.width || y >= window.height) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new SkyError("invalid_argument", "x and y must be numbers");
+    if (x < 0 || y < 0 || x >= window.width || y >= window.height) {
       throw new SkyError("out_of_bounds", `Coordinate ${x},${y} is outside ${window.width}x${window.height}`);
     }
     return {

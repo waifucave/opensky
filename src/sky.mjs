@@ -714,7 +714,10 @@ export class Sky {
   }
 
   async screen_state(front, view = this.screenView(), offset) {
+    const ends = view.ends;
     const info = await this.backend.screenInfo();
+    this.refuseStopped();
+    view.checkUse(ends);
     if (front?.id && info.front?.id !== front.id) throw new SkyError("front_changed", "Another app came to the front. Nothing was read; read the screen again.");
     const display = this.#display(info);
     if (!display) throw new SkyError("no_display", "There is no display to work on.");
@@ -730,6 +733,8 @@ export class Sky {
     } catch (error) {
       lines.push(`Its window could not be read: ${error instanceof Error ? error.message : String(error)}`);
     }
+    this.refuseStopped();
+    view.checkUse(ends);
     if (raw) {
       const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
       this.screenTree = { appId: info.front.id, snapshot, view, display: display.id };
@@ -791,6 +796,15 @@ export class Sky {
     const point = (target) => {
       const at = this.#screenPoint(target, view);
       if (at.frame) frames.push(at.frame);
+      // All numbers come from the same front window, even at the far
+      // end of a drag. A picture point alone belongs to the display.
+      if (at.appId && !act.checkList) {
+        const listed = this.screenTree;
+        act.windowRef = listed.snapshot.windowRef;
+        Object.defineProperty(act, "checkList", { value: () => {
+          if (this.screenTree !== listed) throw windowChanged();
+        } });
+      }
       return at;
     };
     if (method === "click" || method === "move" || method === "scroll") {
@@ -887,6 +901,7 @@ export class Sky {
         this.screenView().checkLayout(info.displays);
       }
       act.checkView?.();
+      act.checkList?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
       return this.#withClipboard(act.text, act.format, () =>
         this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0 })));
@@ -1100,21 +1115,24 @@ export class Sky {
   }
 
   async #settle(appId) {
-    const acted = this.lastActionAt.get(appId);
-    if (acted == null) return;
-    const loadingNow = async () => {
+    this.refuseStopped();
+    if (!this.lastActionAt.delete(appId)) return;
+    // Only the first read after an act waits. Count the checks themselves
+    // and don't start a further one when the last sleep used up the budget.
+    const until = this.now() + SETTLE_CAP_MS;
+    for (let waited = 0; waited < SETTLE_CAP_MS && this.now() < until; waited += SETTLE_POLL_MS) {
+      let loading;
       try {
-        return Boolean(await this.backend.isLoading?.(appId));
+        loading = await this.backend.isLoading?.(appId);
       } catch {
-        return false;
+        loading = false;
       }
-    };
-    if (!(await loadingNow())) return;
-    this.pointer.signal("wait");
-    const start = this.now();
-    while (this.now() - start < SETTLE_CAP_MS) {
-      await this.sleep(SETTLE_POLL_MS);
-      if (!(await loadingNow())) return;
+      this.refuseStopped();
+      const left = until - this.now();
+      if (!loading || left <= 0) return;
+      if (!waited) this.pointer.signal("wait");
+      await this.sleep(Math.min(SETTLE_POLL_MS, left));
+      this.refuseStopped();
     }
   }
 
@@ -1135,10 +1153,9 @@ export class Sky {
     this.resolvedApp = app;
     this.lastResolvedAppId = app.id;
     this.touchAppId = app.id;
-    if (this.backend.platform !== "macos") {
-      const state = await this.get_app_state({ app: app.id, capture: true });
-      return state.screenshot;
-    }
+    // The picture has its own window reference. Walking a list the caller
+    // never sees here would replace the numbers of the last visible read.
+    await this.#settle(app.id);
     const shot = await this.#screenshot(app, { window: { width: 1, height: 1 } }, options);
     if (desktopOperation()) await checkLogin(this);
     return shot;

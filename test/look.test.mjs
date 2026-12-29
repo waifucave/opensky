@@ -95,3 +95,18 @@ test("a host that doesn't ask hears nothing of it", async () => {
     assert.deepEqual(h.looks(), []);
   } finally { await h.end(); }
 });
+
+test("the whole screen is told with its display, its picture and the pointer's place after a click", async () => {
+  const h = await host({ look: true });
+  try {
+    const answer = await h.js('await cua.screen.getScreenshot(); await cua.screen.click([40, 30]); "done"');
+    assert.equal(answer.result.isError, false, JSON.stringify(answer.result).slice(0, 600));
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const looks = h.looks();
+    assert.ok(looks.length >= 1);
+    assert.ok(looks.every((look) => look.display === 0 && look.app === undefined), JSON.stringify(looks).slice(0, 300));
+    assert.ok(looks.some((look) => look.image?.length > 0));
+    const { pointer } = looks.at(-1);
+    assert.ok(pointer.x > 0 && pointer.x < 1 && pointer.y > 0 && pointer.y < 1);
+  } finally { await h.end(); }
+});

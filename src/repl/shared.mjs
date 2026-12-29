@@ -112,7 +112,7 @@ export function sharedResources({ letScreenGo } = {}) {
       for (const id of ids) await queues.take("app:" + id, op);
       const foreground = op.name === "screen";
       const writing = kind === "act" || kind === "menu";
-      op.read = kind === "read" || (kind === "picture" && sky.backend.platform !== "macos");
+      op.read = kind === "read";
       for (const id of ids) {
         const previous = published.get(id);
         if (previous && previous !== call.owner) {

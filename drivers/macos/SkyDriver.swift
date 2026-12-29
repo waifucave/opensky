@@ -691,6 +691,8 @@ func aimedInput(_ message: [String: Any], _ live: [String: Any]) throws -> [Stri
     var aimed = message
     for (axis, keys) in [("screenX", ["x", "fromX", "toX"]), ("screenY", ["y", "fromY", "toY"])] {
         guard let old = number(observed[axis]), let current = number(live[axis]) else { try fail("window_changed", changedWindowMessage) }
+        // A foreground point has already been checked on the screen. Never move it to another place.
+        if text(message["cmd"]) == "screen_input" && old != current { try fail("window_changed", changedWindowMessage) }
         for key in keys {
             if let value = number(message[key]) { aimed[key] = current + (value - old) }
         }
@@ -5530,6 +5532,10 @@ func runSelfTest() -> Bool {
     moved["screenY"] = -10
     let requested: [String: Any] = ["windowRef": observed, "x": 160, "y": 262, "fromX": 160, "fromY": 262, "toX": 200, "toY": 272]
     let translated = try? aimedInput(requested, moved)
+    var screenRequest = requested
+    screenRequest["cmd"] = "screen_input"
+    check("a numbered screen act stays at the listed window", (try? aimedInput(screenRequest, observed)) != nil
+        && (try? aimedInput(screenRequest, moved)) == nil)
     check("both drag ends and a click follow the same moved window",
           number(translated?["x"]) == -350 && number(translated?["y"]) == 172 &&
           number(translated?["fromX"]) == -350 && number(translated?["fromY"]) == 172 &&
@@ -8149,6 +8155,13 @@ func screenInput(_ message: [String: Any]) throws {
     let there = onKeys ? NSWorkspace.shared.frontmostApplication : appAt(point)
     if let expected = text(message["expect"]), there.map(appIdentifier) != expected {
         try fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
+    }
+    if message["windowRef"] != nil {
+        guard let front = NSWorkspace.shared.frontmostApplication, let window = attachedWindow(elementApp(front)),
+              let frame = axFrame(window), let wid = axWindowID(window), !minimizedFlag(window) else {
+            try fail("window_changed", changedWindowMessage)
+        }
+        _ = try aimedInput(message, windowReference(window, frame, wid))
     }
     let (eventFlags, keys) = combo(from: message)
     if kind == "typeText" || (kind == "pressKey" && writesText(eventFlags, keys)) {

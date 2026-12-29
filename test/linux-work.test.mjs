@@ -8,3 +8,9 @@ for (const [operation, expected] of [["loading", [1, 0, 0]], ["scroll", [1, 0, 1
     assert.deepEqual(JSON.parse(result), expected);
   });
 }
+
+test("a number of the Linux list stays with its element when another comes in before it, and says so when it is gone", { skip: process.platform === "win32" }, () => {
+  const { pressed, answers } = JSON.parse(execFileSync("python3", ["test/fixtures/linux-elements.py"], { encoding: "utf8" }));
+  assert.deepEqual(answers, ["background", "element_not_found: That element is gone. Read the app's state again.", "background"]);
+  assert.deepEqual(pressed, ["Save", "Delete"]);
+});

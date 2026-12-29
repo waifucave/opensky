@@ -657,6 +657,7 @@ def build_tree(app):
             "actions": action_names(node), "states": [state for state in states if not (secure and state == "editable")],
             "depth": depth, "parentIndex": parent,
         })
+    published[app["id"]] = [(node, None if shown["role"] == "unknown" else shown["role"]) for (node, _, _), shown in zip(items, nodes)]
     title = nodes[0]["name"] if nodes else ""
     window = window_of(app, title)
     return {
@@ -702,11 +703,21 @@ def safe(read):
         return None
 
 
+# By app, the elements of its last list with their roles, in the order of their numbers.
+published = {}
+
+
 def element_at(app, index):
-    items = walk_tree(app)
+    """The element a number of the last list was given for, also after others came or went. One that is gone is said to be: what a new walk has at that
+    place can be something else."""
+    listed = published.get(app["id"])
+    items = listed if listed is not None else [(node, None) for node, _, _ in walk_tree(app)]
     if index < 0 or index >= len(items):
         fail("element_not_found", f"No element_index {index}")
-    return items[index][0]
+    node, role = items[index]
+    if listed is not None and ((role and safe(node.get_role_name) != role) or safe(lambda: node.get_state_set().contains(Atspi.StateType.DEFUNCT))):
+        fail("element_not_found", "That element is gone. Read the app's state again.")
+    return node
 
 
 def is_loading(app):

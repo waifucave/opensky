@@ -347,110 +347,146 @@ export function collectNodes(onlyIndex, from) {
       textTag,
     };
   };
-  // The row a control stands in, and what names it: a page can use a row, its Delete with it, again for something else. What names it is its first piece of text
-  // that is not the control's own, not in a field, and not in another button (one of `buttons`, where there is no other). A small number, a place in a list
-  // or a share of a hundred names nothing: it counts, or says how far something is, and changes with each press.
+  // What identifies a control: a page can use a row, its Delete with it, again for something else, and a press on the wrong thing is worse than a refusal.
+  // The first text of a row (or of the control itself) names it if no other row of its list has that text; else everything it says does, and where there is no
+  // text, everything there is: numbers, buttons' words and states, links and pictures. `identify` says it at the snapshot and at the press, `another` compares.
   const COUNT = /^[\s×#＃(（[［]*(\p{Nd}{1,2}\+?|\p{Nd}{1,3}\s*[%％٪件個通人名回枚点本])[\s.．、)）\]］]*$/u;
   // A price, a time: what a page keeps writing anew behind a name.
   const VALUE = /^[\s\p{Sc}+−-]*\p{Nd}+([.,:٫٬．，：]\p{Nd}+)+[\s%％٪\p{Sc}]*$/u;
   const TAIL = /\s*([(（]\s*\p{Nd}{1,3}\+?\s*[件個通人名回枚点本]?\s*[)）]|[×✕]\s*\p{Nd}{1,3})$/u;
   const PLAIN = /^(B|STRONG|EM|I|MARK|CODE|BDI)$/;
   const tidy = (text) => text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim().replace(/\s+/g, " ");
-  // The texts in a part of the page, but the control's: the first alone, or `all`. `full` is one as it stands, `base` without the count or the value behind it.
-  const textsIn = (part, control, all) => {
-    const said = [], buttons = [];
-    const joined = (node) => node.nodeType === 3 || (node.nodeType === 1 && node !== control && PLAIN.test(node.tagName) && !node.childElementCount);
-    const walk = (node, button) => {
-      const kids = [...(node.childNodes || [])].filter((kid) => kid.nodeType === 1 || kid.nodeType === 3);
-      for (let at = 0; at < kids.length; at += 1) {
-        const child = kids[at];
-        if (joined(child)) {
-          // One piece of text can stand in several nodes beside each other.
-          let full = "", base = null;
+  const above = (element) => element.parentElement || (element.getRootNode && element.getRootNode().host) || null;
+  const presses = (node) => node.tagName === "BUTTON" || /^(button|switch)$/.test((node.getAttribute && node.getAttribute("role")) || "");
+  // All the page says, once, in order, and which part of that each element has.
+  let page = null;
+  const seen = () => {
+    if (page) return page;
+    const tokens = [], ranges = new Map();
+    const mark = (text) => {
+      const words = text.length > 2000 ? `${text.length} ${text.slice(0, 1000)}${text.slice(-1000)}` : text;
+      let a = 7, b = 3;
+      for (let at = 0; at < words.length; at += 1) { a = Math.imul(a ^ words.charCodeAt(at), 16777619); b = Math.imul(b + words.charCodeAt(at), 1540483477) ^ (b >>> 13); }
+      return [a, b];
+    };
+    const put = (kind, text, more) => tokens.push({ kind, text, mark: mark(`${kind} ${text}`), ...more });
+    // `base` is a text without the count or the value behind it (its `amount`). One without letters names nothing; `passes`: it says how far something is.
+    const say = (raw, front, button, counter) => {
+      const full = tidy(raw).slice(0, 300);
+      if (!full) return;
+      const kind = button ? "button" : "text", number = /\p{Nd}/u.test(full) && (!/\p{L}/u.test(full) || COUNT.test(full));
+      if (number || !/[\p{L}\p{N}]/u.test(full)) return void put(kind, full, { number, passes: number && (counter || /[%％٪]/.test(full)) });
+      const base = tidy(front ?? full).replace(TAIL, "") || full;
+      put(kind, full, { base, ...(base === full ? {} : { amount: full.slice(base.length), rest: mark(`${kind} ${base}`) }) });
+    };
+    const joined = (node) => node.nodeType === 3 || (PLAIN.test(node.tagName) && !node.childElementCount && !interactive(node));
+    const walk = (element, button, counter) => {
+      const from = tokens.length, has = (name) => element.getAttribute(name);
+      if (skipTag(element) || /^svg$/i.test(element.tagName)) return;
+      const label = tidy(has("aria-label") || "");
+      const states = ["aria-pressed", "aria-checked"].map((name) => has(name)).filter((state) => state != null).join();
+      if (presses(element)) button = true;
+      if (states) put("state", states);
+      if (label) { if (button || (element.tagName === "A" && !/[\p{L}\p{N}]/u.test(element.textContent || ""))) say(label, null, button); else put("label", label); }
+      if (element.tagName === "A" && has("href") != null) put("link", has("href"));
+      if (element.tagName === "IMG") { put("picture", has("src") || ""); say(has("alt") || "", null, button); }
+      const drawn = /url\([^)]*\)/.exec(has("style") || "");
+      if (drawn) put("picture", drawn[0]);
+      if (!/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName) && !element.isContentEditable) {
+        const kids = [...((element.shadowRoot && element.shadowRoot.childNodes) || []), ...(element.childNodes || [])].filter((kid) => kid.nodeType === 1 || (kid.nodeType === 3 && kid.textContent.trim()));
+        for (let at = 0; at < kids.length; at += 1) {
+          // (The number of a counter stands between two buttons.)
+          const between = counter || Boolean(kids[at - 1] && kids[at + 1] && presses(kids[at - 1]) && presses(kids[at + 1]));
+          if (!joined(kids[at])) { walk(kids[at], button, between); continue; }
+          // One piece of text can stand in several nodes beside each other; a number of its own before it, or behind it, is no part of its name.
+          let full = "", front = null;
           for (; at < kids.length && joined(kids[at]); at += 1) {
-            const one = tidy(kids[at].textContent), count = kids[at].nodeType === 1 && COUNT.test(one);
-            const named = /[\p{L}\p{N}]/u.test(full);
-            if (count && !named) continue;
-            if (named && base == null && (count || VALUE.test(one))) base = full;
+            const one = tidy(kids[at].textContent), number = VALUE.test(one) || (kids[at].nodeType === 1 && COUNT.test(one));
+            if (number && /\p{L}/u.test(full)) front ??= full;
+            else if (number) { say(full, null, button); say(one, null, button, between); full = ""; continue; }
             full += kids[at].textContent;
           }
           at -= 1;
-          full = tidy(full).slice(0, 300);
-          if (!/[\p{L}\p{N}]/u.test(full) || COUNT.test(full)) continue;
-          base = tidy(base ?? full).replace(TAIL, "").slice(0, 120) || full;
-          if (button) { if (button !== "state") buttons.push(base); } else { said.push({ base, full }); if (!all) return true; }
-        } else if (child.nodeType === 1 && child !== control && !skipTag(child) && !/^(INPUT|TEXTAREA|SELECT|SVG)$/i.test(child.tagName) && !child.isContentEditable) {
-          // What a button that is pressed or switched says is its state.
-          const presses = child.tagName === "BUTTON" || /^(button|switch)$/.test(child.getAttribute("role") || "");
-          const state = presses && (child.getAttribute("role") === "switch" || ["aria-pressed", "aria-checked"].some((name) => child.getAttribute(name) != null));
-          if (walk(child, state ? "state" : button || (presses ? "button" : "")) && !all) return true;
+          say(full, front, button, between);
         }
       }
-      return false;
+      ranges.set(element, [from, tokens.length]);
     };
-    walk(part, "");
-    return { said, buttons };
+    if (root) walk(root, false, false);
+    page = { tokens, ranges };
+    return page;
   };
-  // What stands in the other rows of a row's list.
+  // Whether another row of a row's list has a text.
   const lists = new Map();
-  const othersOf = (row) => {
-    let via = row, list = row.parentElement;
-    while (list && list !== root && list.children.length === 1) { via = list; list = list.parentElement; }
-    if (!list) return [];
-    if (!lists.has(list)) lists.set(list, [...list.children].map((one) => ({ one, ...textsIn(one, null, true) })));
-    return lists.get(list).filter(({ one }) => one !== via);
+  const elsewhere = (row, base) => {
+    const kidsOf = (list) => [...((list.shadowRoot && list.shadowRoot.children) || []), ...(list.children || [])];
+    let list = above(row);
+    while (list && list !== root && kidsOf(list).length === 1) list = above(list);
+    if (!list) return false;
+    if (!lists.has(list)) {
+      const counts = new Map(), { tokens, ranges } = seen();
+      for (const kid of kidsOf(list)) for (const text of new Set(tokens.slice(...(ranges.get(kid) ?? [0, 0])).map((token) => token.base))) if (text) counts.set(text, (counts.get(text) ?? 0) + 1);
+      lists.set(list, counts);
+    }
+    return lists.get(list).get(base) > 1;
   };
+  // The rows around a control: a list's or a table's, and parts of the page that have one made alike beside them.
+  const kin = new Map();
   const listed = (element) => element.tagName === "TR" || element.tagName === "LI" || /^(row|listitem|option|treeitem)$/.test(element.getAttribute("role") || "");
-  // A row is a list's or a table's, or one of several parts beside each other that are made alike. Its count or value is part of its name where another row of
-  // the list differs by that alone; and what a button in another row says too ("Follow") names none.
-  const makes = new Map();
-  const made = (element) => {
-    if (!makes.has(element)) makes.set(element, `${element.tagName} ${(element.getAttribute("class") || "").trim().split(/\s+/)[0]} ${[...(element.children || [])].map((child) => child.tagName)}`);
-    return makes.get(element);
-  };
-  const rowOf = (element) => {
-    let part = null, weak = null;
-    for (let one = element.parentElement, depth = 0; one && one !== root && depth < 8; one = one.parentElement, depth += 1) {
-      if (!listed(one) && (part || ![one.previousElementSibling, one.nextElementSibling].some((other) => other && made(other) === made(one)))) continue;
-      const { said: [text], buttons } = textsIn(one, element);
-      if (text) {
-        const by = text.base !== text.full && othersOf(one).some((other) => other.said.some(({ base, full }) => base === text.base && full !== text.full)) ? "full" : "base";
-        part = { element: one, by, name: text[by] };
-        if (listed(one)) return part;
-      } else if (buttons.length && !weak) {
-        const name = buttons.find((words) => !othersOf(one).some((other) => other.buttons.includes(words)));
-        if (name) weak = { element: one, by: "button", name };
-      }
+  const alike = (element) => {
+    const parent = element.parentElement, made = (one) => [`${one.tagName}.${(one.getAttribute("class") || "").trim().split(/\s+/)[0]}`, `${one.tagName} ${[...(one.children || [])].map((kid) => kid.tagName)}`];
+    if (!parent || /^T[DH]$/.test(element.tagName)) return false;
+    if (!kin.has(parent)) {
+      const counts = new Map();
+      for (const one of parent.children) for (const way of made(one)) counts.set(way, (counts.get(way) ?? 0) + 1);
+      kin.set(parent, counts);
     }
-    return part || weak;
+    return made(element).some((way) => !way.endsWith(".") && kin.get(parent).get(way) > 1);
   };
-  // "Follow" and "Following", "Mute" and "Unmute": one button in two states.
-  const turned = (one, other) => [one, other].every((words) => /^\p{L}+$/u.test(words)) && [[one, other], [other, one]].some(([long, short]) => long.toLowerCase().includes(short.toLowerCase()));
-  // What names an element's row now; null when it stands in it no longer.
-  const rowNow = ({ element, row }) => {
-    for (let one = element.parentElement; one; one = one.parentElement) {
-      if (one !== row.element) continue;
-      const { said, buttons } = textsIn(one, element);
-      return row.by === "button" ? buttons.find((words) => words === row.name) ?? (buttons.some((words) => turned(words, row.name)) ? row.name : buttons[0] ?? "") : said[0]?.[row.by] ?? "";
-    }
-    return null;
+  const rowsOf = (control) => {
+    const rows = [];
+    for (let one = above(control), depth = 0; one && one !== root && depth < 10; one = above(one), depth += 1) if (listed(one) || alike(one)) rows.push(one);
+    return rows;
   };
-  const rowStays = (item) => !item.row || rowNow(item) === item.row.name;
-  // What names a control whose words stand in parts of it (`<a><span>Milk</span></a>`), as with a row; all it says, where another one of the list begins alike.
-  const wordsIn = (element, by) => {
-    const { said } = textsIn(element, null, true);
-    return by === "all" ? said.map(({ full }) => full).join(" ").slice(0, 300) : said[0]?.base ?? "";
+  const identify = (control, rows = rowsOf(control)) => {
+    const { tokens, ranges } = seen(), around = new Set();
+    for (let one = control; one; one = above(one)) around.add(one);
+    const parts = [control, ...rows].map((part) => {
+      if (!around.has(part)) return null;
+      const own = part === control, [from, to] = ranges.get(part) ?? [0, 0], [start, end] = own ? [to, to] : ranges.get(control) ?? [to, to];
+      const said = [...tokens.slice(from, start), ...tokens.slice(end, to)].filter((token) => !own || token.kind !== "state");
+      const counts = (token) => token.kind === "text" || (own && token.kind === "button");
+      const first = said.find((token) => token.base && counts(token));
+      const name = first ? [...said.slice(0, said.indexOf(first)).filter((token) => token.number && !token.passes && counts(token)).map((token) => token.text), first.base].join(" ") : null;
+      const print = (marks) => { let a = 7, b = 3; for (const one of marks) { a = Math.imul(a ^ one[0], 16777619) + 1; b = Math.imul(b + one[1], 1540483477) ^ (b >>> 15); } return `${marks.length} ${a} ${b}`; };
+      return {
+        part, own, name, base: first?.base, amount: first?.amount,
+        shared: Boolean(first) && (own ? [part, ...rows] : [part]).some((row) => elsewhere(row, first.base)),
+        all: print(said.map((token) => token.mark)),
+        rest: first?.amount ? print(said.map((token) => (token === first ? token.rest : token.mark))) : "",
+        still: first ? "" : print(said.filter((token) => !token.passes).map((token) => token.mark)),
+        words: said.filter((token) => /^(text|button)$/.test(token.kind)).slice(0, 20).map((token) => token.text).join(" ").slice(0, 120),
+      };
+    });
+    // Once a row is known by a text that no part of the page around it has too, those around it have to keep their name and no more.
+    const outside = parts.slice(1);
+    let known = false;
+    outside.forEach((part, at) => { if (!part) return; part.outer = known; known = known || (part.name != null && !rows.slice(at + 1).some((row) => elsewhere(row, part.base))); });
+    return { parts, rows, named: outside.some((part) => part && part.name != null && !part.shared) };
   };
-  const ownOf = ({ element, known, interactive: acts }) => {
-    if (known || !acts || !element.childElementCount || element.tagName === "SELECT" || element.isContentEditable || isSecure(element)) return null;
-    const name = wordsIn(element, "first");
-    if (!name) return null;
-    let row = element;
-    for (let one = element, depth = 0; one && one !== root && depth < 8; one = one.parentElement, depth += 1) if (listed(one)) { row = one; break; }
-    const by = othersOf(row).some((other) => other.said.some(({ base }) => base === name)) ? "all" : "first";
-    return { by, name: by === "all" ? wordsIn(element, by) : name };
+  // The first part that is another one now, as [what it was, what it is]; null where all are what they were.
+  const another = (was, now) => {
+    const same = (one, other) => {
+      if (!other) return false;
+      if (one.all === other.all) return true;
+      if (one.outer) return one.name == null || one.shared || one.name === other.name;
+      if (one.name == null || other.name == null) return one.name === other.name && was.named && now.named && one.still === other.still;
+      if (one.shared || other.shared || one.name !== other.name) return false;
+      return one.amount === other.amount || Boolean(one.amount && other.amount && one.rest === other.rest);
+    };
+    const at = was.parts.findIndex((one, index) => !same(one, now.parts[index]));
+    return at < 0 ? null : [was.parts[at], now.parts[at]];
   };
-  const ownStays = (item) => !item.own || wordsIn(item.element, item.own.by) === item.own.name;
   const visit = (element, depth) => {
     if (!element || element.nodeType !== 1 || skipTag(element) || hidden(element)) return;
     const kids = [];
@@ -506,17 +542,22 @@ export function collectNodes(onlyIndex, from) {
     };
   };
   // A number means the element a snapshot first gave it to, for as long as the page lives, whatever came, went or was scrolled since. An element that says
-  // something else now, or whose row has another name, as when a page uses it again for another one, gets a new one. `from` is where the numbers of a new page of the same tab begin, so that
+  // something else now, or that `identify` finds to be another one, gets a new one. `from` is where the numbers of a new page of the same tab begin, so that
   // one from another page means nothing here. (MOSS's browser and the extension run this in a world of their own, which the page can't see; the Playwright
   // one in the page's.)
   const list = globalThis.openskyNumbered ?? (globalThis.openskyNumbered = { next: 0, items: new Map(), numbers: new WeakMap() });
   if (onlyIndex != null) {
     const item = Number.isInteger(onlyIndex) ? list.items.get(onlyIndex) : undefined;
     if (!item || item.element.isConnected === false) return [];
-    const now = factsOf(item.element), stays = rowStays(item);
-    if (now.role !== item.role || now.known !== item.known || !stays || !ownStays(item)) {
-      const said = (one, words) => `${one.role} ${JSON.stringify(one.name || (one === item ? item.own?.name : item.own && wordsIn(item.element, item.own.by).slice(0, 160)) || "")}${stays || !words ? "" : ` in ${JSON.stringify(words)}`}`;
-      return [{ index: onlyIndex, was: said(item, item.row?.name), changed: said(now, stays ? "" : rowNow(item) || rowOf(item.element)?.name || "another row") }];
+    const now = factsOf(item.element), other = item.id && another(item.id, identify(item.element, item.id.rows));
+    if (now.role !== item.role || now.known !== item.known || other) {
+      const [before, after] = other || [];
+      const said = (one, part) => {
+        const words = part && (part.name != null && !part.shared ? part.name + (part.amount || "") : part.words);
+        return `${one.role} ${JSON.stringify(one.name || (part?.own && words) || "")}${part && !part.own && words ? ` in ${JSON.stringify(words)}` : ""}`;
+      };
+      const was = said(item, before), is = other && !after ? `${said(now)} in another row` : said(now, after);
+      return [{ index: onlyIndex, was, changed: was === is ? `${is} with something else beside it` : is }];
     }
     const at = reach(item.element);
     return [{ ...describe({ ...item, name: now.name, rect: item.element.getBoundingClientRect() }, onlyIndex), at }];
@@ -546,11 +587,11 @@ export function collectNodes(onlyIndex, from) {
   for (const [index, item] of list.items) if (item.element.isConnected === false) list.items.delete(index);
   return kept.map((item) => {
     const had = list.numbers.get(item.element);
-    const same = had && had.role === item.role && had.known === item.known && ownStays(had) && rowStays(had);
+    const same = had && had.role === item.role && had.known === item.known && !(had.id && another(had.id, identify(item.element, had.id.rows)));
     if (had && !same) list.items.delete(had.index);
     const index = same ? had.index : list.next++;
-    const row = item.interactive ? rowOf(item.element) : null;
-    const record = { index, element: item.element, role: item.role, name: item.name, known: item.known, own: ownOf(item), row, depth: item.depth };
+    const id = item.interactive || listed(item.element) || /^T[DH]$/.test(item.element.tagName) ? identify(item.element) : null;
+    const record = { index, element: item.element, role: item.role, name: item.name, known: item.known, id, depth: item.depth };
     list.numbers.set(item.element, record);
     list.items.set(index, record);
     return describe(item, index);

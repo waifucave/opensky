@@ -598,8 +598,8 @@ test("a text that stands in several pieces names its row as one", () => {
 });
 
 // A list of rows, `[the row's parts, its control]` each: the number of the first one's control after `change`, as an act finds it.
-const after = (rows, change) => {
-  const { number, now } = page(make("ul", {}, ...rows.map(([kids]) => make("li", {}, ...kids))));
+const after = (rows, change, list = "ul", row = "li") => {
+  const { number, now } = page(make(list, {}, ...rows.map(([kids]) => make(row, {}, ...kids))));
   const at = number(rows[0][1]);
   assert.equal(now(at).changed, undefined);
   change();
@@ -627,12 +627,26 @@ test("a value or a count that stands with a row's name is no part of it", () => 
     const press = button("Open");
     assert.equal(after([[[...kids, live, press], press], [["Eggs", button("Open")], null]], () => { live.textContent = next; }), "goes on", next);
   }
-  // What only counts stands before the name.
-  for (const [count, next] of [["３件", "４件"], ["٣", "٤"], ["1.", "2."], ["#1", "#2"], ["（３）", "（４）"]]) {
+  // A number before the name may be the row's own, and is part of it; how far something is isn't.
+  for (const [count, next, says] of [["３件", "４件"], ["٣", "٤"], ["1.", "2."], ["#1", "#2"], ["1001", "1002"], ["4.50", "4.80"], ["45%", "46%", "goes on"], ["４５％", "４６％", "goes on"]]) {
     const press = button("Delete"), place = make("span", {}, count), name = make("span", {}, "Milk");
-    assert.equal(after([[[place, name, press], press]], () => { place.textContent = next; }), "goes on", next);
-    name.textContent = "Milk";
-    assert.equal(after([[[place, name, press], press]], () => { name.textContent = "Eggs"; }), 'button "Delete" in "Milk" -> button "Delete" in "Eggs"', count);
+    assert.equal(after([[[place, name, press], press]], () => { place.textContent = next; }), says ?? `button "Delete" in "${count} Milk" -> button "Delete" in "${next} Milk"`);
+    place.textContent = count;
+    assert.equal(after([[[place, name, press], press]], () => { name.textContent = "Eggs"; }), says ? 'button "Delete" in "Milk" -> button "Delete" in "Eggs"' : `button "Delete" in "${count} Milk" -> button "Delete" in "${count} Eggs"`);
+  }
+});
+
+test("a value behind a name changes alone, or the row is another one", () => {
+  for (const [value, next] of [[make("b", {}, "4.50"), "4.80"], [make("b", {}, "2"), "3"]]) {
+    const press = button("Buy"), kind = make("span", {}, "Green"), other = [["Coffee ", make("b", {}, "9.00"), make("span", {}, "Brown"), button("Buy")], null];
+    const first = value.textContent;
+    assert.equal(after([[["Tea ", value, kind, press], press], other], () => { value.textContent = next; }), "goes on");
+    value.textContent = first;
+    assert.equal(after([[["Tea ", value, kind, press], press], other], () => { value.textContent = next; kind.textContent = "Black"; }), `button "Buy" in "Tea ${first}" -> button "Buy" in "Tea ${next}"`);
+    // Beside a link that leads elsewhere now, too.
+    value.textContent = first;
+    const link = make("a", { attrs: { href: "/tea/1" } }, "More");
+    assert.match(after([[["Tea ", value, link, press], press], other], () => { value.textContent = next; link.attrs.href = "/tea/2"; }), / -> /);
   }
 });
 
@@ -663,16 +677,74 @@ test("a control whose words stand in a part of it is another one once they name 
   assert.equal(after([[[a], a], [[link(make("span", {}, "Grace"), make("span", {}, "Hello"))], null]], () => { said.textContent = "typing…"; }), "goes on");
 });
 
-test("what a button says of its state doesn't name its row", () => {
-  const rows = (first, attrs) => { const press = button("Mute"), follow = button(first, attrs); return { press, follow, row: [[follow, press], press] }; };
-  // Said by the page; the same in another row; one word in two forms, with no other row, or one that differs.
-  for (const [before, next, attrs, others] of [["Play", "Pause", { "aria-pressed": "false" }, []], ["Join", "Leave", { role: "switch" }, []], ["Follow", "Requested", {}, ["Follow"]], ["Follow", "Following", {}, []], ["Following", "Follow", {}, ["Follow"]]]) {
-    const { press, follow, row } = rows(before, attrs);
-    assert.equal(after([row, ...others.map((one) => rows(one).row)], () => { follow.textContent = next; press.textContent = "Mute"; }), "goes on", next);
+test("a row that nothing names is what all its buttons say", () => {
+  const press = () => button("Delete");
+  for (const [first, next, attrs] of [["Ann", "Anna"], ["林", "小林"], ["Follow", "Following"], ["Milk", "Eggs", { role: "checkbox", "aria-checked": "false" }], ["Milk", "Eggs", { "aria-pressed": "false" }], ["Milk", "Eggs", { role: "switch" }], ["12", "13"]]) {
+    // Alone in its list, beside another, and beside one that says the same.
+    for (const others of [[], ["Bread"], [first]]) {
+      const control = press(), name = button(first, attrs);
+      const said = after([[[name, control], control], ...others.map((one) => [[button(one, attrs), press()], null])], () => { name.textContent = next; });
+      assert.equal(said, `button "Delete" in "${first}" -> button "Delete" in "${next}"`);
+    }
   }
-  // A button that says what the row is does.
-  const { follow, row } = rows("Milk");
-  assert.equal(after([row, rows("Bread").row], () => { follow.textContent = "Eggs"; }), 'button "Mute" in "Milk" -> button "Mute" in "Eggs"');
+  // A row whose buttons say what every other's do: one of them says another word, or is pressed.
+  const rows = () => { const open = button("Open", { "aria-pressed": "false" }), control = button("Open"); return { open, control, row: [[open, control], control] }; };
+  let one = rows();
+  assert.equal(after([one.row, rows().row, rows().row], () => { one.open.textContent = "Close"; }), 'button "Open" in "Open" -> button "Open" in "Close"');
+  one = rows();
+  assert.equal(after([one.row, rows().row], () => { one.open.attrs["aria-pressed"] = "true"; }), 'button "Open" in "Open" -> button "Open" in "Open" with something else beside it');
+  // Where a text names the row, its buttons may say what they like.
+  const follow = button("Follow"), mute = button("Mute");
+  assert.equal(after([[["Ada", follow, mute], mute], [["Grace", button("Follow"), button("Mute")], null]], () => { follow.textContent = "Following"; }), "goes on");
+});
+
+test("rows that begin alike are told apart by all they say", () => {
+  const span = (text) => make("span", {}, text), drop = "Delete";
+  // The same status under another number.
+  let control = button(drop), id = span("#12");
+  assert.equal(after([[[id, span("Open"), control], control], [[span("#13"), span("Open"), button(drop)], null]], () => { id.textContent = "#13"; }, "table", "tr"), 'button "Delete" in "#12 Open" -> button "Delete" in "#13 Open"');
+  // A name that gets a number another row has.
+  control = button(drop); id = says("Untitled");
+  assert.equal(after([[[id, control], control], [["Untitled (2)", button(drop)], null]], () => { id.textContent = "Untitled (2)"; }), 'button "Delete" in "Untitled" -> button "Delete" in "Untitled (2)"');
+  control = button(drop); id = says("Untitled");
+  assert.match(after([[[id, control], control]], () => { id.textContent = "Untitled (2)"; }), / -> /);
+  // Two goods at one price, by name and by picture.
+  control = button("Buy"); id = span("Tea");
+  assert.equal(after([[[span("4.50"), id, control], control], [[span("4.50"), span("Milk"), button("Buy")], null]], () => { id.textContent = "Milk"; }), 'button "Buy" in "4.50 Tea" -> button "Buy" in "4.50 Milk"');
+  const picture = (name) => make("img", { attrs: { src: `/${name}.png` } });
+  control = button("Buy"); id = picture("tea");
+  assert.equal(after([[[id, span("4.50"), control], control], [[picture("milk"), span("4.50"), button("Buy")], null]], () => { id.attrs.src = "/milk.png"; }), 'button "Buy" in "4.50" -> button "Buy" in "4.50" with something else beside it');
+  // What a picture is called is a text.
+  const named = (name) => make("img", { attrs: { src: "/face.png", alt: name } });
+  control = button("Call"); id = named("Ada");
+  assert.equal(after([[[id, control], control], [[named("Grace"), button("Call")], null]], () => { id.attrs.alt = "Mary"; }), 'button "Call" in "Ada" -> button "Call" in "Mary"');
+  // One that is alike only now is in doubt.
+  control = button(drop); id = span("Tea"); const kind = span("Green"), other = span("Coffee");
+  assert.match(after([[[id, kind, control], control], [[other, span("Black"), button(drop)], null]], () => { other.textContent = "Tea"; kind.textContent = "White"; }), / -> /);
+});
+
+test("a card made of plain parts is a row like any other, also around a list of its own", () => {
+  const span = (text) => make("span", {}, text);
+  for (const inner of [(control) => control, (control) => make("div", {}, make("div", { attrs: { class: "btn" } }, button("Print")), make("div", { attrs: { class: "btn" } }, control))]) {
+    const id = span("1001"), control = button("Pay");
+    const card = (number, press) => [[make("div", {}, span("Order"), number), inner(press)], press];
+    assert.match(after([card(id, control), card(span("1002"), button("Pay"))], () => { id.textContent = "1002"; }, "div", "div"), /^button "Pay" in "Order 1001.*" -> button "Pay" in "Order 1002.*"$/);
+  }
+  // The card is the link itself.
+  const id = span("1001"), link = make("a", {}, span("Order"), id);
+  assert.equal(after([[[link], link], [[make("a", {}, span("Order"), span("1002"))], null]], () => { id.textContent = "1002"; }, "div", "div"), 'a "Order 1001" -> a "Order 1002"');
+  // One good of one order, once the order is another one.
+  const order = span("Order 1001"), remove = button("Remove");
+  const goods = (press) => make("ul", {}, make("li", {}, "Milk", press), make("li", {}, "Eggs", button("Remove")));
+  assert.equal(after([[[order, goods(remove)], remove], [[span("Order 1002"), make("ul", {}, make("li", {}, "Bread", button("Remove")))], null]], () => { order.textContent = "Order 1003"; }), 'button "Remove" in "Order 1001" -> button "Remove" in "Order 1003"');
+});
+
+test("a link that is only a picture is where it leads and what it shows", () => {
+  for (const change of [(link) => { link.attrs.href = "/2"; }, (link) => { link.children[0].attrs.src = "/2.png"; }]) {
+    const picture = (at) => make("a", { attrs: { href: `/${at}` } }, make("img", { attrs: { src: `/${at}.png` } }));
+    const link = picture(1);
+    assert.equal(after([[[link], link], [[picture(3)], null]], () => change(link)), 'a "" -> a "" with something else beside it');
+  }
 });
 
 test("the title of a drawing in the page is not its row's name", () => {
@@ -688,7 +760,7 @@ for (const [name, build] of [
   ["the + of a cart's counter, pressed twice", counter],
   ["the + of a counter that stands before the name", () => { const count = make("span", {}, "1"), more = make("button", {}, "+"); return { press: more, row: make("li", {}, make("button", {}, "−"), count, more, make("span", {}, "Milk")), after: () => { count.textContent = "2"; } }; }],
   ["Comment after Like in one post", () => { const likes = make("span", {}, "3 likes"), comment = make("button", {}, "Comment"); return { press: comment, row: make("li", {}, make("a", {}, "Ada"), make("p", {}, "A walk by the sea"), make("button", {}, "Like"), likes, comment), after: () => { likes.textContent = "4 likes"; } }; }],
-  ["a contact who begins to type, with a message more", () => { const badge = make("span", {}, "2"), said = make("span", {}, "See you there"), call = make("button", {}, "Call"); return { press: call, row: make("li", {}, badge, make("span", {}, "Ada"), said, call), after: () => { said.textContent = "typing…"; badge.textContent = "3"; } }; }],
+  ["a contact who begins to type, with a message more", () => { const badge = make("span", {}, "2"), said = make("span", {}, "See you there"), call = make("button", {}, "Call"); return { press: call, row: make("li", {}, make("span", {}, "Ada"), said, badge, call), after: () => { said.textContent = "typing…"; badge.textContent = "3"; } }; }],
   ["Save beside a cell that was just typed in", () => { const cell = make("td", { isContentEditable: true, attrs: { contenteditable: "" } }, "12 g"), save = make("button", {}, "Save"); return { press: save, row: make("tr", {}, cell, make("td", {}, "Milk"), make("td", {}, save)), after: () => { cell.textContent = "14 g"; } }; }],
   ["a row with a live price", () => { const price = make("td", {}, "61,204.10"), buy = make("button", {}, "Buy"); return { press: buy, row: make("tr", {}, make("td", {}, "Bitcoin"), price, make("td", {}, buy)), after: () => { price.textContent = "61,209.80"; } }; }],
   ["a timer", () => { const left = make("span", {}, "4:59"), stop = make("button", {}, "Stop"); return { press: stop, row: make("li", {}, "Boil eggs", left, stop), after: () => { left.textContent = "4:58"; } }; }],
@@ -696,12 +768,17 @@ for (const [name, build] of [
 ]) {
   test(`${name}: the number goes on`, () => {
     const { press, row, after } = build();
-    const { number, now } = page(row, build().row);
+    const { number, now } = page(row, make(row.tagName.toLowerCase(), {}, "Another", button("Open")));
     const at = number(press);
     after();
     assert.equal(now(at)?.changed, undefined);
     assert.equal(now(at).tag, "BUTTON");
     assert.equal(number(press), at);
+    // Beside one that says the same it is in doubt. (What stands in a field is no part of what a row says.)
+    if (name.startsWith("Save")) return;
+    const twin = build(), both = page(twin.row, build().row), of = both.number(twin.press);
+    twin.after();
+    assert.ok(both.now(of).changed);
   });
 }
 

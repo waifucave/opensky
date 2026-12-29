@@ -17,6 +17,7 @@ const PAGE = `<!doctype html><title>First</title><style>button,input{display:inl
 <p style="width:200px;font:16px/20px monospace">some words <a href="#x" onclick="hit('link')">a link that is broken over lines</a></p>
 <ul id="list">${["Bread", "Milk", "Eggs"].map((name) => `<li><span>${name}</span> <button onclick="hit('delete ${name}')">Delete</button></li>`).join("")}<li>Tea <button>−</button> <b id="count">1</b> <button aria-label="More tea" onclick="count.textContent = 1 + Number(count.textContent)">+</button></li></ul>
 <ul id="wares">${["Rice", "Salt"].map((name, at) => `<li><a href="#w" onclick="hit(this.textContent)"><span>${name}</span></a> <svg width="9" height="9"><title>icon ${at}</title></svg> <button aria-label="Buy ${name}" onclick="hit('buy ${name}')">Buy</button></li>`).join("")}<li>Gold <b id="price">61,204.10</b> <button aria-label="Buy gold" onclick="hit('gold')">Buy</button></li></ul>
+<section id="orders">${[1001, 1002, 1003].map((id) => `<div class="card"><div><span>Order</span> <span class="id">${id}</span></div><div><button onclick="hit('pay')">Pay</button></div></div>`).join("")}</section>
 <label id="upload">Upload <input type="file" style="width:1px"></label>
 <fancy-box></fancy-box><div style="height:2000px"></div><button onclick="hit('Far')">Far</button>
 <script>
@@ -24,10 +25,12 @@ hits = []; hit = (name) => hits.push(name); shown = 0;
 addEventListener("pageshow", (event) => { shown = event.persisted ? "kept" : "loaded"; });
 customElements.define("fancy-box", class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<button aria-label=Inner>In <slot></slot></button>"; this.shadowRoot.firstChild.onclick = () => hit("Inner"); } });
 </script>`;
+// A long page: cards with a price, a counter and three buttons each.
+const LONG = `<!doctype html><title>Long</title><main>${Array.from({ length: 700 }, (_, i) => `<div class="card"><h3>Ware ${i}</h3><p>Some words about it</p><span>${i}.50</span><div><button>−</button><b>1</b><button>+</button></div><button>Buy</button></div>`).join("")}</main>`;
 const OTHER = `<!doctype html><title>Second</title><h1>Second page</h1>${Array.from({ length: 60 }, (_, i) => `<button>other ${i}</button>`).join(" ")}`;
 
 async function open() {
-  const server = http.createServer((request, reply) => { reply.setHeader("content-type", "text/html"); reply.end(request.url === "/second" ? OTHER : PAGE); });
+  const server = http.createServer((request, reply) => { reply.setHeader("content-type", "text/html"); reply.end(request.url === "/second" ? OTHER : request.url === "/long" ? LONG : PAGE); });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const profile = await mkdtemp(path.join(os.tmpdir(), "opensky-chrome-"));
@@ -117,6 +120,13 @@ test("in Chrome a tab's numbers go to their own elements, or are refused in word
     assert.equal(await hits(), "Rice");
     await run("wares.querySelector('a span').textContent = 'Salt', true");
     await assert.rejects(tab.click({ element_index: links[0] }), /was a "Rice" and is a "Salt" now/);
+    // Cards that begin alike: the first order goes, and the page writes the next one into its card.
+    const pays = [...(await tab.snapshot()).matchAll(/\[(\d+)\] button "Pay"/g)].map(([, number]) => Number(number)).sort((a, b) => a - b);
+    assert.equal(pays.length, 3);
+    await tab.click({ element_index: pays[0] });
+    assert.equal(await hits(), "pay");
+    await run("ids = [...orders.querySelectorAll('.id')], ids[0].textContent = '1002', ids[1].textContent = '1003', orders.lastChild.remove(), true");
+    await assert.rejects(tab.click({ element_index: pays[0] }), /was button "Pay" in "Order 1001" and is button "Pay" in "Order 1002" now/);
     await assert.rejects(tab.click({ element_index: first["label Upload"] ?? (await numbers())["label "] }), /opens a file chooser/);
     await assert.rejects(tab.click({ selector: "#upload" }), /opens a file chooser/);
     assert.equal(await hits(), "");
@@ -127,6 +137,16 @@ test("in Chrome a tab's numbers go to their own elements, or are refused in word
     assert.equal(await run("document.querySelector('input').value"), "Ada");
     await click("button Save");
     assert.equal(await hits(), "Save");
+    // How long a long page takes, for the reader of the run.
+    await go("/long");
+    let began = performance.now();
+    const long = await tab.snapshot();
+    t.diagnostic(`a snapshot of ${await run("document.querySelectorAll('*').length")} elements took ${Math.round(performance.now() - began)} ms`);
+    const buy = Number(/\[(\d+)\] button "Buy"/.exec(long)[1]);
+    began = performance.now();
+    await tab.click({ element_index: buy });
+    t.diagnostic(`a click by its number took ${Math.round(performance.now() - began)} ms`);
+    await go("/");
     // Another page, and back to this one, which Chrome may have kept as it was.
     await go("/second");
     const second = await numbers();

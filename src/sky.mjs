@@ -736,11 +736,22 @@ export class Sky {
     this.refuseStopped();
     view.checkUse(ends);
     if (raw) {
+      this.#sameList(info.front.id, raw);
       const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
       this.screenTree = { appId: info.front.id, snapshot, view, display: display.id };
       lines.push(formatTree(snapshot, { screen: true, offset }));
     }
     return { text: lines.join("\n") };
+  }
+
+  // A driver keeps one list for an app, its newest. A reading of the whole screen is one too, so the numbers this session has
+  // for the app from its own last list go on to mean the same elements in it. In another window they mean nothing.
+  #sameList(appId, raw) {
+    const had = this.trees.get(appId);
+    if (!had) return;
+    const table = this.#idTable(appId);
+    if (had.windowRef && raw.windowRef && !sameWindow(had.windowRef, raw.windowRef)) table.byKey.clear();
+    this.trees.set(appId, assignStableIds(raw, table));
   }
 
   async screen_picture(options = {}, view = this.screenView()) {

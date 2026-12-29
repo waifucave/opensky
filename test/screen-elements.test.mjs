@@ -53,3 +53,19 @@ test("only numbered screen acts take the window reference to the driver", async 
     assert.equal((await backend.screenInput(await sky.screenAct("click", { target: [160, 262] }))).windowRef, undefined);
   }
 });
+
+test("a reading of the whole screen leaves an app's own numbers with the elements they were given for", async () => {
+  const backend = createMemoryBackend();
+  backend.configure("Notes", { isRunning: true });
+  backend.screen.front = "Notes";
+  const sky = new Sky(backend);
+  assert.match((await sky.get_app_state({ app: "Notes" })).text, /2 button Save/);
+  // A new button comes in before Save, and the screen is read: the driver's newest list counts Save as its fourth.
+  const { nodes, window } = backend.snapshot("Notes");
+  const added = { ...nodes[2], name: "Delete", bounds: { x: 120, y: 170, width: 80, height: 24 } };
+  backend.configure("Notes", { nodes: [nodes[0], nodes[1], added, nodes[2]] });
+  await sky.screen_state();
+  await sky.click({ app: "Notes", element_index: 2 });
+  const sent = backend.events.find((one) => one.type === "click");
+  assert.deepEqual([sent.elementIndex, sent.x], [3, window.screenX + 60]);
+});

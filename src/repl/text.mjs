@@ -150,7 +150,7 @@ const EXTENSION_LINE = ` If \`cua.browsers.list()\` includes \`extension\`, use 
 
 const mossBrowserSection = (extension) => `### Web pages
 - \`const browser = await cua.browsers.get("builtin")\` opens MOSS's browser. The person can watch or take over (calls refused until released).${extension ? EXTENSION_LINE : ""} \`cua.listTabs()\` lists yours.
-- \`const tab = await browser.tabs.new(url)\` prints the first snapshot. After acting, \`nodeRepl.write(await tab.snapshot())\` or just the relevant lines in the same call, after \`await tab.wait({ selector })\` if something will appear. Verify the result. A number is refused once its element or row may be another: take a new snapshot or use a selector. Things alike in all but a changing amount can't be told apart.
+- \`const tab = await browser.tabs.new(url)\` prints the first snapshot. After acting, \`nodeRepl.write(await tab.snapshot())\` or just the relevant lines in the same call, after \`await tab.wait({ selector })\` if something will appear. Verify the result. A number is refused once its element or row may be another: take a new snapshot or use a selector. Rows that begin alike or differ by an amount can be mixed up.
 - \`tab.click({ selector })\`, a number or \`{x,y}\`. \`tab.type(text,{selector})\` also sets dates, times and colours; \`tab.typeText(n,text)\` needs a text field. \`tab.select({selector},option)\`, \`tab.press(key)\`, \`tab.scroll({deltaY})\`, \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.content()\`, \`tab.close()\`. \`tab.screenshot()\` shows a picture.
 - Only the person fills password and payment fields. Values are omitted and typing refused. Other sign-in steps follow the rules below.`;
 

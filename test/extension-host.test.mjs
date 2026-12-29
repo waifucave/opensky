@@ -400,7 +400,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
       let value = null;
       if (expression.includes("setFieldBySelector") || expression.includes("setFieldAtPoint")) value = setterVerdict;
       else if (expression.includes("fieldFactsBySelector")) value = { secure: false, select: false, file: false, picker: false, editable: false };
-      else if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
+      else if (expression.includes("activeElement") && !expression.includes("visit")) value = secureFocus ? "secure" : "";
       else if (expression.includes("outerHTML") || expression.includes("serialize")) value = "<html><body>ok</body></html>";
       else if (expression.includes("document.readyState")) value = "complete";
       else if (expression.includes("document.title")) value = "Example";

@@ -1251,7 +1251,7 @@ def press_key(app, combo, duration, keys=None):
             if safe(lambda: node.add_selection(0, len(full_text(node)))):
                 return "background"
         if key == "ctrl+v":
-            text = clipboard_get()["text"]
+            text = clipboard_text()
             if text and replace_selection(app, node, text):
                 return "background"
         if key == "return" and node.get_state_set().contains(Atspi.StateType.MULTI_LINE) and replace_selection(app, node, "\n"):
@@ -1382,12 +1382,45 @@ def secondary(app, index, action):
 # ---- clipboard
 
 
+# What the person had copied that is no text, when the clipboard was last asked for, under the number the answer gave it. xclip offers one form of a thing at
+# a time, so it is the one its takers ask for: files, a picture, else whatever it was first offered as. Let go of once it is back there.
+kept = {"number": 0, "kind": None, "data": None}
+KEPT_FILES = "x-special/gnome-copied-files"
+KEPT_KINDS = ("image/png", "text/uri-list", "image/jpeg", "image/bmp", "image/tiff", "text/html")
+
+
+def keep_clipboard():
+    kept.update(number=kept["number"] + 1, kind=None, data=None)
+    offered = run(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], check=False).stdout.split()
+    if KEPT_FILES in offered:
+        kind = KEPT_FILES
+    elif any(one in ("UTF8_STRING", "STRING", "TEXT") or one.startswith("text/plain") for one in offered):
+        return False
+    else:
+        kind = next((one for one in KEPT_KINDS if one in offered), next((one for one in offered if "/" in one), None))
+    if kind is None:
+        return False
+    try:
+        done = subprocess.run(["xclip", "-selection", "clipboard", "-t", kind, "-o"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    except subprocess.TimeoutExpired:
+        return False
+    if done.returncode or not done.stdout:
+        return False
+    kept.update(kind=kind, data=done.stdout)
+    return True
+
+
+def clipboard_text():
+    return run(["xclip", "-selection", "clipboard", "-o"], check=False).stdout if which("xclip") else ""
+
+
 def clipboard_get():
     if not which("xclip"):
         return {"text": "", "html": "", "markdown": "", "format": "text"}
-    text = run(["xclip", "-selection", "clipboard", "-o"], check=False).stdout
+    whole = {"kept": kept["number"]} if keep_clipboard() else {}
+    text = clipboard_text()
     html = run(["xclip", "-selection", "clipboard", "-t", "text/html", "-o"], check=False).stdout
-    return {"text": text, "html": html, "markdown": "", "format": "text"}
+    return {"text": text, "html": html, "markdown": "", "format": "text", **whole}
 
 
 def preserve_edge_spaces(fragment):
@@ -1406,9 +1439,15 @@ def clipboard_set(data):
     html = data.get("html") or ""
     rich = data.get("format") in ("html", "md") and html
     kind, payload = ("text/html", preserve_edge_spaces(html)) if rich else ("UTF8_STRING", data.get("text") or "")
+    payload = payload.encode("utf-8")
+    if data.get("kept") is not None and data["kept"] == kept["number"]:
+        if kept["data"] is None:
+            return
+        kind, payload = kept["kind"], kept["data"]
+        kept["data"] = None
     proc = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", kind], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
-        proc.communicate(payload.encode("utf-8"), timeout=2)
+        proc.communicate(payload, timeout=2)
     except subprocess.TimeoutExpired:
         return
     if proc.returncode not in (0, None):

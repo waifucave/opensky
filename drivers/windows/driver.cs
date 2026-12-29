@@ -1801,8 +1801,32 @@ namespace OpenSky {
 
     // ---- clipboard
 
+    // All that the person's clipboard held when it was last asked for, under the number the answer gave it: a picture or files come back whole after a
+    // paste. Let go of once it is back there.
+    static Forms.DataObject kept;
+    static int keptNumber;
+    static void Keep() {
+      keptNumber++;
+      kept = new Forms.DataObject();
+      var from = Forms.Clipboard.GetDataObject();
+      if (from == null) return;
+      foreach (var format in from.GetFormats(false)) {
+        // (Drawings of the old kind are made anew for each asker, and some programs never finish one. Their other forms are kept.)
+        if (format == Forms.DataFormats.EnhancedMetafile || format == Forms.DataFormats.MetafilePict) continue;
+        try { var value = from.GetData(format, false); if (value != null) kept.SetData(format, false, value); } catch (Exception) { }
+      }
+    }
+    static object PutBack() {
+      return Retry(() => {
+        if (kept != null) { if (kept.GetFormats(false).Length == 0) Forms.Clipboard.Clear(); else Forms.Clipboard.SetDataObject(kept, true); }
+        kept = null;
+        return Map("ok", true);
+      });
+    }
+
     static object ClipboardGet() {
-      return Retry(() => Map("text", Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "", "html", Forms.Clipboard.ContainsText(Forms.TextDataFormat.Html) ? Fragment(Forms.Clipboard.GetText(Forms.TextDataFormat.Html)) : "", "markdown", "", "format", "text"));
+      Retry(() => { Keep(); return null; });
+      return Retry(() => Map("kept", keptNumber, "text", Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "", "html", Forms.Clipboard.ContainsText(Forms.TextDataFormat.Html) ? Fragment(Forms.Clipboard.GetText(Forms.TextDataFormat.Html)) : "", "markdown", "", "format", "text"));
     }
 
     static string Fragment(string html) {
@@ -1967,7 +1991,7 @@ namespace OpenSky {
         }
         case "secondary": { var app = Resolve(query, true); return Act(message, app, () => Secondary(app, index, Text(message, "action"))); }
         case "clipboard_get": return ClipboardGet();
-        case "clipboard_set": return ClipboardSet(Text(message, "text"), Text(message, "html"));
+        case "clipboard_set": return Has(message, "kept") && (int)Number(message, "kept", 0) == keptNumber ? PutBack() : ClipboardSet(Text(message, "text"), Text(message, "html"));
         case "is_loading": { var app = Running(query); return Map("loading", app != null && Loading(app)); }
         case "stop_act": lock (stoppedActs) stoppedActs.ExceptWith(ActsOf(message)); return Map("ok", true);
         case "release_keys": ReleaseKeys(); GiveBack(); return Map("ok", true);

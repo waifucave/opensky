@@ -83,3 +83,47 @@ esac
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("what the person had copied comes back whole after a paste: a picture, files, and a text as before", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "opensky-xclip-"));
+  try {
+    // A clipboard in a folder: one file for each form of what was copied, which a new thing takes the place of.
+    await writeFile(path.join(dir, "xclip"), `#!/bin/sh
+board="${dir}/board"; kind=STRING; out=
+while [ $# -gt 0 ]; do case "$1" in -t) kind=$2; shift;; -o) out=1;; esac; shift; done
+name=$(echo "$kind" | tr / _)
+if [ "$kind" = TARGETS ]; then ls "$board" | tr _ / | sed 's|UTF8/STRING|UTF8_STRING|'; exit 0; fi
+if [ -n "$out" ]; then [ "$kind" = STRING ] && name=UTF8_STRING; [ -e "$board/$name" ] || exit 1; cat "$board/$name"; exit 0; fi
+rm -rf "$board"; mkdir "$board"; cat > "$board/$name"
+`, { mode: 0o755 });
+    const code = `
+import json, os, runpy, shutil, sys
+driver = runpy.run_path(sys.argv[1])["handle"].__globals__
+board = os.path.join(sys.argv[2], "board")
+said = []
+for copied in ({"image_png": b"\\x89PNG\\r\\n\\x00\\xff", "text_html": b"<img>"}, {"x-special_gnome-copied-files": b"copy\\nfile:///a b", "UTF8_STRING": b"/a b"}, {"UTF8_STRING": "\\u82b1 kept".encode()}, {}):
+    shutil.rmtree(board, ignore_errors=True)
+    os.mkdir(board)
+    for name, data in copied.items():
+        open(os.path.join(board, name), "wb").write(data)
+    saved = driver["clipboard_get"]()
+    driver["clipboard_set"]({"text": "from the script", "format": "text"})
+    during = driver["clipboard_text"]()
+    for _ in range(2):
+        driver["clipboard_set"](json.loads(json.dumps(saved)))
+    said.append([during, {name: open(os.path.join(board, name), "rb").read().hex() for name in os.listdir(board)}])
+print(json.dumps(said))
+`;
+    const done = spawnSync("python3", ["-c", code, path.join(path.dirname(fixture), "driver.py"), dir], { encoding: "utf8", timeout: 30000, env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" } });
+    assert.equal(done.status, 0, done.stderr);
+    const hex = (text) => Buffer.from(text).toString("hex");
+    assert.deepEqual(JSON.parse(done.stdout), [
+      ["from the script", { image_png: "89504e470d0a00ff" }],
+      ["from the script", { "x-special_gnome-copied-files": hex("copy\nfile:///a b") }],
+      ["from the script", { UTF8_STRING: hex("花 kept") }],
+      ["from the script", { UTF8_STRING: "" }],
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

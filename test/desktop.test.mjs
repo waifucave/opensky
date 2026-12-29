@@ -207,3 +207,27 @@ test("the Windows Chrome proof waits for its own form even when startup has a no
   assert.equal(readyToRead(page, "Chrome", true), true);
   assert.equal(readyToRead(page, "Chrome", true, /wrong window/), false);
 });
+
+test("Windows: files and a formatted text the person had copied come back whole after a paste", { skip: process.platform !== "win32", timeout: 120000 }, async () => {
+  const { spawnSync } = await import("node:child_process");
+  const shell = (code) => {
+    const done = spawnSync("powershell.exe", ["-NoProfile", "-STA", "-Command", `Add-Type -AssemblyName System.Windows.Forms; ${code}`], { encoding: "utf8" });
+    assert.equal(done.status, 0, done.stderr);
+    return done.stdout.trim();
+  };
+  const file = fileURLToPath(import.meta.url);
+  const backend = createWindowsBackend();
+  try {
+    for (const [copy, look, kept] of [
+      [`Set-Clipboard -LiteralPath '${file}'`, "(Get-Clipboard -Format FileDropList).FullName", file],
+      ["$d = New-Object System.Windows.Forms.DataObject; $d.SetData('Rich Text Format', '{\\rtf1 kept}'); $d.SetData('UnicodeText', 'kept'); [System.Windows.Forms.Clipboard]::SetDataObject($d, $true)", "[System.Windows.Forms.Clipboard]::GetText('Rtf') + '|' + [System.Windows.Forms.Clipboard]::GetText()", "{\\rtf1 kept}|kept"],
+    ]) {
+      shell(copy);
+      const saved = await backend.clipboardGet();
+      await backend.clipboardSet({ text: "from the script", format: "text" });
+      assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "from the script");
+      await backend.clipboardSet(JSON.parse(JSON.stringify(saved)));
+      assert.equal(shell(look), kept);
+    }
+  } finally { await backend.close(); }
+});

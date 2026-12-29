@@ -4500,9 +4500,32 @@ func secondary(_ message: [String: Any], _ tree: ActionTree) throws {
     }
 }
 
+/// All that a clipboard holds, each item in each of its forms: a picture, files or a formatted text come back whole after a paste.
+struct KeptClipboard {
+    var items: [[(type: NSPasteboard.PasteboardType, data: Data)]]
+
+    init(_ board: NSPasteboard) {
+        items = (board.pasteboardItems ?? []).map { item in item.types.compactMap { type in item.data(forType: type).map { (type, $0) } } }
+    }
+
+    func putBack(_ board: NSPasteboard) {
+        board.clearContents()
+        board.writeObjects(items.filter { !$0.isEmpty }.map { forms in
+            let item = NSPasteboardItem()
+            for form in forms { item.setData(form.data, forType: form.type) }
+            return item
+        })
+    }
+}
+
+/// What the person's clipboard held when it was last asked for, under the number the answer gave it. Let go of once it is back there.
+var keptClipboard: (number: Int, whole: KeptClipboard?) = (0, nil)
+
 func clipboardGet() -> [String: Any] {
     let board = NSPasteboard.general
+    keptClipboard = (keptClipboard.number + 1, KeptClipboard(board))
     return [
+        "kept": keptClipboard.number,
         "text": board.string(forType: .string) ?? "",
         "html": board.string(forType: .html) ?? "",
         "markdown": board.string(forType: .string) ?? "",
@@ -4542,6 +4565,11 @@ func htmlPasteboard(_ fragment: String) -> String {
 
 func clipboardSet(_ message: [String: Any]) {
     let board = NSPasteboard.general
+    if let number = whole(message["kept"]), number == keptClipboard.number {
+        keptClipboard.whole?.putBack(board)
+        keptClipboard.whole = nil
+        return
+    }
     board.clearContents()
     let format = text(message["format"]) ?? "text"
     let value = text(message["text"]) ?? ""
@@ -5549,6 +5577,22 @@ func runSelfTest() -> Bool {
     check("a text is found at its place behind emoji and a line's end", textPlaces("\u{1F338}\u{1F338} \r\nhello \u{1F1EF}\u{1F1F5} world", "world", nil, nil) == [NSRange(location: 18, length: 5)])
     check("the text around it picks one of several places", textPlaces("a b a b", "b", "a b a ", nil) == [NSRange(location: 6, length: 1)]
         && textPlaces("a b a b", "b", nil, " a") == [NSRange(location: 2, length: 1)] && textPlaces("a b a b", "b", nil, nil).count == 2 && textPlaces("a b", "c", nil, nil).isEmpty)
+    let board = NSPasteboard.withUniqueName()
+    let copied = NSPasteboardItem()
+    copied.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+    copied.setString("<b>kept</b>", forType: .html)
+    let second = NSPasteboardItem()
+    second.setString("file:///kept.txt", forType: .fileURL)
+    board.clearContents()
+    board.writeObjects([copied, second])
+    let kept = KeptClipboard(board)
+    board.clearContents()
+    board.setString("pasted", forType: .string)
+    kept.putBack(board)
+    check("a picture, a formatted text and a file come back to the clipboard after a paste", board.pasteboardItems?.count == 2 && board.string(forType: .string) == nil
+        && board.pasteboardItems?.first?.data(forType: .png) == Data([0x89, 0x50, 0x4E, 0x47]) && board.pasteboardItems?.first?.string(forType: .html) == "<b>kept</b>"
+        && board.pasteboardItems?.last?.string(forType: .fileURL) == "file:///kept.txt")
+    board.releaseGlobally()
     let crop = SCStreamConfiguration()
     let secondary: [String: Any] = ["x": -1440, "y": -100, "width": 1440, "height": 900,
         "area": ["x": 51, "y": 17, "width": 300, "height": 200], "output": ["width": 600, "height": 400]]

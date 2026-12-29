@@ -142,7 +142,7 @@ test("Linux: what was copied comes back in each of its forms after a paste, and 
 import json, runpy, subprocess, sys
 driver = runpy.run_path(sys.argv[1])["handle"].__globals__
 read = lambda kind: driver["clipboard_form"](kind)
-copied = {"text/html": b"<b>kept</b>", "UTF8_STRING": "kept \u82b1".encode(), "text/uri-list": b"file:///a%20b", "application/x-own; name=\"a b\"": bytes(range(256)) * 2000}
+copied = {"text/html": b"<b>kept</b>", "UTF8_STRING": "kept \u82b1".encode(), "text/uri-list": b"file:///a%20b", 'application/x-own; name="a b"': bytes(range(256)) * 2000}
 said = [driver["own_clipboard"](copied)]
 saved = driver["clipboard_get"]()
 said.append(driver["clipboard_set"]({"text": "from the script", "html": "<i>from</i>", "format": "html"}))

@@ -575,9 +575,10 @@ export class Sky {
     const ours = clipboardPayload(text, format);
     this.clipboardDirty = { ...saved, over: ours.text };
     const notes = [];
-    let done;
+    let done, there = false;
     try {
       await this.backend.clipboardSet(ours, { initial: true });
+      there = true;
       this.refuseStopped();
       done = await paste();
       // A key press is over before the app has read the clipboard: put back at once, a slow app would paste what the person had copied. A driver waits
@@ -587,7 +588,8 @@ export class Sky {
       if (done?.taken === false || (keyed && done.taken !== true)) notes.push(NOT_SEEN_PASTED);
     } catch (error) {
       const lost = await this.#clipboardBack();
-      if (lost && error instanceof Error) error.message += ` ${lost}`;
+      // (Where the script's text didn't get there, what the person had copied stayed.)
+      if (lost && there && error instanceof Error) error.message += ` ${lost}`;
       throw error;
     }
     const lost = await this.#clipboardBack();

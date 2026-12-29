@@ -60,3 +60,10 @@ test("where the driver went with the person's copy, the failure says so too", as
   await assert.rejects(sky.paste(paste), (error) => error.code === "driver_exited" && /^The driver ended\. Of what the person had copied before, only a part could be put back/.test(error.message));
   assert.equal(await copied(backend), "original-clipboard");
 });
+
+test("a paste whose text couldn't be put on the clipboard says only that", async () => {
+  const { backend, sky, paste } = notes();
+  backend.clipboardSet = async () => { throw new SkyError("clipboard_unavailable", "Another app holds the clipboard"); };
+  await assert.rejects(sky.paste(paste), { code: "clipboard_unavailable", message: "Another app holds the clipboard" });
+  assert.equal(await copied(backend), "original-clipboard");
+});

@@ -1440,8 +1440,8 @@ def keep_clipboard():
     return bool(found)
 
 
-def own_clipboard(forms):
-    """Puts these forms on the clipboard. False when only one of them could be: xclip offers one at a time, and stands in where GTK 3 isn't there."""
+def hold_clipboard(forms):
+    """Has a process of its own offer them all. True once it does."""
     try:
         child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--clipboard"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "GDK_BACKEND": "x11"})
         child.stdin.write(json.dumps({kind: base64.b64encode(data).decode("ascii") for kind, data in forms.items()}).encode("ascii"))
@@ -1453,6 +1453,14 @@ def own_clipboard(forms):
         child.wait(timeout=2)
     except (OSError, subprocess.TimeoutExpired):
         pass
+    return False
+
+
+def own_clipboard(forms):
+    """Puts these forms on the clipboard. False when only one of them could be: xclip offers one at a time. It is enough for a plain text, and stands in where
+    GTK 3 isn't there."""
+    if not all(plain_kind(kind) for kind in forms) and hold_clipboard(forms):
+        return True
     plain = next((one for one in ("UTF8_STRING", "STRING") if one in forms), next((one for one in forms if plain_kind(one)), None))
     kind = KEPT_FILES if KEPT_FILES in forms else plain or next((one for one in KEPT_KINDS if one in forms), next(iter(forms)))
     proc = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", kind], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -1531,8 +1539,7 @@ def clipboard_set(data):
             own_clipboard({"text/html": forms["text/html"]})
         kept["ours"] = ("text/html", forms["text/html"])
     else:
-        if not text or not own_clipboard({"UTF8_STRING": text, "STRING": text, "text/plain;charset=utf-8": text, "text/plain": text}):
-            own_clipboard({"UTF8_STRING": text})
+        own_clipboard({"UTF8_STRING": text})
         kept["ours"] = ("UTF8_STRING", text)
     return "part" if data.get("rich") else "whole"
 

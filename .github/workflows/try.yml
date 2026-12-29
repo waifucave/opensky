@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   locked:
-    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/hunt-opensky'
+    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast'
     name: Locked apps on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12

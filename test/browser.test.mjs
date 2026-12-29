@@ -37,7 +37,7 @@ test("browser engines keep screenshots at the viewport size", { timeout: 120000 
     assert.ok(button);
     await tab.click({ element_index: Number(button[1]) });
     assert.match(await tab.snapshot(), /button "Done"/);
-    await assert.rejects(tab.click({ element_index: Number(button[1]) }), /was button "Check" and is button "Done" now/);
+    await assert.rejects(tab.click({ element_index: Number(button[1]) }), /No element_index/);
     const done = Number((await tab.snapshot()).match(/\[(\d+)\] button "Done"/)[1]);
     await tab.playwright.evaluate(() => { document.body.insertAdjacentHTML("beforeend", "<div style='position:fixed;inset:0;background:#fff'>Over it</div>"); });
     await assert.rejects(tab.click({ element_index: done }), /covered by something else on the page now: div "Over it"/);

@@ -4395,7 +4395,23 @@ func attributeText(_ raw: CFTypeRef?) -> String? {
     return nil
 }
 
-func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
+/// Sets a control whose value is a number, as a slider's. Returns what it holds where it took another one: its own step, or its end. A text would be refused.
+func setNumber(_ element: AXUIElement, _ before: NSNumber, _ wanted: Double) throws -> String? {
+    _ = AXUIElementSetAttributeValue(element, AX.value as CFString, NSNumber(value: wanted))
+    let deadline = Date().addingTimeInterval(0.4)
+    while true {
+        let now = axCopy(element, AX.value) as? NSNumber ?? before
+        if abs(now.doubleValue - wanted) <= max(1e-9, abs(wanted) * 1e-6) { return nil }
+        if Date() >= deadline {
+            if now != before { return now.stringValue }
+            try fail("not_editable", "Element value did not change")
+        }
+        pump(0.02)
+    }
+}
+
+/// Returns what the field holds where the app made something else of the value.
+func setValue(_ message: [String: Any], _ tree: ActionTree) throws -> String? {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
@@ -4403,28 +4419,31 @@ func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     guard valueIsSettable(element) else {
         try fail("not_editable", "Element value is not settable")
     }
+    if let before = axCopy(element, AX.value) as? NSNumber, let wanted = Double(value), wanted.isFinite {
+        return try setNumber(element, before, wanted)
+    }
     let app = NSRunningApplication(processIdentifier: tree.pid)
     if webAncestor(element) != nil, let app {
         focusWebText(element, app)
     }
     _ = AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString)
-    if attributeText(axCopy(element, AX.value)) == value { return }
+    if attributeText(axCopy(element, AX.value)) == value { return nil }
     pump(0.05)
-    if attributeText(axCopy(element, AX.value)) == value { return }
+    if attributeText(axCopy(element, AX.value)) == value { return nil }
     if webAncestor(element) != nil, let app {
         let current = attributeText(axCopy(element, AX.value)) ?? ""
         var all = CFRange(location: 0, length: (current as NSString).length)
         if let boxed = AXValueCreate(.cfRange, &all) {
             _ = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, boxed)
         }
-        if (try? insertText(element, value, true)) == true { return }
-        if attributeText(axCopy(element, AX.value)) == value { return }
+        if (try? insertText(element, value, true)) == true { return nil }
+        if attributeText(axCopy(element, AX.value)) == value { return nil }
         if mayPostKeyEvents(app) {
             try postKey(0, true, .maskCommand, app)
             try postKey(0, false, .maskCommand, app)
             try postChunks(value, app)
             pump(0.05)
-            if attributeText(axCopy(element, AX.value)) == value { return }
+            if attributeText(axCopy(element, AX.value)) == value { return nil }
         }
     }
     try fail("not_editable", "Element value did not change")
@@ -8892,8 +8911,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        try setValue(message, try editingTree(message, app))
-        return ["ok": true]
+        let holds = try setValue(message, try editingTree(message, app))
+        return holds.map { ["ok": true, "holds": $0] } ?? ["ok": true]
     case "select_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)

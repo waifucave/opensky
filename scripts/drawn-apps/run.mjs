@@ -179,6 +179,30 @@ print("OpenSky's own clicks in that window", ["Where", ...names, "The person's w
   await change("restore");
 }
 
+// A slider takes the number it is set to, behind the person's window.
+{
+  const bundle = path.join(out, "Sliders.app", "Contents"), id = "com.waifucave.opensky.sliders";
+  mkdirSync(path.join(bundle, "MacOS"), { recursive: true });
+  writeFileSync(path.join(bundle, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${id}</string><key>CFBundleName</key><string>Sliders</string><key>CFBundleExecutable</key><string>Sliders</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
+  execFileSync("swiftc", ["-o", path.join(bundle, "MacOS", "Sliders"), path.join(here, "slider.swift")]);
+  spawnSync("open", ["-g", path.dirname(bundle)], { timeout: 30000 });
+  await pause(3000);
+  const person = await place("behind", ready.pid);
+  const read = async () => (await sky.get_app_state({ app: id, disableDiff: true, capture: false })).text;
+  const row = (text, name) => text.split("\n").find((line) => line.includes(name)) ?? "";
+  try {
+    const first = await read(), number = (name) => Number(/\d+/.exec(row(first, name))[0]);
+    const words = said(await act(id, "setValue", { element_index: number("Volume"), value: "65" }));
+    const stepped = said(await act(id, "setValue", { element_index: number("Steps"), value: "60" }));
+    await pause(300);
+    const after = await read();
+    console.log("Sliders", { before: row(first, "Volume"), after: row(after, "Volume"), words, heard: row(after, "heard"), steps: row(after, "Steps"), stepped });
+    if (!/65/.test(row(after, "Volume")) || words) wrong.push(`the slider was set to 65 and says ${row(after, "Volume")} ${words}`);
+  } catch (error) { wrong.push(`the slider could not be set: ${error.message}`); }
+  if (person() !== "nothing") wrong.push("the person's window noticed the slider");
+  spawnSync("pkill", ["-9", "-x", "Sliders"], { timeout: 10000 });
+}
+
 // What looking costs when the window changes at once: the same click with and without it, one after the other.
 const [cx, cy] = ready.targets.drawn, times = { with: [], without: [] };
 await place("behind", ready.pid);

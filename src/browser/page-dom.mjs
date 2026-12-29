@@ -38,10 +38,11 @@ export function fieldFactsBySelector(selector) {
   if (!element) return null;
   const tag = element.tagName;
   const type = String(element.type || "").toLowerCase();
+  const label = element.closest ? element.closest("label") : null;
   return {
     secure: isSecure(element),
     select: tag === "SELECT",
-    file: tag === "INPUT" && type === "file",
+    file: (tag === "INPUT" && type === "file") || Boolean(label && label.control && label.control.type === "file"),
     picker: tag === "SELECT" || (tag === "INPUT" && (["date", "time", "datetime-local", "month", "week", "color"].includes(type) || type === "file")),
     editable: Boolean(element.isContentEditable) && tag !== "SELECT",
   };
@@ -346,6 +347,60 @@ export function collectNodes(onlyIndex, from) {
       textTag,
     };
   };
+  // The row a control stands in, and what names it: a page can use a row, its Delete with it, again for something else. What names it is its first piece of text
+  // that is not the control's own, not in a field, and not in another button (`button`: that one, where there is no other). A small number or a share of
+  // a hundred names nothing: it counts, or says how far something is, and changes with each press.
+  const COUNT = /^[\s×(]*(\d{1,2}\+?|\d{1,3}\s*%)[\s)]*$/;
+  const PLAIN = /^(B|STRONG|EM|I|MARK|CODE|BDI)$/;
+  const nameOf = (row, control) => {
+    let button = "";
+    const joined = (node) => node.nodeType === 3 || (node.nodeType === 1 && node !== control && PLAIN.test(node.tagName) && !node.childElementCount && !COUNT.test(node.textContent));
+    const walk = (node, inButton) => {
+      const kids = [...(node.childNodes || [])];
+      for (let at = 0; at < kids.length; at += 1) {
+        const child = kids[at];
+        if (joined(child)) {
+          // One piece of text can stand in several nodes beside each other. A count in brackets behind it is not part of it.
+          let text = "";
+          for (; at < kids.length && joined(kids[at]); at += 1) text += kids[at].textContent;
+          at -= 1;
+          text = text.trim().replace(/\s+/g, " ").replace(/ ?\(\d{1,3}\+?\)$/, "").slice(0, 120);
+          if (!/[\p{L}\p{N}]/u.test(text) || COUNT.test(text)) continue;
+          if (!inButton) return text;
+          button = button || text;
+        } else if (child.nodeType === 1 && child !== control && !skipTag(child) && !/^(INPUT|TEXTAREA|SELECT)$/.test(child.tagName) && !child.isContentEditable) {
+          const said = walk(child, inButton || child.tagName === "BUTTON" || child.getAttribute("role") === "button");
+          if (said) return said;
+        }
+      }
+      return "";
+    };
+    return { said: walk(row, false), button };
+  };
+  // It is a list's or a table's, or one of several parts beside each other that are made alike.
+  const makes = new Map();
+  const made = (element) => {
+    if (!makes.has(element)) makes.set(element, `${element.tagName} ${(element.getAttribute("class") || "").trim().split(/\s+/)[0]} ${[...(element.children || [])].map((child) => child.tagName)}`);
+    return makes.get(element);
+  };
+  const rowOf = (element) => {
+    let part = null, weak = null;
+    for (let one = element.parentElement, depth = 0; one && one !== root && depth < 8; one = one.parentElement, depth += 1) {
+      const listed = one.tagName === "TR" || one.tagName === "LI" || /^(row|listitem|option|treeitem)$/.test(one.getAttribute("role") || "");
+      if (!listed && (part || ![one.previousElementSibling, one.nextElementSibling].some((other) => other && made(other) === made(one)))) continue;
+      const { said, button } = nameOf(one, element);
+      if (said && listed) return { element: one, by: "said", name: said };
+      if (said) part = { element: one, by: "said", name: said };
+      else if (button && !weak) weak = { element: one, by: "button", name: button };
+    }
+    return part || weak;
+  };
+  // What names an element's row now; null when it stands in it no longer.
+  const rowNow = (item) => {
+    for (let one = item.element.parentElement; one; one = one.parentElement) if (one === item.row.element) return nameOf(one, item.element)[item.row.by];
+    return null;
+  };
+  const rowStays = (item) => !item.row || rowNow(item) === item.row.name;
   const visit = (element, depth) => {
     if (!element || element.nodeType !== 1 || skipTag(element) || hidden(element)) return;
     const kids = [];
@@ -377,9 +432,10 @@ export function collectNodes(onlyIndex, from) {
   };
   const describe = (item, index) => {
     const { element } = item;
-    // A label stands for its field.
+    // A label stands for its field; a click on it, or on what is in it, opens a file field's chooser.
     const field = element.tagName === "LABEL" ? element.control : element;
-    const type = String(element.type || "").toLowerCase();
+    const label = element.closest ? element.closest("label") : null;
+    const type = label && label.control && label.control.type === "file" ? "file" : String(element.type || "").toLowerCase();
     return {
       index,
       role: item.role,
@@ -400,15 +456,18 @@ export function collectNodes(onlyIndex, from) {
     };
   };
   // A number means the element a snapshot first gave it to, for as long as the page lives, whatever came, went or was scrolled since. An element that says
-  // something else now, as when a page uses it again for another row, gets a new one. `from` is where the numbers of a new page of the same tab begin, so that
+  // something else now, or whose row has another name, as when a page uses it again for another one, gets a new one. `from` is where the numbers of a new page of the same tab begin, so that
   // one from another page means nothing here. (MOSS's browser and the extension run this in a world of their own, which the page can't see; the Playwright
   // one in the page's.)
   const list = globalThis.openskyNumbered ?? (globalThis.openskyNumbered = { next: 0, items: new Map(), numbers: new WeakMap() });
   if (onlyIndex != null) {
     const item = Number.isInteger(onlyIndex) ? list.items.get(onlyIndex) : undefined;
     if (!item || item.element.isConnected === false) return [];
-    const now = factsOf(item.element);
-    if (now.role !== item.role || now.known !== item.known) return [{ index: onlyIndex, changed: `${now.role} ${JSON.stringify(now.name)}`, was: `${item.role} ${JSON.stringify(item.name)}` }];
+    const now = factsOf(item.element), stays = rowStays(item);
+    if (now.role !== item.role || now.known !== item.known || !stays) {
+      const said = (one, words) => `${one.role} ${JSON.stringify(one.name)}${stays || !words ? "" : ` in ${JSON.stringify(words)}`}`;
+      return [{ index: onlyIndex, was: said(item, item.row?.name), changed: said(now, stays ? "" : rowNow(item) || rowOf(item.element)?.name || "another row") }];
+    }
     const at = reach(item.element);
     return [{ ...describe({ ...item, name: now.name, rect: item.element.getBoundingClientRect() }, onlyIndex), at }];
   }
@@ -437,10 +496,11 @@ export function collectNodes(onlyIndex, from) {
   for (const [index, item] of list.items) if (item.element.isConnected === false) list.items.delete(index);
   return kept.map((item) => {
     const had = list.numbers.get(item.element);
-    const same = had && had.role === item.role && had.known === item.known;
+    const same = had && had.role === item.role && had.known === item.known && rowStays(had);
     if (had && !same) list.items.delete(had.index);
     const index = same ? had.index : list.next++;
-    const record = { index, element: item.element, role: item.role, name: item.name, known: item.known, depth: item.depth };
+    const row = item.interactive ? rowOf(item.element) : null;
+    const record = { index, element: item.element, role: item.role, name: item.name, known: item.known, row, depth: item.depth };
     list.numbers.set(item.element, record);
     list.items.set(index, record);
     return describe(item, index);

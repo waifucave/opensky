@@ -67,3 +67,22 @@ test("a paste whose text couldn't be put on the clipboard says only that", async
   await assert.rejects(sky.paste(paste), { code: "clipboard_unavailable", message: "Another app holds the clipboard" });
   assert.equal(await copied(backend), "original-clipboard");
 });
+
+test("where the same words were copied anew, the script is told that the earlier copy stayed away", async () => {
+  const { backend, sky, paste } = notes();
+  const set = backend.clipboardSet;
+  backend.clipboardSet = async (data) => (data.over == null ? set(data) : { put: "left" });
+  assert.match((await sky.paste(paste)).notes.join(), /was not put back on their clipboard: the same words were copied there again meanwhile/);
+});
+
+test("while an earlier copy of the person's can't be put back, another paste is refused instead of losing it", async () => {
+  const { backend, sky, paste } = notes();
+  const set = backend.clipboardSet;
+  backend.clipboardSet = async (data) => { if (data.over != null) throw new SkyError("driver_unavailable", "gone"); return set(data); };
+  await sky.paste(paste);
+  await assert.rejects(sky.paste({ ...paste, text: "a second one" }), (error) => error.code === "clipboard_unavailable" && /another paste would lose it\. Nothing was pasted\./.test(error.message));
+  backend.clipboardSet = set;
+  await sky.turnEnded();
+  assert.equal(await copied(backend), "original-clipboard");
+  assert.equal(await sky.paste(paste), undefined);
+});

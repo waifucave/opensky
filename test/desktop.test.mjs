@@ -235,8 +235,24 @@ test("Windows: files and a formatted text the person had copied come back whole 
     shell("Set-Clipboard newer");
     assert.equal((await backend.clipboardSet({ ...saved, over: "from the script" })).put, "newer");
     assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "newer");
-    assert.equal((await backend.clipboardSet({ kept: 1, text: "its text", rich: true, over: "newer" })).put, "part");
+    const next = createWindowsBackend();
+    try { assert.equal((await next.clipboardSet({ kept: 1, text: "its text", rich: true, over: "newer" })).put, "part"); } finally { await next.close(); }
     assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "its text");
+    // The script's words written there anew by a program are still the script's; with more to them they are somebody's copy, and that is said.
+    for (const [anew, put, look, then] of [
+      ["Set-Clipboard 'from the script'", "whole", "[System.Windows.Forms.Clipboard]::GetText()", "its text"],
+      ["$d = New-Object System.Windows.Forms.DataObject; $d.SetData('Rich Text Format', '{\\rtf1 anew}'); $d.SetData('UnicodeText', 'from the script'); [System.Windows.Forms.Clipboard]::SetDataObject($d, $true)", "left", "[System.Windows.Forms.Clipboard]::GetText('Rtf')", "{\\rtf1 anew}"],
+    ]) {
+      const again = await backend.clipboardGet();
+      await backend.clipboardSet({ text: "from the script", format: "text" });
+      shell(anew);
+      assert.equal((await backend.clipboardSet({ ...again, over: "from the script" })).put, put);
+      assert.equal(shell(look), then);
+    }
+    // A clipboard with a drawing alone, which can't be kept: the paste is refused and the drawing stays.
+    shell(`Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool OpenClipboard(IntPtr w); [DllImport("user32.dll")] public static extern bool EmptyClipboard(); [DllImport("user32.dll")] public static extern IntPtr SetClipboardData(uint f, IntPtr h); [DllImport("user32.dll")] public static extern bool CloseClipboard(); [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateEnhMetaFileW(IntPtr d, string f, IntPtr r, string t); [DllImport("gdi32.dll")] public static extern IntPtr CloseEnhMetaFile(IntPtr d);'; [void][W.U]::OpenClipboard([IntPtr]::Zero); [void][W.U]::EmptyClipboard(); [void][W.U]::SetClipboardData(14, [W.U]::CloseEnhMetaFile([W.U]::CreateEnhMetaFileW([IntPtr]::Zero, $null, [IntPtr]::Zero, $null))); [void][W.U]::CloseClipboard()`);
+    await assert.rejects(backend.clipboardGet(), { code: "clipboard_unavailable" });
+    assert.match(shell("[System.Windows.Forms.Clipboard]::GetDataObject().GetFormats($false) -join ','"), /EnhancedMetafile/);
   } finally { await backend.close(); }
 });
 

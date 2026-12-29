@@ -1428,14 +1428,17 @@ def keep_clipboard():
     offered = [one.strip() for one in run(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], check=False).stdout.splitlines()]
     # (The rest are X's own questions, not forms of what was copied.) What most takers ask for comes first: an app can take long to make them all.
     forms = sorted({one for one in offered if "/" in one or plain_kind(one)}, key=lambda one: (one != KEPT_FILES, not plain_kind(one), one not in KEPT_KINDS))
-    end, found = time.monotonic() + 5, {}
+    end, found, read = time.monotonic() + 5, {}, False
     for kind in forms:
         left = end - time.monotonic()
         data = clipboard_form(kind, left) if left > 0 else None
+        read = read or data is not None
         if data:
             found[kind] = data
         elif left <= 0 or time.monotonic() >= end:
             kept["whole"] = False
+    if forms and not read:
+        fail("clipboard_unavailable", "What the person has copied can't be read now, and a paste would lose it. Nothing was pasted; type the text instead.")
     kept["forms"] = found or None
     return bool(found)
 
@@ -1467,7 +1470,8 @@ def own_clipboard(forms):
     try:
         proc.communicate(forms[kind], timeout=2)
     except subprocess.TimeoutExpired:
-        return False
+        proc.kill()
+        fail("clipboard_unavailable", "xclip did not take the text")
     if proc.returncode not in (0, None):
         fail("clipboard_unavailable", "xclip failed")
     return all(one == kind or (plain_kind(one) and plain_kind(kind)) for one in forms)
@@ -1525,11 +1529,15 @@ def clipboard_set(data):
         there = clipboard_form(kind)
         # (Nothing at all on it is no newer copy.)
         if there != ours and (there or clipboard_form("TARGETS")):
-            kept["forms"] = None
+            # (Only the copy that was meant is let go of.)
+            if data.get("kept") == kept["number"]:
+                kept["forms"] = None
             return "newer"
     if data.get("kept") is not None and data["kept"] == kept["number"]:
-        forms, kept["forms"] = kept["forms"], None
-        return "whole" if forms is None or (own_clipboard(forms) and kept["whole"]) else "part"
+        # (Let go of once it is there: one that couldn't be put back is tried again.)
+        whole = kept["forms"] is None or (own_clipboard(kept["forms"]) and kept["whole"])
+        kept["forms"] = None
+        return "whole" if whole else "part"
     html = data.get("html") or ""
     text = (data.get("text") or "").encode("utf-8")
     if data.get("format") in ("html", "md") and html:

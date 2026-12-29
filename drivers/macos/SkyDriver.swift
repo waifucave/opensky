@@ -4395,7 +4395,23 @@ func attributeText(_ raw: CFTypeRef?) -> String? {
     return nil
 }
 
-func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
+/// Sets a control whose value is a number, as a slider's. Returns what it holds where it took another one: its own step, or its end. A text would be refused.
+func setNumber(_ element: AXUIElement, _ before: NSNumber, _ wanted: Double) throws -> String? {
+    _ = AXUIElementSetAttributeValue(element, AX.value as CFString, NSNumber(value: wanted))
+    let deadline = Date().addingTimeInterval(0.4)
+    while true {
+        let now = axCopy(element, AX.value) as? NSNumber ?? before
+        if abs(now.doubleValue - wanted) <= max(1e-9, abs(wanted) * 1e-6) { return nil }
+        if Date() >= deadline {
+            if now != before { return now.stringValue }
+            try fail("not_editable", "Element value did not change")
+        }
+        pump(0.02)
+    }
+}
+
+/// Returns what the field holds where the app made something else of the value.
+func setValue(_ message: [String: Any], _ tree: ActionTree) throws -> String? {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
     let value = text(message["value"]) ?? ""
@@ -4403,28 +4419,31 @@ func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     guard valueIsSettable(element) else {
         try fail("not_editable", "Element value is not settable")
     }
+    if let before = axCopy(element, AX.value) as? NSNumber, let wanted = Double(value), wanted.isFinite {
+        return try setNumber(element, before, wanted)
+    }
     let app = NSRunningApplication(processIdentifier: tree.pid)
     if webAncestor(element) != nil, let app {
         focusWebText(element, app)
     }
     _ = AXUIElementSetAttributeValue(element, AX.value as CFString, value as CFString)
-    if attributeText(axCopy(element, AX.value)) == value { return }
+    if attributeText(axCopy(element, AX.value)) == value { return nil }
     pump(0.05)
-    if attributeText(axCopy(element, AX.value)) == value { return }
+    if attributeText(axCopy(element, AX.value)) == value { return nil }
     if webAncestor(element) != nil, let app {
         let current = attributeText(axCopy(element, AX.value)) ?? ""
         var all = CFRange(location: 0, length: (current as NSString).length)
         if let boxed = AXValueCreate(.cfRange, &all) {
             _ = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, boxed)
         }
-        if (try? insertText(element, value, true)) == true { return }
-        if attributeText(axCopy(element, AX.value)) == value { return }
+        if (try? insertText(element, value, true)) == true { return nil }
+        if attributeText(axCopy(element, AX.value)) == value { return nil }
         if mayPostKeyEvents(app) {
             try postKey(0, true, .maskCommand, app)
             try postKey(0, false, .maskCommand, app)
             try postChunks(value, app)
             pump(0.05)
-            if attributeText(axCopy(element, AX.value)) == value { return }
+            if attributeText(axCopy(element, AX.value)) == value { return nil }
         }
     }
     try fail("not_editable", "Element value did not change")
@@ -4520,7 +4539,7 @@ struct KeptClipboard {
 
     /// Whether it held anything but plain text.
     var rich: Bool {
-        items.contains { $0.contains { !$0.type.rawValue.contains("plain-text") && $0.type != .string && $0.type.rawValue != "NSStringPboardType" && !$0.type.rawValue.contains("54455854") } }
+        items.contains { $0.contains { !plainForm($0.type) } }
     }
 
     func putBack(_ board: NSPasteboard) {
@@ -4536,12 +4555,16 @@ struct KeptClipboard {
 /// What the person's clipboard held when it was last asked for, under the number the answer gave it. Let go of once it is back there. (The numbers begin at
 /// the time, so that one an earlier helper gave means nothing here.)
 var keptClipboard: (number: Int, whole: KeptClipboard?) = (Int(Date().timeIntervalSince1970), nil)
-/// The clipboard's count after the script's own text was put there.
-var ownClipboardChange = -1
+/// The clipboard's count after the script's own text was put there, and that text's forms beside the plain one.
+var ownClipboard: (change: Int, more: Set<NSPasteboard.PasteboardType>) = (-1, [])
 
-func clipboardGet() -> [String: Any] {
+func clipboardGet() throws -> [String: Any] {
     let board = NSPasteboard.general
-    keptClipboard = (keptClipboard.number + 1, KeptClipboard(board))
+    let copied = KeptClipboard(board)
+    if board.types?.isEmpty == false, copied.items.allSatisfy(\.isEmpty) {
+        try fail("clipboard_unavailable", "What the person has copied can't be read now, and a paste would lose it. Nothing was pasted; type the text instead.")
+    }
+    keptClipboard = (keptClipboard.number + 1, copied)
     return [
         "kept": keptClipboard.number,
         "rich": keptClipboard.whole?.rich == true,
@@ -4582,23 +4605,36 @@ func htmlPasteboard(_ fragment: String) -> String {
     return body
 }
 
-/// Whether something newer than the script's own text is there: what the person copied before stays away then.
-func copiedSince(_ board: NSPasteboard, over: String, ownChange: Int) -> Bool {
-    over.isEmpty ? board.changeCount != ownChange : (board.string(forType: .string) ?? "") != over
+func plainForm(_ type: NSPasteboard.PasteboardType) -> Bool {
+    type == .string || type.rawValue.contains("plain-text") || type.rawValue == "NSStringPboardType" || type.rawValue.contains("54455854")
 }
 
-/// What came of it: "whole"; "part" when only the text of what the person had copied is still known here; "newer" when nothing was put back over a newer copy.
+/// What stands on the clipboard where the script's own text was put: "own", that text, also when a program wrote it there anew in the same forms; "left", the
+/// same words with more to them, as somebody copied them; "newer", something else. What the person copied before goes back over the first alone.
+func clipboardSince(_ board: NSPasteboard, over: String) -> String {
+    if board.changeCount == ownClipboard.change { return "own" }
+    if (board.string(forType: .string) ?? "") != over { return "newer" }
+    let more = Set((board.types ?? []).filter { !plainForm($0) })
+    return ownClipboard.change < 0 || more.isSubset(of: ownClipboard.more) ? "own" : "left"
+}
+
+/// What came of it: "whole"; "part" when only the text of what the person had copied is still known here; "newer" or "left" when nothing was put back
+/// (`clipboardSince`).
 func clipboardSet(_ message: [String: Any], _ board: NSPasteboard = .general) -> String {
-    if let over = text(message["over"]), copiedSince(board, over: over, ownChange: ownClipboardChange) {
-        keptClipboard.whole = nil
-        return "newer"
+    if let over = text(message["over"]) {
+        let there = clipboardSince(board, over: over)
+        if there != "own" {
+            // (Only the copy that was meant is let go of.)
+            if whole(message["kept"]) == keptClipboard.number { keptClipboard.whole = nil }
+            return there
+        }
     }
     if let number = whole(message["kept"]), number == keptClipboard.number {
         keptClipboard.whole?.putBack(board)
         keptClipboard.whole = nil
         return "whole"
     }
-    defer { ownClipboardChange = board.changeCount }
+    defer { ownClipboard = (board.changeCount, Set((board.types ?? []).filter { !plainForm($0) })) }
     let put = message["rich"] as? Bool == true ? "part" : "whole"
     board.clearContents()
     let format = text(message["format"]) ?? "text"
@@ -5631,7 +5667,21 @@ func runSelfTest() -> Bool {
     _ = clipboardSet(["text": "pasted"], board)
     board.clearContents()
     board.setString("copied meanwhile", forType: .string)
-    check("a newer copy stays", clipboardSet(["kept": 8, "over": "pasted"], board) == "newer" && board.string(forType: .string) == "copied meanwhile")
+    check("a newer copy stays, and another one's kept copy with it", clipboardSet(["kept": 4, "over": "pasted"], board) == "newer" && keptClipboard.whole != nil
+        && clipboardSet(["kept": 8, "over": "pasted"], board) == "newer" && keptClipboard.whole == nil && board.string(forType: .string) == "copied meanwhile")
+    keptClipboard = (9, kept)
+    _ = clipboardSet(["text": "pasted"], board)
+    board.clearContents()
+    board.setString("pasted", forType: .string)
+    check("the script's words written there anew by a program are still the script's", clipboardSet(["kept": 9, "over": "pasted"], board) == "whole" && board.pasteboardItems?.count == 2)
+    keptClipboard = (10, kept)
+    _ = clipboardSet(["text": "pasted"], board)
+    let anew = NSPasteboardItem()
+    anew.setString("pasted", forType: .string)
+    anew.setString("<b>pasted</b>", forType: .html)
+    board.clearContents()
+    board.writeObjects([anew])
+    check("the same words copied with more to them stay, and that is said", clipboardSet(["kept": 10, "over": "pasted"], board) == "left" && board.string(forType: .html) == "<b>pasted</b>")
     _ = clipboardSet(["text": "pasted"], board)
     check("a helper that no longer has it puts the text back and says that it is a part", clipboardSet(["kept": 5, "over": "pasted", "text": "its text", "rich": true], board) == "part"
         && board.string(forType: .string) == "its text")
@@ -8884,8 +8934,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
-        try setValue(message, try editingTree(message, app))
-        return ["ok": true]
+        let holds = try setValue(message, try editingTree(message, app))
+        return holds.map { ["ok": true, "holds": $0] } ?? ["ok": true]
     case "select_text":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)
@@ -8896,7 +8946,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         try secondary(message, try editingTree(message, app))
         return ["ok": true]
     case "clipboard_get":
-        return clipboardGet()
+        return try clipboardGet()
     case "clipboard_set":
         return ["ok": true, "put": clipboardSet(message)]
     case "is_loading":

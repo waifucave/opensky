@@ -15,6 +15,8 @@ const PAGE = `<!doctype html><title>First</title><style>button,input{display:inl
 <input aria-label="Name"><input aria-label="Off" disabled><label>City <input id="city"></label></div>
 <div id="pane" style="height:80px;width:300px;overflow:auto">${Array.from({ length: 40 }, (_, i) => `<div><button onclick="hit('row ${i}')">row ${i}</button></div>`).join("")}</div>
 <p style="width:200px;font:16px/20px monospace">some words <a href="#x" onclick="hit('link')">a link that is broken over lines</a></p>
+<ul id="list">${["Bread", "Milk", "Eggs"].map((name) => `<li><span>${name}</span> <button onclick="hit('delete ${name}')">Delete</button></li>`).join("")}<li>Tea <button>−</button> <b id="count">1</b> <button aria-label="More tea" onclick="count.textContent = 1 + Number(count.textContent)">+</button></li></ul>
+<label id="upload">Upload <input type="file" style="width:1px"></label>
 <fancy-box></fancy-box><div style="height:2000px"></div><button onclick="hit('Far')">Far</button>
 <script>
 hits = []; hit = (name) => hits.push(name); shown = 0;
@@ -98,6 +100,15 @@ test("in Chrome a tab's numbers go to their own elements, or are refused in word
     await assert.rejects(click("button Later"), /is hidden on the page now/);
     await run("pane.children[2].firstChild.textContent = 'row 99', true");
     await assert.rejects(click("button row 2"), /was button "row 2" and is button "row 99" now/);
+    // The first item of a list goes, and the page writes the others into the rows that are left.
+    const deletes = [...(await tab.snapshot()).matchAll(/\[(\d+)\] button "Delete"/g)].map(([, number]) => Number(number)).sort((a, b) => a - b);
+    assert.equal(deletes.length, 3);
+    await run("list.children[0].firstChild.textContent = 'Milk', list.children[1].firstChild.textContent = 'Eggs', list.children[2].remove(), true");
+    await assert.rejects(tab.click({ element_index: deletes[1] }), /was button "Delete" in "Milk" and is button "Delete" in "Eggs" now.*or name the element by a selector/);
+    for (let n = 0; n < 2; n += 1) await tab.click({ element_index: first["button More tea"] });
+    assert.equal(await run("count.textContent"), "3");
+    await assert.rejects(tab.click({ element_index: first["label Upload"] ?? (await numbers())["label "] }), /opens a file chooser/);
+    await assert.rejects(tab.click({ selector: "#upload" }), /opens a file chooser/);
     assert.equal(await hits(), "");
     // Text goes to a field, or a field's label, and nowhere else.
     for (const name of ["button Save", "input Off", "a a link that is broken over lines"]) await assert.rejects(tab.click({ element_index: first[name], typing: true }), /is no field that takes text/);

@@ -114,31 +114,30 @@ You drive native apps through \`cua\`. Every call returns a promise: \`await\` i
 - \`app.getAXState()\` prints the element list. After the first read it shows only changes: \`~\` changed, \`+\` new, "Removed" gone. \`{ disableDiffing: true }\` shows the whole list.
 - \`app.getScreenshot()\` shows a picture of the window; \`app.getAXStateAndScreenshot()\` does both.
 
-With \`emit: false\` these print nothing and hand back text and picture bytes; show bytes with \`nodeRepl.emitImage({ bytes, mimeType: "image/jpeg" })\`.
+With \`emit: false\` they only return text and picture bytes; show bytes with \`nodeRepl.emitImage({ bytes, mimeType: "image/jpeg" })\`.
 
 ### Acting
 A target is an element number from your latest list, or a point \`[x, y]\` in pixels of the window picture, from its top-left corner.
-- \`app.click(target)\`: a left click. Options: \`mouseButton\` "right" or "middle"; \`clickCount: 2\` double-clicks; \`key\` holds a modifier such as "shift"; \`durationMs\` holds the button.
+- \`app.click(target)\`: a left click. Options: \`mouseButton\` "right" or "middle"; \`clickCount: 2\` double-clicks; \`key\` holds a modifier like "shift"; \`durationMs\` holds the button.
 - \`app.drag(from, to)\` between two points.
 - \`app.scroll(target, direction, pages)\`: "up", "down", "left" or "right"; one page by default.
 - \`app.typeText(text)\` types into the focused element; an element number as second argument is clicked first.
-- \`app.paste(text, { format })\` goes through the clipboard, which is put back. The format is required: "text", "md" or "html".
+- \`app.paste(text, { format })\` uses the clipboard and puts it back. The format is required: "text", "md" or "html". If it says it may not have pasted, look.
 - \`app.setValue(element, value)\` writes a field directly.
 - \`app.selectText(element, text)\` selects text in a field. \`prefix\` and \`suffix\` pick among several matches; \`selectionType\` "cursor_before" or "cursor_after" places the caret instead.
-- \`app.pressKey("Return")\` or a chord such as "super+c" (super is Command). A lone modifier is refused.
-- \`app.performSecondaryAction(element, name)\` runs an extra action the element lists, such as "show menu".
+- \`app.pressKey("Return")\` or a chord like "super+c" (super is Command). A lone modifier is refused.
+- \`app.performSecondaryAction(element, name)\` runs an extra action the element lists, like "show menu".
 
 ### Working rules
 @@READ@@
-- Prefer element numbers; use a point, from a fresh picture, only for what the list lacks.
-- A read after an action waits briefly while the app reports loading; slow content may need another.
+- Prefer element numbers; use a point, from a fresh picture, only for what the list lacks. A number means that one element; once it is gone the act is refused: read again.
+- A read after an action waits for loading; slow content may need another.
 - @@REACH@@
 @@SCREEN@@@@BROWSER@@
 @@CLEANUP@@
 - If an app refuses, a dialog blocks the way, or the result is unclear, tell the user what you saw.
-- A \`const\`, \`let\`, \`function\` or \`class\` starting a line is kept for later calls, one name per line; destructured names are not. Kept names are read-only later; declare one again to change it.
-- \`nodeRepl.cwd\`, \`homeDir\` and \`tmpDir\` are path strings. @@MODULES@@ Building code from strings is blocked.
-- A result shows element lists, then pictures, then your text.`;
+- A \`const\`, \`let\`, \`function\` or \`class\` starting a line is kept for later calls, one name per line; destructured names are not. Declare a kept name again to change it.
+- \`nodeRepl.cwd\`, \`homeDir\` and \`tmpDir\` are path strings. @@MODULES@@ Building code from strings is blocked.`;
 
 /** What a caller is told that looks for a direct connection to the person's browser where there is none. */
 export const OWN_BROWSER_AS_APP = "The person's own browser is an app here: open it with cua.getApp(\"Google Chrome\"), or the browser they name or have open, and work in its window. They see one card for it and have nothing to set up, so give them no steps. For pages that need no sign-in of theirs, cua.browsers.get(\"builtin\") is MOSS's own browser.";
@@ -151,8 +150,8 @@ const EXTENSION_LINE = ` If \`cua.browsers.list()\` includes \`extension\`, use 
 
 const mossBrowserSection = (extension) => `### Web pages
 - \`const browser = await cua.browsers.get("builtin")\` opens MOSS's browser. The person can watch or take over (calls refused until released).${extension ? EXTENSION_LINE : ""} \`cua.listTabs()\` lists yours.
-- \`const tab = await browser.tabs.new(url)\` prints the first snapshot. After acting, in the same call use \`nodeRepl.write(await tab.snapshot())\` or just the relevant lines. If a known element will appear, use \`await tab.wait({ selector })\` before reading. Verify the result.
-- \`tab.click({ selector })\`, a number or \`{x,y}\`. \`tab.type(text,{selector})\` also sets dates, times and colours. \`tab.select({selector},option)\`, \`tab.press(key)\`, \`tab.scroll({deltaY})\`, \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.content()\`, \`tab.close()\`. \`tab.screenshot()\` shows a picture and returns \`{width,height,mimeType}\`.
+- \`const tab = await browser.tabs.new(url)\` prints the first snapshot. After acting, \`nodeRepl.write(await tab.snapshot())\` or just the relevant lines in the same call, after \`await tab.wait({ selector })\` if something will appear. Verify the result. A number means its element until that or its row is another; if refused, take a new snapshot or use a selector.
+- \`tab.click({ selector })\`, a number or \`{x,y}\`. \`tab.type(text,{selector})\` also sets dates, times and colours; \`tab.typeText(n,text)\` needs a text field. \`tab.select({selector},option)\`, \`tab.press(key)\`, \`tab.scroll({deltaY})\`, \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.content()\`, \`tab.close()\`. \`tab.screenshot()\` shows a picture.
 - Only the person fills password and payment fields. Values are omitted and typing refused. Other sign-in steps follow the rules below.`;
 
 /** The words above for Windows and Linux: what they name otherwise, and how an act reaches an app there. */

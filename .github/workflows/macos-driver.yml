@@ -16,6 +16,10 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+      - name: Tabs in a real Chrome
+        if: always()
+        shell: bash
+        run: OPENSKY_CHROME="$(command -v google-chrome)" node --test --test-reporter=tap test/tabs-in-chrome.test.mjs | tee tabs.tap && grep -q '^# pass 1$' tabs.tap
       # Node lists the global names a call adds in another place since then; the row about them holds on both.
       - uses: actions/setup-node@v5
         if: always()

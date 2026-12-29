@@ -33,7 +33,7 @@ export function checkNode(node, index, typing = false) {
 
 /** Where a numbered element of the page is now. */
 export function placeOfNode(node, index) {
-  if (node?.changed) throw new SkyError("element_not_found", `Element ${index} was ${node.was} and is ${node.changed} now. Nothing was done; take a new snapshot and use its numbers.`);
+  if (node?.changed) throw new SkyError("element_not_found", `Element ${index} was ${node.was} and is ${node.changed} now. Nothing was done; take a new snapshot and use its numbers, or name the element by a selector.`);
   if (!node) throw new SkyError("element_not_found", `No element_index ${index} in the page's last snapshot, or it is gone since. Nothing was done; take a new snapshot and use its numbers.`);
   return placeOf(node.at, `Element ${index}`);
 }

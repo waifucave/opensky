@@ -1,14 +1,14 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/cx-opensky"]
 
 permissions:
   contents: read
 
 jobs:
   locked:
-    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast'
+    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/cx-opensky'
     name: Locked apps on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
@@ -70,11 +70,15 @@ jobs:
           mkdir -p "$before/bench"
           baseline=e216933351b199988f468012f679ac162cea6ef5
           case "$GITHUB_REF_NAME" in
+            lane/cx-opensky) baseline=7bf57265813b33028ed7a3392c01974d615aed5a ;;
             lane/step-one-mends|lane/step-one-whole|lane/while-locked|lane/pill-and-locked|lane/windows-first-start|lane/plain-answers|lane/cx-sky|lane/cx-sky-fast) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
           esac
           echo "Baseline $baseline"
           git archive "$baseline" src package.json | tar -x -C "$before"
           cp bench/cdp-direct.mjs bench/lib.mjs "$before/bench/"
+          if [ "$GITHUB_REF_NAME" = lane/cx-opensky ]; then
+            git archive "$baseline" test/tabs-in-chrome.test.mjs | tar -x -C "$before"
+          fi
           node <<'JS'
           const rows = Array.from({length: 2000}, (_, i) =>
             `<tr><td>${i}</td><td><a href="#r${i}">row ${i}</a></td><td><button>go ${i}</button></td><td><input value="v${i}"></td></tr>`);
@@ -83,5 +87,8 @@ jobs:
           JS
           for rev in "$before" "$GITHUB_WORKSPACE"; do
             echo "Testing $rev"
+            if [ "$GITHUB_REF_NAME" = lane/cx-opensky ]; then
+              OPENSKY_CHROME="$(command -v google-chrome)" node --test --test-reporter=tap "$rev/test/tabs-in-chrome.test.mjs"
+            fi
             node "$rev/bench/cdp-direct.mjs" --builtin --shell "$(command -v google-chrome)" --page "$RUNNER_TEMP/big.html" --n 10
           done

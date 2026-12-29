@@ -410,7 +410,7 @@ test("fake extension handshake, not_allowed, and disconnect", { timeout: 20000 }
           ? !expression.includes("missing")
           : (expression.includes("missing") ? null : { x: 4, y: 6 });
       } else if (expression.includes("visit")) {
-        value = [{ index: 0, role: "body", name: "ok", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }];
+        value = [{ index: 0, role: "body", name: "ok", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 }, at: { x: 5, y: 5 } }];
       }
       return reply({ result: { result: { type: "string", value } } });
     }

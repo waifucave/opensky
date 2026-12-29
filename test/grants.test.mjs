@@ -89,6 +89,26 @@ test("once the person grants them, the next request goes through and nothing is 
   assert.equal(pings(client).length, 3);
 });
 
+test("a permission the person takes back is named at the next call that fails for it, and an ordinary failure stays what it is", async () => {
+  const fake = fakeClient({ accessibility: true, screenRecording: true });
+  const plain = fake.request;
+  const answers = { click: () => { throw new SkyError("window_changed", "The window changed or closed."); }, screenshot: () => ({ error: "The picture failed." }) };
+  fake.request = async (cmd, params) => { const done = await plain(cmd, params); return answers[cmd] ? answers[cmd]() : done; };
+  const client = guardGrants(fake, { dontLaunch: true, hostName: "MOSS Screen" });
+  await client.request("tree");
+  await assert.rejects(client.request("click"), { code: "window_changed" });
+  assert.equal((await client.request("screenshot")).error, "The picture failed.");
+  client.state.accessibility = false;
+  await assert.rejects(client.request("click"), (error) => error.code === "permission_missing" && /^MOSS Screen does not have Accessibility yet/.test(error.message));
+  // From then on it is looked at before a request, as at the beginning.
+  await assert.rejects(client.request("tree"), { code: "permission_missing" });
+  Object.assign(client.state, { accessibility: true });
+  assert.equal((await client.request("tree")).cmd, "tree");
+  client.state.screenRecording = false;
+  await assert.rejects(client.request("screenshot"), /Screen Recording/);
+  assert.ok(pings(client).every((one) => one.prompt === false));
+});
+
 test("where the host asks for its own app, macOS is never made to ask: each call only looks, and the words name that app and the host's window", async () => {
   const client = guardGrants(fakeClient({ accessibility: false, screenRecording: false }), { dontLaunch: true, hostName: "MOSS Screen" });
   for (let i = 0; i < 2; i += 1) {
@@ -202,4 +222,50 @@ test("the MOSS-mode server lists its tools with no helper there, never connects 
     child.kill("SIGTERM");
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("after a permission went, what cleans up still goes through: the clipboard, the sign and Stop", async () => {
+  const { createMacosBackend } = await import("../src/backends/macos.mjs");
+  const { createPill } = await import("../src/pill.mjs");
+  const { Sky } = await import("../src/sky.mjs");
+  const app = { id: "com.example.Notes", displayName: "Notes", path: "/Notes.app", pid: 7, isRunning: true };
+  const window = { x: 0, y: 0, width: 100, height: 100, screenX: 0, screenY: 0 };
+  let board = "what the person copied";
+  let sign = null;
+  const fake = fakeClient({ accessibility: true, screenRecording: true });
+  const plain = fake.request;
+  const answers = {
+    ensure_app: () => ({ app }),
+    tree: () => ({ snapshot: { window, nodes: [{ index: 0, role: "AXWindow", name: "Notes", bounds: window }] } }),
+    clipboard_get: () => ({ text: board, format: "text" }),
+    clipboard_set: ({ text }) => { board = text; return { ok: true }; },
+    pill: ({ owner, seconds }) => { sign = owner == null ? null : seconds; return { applied: true }; },
+    // The person turns the permission off just before the key.
+    press_key: () => { fake.state.accessibility = false; throw new SkyError("no_focused_element", "No focused text element in the target app"); },
+    type_text: () => { fake.state.accessibility = false; throw new SkyError("no_focused_element", "The app took no more keys.", { typed: { count: 3, of: 8 } }); },
+  };
+  fake.connected = true;
+  fake.waiting = () => new Map([[4, { cmd: "type_text" }]]);
+  fake.request = async (cmd, params) => { const done = await plain(cmd, params); return answers[cmd] ? answers[cmd](params ?? {}) : done; };
+  const backend = createMacosBackend({ client: guardGrants(fake, { dontLaunch: true, hostName: "MOSS Screen" }) });
+  const sky = new Sky(backend, { sleep: async () => {} });
+  await sky.get_app_state({ app: app.id, capture: false });
+  const pill = createPill(backend);
+  const call = { session: "one", meta: {} };
+  await pill.claim(call);
+  assert.equal(sign, 24 * 3600);
+  await assert.rejects(sky.paste({ app: app.id, text: "from the script", format: "text" }), { code: "permission_missing" });
+  assert.equal(board, "what the person copied");
+  assert.equal(sky.clipboardDirty, null);
+  // Another call still types: Stop reaches the helper, and so do the keys that are let go at the end.
+  await backend.stopActs();
+  assert.deepEqual(fake.calls.at(-1), { cmd: "stop_act", acts: [4] });
+  await sky.turnEnded();
+  assert.equal(fake.calls.at(-1).cmd, "release_keys");
+  pill.ended("one");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(sign, null);
+  // A text that broke off is said to be there in part.
+  fake.state.accessibility = true;
+  await assert.rejects(sky.type_text({ app: app.id, text: "12345678" }), (error) => error.code === "permission_missing" && /3 of 8 characters were typed before that\. Look before typing the rest\.$/.test(error.message) && !/Nothing was done/.test(error.message));
 });

@@ -292,6 +292,11 @@ export function toWindowsCombo(spec) {
   return { modifiers, keys };
 }
 
+/** A time in milliseconds as seconds, no longer than one may last: above 30 the next function would take it for milliseconds again. */
+export function secondsOf(ms) {
+  return Math.min((ms ?? 0) / 1000, 10);
+}
+
 /** Numbers above 30 are milliseconds. Smaller numbers are seconds. Capped at 10s. */
 export function durationSeconds(value) {
   if (value == null) return 0;

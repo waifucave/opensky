@@ -11,6 +11,33 @@ export const FRAME_FOCUS_MESSAGE = "The focus is inside a frame on the page, whi
 export const PICKER_MESSAGE = "That opens a native menu or picker, which can't be driven here. Use select(...) to choose in a drop-down, or type(text, { selector }) with the date, time or colour to set a picker field directly.";
 export const FILE_CHOOSER_MESSAGE = "That opens a file chooser, which can't be used here. Ask the person to choose the file in the browser themselves.";
 
+export const NO_FOCUS_MESSAGE = "No field on the page has the focus, so nothing was typed. Click a field first, or pass its selector.";
+
+/** What stands in the way of a click on an element (`reach` in page-dom.mjs), or its place. `what` names it at the beginning of a sentence. */
+export function placeOf(at, what) {
+  if (at.hidden) throw new SkyError("element_not_in_view", `${what} is hidden on the page now. Nothing was done.`);
+  if (at.away) throw new SkyError("element_not_in_view", `${what} can't be brought into the window. Nothing was done.`);
+  if (at.covered) throw new SkyError("element_not_in_view", `${what} is covered by something else on the page now: ${at.covered}. Nothing was done; look at the page, and close or scroll away what is over it.`);
+  return at;
+}
+
+/** Whether a click, or a text (`typing`), may go to a numbered element at all. */
+export function checkNode(node, index, typing = false) {
+  if (!node || node.changed) return node;
+  if (node.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
+  if (node.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
+  if (typing && node.secure) throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
+  if (typing && !node.takesText) throw new SkyError("not_editable", `Element ${index} (${node.role}) is no field that takes text. Nothing was clicked or typed; give the number of the field itself.`);
+  return node;
+}
+
+/** Where a numbered element of the page is now. */
+export function placeOfNode(node, index) {
+  if (node?.changed) throw new SkyError("element_not_found", `Element ${index} was ${node.was} and is ${node.changed} now. Nothing was done; take a new snapshot and use its numbers.`);
+  if (!node) throw new SkyError("element_not_found", `No element_index ${index} in the page's last snapshot, or it is gone since. Nothing was done; take a new snapshot and use its numbers.`);
+  return placeOf(node.at, `Element ${index}`);
+}
+
 const MOD_BIT = { alt: 1, ctrl: 2, super: 4, shift: 8 };
 const MOD_KEY = {
   ctrl: { key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17 },
@@ -260,13 +287,7 @@ class ExtensionTab {
       point = await this.#selectorPoint(target.selector);
       point = { ...point, button: target.button, clickCount: target.clickCount };
     } else if (target?.element_index != null) {
-      if (!node) throw new SkyError("element_not_found", `No element_index ${target.element_index}`);
-      point = {
-        x: node.bounds.x + node.bounds.width / 2,
-        y: node.bounds.y + node.bounds.height / 2,
-        button: target.button,
-        clickCount: target.clickCount,
-      };
+      point = { ...placeOfNode(node, target.element_index), button: target.button, clickCount: target.clickCount };
     }
     await this.#clickAt(point.x, point.y, point.button ?? "left", point.clickCount ?? 1);
   }
@@ -281,7 +302,7 @@ class ExtensionTab {
       const point = await this.#selectorPoint(options.selector);
       await this.#clickAt(point.x, point.y, "left", 1);
     }
-    await this.#refuseSecureFocus();
+    await this.#refuseSecureFocus(true);
     await this.#overlay();
     await this.#cdp("Input.insertText", { text: String(text) });
   }
@@ -294,9 +315,8 @@ class ExtensionTab {
       verdict = await this.#eval(`(${setFieldBySelector.toString()})(${JSON.stringify(target.selector)},${JSON.stringify(option)},"select")`);
     } else if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
-      const node = (await this.#nodes(index)).find((item) => item.index === index);
-      if (!node) throw new SkyError("element_not_found", `No element_index ${index}`);
-      verdict = await this.#eval(`(${setFieldAtPoint.toString()})(${node.bounds.x + node.bounds.width / 2},${node.bounds.y + node.bounds.height / 2},${JSON.stringify(option)},"select")`);
+      const point = placeOfNode((await this.#nodes(index)).find((item) => item.index === index), index);
+      verdict = await this.#eval(`(${setFieldAtPoint.toString()})(${point.x},${point.y},${JSON.stringify(option)},"select")`);
     } else {
       throw new SkyError("invalid_argument", "select names a drop-down by selector or snapshot element number, like select({ selector: \"#country\" }, \"Canada\")");
     }
@@ -307,7 +327,7 @@ class ExtensionTab {
     throw new SkyError("not_allowed", "That isn't a drop-down that can be chosen in here; pass the drop-down's selector or snapshot element number.");
   }
 
-  // The checked node also supplies the point. Never resolve a number twice or reuse a previous snapshot.
+  // The checked node also supplies the point, so a number is looked up once: in the page's last snapshot.
   async #checkedClickNode(target) {
     if (target?.selector) {
       const facts = await this.#eval(`(${fieldFactsBySelector.toString()})(${JSON.stringify(target.selector)})`);
@@ -318,9 +338,7 @@ class ExtensionTab {
     if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
       const node = (await this.#nodes(index)).find((item) => item.index === index);
-      if (node?.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
-      if (node?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
-      return node;
+      return checkNode(node, index, target.typing === true);
     }
   }
 
@@ -410,10 +428,11 @@ class ExtensionTab {
     }
   }
 
-  async #refuseSecureFocus() {
+  async #refuseSecureFocus(typing = false) {
     const verdict = await this.#eval(`(${focusedSecureField.toString()})()`);
     if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
     if (verdict === "frame") throw new SkyError("not_allowed", FRAME_FOCUS_MESSAGE);
+    if (typing && verdict === "none") throw new SkyError("not_editable", NO_FOCUS_MESSAGE);
   }
 
   async #ensureWorld() {
@@ -541,12 +560,14 @@ class ExtensionTab {
   async #selectorPoint(selector) {
     const point = await this.#eval(`(${selectorPoint.toString()})(${JSON.stringify(selector)})`);
     if (!point) throw new SkyError("element_not_found", `No element matches ${selector}`);
-    return point;
+    return placeOf(point, `The first element that matches ${selector}`);
   }
 
   async #nodes(index) {
     if (index !== undefined && !Number.isInteger(index)) return [];
-    return await this.#eval(`(${collectNodes.toString()})(${index ?? ""})`) ?? [];
+    const nodes = await this.#eval(`(${collectNodes.toString()})(${index ?? null},${this.nextNumber ?? 0})`) ?? [];
+    for (const node of nodes) this.nextNumber = Math.max(this.nextNumber ?? 0, node.index + 1);
+    return nodes;
   }
 
   #expectLoad() {

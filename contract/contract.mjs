@@ -790,7 +790,9 @@ export async function runContract() {
       await original(data);
     };
     const localSky = skyWith(local);
-    await assert.rejects(() => localSky.paste({ app: "Notes", text: "x", format: "text" }));
+    // The text went in, so the paste is no failure; that the person's copy isn't back yet is said with it.
+    const pasted = await localSky.paste({ app: "Notes", text: "x", format: "text" });
+    assert.match(pasted.notes.join(), /could not be put back on their clipboard/);
     await localSky.turnEnded({ hook_event_name: "Stop", session_id: "s", turn_id: "t" });
     assert.equal((await local.clipboardGet()).text, "original-clipboard");
     assert.equal(localSky.turnEvents.at(-1).turn_id, "t");

@@ -3,7 +3,7 @@ import { collectNodes, fieldFactsBySelector, focusedSecureField, serializeDocume
 import { pngSize } from "../png.mjs";
 import { toPlaywrightCombo } from "../keys.mjs";
 import { ExtensionClient } from "./extension-client.mjs";
-import { ExtensionBrowser, FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, PICKER_MESSAGE, SECURE_FIELD_MESSAGE } from "./extension-session.mjs";
+import { checkNode, ExtensionBrowser, FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, PICKER_MESSAGE, placeOfNode, SECURE_FIELD_MESSAGE } from "./extension-session.mjs";
 import { LISTENER_RETRY_CAP_MS } from "./native-host.mjs";
 
 /** Covers one full host retry gap, then the extension hello. */
@@ -226,10 +226,8 @@ class Tab {
       return;
     }
     if (target?.element_index != null) {
-      if (!node) throw new SkyError("element_not_found", `No element_index ${target.element_index}`);
       target = {
-        x: node.bounds.x + node.bounds.width / 2,
-        y: node.bounds.y + node.bounds.height / 2,
+        ...placeOfNode(node, target.element_index),
         button: target.button,
         clickCount: target.clickCount,
       };
@@ -261,9 +259,8 @@ class Tab {
       verdict = await this.playwright.evaluate(setFieldBySelector, [target.selector, option, "select"]);
     } else if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
-      const node = (await this.#nodes(index)).find((item) => item.index === index);
-      if (!node) throw new SkyError("element_not_found", `No element_index ${index}`);
-      verdict = await this.playwright.evaluate(setFieldAtPoint, [node.bounds.x + node.bounds.width / 2, node.bounds.y + node.bounds.height / 2, option, "select"]);
+      const point = placeOfNode((await this.#nodes(index)).find((item) => item.index === index), index);
+      verdict = await this.playwright.evaluate(setFieldAtPoint, [point.x, point.y, option, "select"]);
     } else {
       throw new SkyError("invalid_argument", "select names a drop-down by selector or snapshot element number, like select({ selector: \"#country\" }, \"Canada\")");
     }
@@ -274,7 +271,7 @@ class Tab {
     throw new SkyError("not_allowed", "That isn't a drop-down OpenSky can choose in; pass the drop-down's selector or snapshot element number.");
   }
 
-  // The checked node also supplies the point. Never resolve a number twice or reuse a previous snapshot.
+  // The checked node also supplies the point, so a number is looked up once: in the page's last snapshot.
   async #checkedClickNode(target) {
     if (target?.selector) {
       const facts = await this.playwright.evaluate(fieldFactsBySelector, target.selector).catch(() => null);
@@ -285,9 +282,7 @@ class Tab {
     if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
       const node = (await this.#nodes(index)).find((item) => item.index === index);
-      if (node?.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
-      if (node?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
-      return node;
+      return checkNode(node, index, target.typing === true);
     }
   }
 
@@ -347,7 +342,9 @@ class Tab {
 
   async #nodes(index) {
     if (index !== undefined && !Number.isInteger(index)) return [];
-    return this.playwright.evaluate(collectNodes, index);
+    const nodes = await this.playwright.evaluate(collectNodes, [index ?? null, this.nextNumber ?? 0]);
+    for (const node of nodes) this.nextNumber = Math.max(this.nextNumber ?? 0, node.index + 1);
+    return nodes;
   }
 }
 

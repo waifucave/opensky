@@ -18,12 +18,18 @@ test("the driver's shorter timeout stops the long input it is about to forget", 
     const wire = { pendingOwn: new Map(), write: (line) => sent.push(JSON.parse(line)) };
     if (client instanceof SocketClient) client.ensure = async () => wire;
     else client.child = { stdin: wire };
-    await assert.rejects(client.request("type_text", { text: "long" }, 10), { code: "driver_timeout" });
+    await assert.rejects(client.request("type_text", { text: "long" }, 10), { code: "driver_timeout", message: /may have happened, or a part of it\. Look again/ });
     await assert.rejects(client.request("tree", {}, 10), { code: "driver_timeout" });
     assert.deepEqual(sent.map((line) => line.cmd), ["type_text", "stop_act", "tree"]);
     assert.deepEqual(sent[1].acts, [sent[0].id]);
     assert.equal(new Set(sent.map((line) => line.id)).size, 3);
   }
+});
+
+test("a driver that ends in the middle of an act says that it may have happened", async () => {
+  const client = new DriverClient(process.execPath, ["-e", `process.stdin.once("data", () => { console.error("a trace of the driver's own"); process.exit(1); })`]);
+  await assert.rejects(client.request("click", { x: 1, y: 1 }), (error) => error.code === "driver_exited" && /may have happened/.test(error.message) && !/trace/.test(error.message));
+  await assert.rejects(client.request("tree"), { code: "driver_exited" });
 });
 
 test("Stop during reconnect discards the input before writing to the new socket", async () => {

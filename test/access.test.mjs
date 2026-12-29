@@ -1142,6 +1142,18 @@ test("a failed request on a second display leaves the first lock intact", () => 
   assert.match((await screenPicture(mcp)).text, /Area \[1,2,70,80\] locked on display 0/);
 }));
 
+test("a locked area stays where it is when the app in front moves to another display", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.screen.displays.push({ id: 2, x: 800, y: 0, width: 600, height: 500 });
+  mcp.backend.configure("Notes", { isRunning: true });
+  mcp.backend.screen.front = "Notes";
+  await screenPicture(mcp, "{area:[1,2,70,80],lock:true}");
+  mcp.backend.configure("Notes", { window: { screenX: 850, screenY: 40, width: 320, height: 200 } });
+  const same = await screenPicture(mcp);
+  assert.match(same.text, /Area \[1,2,70,80\] locked on display 0/);
+  assert.match((await screenPicture(mcp, "{area:null}")).text, /unlocked \(reset\)/);
+  assert.match((await screenPicture(mcp)).text, /Whole display 1/);
+}));
+
 test("a crop still needs the screen card and checks the actual app at the translated point", async () => {
   await using({ person: () => "refuse" }, async (mcp) => {
     const refused = await mcp.js("await cua.screen.getScreenshot({area:[20,20,60,60],lock:true})");
@@ -1261,3 +1273,81 @@ test("the last fifty picture maps are session-local and a changed old display le
   assert.match((await screenPicture(mcp)).text, /locked on display 0/);
   assert.equal(mcp.events("screen").length, 1);
 }));
+
+test("a call with a wrong value does nothing at all and says which one", () => using({ person: () => "session" }, async (mcp) => {
+  await mcp.js("const app = await cua.getApp('Notes')");
+  for (const [code, says] of [
+    ["app.setValue(1, { text: 'hi' })", /value must be text, a number, or true or false/],
+    ["app.typeText({ text: 'hi' }, 2)", /Pass non-empty text as a string/],
+    ["app.typeText(undefined, 2)", /Pass non-empty text as a string/],
+    ["cua.computer.click({ app: 'Notes', x: '60', y: '182' })", /x and y must be numbers/],
+  ]) {
+    const refused = await mcp.js("await " + code);
+    assert.equal(refused.error, true, code);
+    assert.match(refused.text, says, code);
+  }
+  for (const type of ["click", "type", "set_value"]) assert.equal(mcp.events(type).length, 0, type);
+  assert.equal((await mcp.js("await app.setValue(1, 7)")).error, false);
+  assert.equal(mcp.events("set_value")[0].value, "7");
+}));
+
+test("a key or a button asked to be held for a minute is held for the longest time there is", () => using({ person: () => "session" }, async (mcp) => {
+  assert.equal((await mcp.js("const app = await cua.getApp('Notes'); await app.pressKey('a', { durationMs: 60000 }); await app.click(2, { durationMs: 60000 }); await app.click(2, { durationMs: 1500 })")).error, false);
+  assert.deepEqual([mcp.events("key")[0].duration, ...mcp.events("click").map((one) => one.duration)], [10, 10, 1.5]);
+  mcp.backend.screen.front = "Notes";
+  assert.equal((await mcp.js("await cua.screen.getState(); await cua.screen.click(2, { durationMs: 45000 }); await cua.screen.pressKey('a', { durationMs: 45000 })")).error, false);
+  assert.deepEqual(mcp.events("screen").map((one) => one.duration), [10, 10]);
+}));
+
+test("a tab whose first page doesn't come is still the session's own", () => {
+  const page = { info: () => ({ url: "about:blank", title: "" }), async goto() { throw new Error("The page could not be reached."); }, async close() {} };
+  return using({ person: () => "session", openBrowser: async () => ({ tabs: { new: async () => page, list: async () => [] } }) }, async (mcp) => {
+    const opened = await mcp.js("const browser = await cua.browsers.get('builtin'); await browser.tabs.new('https://nowhere.example/')");
+    assert.equal(opened.error, true);
+    const id = /could not be reached\. The tab is open: `await cua\.getTab\("(tab-\d+)"\)`/.exec(opened.text)?.[1];
+    assert.ok(id, opened.text);
+    assert.match((await mcp.js("nodeRepl.write((await cua.listTabs()).map((tab) => tab.id).join())")).text, new RegExp(id + "$"));
+  });
+});
+
+test("a call on a tab that names no place or no text says so, and the forms that name an element go there", () => {
+  const calls = [];
+  const page = { info: () => ({ url: "https://example.com/", title: "" }), async goto() {}, async close() {} };
+  for (const name of ["click", "type", "press", "scroll", "wait"]) page[name] = async (...args) => { calls.push([name, ...args]); };
+  return using({ person: () => "session", openBrowser: async () => ({ tabs: { new: async () => page, list: async () => [] } }) }, async (mcp) => {
+    await mcp.js("const browser = await cua.browsers.get('builtin');\nconst tab = await browser.tabs.new('https://example.com/')");
+    for (const [code, says] of [
+      ["tab.click('#go')", /click takes \{ selector \}/], ["tab.click()", /click takes/], ["tab.click({ x: 4 })", /click takes/], ["tab.scroll('up')", /scroll takes an object/],
+      ["tab.type({ selector: '#q' }, 'hi')", /text first/], ["tab.type()", /text first/], ["tab.typeText('hi', 5)", /number first/], ["tab.pressKey(5, 'Enter')", /click a field first, then press/], ["tab.wait('#done')", /wait takes/],
+    ]) {
+      const refused = await mcp.js("await " + code);
+      assert.equal(refused.error, true, code);
+      assert.match(refused.text, says, code);
+      assert.match(refused.text, /Nothing was done\./, code);
+    }
+    assert.deepEqual(calls, []);
+    const done = await mcp.js("await tab.click(3); await tab.typeText(5, 'hi'); await tab.pressKey(null, 'Enter'); await tab.wait(20); await tab.scroll({ deltaY: 50 })");
+    assert.equal(done.error, false, done.text);
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["click", { element_index: 3 }], ["click", { element_index: 5, typing: true }], ["type", "hi"], ["press", "Enter"], ["wait", { ms: 20 }], ["scroll", { deltaY: 50 }]]);
+  });
+});
+
+test("a paste sent as keys leaves the app time to read it before the person's clipboard comes back; one the app took itself doesn't wait", async () => {
+  const run = async (act, how) => {
+    const backend = createMemoryBackend();
+    backend.configure("Notes", { isRunning: true });
+    backend.screen.front = "Notes";
+    const steps = [];
+    const { clipboardSet, pressKey, screenInput } = backend;
+    backend.clipboardSet = async (data) => { steps.push(data.text); return clipboardSet(data); };
+    backend.pressKey = async (args) => { steps.push("key"); await pressKey(args); return { how }; };
+    backend.screenInput = async (input) => { steps.push("key"); return screenInput(input); };
+    const sky = new Sky(backend, { sleep: async (ms) => { steps.push(ms); } });
+    await act(sky);
+    return steps;
+  };
+  const attached = (sky) => sky.paste({ app: "Notes", text: "hi", format: "text" });
+  assert.deepEqual(await run(attached, "foreground"), ["hi", "key", 300, "original-clipboard"]);
+  assert.deepEqual(await run(attached, "background"), ["hi", "key", "original-clipboard"]);
+  assert.deepEqual(await run(async (sky) => sky.screen_input(await sky.screenAct("paste", { text: "hi", format: "text" })), undefined), ["hi", "key", 300, "original-clipboard"]);
+});

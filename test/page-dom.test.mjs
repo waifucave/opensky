@@ -399,7 +399,7 @@ test("an indexed read gives precisely that row of the ranked snapshot and reads 
   const full = collect();
   assert.equal(full.length, 2000);
   const at = full.find((node) => node.name === "Go").index;
-  for (const index of [0, at, 1999]) assert.equal(JSON.stringify(collect(index)), JSON.stringify([full[index]]));
+  for (const index of [0, at, 1999]) assert.equal(JSON.stringify(collect(index).map(({ at: _, ...node }) => node)), JSON.stringify([full[index]]));
   for (const index of [-1, 2000, "0", 0.1]) assert.equal(collect(index).length, 0);
   button.rect.x += 8;
   assert.equal(collect(at)[0].bounds.x, 40);
@@ -421,4 +421,130 @@ test("section ranking walks each row's ancestors only once and sees a new sectio
   a.tagName = "MAIN";
   b.tagName = "NAV";
   assert.equal(collect()[0].name, "0");
+});
+
+test("a number stays with its element after the page moved or grew, and names nothing once the element is gone or before a snapshot", () => {
+  const box = { x: 10, y: 20, width: 60, height: 20 };
+  const save = element("button", box, { text: "Save" });
+  const body = element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: [save] });
+  const collect = run(collectNodes, { document: { body }, window: { innerWidth: 800, innerHeight: 600 } });
+  assert.equal(collect(0).length, 0);
+  const at = collect().find((node) => node.name === "Save").index;
+  body.children.unshift(element("button", box, { text: "Delete" }));
+  assert.equal(collect(at)[0].name, "Save");
+  // Scrolled out of the window meanwhile: it is brought back before its place is told.
+  save.rect = { ...save.rect, y: 1500 };
+  save.scrollIntoView = () => { save.rect = { ...save.rect, y: 290 }; };
+  assert.equal(collect(at)[0].bounds.y, 290);
+  save.isConnected = false;
+  assert.equal(collect(at).length, 0);
+});
+
+test("a selector's element is brought into the window, and a hidden one is said to be hidden", () => {
+  const far = element("button", { x: 10, y: 1500, width: 60, height: 20 });
+  far.scrollIntoView = () => { far.rect = { ...far.rect, y: 290 }; };
+  const document = { nodeType: 9, querySelector: () => far };
+  const point = run(selectorPoint, { document, window: { innerWidth: 800, innerHeight: 600 } });
+  assert.equal(point("button").y, 300);
+  far.rect = { x: 0, y: 0, width: 0, height: 0 };
+  assert.equal(point("button").hidden, true);
+});
+
+// A page whose elements lie over each other in the order given, the last on top.
+function layered(...elements) {
+  const over = (root) => (x, y) => [...root].reverse().find((one) => x >= one.rect.x && x < one.rect.x + one.rect.width && y >= one.rect.y && y < one.rect.y + one.rect.height) ?? null;
+  const body = element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: elements });
+  for (const one of elements) if (one.shadowRoot) one.shadowRoot.elementFromPoint = over(one.shadowRoot.children);
+  return { body, document: { body, documentElement: body, elementFromPoint: over(elements) } };
+}
+const view = { innerWidth: 800, innerHeight: 600 };
+
+test("a click goes to a place where the element lies on top; what is covered, hidden or out of reach is said to be", () => {
+  const save = element("button", { x: 100, y: 100, width: 60, height: 20 }, { text: "Save" });
+  const banner = element("section", { x: 0, y: 700, width: 800, height: 200 }, { text: "We use cookies" });
+  const { document } = layered(save, banner);
+  let visibility = "visible";
+  const collect = run(collectNodes, { document, window: view, getComputedStyle: () => ({ visibility }) });
+  const point = run(selectorPoint, { document: { ...document, querySelector: () => save }, window: view, getComputedStyle: () => ({ visibility }) });
+  const at = collect().find((node) => node.name === "Save").index;
+  assert.equal(JSON.stringify([collect(at)[0].at, point("button")]), JSON.stringify([{ x: 130, y: 110 }, { x: 130, y: 110 }]));
+  banner.rect = { ...banner.rect, y: 0 };
+  assert.equal(collect(at)[0].at.covered, 'section "We use cookies"');
+  assert.equal(point("button").covered, 'section "We use cookies"');
+  // In a part of the page that scrolls by itself: brought out from under what covers it there.
+  save.scrollIntoView = () => { save.rect = { ...save.rect, y: 300 }; };
+  assert.equal(collect(at)[0].at.y, 310);
+  visibility = "hidden";
+  assert.equal(collect(at)[0].at.hidden, true);
+  visibility = "visible";
+  save.scrollIntoView = () => {};
+  save.rect = { ...save.rect, y: 900 };
+  assert.equal(collect(at)[0].at.away, true);
+});
+
+test("an element in a shadow root, a link over two lines and a field under its own label are clicked where they are", () => {
+  const inner = element("button", { x: 10, y: 10, width: 40, height: 20 }, { text: "Inner" });
+  const host = element("fancy-box", { x: 0, y: 0, width: 100, height: 40 }, { shadow: [inner] });
+  const link = element("a", { x: 100, y: 100, width: 400, height: 40 }, { text: "A long link" });
+  link.getClientRects = () => [{ x: 400, y: 100, width: 100, height: 20 }, { x: 100, y: 120, width: 60, height: 20 }];
+  const between = element("p", { x: 200, y: 100, width: 190, height: 40 }, { text: "Other words" });
+  const box = element("input", { x: 300, y: 300, width: 20, height: 20 }, { attrs: { "aria-label": "Agree" } });
+  const label = element("label", { x: 290, y: 290, width: 200, height: 40 }, { text: "Agree" });
+  label.control = box;
+  const { document } = layered(host, link, between, box, label);
+  const collect = run(collectNodes, { document, window: view });
+  const at = (role) => collect(collect().find((node) => node.role === role).index)[0].at;
+  assert.equal(JSON.stringify([at("button"), at("a"), at("input")]), JSON.stringify([{ x: 30, y: 20 }, { x: 450, y: 110 }, { x: 310, y: 310 }]));
+});
+
+test("a number means one element for the page's life: not another one after a scroll, a row that says something else, or a page before", () => {
+  const box = { x: 10, y: 20, width: 60, height: 20 };
+  const rows = ["One", "Two", "Three"].map((text, i) => element("button", { ...box, y: 20 + i * 400 }, { text }));
+  const { document } = layered(...rows);
+  const context = { document, window: view };
+  const collect = run(collectNodes, context);
+  const numbers = () => Object.fromEntries(collect().filter((node) => node.role === "button").map((node) => [node.name, node.index]));
+  const first = numbers();
+  // Scrolled: what is in the window is listed first now, under the numbers as before.
+  rows.forEach((row, i) => { const y = 20 + i * 400 - 800; row.rect = { ...box, y, top: y, bottom: y + 20, left: 10, right: 70 }; });
+  assert.deepEqual(numbers(), first);
+  // The page uses the second row again for something else.
+  rows[1].innerText = "Four";
+  const refused = collect(first.Two)[0];
+  assert.deepEqual([refused.was, refused.changed, refused.at], ['button "Two"', 'button "Four"', undefined]);
+  const then = numbers();
+  assert.ok(then.Four > Math.max(...Object.values(first)));
+  assert.equal(collect(first.Two).length, 0);
+  assert.equal(collect(first.One)[0].name, "One");
+  // Another page of the same tab begins behind the numbers there were.
+  const other = run(collectNodes, { document: layered(element("button", box, { text: "Else" })).document, window: view });
+  assert.equal(Math.min(...other(null, 40).map((node) => node.index)), 40);
+  assert.equal(other(first.One).length, 0);
+});
+
+test("which elements take text: fields, a field's label and editable areas, not buttons, links or fields that are off", () => {
+  const box = { x: 10, y: 20, width: 60, height: 20 };
+  const make = (tag, props = {}, text = "x") => Object.assign(element(tag, box, { text }), props);
+  const field = make("input", { type: "text" });
+  const editor = make("div", { isContentEditable: true }, "draft");
+  editor.attrs.contenteditable = "";
+  const elements = { field, area: make("textarea"), editor, label: make("label", { control: field }), button: make("button"), link: make("a"), tick: make("input", { type: "checkbox" }), off: make("input", { type: "text", disabled: true }), fixed: make("input", { type: "text", readOnly: true }), loose: make("label", { control: null }) };
+  const document = { body: element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: Object.values(elements) }) };
+  const collect = run(collectNodes, { document, window: view });
+  const nodes = collect().sort((a, b) => a.index - b.index);
+  assert.equal(nodes.length, Object.keys(elements).length + 1);
+  assert.equal(nodes.filter((node) => node.takesText).map((node) => node.tag).sort().join(), "DIV,INPUT,LABEL,TEXTAREA");
+  // What is written in an editable area doesn't make it another one.
+  const at = nodes.find((node) => node.tag === "DIV").index;
+  editor.innerText = "draft and more";
+  assert.equal(collect(at)[0].name, "draft and more");
+});
+
+test("with the focus nowhere there is nothing to type into", () => {
+  const body = field("body", {});
+  const verdict = (document) => run(focusedSecureField, { document })();
+  assert.equal(verdict({ body, activeElement: body }), "none");
+  assert.equal(verdict({ body, activeElement: null }), "none");
+  assert.equal(verdict({ body, activeElement: body, designMode: "on" }), "");
+  assert.equal(verdict({ body, activeElement: field("div", {}) }), "");
 });

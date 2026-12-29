@@ -7,6 +7,7 @@ import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { lookOf } from "./look.mjs";
 import { checkLogin, desktopCall, desktopOperation, lockedMenu, lockedNotAllowed, lockedRefusal } from "./locked-apps.mjs";
+import { SkyError } from "./errors.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
@@ -42,6 +43,23 @@ function finitePair(value, label) {
     throw new Error(`${label} must include finite x and y coordinates`);
   }
   return { x: value[0], y: value[1] };
+}
+
+// A call on a tab that names no place, or no text, would go to the page as nothing at all and come back as if it had worked.
+function checkTabCall(method, payload) {
+  const wrong = (says) => { throw new Error(`${says} Nothing was done.`); };
+  const target = payload?.target;
+  if (method === "click" && !(typeof target?.selector === "string" && target.selector) && !Number.isInteger(target?.element_index) && !(Number.isFinite(target?.x) && Number.isFinite(target?.y))) {
+    wrong("click takes { selector }, an element's number from the last snapshot, or { x, y }.");
+  }
+  if (method === "type" && typeof payload.text !== "string" && typeof payload.text !== "number") wrong("type takes the text first: type(text, { selector }).");
+  if (method === "paste" || method === "typeText") {
+    if (typeof payload.text !== "string" || (payload.elementIndex != null && !Number.isInteger(payload.elementIndex))) wrong(`${method} takes the element's number first, then the text. type(text, { selector }) takes the text first.`);
+  }
+  // (A click to give it the focus would press a button by itself.)
+  if (method === "pressKey" && payload.elementIndex != null) wrong("A key goes to what has the focus: click a field first, then press(key).");
+  if (method === "scroll" && (payload == null || typeof payload !== "object")) wrong("scroll takes an object, such as { deltaY: 600 }.");
+  if (method === "wait" && typeof payload !== "number" && (payload == null || typeof payload !== "object")) wrong("wait takes { selector } or { ms }.");
 }
 
 async function readShot(screenshot) {
@@ -216,7 +234,12 @@ export function createDispatch(sky, hooks = {}) {
 
   async function listBrowsers() {
     if (moss && !mossBrowser) return [];
-    return [...browsers.values()].filter((browser) => browser.id !== "extension" || connected()).map((browser) => publicBrowser(browser));
+    return reachable().map((browser) => publicBrowser(browser));
+  }
+
+  // The person's own browser is one of them only while its extension is connected.
+  function reachable() {
+    return [...browsers.values()].filter((browser) => browser.id !== "extension" || connected());
   }
 
   function publicBrowser(browser, withTabs = false) {
@@ -327,14 +350,14 @@ export function createDispatch(sky, hooks = {}) {
     if (mossBrowser && browser.id === "extension") await openBrowserSession(browser.id);
     await askBrowser(browser.id, "open_tab");
     const id = hooks.nextTabId?.() ?? `tab-${++tabSeq}`;
-    let page = null;
+    let page = null, failed = null;
     if (mossBrowser && (browser.id === "extension" || browser.id === "builtin")) {
       const session = await openBrowserSession(browser.id);
       sky.refuseStopped();
       page = await session.tabs.new();
       if (url && url !== "about:blank" && typeof page.goto === "function") {
         sky.refuseStopped();
-        await page.goto(url);
+        try { await page.goto(url); } catch (error) { failed = error; }
       }
     } else if (typeof browser.pageFactory === "function") {
       page = await browser.pageFactory(url);
@@ -353,6 +376,8 @@ export function createDispatch(sky, hooks = {}) {
     tabs.set(id, tab);
     browser.tabIds.push(id);
     noteBrowser(browser.id);
+    // The tab is open and the session's own, also where its page didn't come: a second try needs no second tab.
+    if (failed) throw Object.assign(new Error(`${failed.message} The tab is open: \`await cua.getTab("${id}")\`.`), { code: failed.code });
     return tab;
   }
 
@@ -481,7 +506,7 @@ export function createDispatch(sky, hooks = {}) {
     if (name === "getState") {
       const apps = await listApps();
       await ensureBuiltinTabs();
-      const listed = moss && !mossBrowser ? [] : [...browsers.values()].map((browser) => publicBrowser(browser, true));
+      const listed = moss && !mossBrowser ? [] : reachable().map((browser) => publicBrowser(browser, true));
       for (const browser of listed) noteBrowser(browser.id);
       return { value: { apps, browsers: listed } };
     }
@@ -551,11 +576,12 @@ export function createDispatch(sky, hooks = {}) {
 
   // The app made something else of the text: said once, with what the field holds, so that nobody types it again.
   function typed(done) {
-    if (done?.holds == null) return { value: null };
+    const notes = (done?.notes ?? []).map((text) => ({ type: "text", text }));
+    if (done?.holds == null) return { value: null, ...(notes.length ? { emits: notes } : {}) };
     const value = done.holds;
     const shown = value.slice(0, 300).replace(/[\uD800-\uDBFF]$/, "");
     const note = value.length > shown.length ? ` [${value.length - shown.length} of ${value.length} characters omitted. Read the field again.]` : "";
-    return { value: null, emits: [{ type: "text", text: `The app changed the text. The field holds ${JSON.stringify(shown)} now.${note}` }] };
+    return { value: null, emits: [{ type: "text", text: `The app changed the text. The field holds ${JSON.stringify(shown)} now.${note}` }, ...notes] };
   }
 
   async function appCall(args) {
@@ -625,6 +651,8 @@ export function createDispatch(sky, hooks = {}) {
     if (method === "paste") return typed(await callSky("paste", { app, ...payload }, app, true));
     if (method === "pressKey") return typed(await callSky("press_key", { app, ...payload }, app, true));
     if (method === "typeText") {
+      // Known before the field is clicked: a call that can't type does nothing at all.
+      if (typeof payload.text !== "string") throw plainError(new SkyError("missing_argument", "text is required"));
       if (payload.element_index != null) await callSky("click", { app, element_index: payload.element_index }, app, true);
       return typed(await callSky("type_text", { app, text: payload.text }, app, true));
     }
@@ -739,10 +767,10 @@ export function createDispatch(sky, hooks = {}) {
       if (desktopOperation()) await beforeClaim();
       if (view.revision !== revision) throw new Error("The view changed. Look again.");
       act.owner = await claimScreen(act.shownOn ?? sky.screenDisplay);
-      await sky.screen_input(act);
+      const done = await sky.screen_input(act);
       if (Number.isFinite(act.x)) sky.screenPointer = { view, x: act.toX ?? act.x, y: act.toY ?? act.y };
       hooks.acted?.(callerKey(), FOREGROUND_ID);
-      return { value: null };
+      return typed(done);
     } catch (error) {
       if (error?.code === "display_changed") {
         // An older picture can be on a different display from the current lock.
@@ -802,6 +830,9 @@ export function createDispatch(sky, hooks = {}) {
       return { value: null };
     }
     if (!page) throw new Error("This tab has no page behind it; open a tab with browser.tabs.new(url) first.");
+    checkTabCall(method, payload);
+    // These two name their field first, by its number, and click it as app.typeText does; without one they go where the focus is.
+    if ((method === "paste" || method === "typeText") && payload.elementIndex != null) await page.click({ element_index: payload.elementIndex, typing: true });
     if (method === "goto") {
       if (typeof page.goto !== "function") throw new Error("This tab cannot navigate; goto(url) is not available on it.");
       const landed = await page.goto(payload.url);
@@ -827,7 +858,7 @@ export function createDispatch(sky, hooks = {}) {
       await page.scroll(payload);
     } else if (method === "wait") {
       if (typeof page.wait !== "function") throw new Error("This tab cannot wait.");
-      await page.wait(payload);
+      await page.wait(typeof payload === "number" ? { ms: payload } : payload);
     } else if (method === "screenshot") {
       if (typeof page.screenshot !== "function") throw new Error("This tab cannot be pictured.");
       const shot = await page.screenshot();

@@ -83,3 +83,83 @@ esac
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("what the person had copied comes back whole after a paste: a picture, files, and a text as before", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "opensky-xclip-"));
+  try {
+    // A clipboard in a folder: one file for each form of what was copied, which a new thing takes the place of.
+    await writeFile(path.join(dir, "xclip"), `#!/bin/sh
+board="${dir}/board"; kind=STRING; out=
+while [ $# -gt 0 ]; do case "$1" in -t) kind=$2; shift;; -o) out=1;; esac; shift; done
+name=$(echo "$kind" | tr / _)
+if [ "$kind" = TARGETS ]; then ls "$board" | tr _ / | sed 's|UTF8/STRING|UTF8_STRING|'; exit 0; fi
+if [ -n "$out" ]; then [ "$kind" = STRING ] && name=UTF8_STRING; [ -e "$board/$name" ] || exit 1; cat "$board/$name"; exit 0; fi
+rm -rf "$board"; mkdir "$board"; cat > "$board/$name"
+`, { mode: 0o755 });
+    const code = `
+import json, os, runpy, shutil, sys
+driver = runpy.run_path(sys.argv[1])["handle"].__globals__
+board = os.path.join(sys.argv[2], "board")
+said = []
+for copied in ({"image_png": b"\\x89PNG\\r\\n\\x00\\xff", "text_html": b"<img>"}, {"x-special_gnome-copied-files": b"copy\\nfile:///a b", "UTF8_STRING": b"/a b"}, {"UTF8_STRING": "\\u82b1 kept".encode()}, {}):
+    shutil.rmtree(board, ignore_errors=True)
+    os.mkdir(board)
+    for name, data in copied.items():
+        open(os.path.join(board, name), "wb").write(data)
+    saved = driver["clipboard_get"]()
+    driver["clipboard_set"]({"text": "from the script", "format": "text"})
+    during = driver["clipboard_text"]()
+    put = [driver["clipboard_set"]({**json.loads(json.dumps(saved)), "over": "from the script"}) for _ in range(1)]
+    said.append([during, put[0], {name: open(os.path.join(board, name), "rb").read().hex() for name in os.listdir(board)}])
+# Something copied meanwhile stays; and a driver that no longer has it puts the text back.
+saved = driver["clipboard_get"]()
+driver["clipboard_set"]({"text": "from the script", "format": "text"})
+open(os.path.join(board, "UTF8_STRING"), "wb").write(b"newer")
+said.append([driver["clipboard_set"]({**saved, "over": "from the script"}), driver["clipboard_text"]()])
+driver["kept"].update(ours=None)
+said.append([driver["clipboard_set"]({"kept": 1, "text": "its text", "rich": True, "over": "newer"}), driver["clipboard_text"]()])
+print(json.dumps(said))
+`;
+    const done = spawnSync("python3", ["-c", code, path.join(path.dirname(fixture), "driver.py"), dir], { encoding: "utf8", timeout: 30000, env: { ...process.env, DISPLAY: "", PATH: `${dir}${path.delimiter}${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" } });
+    assert.equal(done.status, 0, done.stderr);
+    const hex = (text) => Buffer.from(text).toString("hex");
+    assert.deepEqual(JSON.parse(done.stdout), [
+      // Without a desktop's toolkit one form can be put back, and that is said.
+      ["from the script", "part", { image_png: "89504e470d0a00ff" }],
+      ["from the script", "part", { "x-special_gnome-copied-files": hex("copy\nfile:///a b") }],
+      ["from the script", "whole", { UTF8_STRING: hex("花 kept") }],
+      ["from the script", "whole", { UTF8_STRING: "" }],
+      ["newer", "newer"],
+      ["part", "its text"],
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Linux: what was copied comes back in each of its forms after a paste, and not over a newer copy", { skip: process.platform !== "linux" || !process.env.DISPLAY }, async () => {
+  const code = `
+import json, runpy, subprocess, sys
+driver = runpy.run_path(sys.argv[1])["handle"].__globals__
+read = lambda kind: driver["clipboard_form"](kind)
+copied = {"text/html": b"<b>kept</b>", "UTF8_STRING": "kept \u82b1".encode(), "text/uri-list": b"file:///a%20b", 'application/x-own; name="a b"': bytes(range(256)) * 2000}
+said = [driver["own_clipboard"](copied)]
+saved = driver["clipboard_get"]()
+said.append(driver["clipboard_set"]({"text": "from the script", "html": "<i>from</i>", "format": "html"}))
+said.append([read("UTF8_STRING").decode(), read("text/html").decode()])
+said.append(driver["clipboard_set"]({**json.loads(json.dumps(saved)), "over": "from the script"}))
+said.append({kind: read(kind) == data for kind, data in copied.items()})
+saved = driver["clipboard_get"]()
+driver["clipboard_set"]({"text": "from the script", "format": "text"})
+subprocess.run(["xclip", "-selection", "clipboard"], input=b"newer", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+said.append([driver["clipboard_set"]({**saved, "over": "from the script"}), driver["clipboard_text"]()])
+print(json.dumps(said))
+`;
+  const done = spawnSync("python3", ["-c", code, path.join(path.dirname(fixture), "driver.py")], { encoding: "utf8", timeout: 60000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(JSON.parse(done.stdout), [
+    true, "whole", ["from the script", "<i>from</i>"], "whole",
+    { "text/html": true, UTF8_STRING: true, "text/uri-list": true, 'application/x-own; name="a b"': true },
+    ["newer", "newer"],
+  ]);
+});

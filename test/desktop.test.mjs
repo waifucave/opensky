@@ -207,3 +207,80 @@ test("the Windows Chrome proof waits for its own form even when startup has a no
   assert.equal(readyToRead(page, "Chrome", true), true);
   assert.equal(readyToRead(page, "Chrome", true, /wrong window/), false);
 });
+
+test("Windows: files and a formatted text the person had copied come back whole after a paste", { skip: process.platform !== "win32", timeout: 120000 }, async () => {
+  const { spawnSync } = await import("node:child_process");
+  const shell = (code) => {
+    const done = spawnSync("powershell.exe", ["-NoProfile", "-STA", "-Command", `Add-Type -AssemblyName System.Windows.Forms; ${code}`], { encoding: "utf8" });
+    assert.equal(done.status, 0, done.stderr);
+    return done.stdout.trim();
+  };
+  const file = fileURLToPath(import.meta.url);
+  const backend = createWindowsBackend();
+  try {
+    for (const [copy, look, kept] of [
+      [`Set-Clipboard -LiteralPath '${file}'`, "(Get-Clipboard -Format FileDropList).FullName", file],
+      ["$d = New-Object System.Windows.Forms.DataObject; $d.SetData('Rich Text Format', '{\\rtf1 kept}'); $d.SetData('UnicodeText', 'kept'); [System.Windows.Forms.Clipboard]::SetDataObject($d, $true)", "[System.Windows.Forms.Clipboard]::GetText('Rtf') + '|' + [System.Windows.Forms.Clipboard]::GetText()", "{\\rtf1 kept}|kept"],
+    ]) {
+      shell(copy);
+      const saved = await backend.clipboardGet();
+      await backend.clipboardSet({ text: "from the script", format: "text" });
+      assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "from the script");
+      assert.equal((await backend.clipboardSet({ ...JSON.parse(JSON.stringify(saved)), over: "from the script" })).put, "whole");
+      assert.equal(shell(look), kept);
+    }
+    // Something copied meanwhile stays; and a driver that no longer has what there was puts its text back.
+    const saved = await backend.clipboardGet();
+    await backend.clipboardSet({ text: "from the script", format: "text" });
+    shell("Set-Clipboard newer");
+    assert.equal((await backend.clipboardSet({ ...saved, over: "from the script" })).put, "newer");
+    assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "newer");
+    assert.equal((await backend.clipboardSet({ kept: 1, text: "its text", rich: true, over: "newer" })).put, "part");
+    assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "its text");
+  } finally { await backend.close(); }
+});
+
+test("Windows: a number stays with its element when the window moved and a point was clicked meanwhile", { skip: process.platform !== "win32", timeout: 120000 }, async () => {
+  const { spawn } = await import("node:child_process");
+  const { existsSync, readFileSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(tmpdir(), "opensky-numbers-"));
+  const at = (name) => path.join(dir, name);
+  // A window with one button. Once `go` is there another one comes in before it, and the window moves.
+  writeFileSync(at("numbers.cs"), `using System; using System.IO; using System.Windows.Forms; using System.Drawing;
+static class Program {
+  static string dir = AppDomain.CurrentDomain.BaseDirectory;
+  static Button Add(Form form, string name, int y) { var b = new Button { Text = name, Left = 20, Top = y, Width = 120, Height = 30 }; b.Click += (s, e) => File.AppendAllText(dir + "pressed", name + " "); form.Controls.Add(b); return b; }
+  [STAThread] static void Main() {
+    var form = new Form { Text = "Numbers", StartPosition = FormStartPosition.Manual, Location = new Point(80, 80), Size = new Size(360, 240) };
+    Add(form, "Save", 20);
+    var timer = new Timer { Interval = 100 };
+    timer.Tick += (s, e) => { if (!File.Exists(dir + "go")) return; timer.Stop(); form.Controls.SetChildIndex(Add(form, "Delete", 70), 0); form.Left += 60; File.WriteAllText(dir + "moved", ""); };
+    timer.Start();
+    Application.Run(form);
+  }
+}`);
+  execFileSync("powershell.exe", ["-NoProfile", "-Command", `Add-Type -Path '${at("numbers.cs")}' -ReferencedAssemblies System.Windows.Forms, System.Drawing -OutputType WindowsApplication -OutputAssembly '${at("opensky-numbers.exe")}'`]);
+  const program = spawn(at("opensky-numbers.exe"), { stdio: "ignore" });
+  const until = async (done) => { for (let n = 0; n < 200 && !(await done()); n += 1) await new Promise((resolve) => setTimeout(resolve, 100)); };
+  const backend = createWindowsBackend();
+  try {
+    let app = null;
+    await until(async () => (app = await backend.lookupRunning("opensky-numbers.exe")));
+    const sky = new Sky(backend);
+    const { text } = await sky.get_app_state({ app: app.id, capture: false });
+    const save = Number(/(\d+) button "?Save/.exec(text)?.[1]);
+    assert.ok(Number.isInteger(save), text);
+    writeFileSync(at("go"), "");
+    await until(() => existsSync(at("moved")));
+    // Nothing lies at that point: the driver looks what is there, and refuses.
+    await assert.rejects(sky.click({ app: app.id, x: 300, y: 200 }), { code: "no_background_way" });
+    await sky.click({ app: app.id, element_index: save });
+    await until(() => existsSync(at("pressed")));
+    assert.equal(readFileSync(at("pressed"), "utf8").trim(), "Save");
+  } finally {
+    await backend.close();
+    program.kill();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

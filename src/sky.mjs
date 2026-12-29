@@ -9,12 +9,12 @@ import { SkyError } from "./errors.mjs";
 import { AttachedPointer } from "./pointer.mjs";
 import { calls, refuseStopped } from "./call-context.mjs";
 import { ScreenView, sameDisplay } from "./screen-view.mjs";
-import { durationSeconds, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
+import { durationSeconds, secondsOf, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
 import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
-import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole, renderTreeRead } from "./tree.mjs";
+import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole, renderTreeRead, surelySame } from "./tree.mjs";
 
 function traceJs(event) {
   if (process.env.OPENSKY_TRACE !== "1" && !process.env.OPENSKY_TRACE_FILE) return;
@@ -57,6 +57,8 @@ const DIRECTIONS = new Map([
 ]);
 
 const PERSON_WAIT_MS = 400;
+/** How long an app has to take a paste that was sent to it as keys, before the clipboard is the person's again. */
+const PASTE_READ_MS = 300;
 const PERSON_WAIT_TURNS = 8;
 const BACKGROUND_WAIT_MS = 15_000;
 
@@ -106,7 +108,10 @@ function menuRole(role) {
 const keyOf = (act, key) => ({ kind: "pressKey", ...key, app: act.app, ...(act.owner == null ? {} : { owner: act.owner }) });
 
 /** The app took the text and made something else of it: what the field holds now, for the caller to read. */
-const madeOf = (done) => (typeof done?.holds === "string" ? { holds: done.holds } : undefined);
+const madeOf = (done) => (typeof done?.holds === "string" || done?.notes?.length ? { ...(typeof done.holds === "string" ? { holds: done.holds } : {}), ...(done.notes?.length ? { notes: done.notes } : {}) } : undefined);
+const NOT_SEEN_PASTED = "The app gave no sign that it took the paste, so it may not have been pasted. Look before going on.";
+const COPY_CUT = "Of what the person had copied before, only a part could be put back on their clipboard. Tell them.";
+const COPY_GONE = "What the person had copied before could not be put back on their clipboard. Tell them if it still isn't there.";
 
 export class Sky {
   constructor(backend, options = {}) {
@@ -489,7 +494,7 @@ export class Sky {
     const point = accessibilityOnly ? { screenX: 0, screenY: 0, windowRef: app.windowRef } : this.#point(app, args, true);
     const target = this.#observation(app, point.windowRef, look,
       ["click", point.x, point.y, args.element_index, button, count, args.key, args.duration]);
-    const seen = await this.#unlessPerson(() => this.backend.click({
+    const seen = await this.#onElement(node, () => this.backend.click({
       app,
       windowRef: point.windowRef,
       x: point.screenX,
@@ -553,10 +558,9 @@ export class Sky {
       throw new SkyError("invalid_argument", "format must be text, md, or html");
     }
     required(args.text, "text");
-    let done;
-    await this.#track(this.#withClipboard(args.text, format, async () => {
+    const done = await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
-      done = await this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys }));
+      return this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys, paste: true }));
     }));
     this.#markAction(app.id);
     return madeOf(done);
@@ -564,16 +568,45 @@ export class Sky {
 
   async #withClipboard(text, format, paste) {
     this.refuseStopped();
+    // One that couldn't be put back before comes first: it would be lost with this one.
+    await this.#clipboardBack();
     const saved = await this.backend.clipboardGet();
     this.refuseStopped();
-    this.clipboardDirty = saved;
+    const ours = clipboardPayload(text, format);
+    this.clipboardDirty = { ...saved, over: ours.text };
+    const notes = [];
+    let done, there = false;
     try {
-      await this.backend.clipboardSet(clipboardPayload(text, format), { initial: true });
+      await this.backend.clipboardSet(ours, { initial: true });
+      there = true;
       this.refuseStopped();
-      await paste();
-    } finally {
-      await this.backend.clipboardSet(saved);
+      done = await paste();
+      // A key press is over before the app has read the clipboard: put back at once, a slow app would paste what the person had copied. A driver waits
+      // until it sees that the app took it (`taken`); an older one doesn't know that.
+      const keyed = done?.how === "foreground";
+      if (keyed && done.taken === undefined) await this.sleep(PASTE_READ_MS);
+      if (done?.taken === false || (keyed && done.taken !== true)) notes.push(NOT_SEEN_PASTED);
+    } catch (error) {
+      const lost = await this.#clipboardBack();
+      // (Where the script's text didn't get there, what the person had copied stayed.)
+      if (lost && there && error instanceof Error) error.message += ` ${lost}`;
+      throw error;
+    }
+    const lost = await this.#clipboardBack();
+    if (lost) notes.push(lost);
+    return { ...done, notes };
+  }
+
+  /** Puts back what the person had copied, unless something else than the script's text (`over`) is on the clipboard by then: that is a newer copy of
+   *  theirs. Says what went wrong; what couldn't be put back is tried again at the end of the call, in the same way. */
+  async #clipboardBack() {
+    if (!this.clipboardDirty) return undefined;
+    try {
+      const back = await this.backend.clipboardSet(this.clipboardDirty);
       this.clipboardDirty = null;
+      return back?.put === "part" ? COPY_CUT : undefined;
+    } catch {
+      return COPY_GONE;
     }
   }
 
@@ -591,7 +624,7 @@ export class Sky {
         { actions: available },
       );
     }
-    await this.#unlessPerson(() => this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted }));
+    await this.#onElement(node, () => this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted }));
     this.#markAction(app.id);
   }
 
@@ -626,7 +659,7 @@ export class Sky {
       ? (node?.bounds?.height || app.window?.height || 400)
       : (node?.bounds?.width || app.window?.width || 400);
     const clicks = Math.max(1, Math.round((pages * span) / 100));
-    await this.#unlessPerson(() => this.backend.scroll({
+    await this.#onElement(node, () => this.backend.scroll({
       app,
       windowRef: point.windowRef,
       x: point.screenX,
@@ -648,7 +681,7 @@ export class Sky {
     if (!["text", "cursor_before", "cursor_after"].includes(selectionType)) {
       throw new SkyError("invalid_argument", "selection_type must be text, cursor_before, or cursor_after");
     }
-    const selected = await this.#unlessPerson(() => this.backend.selectText({
+    const selected = await this.#onElement(node, () => this.backend.selectText({
       app,
       elementIndex: driverIndex(node),
       text,
@@ -666,7 +699,9 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
-    const done = await this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys }));
+    // Anything else would stand in the field as "[object Object]".
+    if (!["string", "number", "boolean"].includes(typeof args.value)) throw new SkyError("invalid_argument", "value must be text, a number, or true or false");
+    const done = await numbered(node, this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys })));
     this.#markAction(app.id);
     return madeOf(done);
   }
@@ -736,11 +771,27 @@ export class Sky {
     this.refuseStopped();
     view.checkUse(ends);
     if (raw) {
+      this.#sameList(info.front.id, raw);
       const snapshot = assignStableIds(raw, { byKey: new Map(), nextId: 0 });
       this.screenTree = { appId: info.front.id, snapshot, view, display: display.id };
       lines.push(formatTree(snapshot, { screen: true, offset }));
     }
     return { text: lines.join("\n") };
+  }
+
+  // A driver keeps one list for an app, its newest. A reading of the whole screen is one too, so the numbers this session has
+  // for the app from its own last list go on to mean the same elements in it. In another window they mean nothing, and neither does one whose element
+  // can't be told for sure in the new list. The app's next reading is then a whole one, with the numbers there are now.
+  #sameList(appId, raw) {
+    const had = this.trees.get(appId);
+    if (!had) return;
+    const table = this.#idTable(appId);
+    const sure = had.windowRef && raw.windowRef && !sameWindow(had.windowRef, raw.windowRef) ? new Set() : surelySame(had, assignStableIds(raw));
+    if (sure) {
+      for (const key of [...table.byKey.keys()]) if (!sure.has(key)) table.byKey.delete(key);
+      this.previousTextRead.delete(appId);
+    }
+    this.trees.set(appId, assignStableIds(raw, table));
   }
 
   async screen_picture(options = {}, view = this.screenView()) {
@@ -818,7 +869,7 @@ export class Sky {
       act.count = payload.clickCount ?? 1;
       if (!BUTTONS.has(act.button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${act.button}`);
       if (!Number.isInteger(act.count) || act.count < 1 || act.count > 10) throw new SkyError("invalid_argument", "clickCount must be an integer from 1 to 10");
-      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+      act.duration = durationSeconds(secondsOf(payload.durationMs));
       if (payload.key) act.modifiers = payload.key;
     } else if (method === "drag") {
       const from = point(payload.from);
@@ -841,7 +892,7 @@ export class Sky {
     } else if (method === "pressKey") {
       act.key = this.target === "mac" ? required(payload.key, "key") : normalizeKeySpec(required(payload.key, "key"));
       toMacCombo(act.key);
-      act.duration = durationSeconds((payload.durationMs ?? 0) / 1000);
+      act.duration = durationSeconds(secondsOf(payload.durationMs));
     }
     const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
     const places = onKeys ? [] : [[act.x, act.y], ...(method === "drag" ? [[act.toX, act.toY]] : [])];
@@ -903,11 +954,14 @@ export class Sky {
       act.checkView?.();
       act.checkList?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
-      return this.#withClipboard(act.text, act.format, () =>
-        this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0 })));
+      return this.#withClipboard(act.text, act.format, async () => ({
+        ...await this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, paste: true })),
+        how: "foreground",
+      }));
     };
-    await this.#unlessPerson(send);
+    const done = await this.#unlessPerson(send);
     this.screenTree = null;
+    return madeOf(done);
   }
 
   // Text and keys for an attached app. Where the app takes them in no other way it has to come forward and be typed into with the person's keyboard: the
@@ -926,6 +980,10 @@ export class Sky {
         release();
       }
     }
+  }
+
+  #onElement(node, send) {
+    return numbered(node, this.#unlessPerson(send));
   }
 
   // The person at the keyboard comes first: a driver refuses an act (`person_active`, with nothing sent) while they are
@@ -982,12 +1040,16 @@ export class Sky {
   async turnEnded(payload = {}, { releaseKeys = true } = {}) {
     if (payload.hook_event_name !== "js_call_end") this.pointer.end("done");
     this.turnEvents.push({ ...payload, at: this.now() });
-    if (releaseKeys) await this.backend.releaseKeys?.();
-    if (this.clipboardDirty) {
-      await this.backend.clipboardSet(this.clipboardDirty);
-      this.clipboardDirty = null;
-    }
     this.heldKeys = [];
+    // Keys that couldn't be let go don't keep the person's clipboard from coming back.
+    try {
+      if (releaseKeys) await this.backend.releaseKeys?.();
+    } finally {
+      if (this.clipboardDirty) {
+        await this.backend.clipboardSet(this.clipboardDirty);
+        this.clipboardDirty = null;
+      }
+    }
     return {
       ok: true,
       hook_event_name: payload.hook_event_name ?? null,
@@ -1072,7 +1134,8 @@ export class Sky {
   #windowPoint(app, x, y, windowRef = this.pointWindows.get(app.id) ?? app.windowRef) {
     const window = windowRef ?? app.window;
     if (!window) throw new SkyError("no_window", `No key window for ${app.id}`);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= window.width || y >= window.height) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new SkyError("invalid_argument", "x and y must be numbers");
+    if (x < 0 || y < 0 || x >= window.width || y >= window.height) {
       throw new SkyError("out_of_bounds", `Coordinate ${x},${y} is outside ${window.width}x${window.height}`);
     }
     return {
@@ -1274,6 +1337,18 @@ function usedAt(value) {
 
 function driverIndex(node) {
   return node.driverIndex ?? node.index;
+}
+
+/** A driver counts the elements in its own way. What it says of one is told with the number its caller has. */
+async function numbered(node, act) {
+  try {
+    return await act;
+  } catch (error) {
+    if (node && error instanceof SkyError) {
+      error.message = error.message.replace(/\b(element_index|Element) (\d+)\b/g, (said, word, number) => (Number(number) === driverIndex(node) ? `${word} ${node.index}` : said));
+    }
+    throw error;
+  }
 }
 
 export async function createSky(options = {}) {

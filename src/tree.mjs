@@ -479,11 +479,39 @@ function assignStableIdsAt(snapshot, previous) {
     return { ...node, index };
   });
   const focused = nodes.find((node) => node.driverIndex === snapshot.focusedIndex);
-  return {
+  // (With what isn't printed, for `surelySame`.)
+  return Object.defineProperty({
     ...snapshot,
     nodes,
     focusedIndex: focused ? focused.index : null,
+  }, "keyed", { value: simplified });
+}
+
+/** The keys that mean the same element in two readings of a window for sure; null when both read alike from end to end. A key counts an element among its
+ *  like siblings, so where there are several of them on its way, or a row without a name that says something else now, it can have come to mean another. */
+export function surelySame(had, now) {
+  const a = had.keyed ?? had.nodes, b = now.keyed ?? now.nodes;
+  const words = (node) => `${node.key}\0${node.name ?? ""}\0${node.value ?? ""}`;
+  if (a.length === b.length && a.every((node, at) => words(node) === words(b[at]))) return null;
+  const look = (nodes) => {
+    const like = new Map(), below = new Map();
+    for (const node of nodes) {
+      const bucket = node.key.slice(0, node.key.lastIndexOf("#"));
+      like.set(bucket, (like.get(bucket) ?? 0) + 1);
+      if (!below.has(node.parentKey)) below.set(node.parentKey, []);
+      below.get(node.parentKey).push(node);
+    }
+    const said = (key) => (below.get(key) ?? []).map((node) => words(node) + said(node.key)).join("\x01");
+    return { only: (node) => like.get(node.key.slice(0, node.key.lastIndexOf("#"))) === 1, said };
   };
+  const first = look(a), second = look(b);
+  const sure = new Set();
+  for (const node of a) {
+    if (!first.only(node) || !second.only(node) || (node.parentKey && !sure.has(node.parentKey))) continue;
+    if (/\b(row|cell|item)\b/.test(humanRole(node.role)) && blank(node.name) && blank(node.identifier) && first.said(node.key) !== second.said(node.key)) continue;
+    sure.add(node.key);
+  }
+  return sure;
 }
 
 export function windowTitle(snapshot) {

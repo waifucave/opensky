@@ -190,7 +190,7 @@ for cmd, when, owner in [("type_text", "delete", 15), ("press_key", "insert", 16
             listener.join()
     field = Marked(("delete", "whole", "back"), pressed)
     state["typing_target"] = lambda _: field
-    state["clipboard_get"] = lambda: {"text": "new"}
+    state["clipboard_text"] = lambda: "new"
     state["begin_act"]({"id": 31, "cmd": cmd, "keys": "ask", "editOwner": owner})
     try:
         if cmd == "type_text":
@@ -241,7 +241,7 @@ for paste, when in [(False, "whole"), (True, "back")]:
 # With nothing marked, and with a paste.
 atspi.Text = type("Text", (), {"get_caret_offset": lambda _: 3, "get_n_selections": lambda _: 0})
 assert over(Marked(("whole",), stop_at("insert")))[:3] == ("stopped", "old", ["insert"])
-state["clipboard_get"] = lambda: {"text": "new"}
+state["clipboard_text"] = lambda: "new"
 field = Marked(("whole",), stop_at("insert"))
 state["stopped_acts"].discard(30)
 state["typing_target"] = lambda _: field

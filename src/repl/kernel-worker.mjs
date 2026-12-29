@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { renderValue } from "./render-value.mjs";
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
+import { secondsOf } from "../keys.mjs";
 import { NO_MODULES_MESSAGE, forSystem } from "./text.mjs";
 import { HOST_MOSS, confirmationParagraph, guideFor, levelOfMeta, mossConfirmationFor } from "./moss.mjs";
 
@@ -261,7 +262,7 @@ function makeApp(info) {
         if (modifierOnly(key)) {
           throw hostError(`pressKey needs a key that is not only modifiers: ${JSON.stringify(key)}`);
         }
-        return callHost("app", { appId, method: "pressKey", payload: { key, duration: ((opts ?? {}).durationMs ?? 0) / 1000 } });
+        return callHost("app", { appId, method: "pressKey", payload: { key, duration: secondsOf((opts ?? {}).durationMs) } });
       });
     },
     scroll(target, direction, pages) {
@@ -320,7 +321,7 @@ function clickPayload(target, opts) {
     click_count: opts.clickCount ?? 1,
   };
   if (opts.key) payload.key = opts.key;
-  if (opts.durationMs != null) payload.duration = opts.durationMs / 1000;
+  if (opts.durationMs != null) payload.duration = secondsOf(opts.durationMs);
   if (typeof target === "number" && Number.isInteger(target)) payload.element_index = target;
   else if (typeof target === "string") throw hostError("elementIndex must be an integer");
   else if (Array.isArray(target) && Number.isFinite(target[0]) && Number.isFinite(target[1])) {
@@ -479,7 +480,7 @@ function makeTab(info) {
       await callHost("tab", { tabId, method: "paste", payload: { elementIndex, text, format: opts.format } });
     },
     async pressKey(elementIndex, key, opts = {}) {
-      context.__checkPressKey(key);
+      checks.pressKey(key);
       await callHost("tab", { tabId, method: "pressKey", payload: { elementIndex, key, durationMs: opts.durationMs } });
     },
     async typeText(elementIndex, text) {

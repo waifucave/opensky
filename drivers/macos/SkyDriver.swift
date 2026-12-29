@@ -107,6 +107,8 @@ struct DriverError: Error {
     let code: String
     let message: String
     var typing: (pid: pid_t, ms: Int)?
+    /// How far a text got that broke off.
+    var typed: (count: Int, of: Int)?
 }
 
 // MARK: - Request timing (measurement only)
@@ -1578,52 +1580,32 @@ func liveRole(_ element: AXUIElement) -> String? {
     return value as? String ?? ""
 }
 
-func sameIdentity(_ element: AXUIElement, _ item: PublishedElement) -> Bool {
-    if roleName(element) != item.role { return false }
-    if !item.identifier.isEmpty { return axString(element, AX.identifier) == item.identifier }
-    if !item.name.isEmpty {
-        if axString(element, AX.title) != item.name { return false }
-        if !item.subrole.isEmpty && axString(element, "AXSubrole") != item.subrole { return false }
-        return true
-    }
-    return item.subrole.isEmpty || axString(element, "AXSubrole") == item.subrole
-}
-
 enum IndexResolution<E> {
     case found(E)
-    /// The read's element is gone and nothing with its identity is in the window now.
+    /// The read's element is gone.
     case changed
     /// The index is in neither the read nor a fresh walk.
     case missing
 }
 
 /// The element an action's index names. The index comes from the last read, so that read's own
-/// reference is used while it is alive with the same role: then no walk is needed. Otherwise the
-/// window is walked again and searched for the same identity nearest the index. When nothing
-/// with that identity is there, the window changed: whatever now sits at the index may be a
-/// different control, so nothing is acted on. Without a read for the index, the fresh walk's
-/// own index is used. Generic over the element so the self-test can run it on fakes.
+/// reference is used while it is alive with the same role. Once it is gone the window changed: another
+/// control of the same role and name, as the Delete of another row, may not be the one that was
+/// meant, so nothing is acted on. Without a read for the index, a fresh walk's own index is used.
+/// Generic over the element so the self-test can run it on fakes.
 func resolveIndexed<E, P>(
     _ index: Int,
     published: [P]?,
     reference: (P) -> E,
     role: (P) -> String,
     liveRole: (E) -> String?,
-    walk: () throws -> [E],
-    sameIdentity: (E, P) -> Bool
+    walk: () throws -> [E]
 ) rethrows -> IndexResolution<E> {
     if let published, index >= 0, index < published.count {
         let item = published[index]
         if let live = liveRole(reference(item)), live == role(item) {
             return .found(reference(item))
         }
-        let fresh = try walk()
-        var best: (E, Int)?
-        for (offset, candidate) in fresh.enumerated() where sameIdentity(candidate, item) {
-            let distance = abs(offset - index)
-            if best == nil || distance < best!.1 { best = (candidate, distance) }
-        }
-        if let best { return .found(best.0) }
         return .changed
     }
     let fresh = try walk()
@@ -1736,8 +1718,7 @@ func elementAt(_ tree: ActionTree, _ index: Int) throws -> AXUIElement {
         reference: { $0.element },
         role: { $0.role },
         liveRole: liveRole,
-        walk: { try tree.full().elements },
-        sameIdentity: sameIdentity
+        walk: { try tree.full().elements }
     )
     switch found {
     case .found(let element):
@@ -3508,11 +3489,15 @@ func postChunks(_ value: String, _ app: NSRunningApplication) throws {
         if broughtForward && personIsActiveNow() {
             try fail("interrupted", "The person started to use the mouse or keyboard after \(typed) of \(value.count) characters were typed. Look before typing the rest.")
         }
-        if character == "\n" || character == "\r" {
-            try postKey(36, true, [], app)
-            try postKey(36, false, [], app)
-        } else {
-            try postUnicode(String(character), app)
+        do {
+            if character == "\n" || character == "\r" {
+                try postKey(36, true, [], app)
+                try postKey(36, false, [], app)
+            } else {
+                try postUnicode(String(character), app)
+            }
+        } catch let error as DriverError where typed > 0 {
+            throw DriverError(code: error.code, message: "The app took no more keys after \(typed) of \(value.count) characters were typed. Look before typing the rest.", typed: (typed, value.count))
         }
         pump(0.012)
     }
@@ -4258,6 +4243,30 @@ func waitForOwnedText(_ app: NSRunningApplication) -> AXUIElement? {
     return ownedFocusedText(app)
 }
 
+/// Whether the app was seen to take the paste of this request; nil for a request that is none, or one whose text was read back.
+var pasteTaken: Bool?
+/// How long an app has to take a paste.
+let pasteBound = 2.0
+
+/// Sends the keys of a paste and waits until the field with the focus has changed. A field that can't be read tells nothing: its app has a second then.
+func seeingPaste(_ app: NSRunningApplication?, _ send: () -> Void) {
+    let field = app.flatMap(focusedBelongsToApp)
+    func state() -> String? {
+        guard let field, let value = axCopy(field, AX.value) as? String else { return nil }
+        let caret = selectedRange(field, (value as NSString).length)
+        return "\(caret.location) \(caret.length) " + value
+    }
+    let before = state()
+    send()
+    pasteTaken = false
+    guard let before else { hold(1); return }
+    let deadline = Date().addingTimeInterval(pasteBound)
+    while Date() < deadline, !stoppedActs.now {
+        if let now = state(), now != before { pasteTaken = true; return }
+        pump(0.05)
+    }
+}
+
 func deliverPaste(_ app: NSRunningApplication) throws {
     try refuseSecureField(focusedBelongsToApp(app))
     let rich = pasteboardHTML()
@@ -4268,10 +4277,11 @@ func deliverPaste(_ app: NSRunningApplication) throws {
         focusElement(focused, app)
         let before = (axCopy(focused, AX.value) as? String) ?? ""
         try postCommandV(app)
-        let deadline = Date().addingTimeInterval(0.6)
-        while Date() < deadline {
+        pasteTaken = false
+        let deadline = Date().addingTimeInterval(pasteBound)
+        while Date() < deadline, !stoppedActs.now {
             let after = (axCopy(focused, AX.value) as? String) ?? ""
-            if after != before { return }
+            if after != before { pasteTaken = true; return }
             pump(0.05)
         }
         return
@@ -4420,6 +4430,20 @@ func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     try fail("not_editable", "Element value did not change")
 }
 
+/// Where a text stands in a field's text. Accessibility counts UTF-16 units, so an emoji before it is two places and not one.
+func textPlaces(_ haystack: String, _ needle: String, _ prefix: String?, _ suffix: String?) -> [NSRange] {
+    var places: [NSRange] = []
+    var search = haystack.startIndex
+    while search <= haystack.endIndex, let range = haystack.range(of: needle, range: search..<haystack.endIndex) {
+        if prefix.map({ haystack[..<range.lowerBound].hasSuffix($0) }) ?? true, suffix.map({ haystack[range.upperBound...].hasPrefix($0) }) ?? true {
+            places.append(NSRange(range, in: haystack))
+        }
+        if needle.isEmpty { break }
+        search = haystack.index(after: range.lowerBound)
+    }
+    return places
+}
+
 func selectText(_ message: [String: Any], _ tree: ActionTree) throws -> [String: Any] {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
@@ -4428,26 +4452,13 @@ func selectText(_ message: [String: Any], _ tree: ActionTree) throws -> [String:
     let suffix = text(message["suffix"])
     let mode = text(message["selectionType"]) ?? "text"
     let haystack = axCopy(element, AX.value) as? String ?? ""
-    var matches: [Int] = []
-    var search = haystack.startIndex
-    while search <= haystack.endIndex {
-        guard let range = haystack.range(of: needle, range: search..<haystack.endIndex) else { break }
-        let before = haystack[..<range.lowerBound]
-        let after = haystack[range.upperBound...]
-        let prefixOk = prefix == nil || before.hasSuffix(prefix!)
-        let suffixOk = suffix == nil || after.hasPrefix(suffix!)
-        if prefixOk && suffixOk {
-            matches.append(haystack.distance(from: haystack.startIndex, to: range.lowerBound))
-        }
-        search = haystack.index(after: range.lowerBound)
-        if needle.isEmpty { break }
-    }
+    let matches = textPlaces(haystack, needle, prefix, suffix)
     if matches.isEmpty { try fail("text_not_found", "No match for \(needle)") }
     if matches.count > 1 { try fail("ambiguous_match", "More than one match for \(needle)") }
-    let start = matches[0]
-    let end = mode == "cursor_before" ? start : start + needle.utf16.count
+    let start = matches[0].location
+    let end = mode == "cursor_before" ? start : NSMaxRange(matches[0])
     let caret = mode == "cursor_before" ? start : end
-    var range = CFRange(location: mode == "text" ? start : caret, length: mode == "text" ? needle.utf16.count : 0)
+    var range = CFRange(location: mode == "text" ? start : caret, length: mode == "text" ? matches[0].length : 0)
     if let value = AXValueCreate(.cfRange, &range) {
         let error = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, value)
         if error != .success { try fail("select_failed", "Could not set the selection (\(error.rawValue))") }
@@ -4499,9 +4510,41 @@ func secondary(_ message: [String: Any], _ tree: ActionTree) throws {
     }
 }
 
+/// All that a clipboard holds, each item in each of its forms: a picture, files or a formatted text come back whole after a paste.
+struct KeptClipboard {
+    var items: [[(type: NSPasteboard.PasteboardType, data: Data)]]
+
+    init(_ board: NSPasteboard) {
+        items = (board.pasteboardItems ?? []).map { item in item.types.compactMap { type in item.data(forType: type).map { (type, $0) } } }
+    }
+
+    /// Whether it held anything but plain text.
+    var rich: Bool {
+        items.contains { $0.contains { !$0.type.rawValue.contains("plain-text") && $0.type != .string && $0.type.rawValue != "NSStringPboardType" && !$0.type.rawValue.contains("54455854") } }
+    }
+
+    func putBack(_ board: NSPasteboard) {
+        board.clearContents()
+        board.writeObjects(items.filter { !$0.isEmpty }.map { forms in
+            let item = NSPasteboardItem()
+            for form in forms { item.setData(form.data, forType: form.type) }
+            return item
+        })
+    }
+}
+
+/// What the person's clipboard held when it was last asked for, under the number the answer gave it. Let go of once it is back there. (The numbers begin at
+/// the time, so that one an earlier helper gave means nothing here.)
+var keptClipboard: (number: Int, whole: KeptClipboard?) = (Int(Date().timeIntervalSince1970), nil)
+/// The clipboard's count after the script's own text was put there.
+var ownClipboardChange = -1
+
 func clipboardGet() -> [String: Any] {
     let board = NSPasteboard.general
+    keptClipboard = (keptClipboard.number + 1, KeptClipboard(board))
     return [
+        "kept": keptClipboard.number,
+        "rich": keptClipboard.whole?.rich == true,
         "text": board.string(forType: .string) ?? "",
         "html": board.string(forType: .html) ?? "",
         "markdown": board.string(forType: .string) ?? "",
@@ -4539,8 +4582,24 @@ func htmlPasteboard(_ fragment: String) -> String {
     return body
 }
 
-func clipboardSet(_ message: [String: Any]) {
-    let board = NSPasteboard.general
+/// Whether something newer than the script's own text is there: what the person copied before stays away then.
+func copiedSince(_ board: NSPasteboard, over: String, ownChange: Int) -> Bool {
+    over.isEmpty ? board.changeCount != ownChange : (board.string(forType: .string) ?? "") != over
+}
+
+/// What came of it: "whole"; "part" when only the text of what the person had copied is still known here; "newer" when nothing was put back over a newer copy.
+func clipboardSet(_ message: [String: Any], _ board: NSPasteboard = .general) -> String {
+    if let over = text(message["over"]), copiedSince(board, over: over, ownChange: ownClipboardChange) {
+        keptClipboard.whole = nil
+        return "newer"
+    }
+    if let number = whole(message["kept"]), number == keptClipboard.number {
+        keptClipboard.whole?.putBack(board)
+        keptClipboard.whole = nil
+        return "whole"
+    }
+    defer { ownClipboardChange = board.changeCount }
+    let put = message["rich"] as? Bool == true ? "part" : "whole"
     board.clearContents()
     let format = text(message["format"]) ?? "text"
     let value = text(message["text"]) ?? ""
@@ -4548,12 +4607,13 @@ func clipboardSet(_ message: [String: Any]) {
     if (format == "html" || format == "md"), !html.isEmpty {
         board.setString(htmlPasteboard(html), forType: .html)
         board.setString(value, forType: .string)
-        return
+        return put
     }
     if format == "html" {
         board.setString(htmlPasteboard(value), forType: .html)
     }
     board.setString(value, forType: .string)
+    return put
 }
 
 typealias AXWindowGetter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -5545,6 +5605,37 @@ func runSelfTest() -> Bool {
         changed[field] = field == "sheet" ? "another" as Any : 42 as Any
         check("a changed window refuses input: " + field, (try? aimedInput(requested, changed)) == nil)
     }
+    check("a text is found at its place behind emoji and a line's end", textPlaces("\u{1F338}\u{1F338} \r\nhello \u{1F1EF}\u{1F1F5} world", "world", nil, nil) == [NSRange(location: 18, length: 5)])
+    check("the text around it picks one of several places", textPlaces("a b a b", "b", "a b a ", nil) == [NSRange(location: 6, length: 1)]
+        && textPlaces("a b a b", "b", nil, " a") == [NSRange(location: 2, length: 1)] && textPlaces("a b a b", "b", nil, nil).count == 2 && textPlaces("a b", "c", nil, nil).isEmpty)
+    let board = NSPasteboard.withUniqueName()
+    let copied = NSPasteboardItem()
+    copied.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+    copied.setString("<b>kept</b>", forType: .html)
+    let second = NSPasteboardItem()
+    second.setString("file:///kept.txt", forType: .fileURL)
+    board.clearContents()
+    board.writeObjects([copied, second])
+    let kept = KeptClipboard(board)
+    board.clearContents()
+    board.setString("pasted", forType: .string)
+    kept.putBack(board)
+    check("a picture, a formatted text and a file come back to the clipboard after a paste", board.pasteboardItems?.count == 2 && board.string(forType: .string) == nil
+        && board.pasteboardItems?.first?.data(forType: .png) == Data([0x89, 0x50, 0x4E, 0x47]) && board.pasteboardItems?.first?.string(forType: .html) == "<b>kept</b>"
+        && board.pasteboardItems?.last?.string(forType: .fileURL) == "file:///kept.txt")
+    // What is put back only takes the place of the script's own text.
+    keptClipboard = (7, kept)
+    _ = clipboardSet(["text": "pasted"], board)
+    check("what was copied comes back over the script's text", kept.rich && clipboardSet(["kept": 7, "over": "pasted"], board) == "whole" && board.pasteboardItems?.count == 2)
+    keptClipboard = (8, kept)
+    _ = clipboardSet(["text": "pasted"], board)
+    board.clearContents()
+    board.setString("copied meanwhile", forType: .string)
+    check("a newer copy stays", clipboardSet(["kept": 8, "over": "pasted"], board) == "newer" && board.string(forType: .string) == "copied meanwhile")
+    _ = clipboardSet(["text": "pasted"], board)
+    check("a helper that no longer has it puts the text back and says that it is a part", clipboardSet(["kept": 5, "over": "pasted", "text": "its text", "rich": true], board) == "part"
+        && board.string(forType: .string) == "its text")
+    board.releaseGlobally()
     let crop = SCStreamConfiguration()
     let secondary: [String: Any] = ["x": -1440, "y": -100, "width": 1440, "height": 900,
         "area": ["x": 51, "y": 17, "width": 300, "height": 200], "output": ["width": 600, "height": 400]]
@@ -5675,33 +5766,29 @@ func runSelfTest() -> Bool {
     let stuck = stillSettle([(0, 0)], cap: 0.08)
     check("a scroll that never moves waits the cap", abs(stuck.at - 0.08) < 0.000_001)
 
-    // Index resolution on fake elements: an Int id, a role per id (nil = gone), a name per id.
-    struct Ref { var id: Int; var role: String; var name: String }
-    func resolve(_ index: Int, published: [Ref]?, live: [Int: String], fresh: [Int], names: [Int: String]) -> (found: Int?, walks: Int, changed: Bool) {
+    // Index resolution on fake elements: an Int id, a role per id (nil = gone).
+    struct Ref { var id: Int; var role: String }
+    func resolve(_ index: Int, published: [Ref]?, live: [Int: String], fresh: [Int]) -> (found: Int?, walks: Int, changed: Bool) {
         var walks = 0
         let outcome = resolveIndexed(index, published: published, reference: { $0.id }, role: { $0.role },
-                                   liveRole: { live[$0] }, walk: { walks += 1; return fresh },
-                                   sameIdentity: { live[$0] == $1.role && names[$0] == $1.name })
+                                   liveRole: { live[$0] }, walk: { walks += 1; return fresh })
         switch outcome {
         case .found(let id): return (id, walks, false)
         case .changed: return (nil, walks, true)
         case .missing: return (nil, walks, false)
         }
     }
-    let read = [Ref(id: 10, role: "AXButton", name: "Seven"), Ref(id: 11, role: "AXButton", name: "Eight"), Ref(id: 12, role: "AXTextArea", name: "")]
-    let alive = resolve(1, published: read, live: [10: "AXButton", 11: "AXButton", 12: "AXTextArea"], fresh: [10, 11, 12], names: [10: "Seven", 11: "Eight"])
+    let read = [Ref(id: 10, role: "AXButton"), Ref(id: 11, role: "AXButton"), Ref(id: 12, role: "AXTextArea")]
+    let alive = resolve(1, published: read, live: [10: "AXButton", 11: "AXButton", 12: "AXTextArea"], fresh: [10, 11, 12])
     check("a live reference with its role is used without a walk", alive.found == 11 && alive.walks == 0)
-    // Element 11 is gone; the walk now has a title row first, so Eight is at index 2 as element 21.
-    let stale = resolve(1, published: read, live: [10: "AXButton", 20: "AXStaticText", 21: "AXButton", 12: "AXTextArea"], fresh: [20, 10, 21, 12], names: [10: "Seven", 21: "Eight"])
-    check("a stale reference falls back to one walk and finds the same element", stale.found == 21 && stale.walks == 1)
-    let swapped = resolve(1, published: read, live: [10: "AXButton", 11: "AXGroup", 31: "AXButton", 12: "AXTextArea"], fresh: [10, 31, 12], names: [10: "Seven", 31: "Eight"])
-    check("a live reference whose role changed is not used; the walk finds the same identity", swapped.found == 31 && swapped.walks == 1)
-    // Eight is gone and a different button now sits at index 1: it must not be pressed.
-    let gone = resolve(1, published: read, live: [10: "AXButton", 30: "AXButton", 12: "AXTextArea"], fresh: [10, 30, 12], names: [10: "Seven", 30: "Clear"])
-    check("a stale reference with no same element in the window acts on nothing (window changed)", gone.found == nil && gone.changed && gone.walks == 1)
-    let none = resolve(5, published: read, live: [:], fresh: [40, 41], names: [:])
+    // Element 11 is gone. Another button of its name, as in another row of a list, may not be the one that was meant.
+    let gone = resolve(1, published: read, live: [10: "AXButton", 21: "AXButton", 12: "AXTextArea"], fresh: [10, 21, 12])
+    check("an element that is gone is not replaced by a like one: nothing is acted on (window changed)", gone.found == nil && gone.changed && gone.walks == 0)
+    let swapped = resolve(1, published: read, live: [10: "AXButton", 11: "AXGroup", 12: "AXTextArea"], fresh: [10, 11, 12])
+    check("a live reference whose role changed is not used either", swapped.found == nil && swapped.changed)
+    let none = resolve(5, published: read, live: [:], fresh: [40, 41])
     check("an index past the read is looked up in one walk, and past both resolves to nothing (element_not_found)", none.found == nil && none.walks == 1)
-    let unpublished = resolve(1, published: nil, live: [50: "AXButton", 51: "AXButton"], fresh: [50, 51], names: [:])
+    let unpublished = resolve(1, published: nil, live: [50: "AXButton", 51: "AXButton"], fresh: [50, 51])
     check("with no published read the walk's own index is used", unpublished.found == 51 && unpublished.walks == 1)
     return ok
 }
@@ -8215,7 +8302,8 @@ func screenInput(_ message: [String: Any]) throws {
             for key in keys { foregroundType(keyGlyph(key.0) ?? key.0) }
             return
         }
-        holdingKeys(flags, codes) { hold(max(min(number(message["duration"]) ?? 0, 10), 0.02)) }
+        let press = { holdingKeys(flags, codes) { hold(max(min(number(message["duration"]) ?? 0, 10), 0.02)) } }
+        if message["paste"] as? Bool == true { seeingPaste(there, press) } else { press() }
     default:
         try fail("unknown_command", "Unknown screen input \(kind)")
     }
@@ -8810,8 +8898,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "clipboard_get":
         return clipboardGet()
     case "clipboard_set":
-        clipboardSet(message)
-        return ["ok": true]
+        return ["ok": true, "put": clipboardSet(message)]
     case "is_loading":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         return ["loading": cheapLoading(app)]
@@ -8893,14 +8980,17 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     defer { pointers.finish(message) }
     do {
         lastActHow = nil
+        pasteTaken = nil
         stoppedActs.begin(asked, cmd == "screen_input" ? whole(message["owner"]) : nil)
         result = try await handle(message)
         if let how = lastActHow { result?["how"] = how }
+        if let pasteTaken { result?["taken"] = pasteTaken }
     } catch let error as DriverError {
         failure = ["code": error.code, "message": error.message]
         if let typing = error.typing {
             failure?["typingInFront"] = ["pid": Int(typing.pid), "ms": typing.ms]
         }
+        if let typed = error.typed { failure?["typed"] = ["count": typed.count, "of": typed.of] }
     } catch {
         failure = ["code": "driver_error", "message": error.localizedDescription]
     }

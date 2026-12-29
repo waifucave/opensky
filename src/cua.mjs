@@ -332,14 +332,14 @@ export function createDispatch(sky, hooks = {}) {
     if (mossBrowser && browser.id === "extension") await openBrowserSession(browser.id);
     await askBrowser(browser.id, "open_tab");
     const id = hooks.nextTabId?.() ?? `tab-${++tabSeq}`;
-    let page = null;
+    let page = null, failed = null;
     if (mossBrowser && (browser.id === "extension" || browser.id === "builtin")) {
       const session = await openBrowserSession(browser.id);
       sky.refuseStopped();
       page = await session.tabs.new();
       if (url && url !== "about:blank" && typeof page.goto === "function") {
         sky.refuseStopped();
-        await page.goto(url);
+        try { await page.goto(url); } catch (error) { failed = error; }
       }
     } else if (typeof browser.pageFactory === "function") {
       page = await browser.pageFactory(url);
@@ -358,6 +358,8 @@ export function createDispatch(sky, hooks = {}) {
     tabs.set(id, tab);
     browser.tabIds.push(id);
     noteBrowser(browser.id);
+    // The tab is open and the session's own, also where its page didn't come: a second try needs no second tab.
+    if (failed) throw Object.assign(new Error(`${failed.message} The tab is open: \`await cua.getTab("${id}")\`.`), { code: failed.code });
     return tab;
   }
 

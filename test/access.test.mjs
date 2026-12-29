@@ -1261,3 +1261,14 @@ test("the last fifty picture maps are session-local and a changed old display le
   assert.match((await screenPicture(mcp)).text, /locked on display 0/);
   assert.equal(mcp.events("screen").length, 1);
 }));
+
+test("a tab whose first page doesn't come is still the session's own", () => {
+  const page = { info: () => ({ url: "about:blank", title: "" }), async goto() { throw new Error("The page could not be reached."); }, async close() {} };
+  return using({ person: () => "session", openBrowser: async () => ({ tabs: { new: async () => page, list: async () => [] } }) }, async (mcp) => {
+    const opened = await mcp.js("const browser = await cua.browsers.get('builtin'); await browser.tabs.new('https://nowhere.example/')");
+    assert.equal(opened.error, true);
+    const id = /could not be reached\. The tab is open: `await cua\.getTab\("(tab-\d+)"\)`/.exec(opened.text)?.[1];
+    assert.ok(id, opened.text);
+    assert.match((await mcp.js("nodeRepl.write((await cua.listTabs()).map((tab) => tab.id).join())")).text, new RegExp(id + "$"));
+  });
+});

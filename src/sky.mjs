@@ -489,7 +489,7 @@ export class Sky {
     const point = accessibilityOnly ? { screenX: 0, screenY: 0, windowRef: app.windowRef } : this.#point(app, args, true);
     const target = this.#observation(app, point.windowRef, look,
       ["click", point.x, point.y, args.element_index, button, count, args.key, args.duration]);
-    const seen = await this.#unlessPerson(() => this.backend.click({
+    const seen = await this.#onElement(node, () => this.backend.click({
       app,
       windowRef: point.windowRef,
       x: point.screenX,
@@ -591,7 +591,7 @@ export class Sky {
         { actions: available },
       );
     }
-    await this.#unlessPerson(() => this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted }));
+    await this.#onElement(node, () => this.backend.secondary({ app, elementIndex: driverIndex(node), action: wanted }));
     this.#markAction(app.id);
   }
 
@@ -626,7 +626,7 @@ export class Sky {
       ? (node?.bounds?.height || app.window?.height || 400)
       : (node?.bounds?.width || app.window?.width || 400);
     const clicks = Math.max(1, Math.round((pages * span) / 100));
-    await this.#unlessPerson(() => this.backend.scroll({
+    await this.#onElement(node, () => this.backend.scroll({
       app,
       windowRef: point.windowRef,
       x: point.screenX,
@@ -648,7 +648,7 @@ export class Sky {
     if (!["text", "cursor_before", "cursor_after"].includes(selectionType)) {
       throw new SkyError("invalid_argument", "selection_type must be text, cursor_before, or cursor_after");
     }
-    const selected = await this.#unlessPerson(() => this.backend.selectText({
+    const selected = await this.#onElement(node, () => this.backend.selectText({
       app,
       elementIndex: driverIndex(node),
       text,
@@ -666,7 +666,7 @@ export class Sky {
     await this.#guard("set_value", args);
     const node = this.#node(app, required(args.element_index, "element_index"));
     if (args.value == null) throw new SkyError("missing_argument", "value is required");
-    const done = await this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys }));
+    const done = await numbered(node, this.#typing((keys) => this.backend.setValue({ app, elementIndex: driverIndex(node), value: String(args.value), keys })));
     this.#markAction(app.id);
     return madeOf(done);
   }
@@ -937,6 +937,10 @@ export class Sky {
         release();
       }
     }
+  }
+
+  #onElement(node, send) {
+    return numbered(node, this.#unlessPerson(send));
   }
 
   // The person at the keyboard comes first: a driver refuses an act (`person_active`, with nothing sent) while they are
@@ -1285,6 +1289,18 @@ function usedAt(value) {
 
 function driverIndex(node) {
   return node.driverIndex ?? node.index;
+}
+
+/** A driver counts the elements in its own way. What it says of one is told with the number its caller has. */
+async function numbered(node, act) {
+  try {
+    return await act;
+  } catch (error) {
+    if (node && error instanceof SkyError) {
+      error.message = error.message.replace(/\b(element_index|Element) (\d+)\b/g, (said, word, number) => (Number(number) === driverIndex(node) ? `${word} ${node.index}` : said));
+    }
+    throw error;
+  }
 }
 
 export async function createSky(options = {}) {

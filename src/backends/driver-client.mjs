@@ -94,7 +94,7 @@ export class DriverClient {
     });
     this.child.on("exit", (code) => {
       for (const pending of this.#leftBy(child)) {
-        pending.reject(new SkyError("driver_exited", `Driver exited (${code}): ${this.stderr}`));
+        pending.reject(new SkyError("driver_exited", ACTS.has(pending.cmd) ? unfinished("OpenSky's driver ended before it answered.") : `Driver exited (${code}): ${this.stderr}`));
       }
       if (this.child !== child) return;
       this.child = null;
@@ -130,7 +130,7 @@ export class DriverClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         stopTimedOut(this, input, cmd, id);
-        reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
+        reject(timedOut(cmd));
       }, timeoutMs);
       this.pending.set(id, {
         child: this.child,
@@ -176,6 +176,10 @@ function signSaid(client, message) {
 function noSign(client) { client.signed = null; client.sign = null; }
 
 const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input", "locked_menu", "locked_app_state"]);
+
+// The app may have taken all of an act without an answer, or a part of a long text.
+const unfinished = (why) => `${why} The action may have happened, or a part of it. Look again before retrying.`;
+const timedOut = (cmd) => new SkyError("driver_timeout", ACTS.has(cmd) ? unfinished("The app didn't answer in time.") : `Timed out waiting for ${cmd}`);
 
 // The driver's deadline can precede the script's. Stop on the same connection
 // without waiting for a second deadline or sending an old id to a new helper.
@@ -398,7 +402,7 @@ export class SocketClient {
         const timer = setTimeout(() => {
           socket.pendingOwn.delete(id);
           stopTimedOut(this, socket, cmd, id);
-          reject(new SkyError("driver_timeout", `Timed out waiting for ${cmd}`));
+          reject(timedOut(cmd));
         }, timeoutMs);
         socket.pendingOwn.set(id, {
           cmd,
@@ -437,7 +441,7 @@ export class SocketClient {
       // A sign is never shown again by itself: whose the screen is may have changed meanwhile, and nobody would take it away.
       if (cmd === "pointer" || (cmd === "pill" && params.owner)) throw error;
       // The helper may have acted before its reply was lost.
-      if (ACTS.has(cmd)) throw new SkyError("driver_dropped", "The helper disconnected. The action may have happened. Look again before retrying.");
+      if (ACTS.has(cmd)) throw new SkyError("driver_dropped", unfinished("The helper disconnected."));
       return this.attempt(cmd, params, timeoutMs);
     }
   }

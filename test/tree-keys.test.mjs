@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { SkyError } from "../src/errors.mjs";
 import { normalizeKeySpec, splitCombo, toMacCombo, toXdotoolCombo } from "../src/keys.mjs";
 import { producedCharacter } from "../src/layout-keys.mjs";
@@ -774,4 +775,17 @@ test("a page too long for the list gives up its own lines: the browser's tabs, a
   assert.equal(Number(cut[2]), text.split("\n").filter((line) => /^\s*\d+ /.test(line)).length + Number(cut[1]));
   const screen = formatTree({ appName: "Browser", windowTitle: "Page", nodes }, { screen: true });
   assert.match(screen, /cua\.screen\.getState\(\{offset:\d+\}\)/);
+});
+
+test("what a driver says of an element is told with the number the caller has", async () => {
+  const backend = createMemoryBackend();
+  const sky = new Sky(backend);
+  await sky.get_app_state({ app: "Notes" });
+  const { nodes } = backend.snapshot("Notes");
+  // Another button comes in before Save: its number stays 2, and the driver counts it as 3.
+  backend.configure("Notes", { nodes: [nodes[0], nodes[1], { ...nodes[2], name: "Delete" }, nodes[2]] });
+  await sky.get_app_state({ app: "Notes" });
+  await assert.rejects(sky.set_value({ app: "Notes", element_index: 2, value: "x" }), { message: "Element 2 is not editable" });
+  backend.click = async ({ elementIndex }) => { throw new SkyError("element_not_found", `No element_index ${elementIndex}`); };
+  await assert.rejects(sky.click({ app: "Notes", element_index: 2 }), { message: "No element_index 2" });
 });

@@ -57,6 +57,8 @@ const DIRECTIONS = new Map([
 ]);
 
 const PERSON_WAIT_MS = 400;
+/** How long an app has to take a paste that was sent to it as keys, before the clipboard is the person's again. */
+const PASTE_READ_MS = 300;
 const PERSON_WAIT_TURNS = 8;
 const BACKGROUND_WAIT_MS = 15_000;
 
@@ -557,6 +559,7 @@ export class Sky {
     await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
       done = await this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys }));
+      return done;
     }));
     this.#markAction(app.id);
     return madeOf(done);
@@ -570,7 +573,9 @@ export class Sky {
     try {
       await this.backend.clipboardSet(clipboardPayload(text, format), { initial: true });
       this.refuseStopped();
-      await paste();
+      const done = await paste();
+      // A key press is over before the app has read the clipboard: put back at once, a slow app would paste what the person had copied.
+      if (done?.how === "foreground") await this.sleep(PASTE_READ_MS);
     } finally {
       await this.backend.clipboardSet(saved);
       this.clipboardDirty = null;
@@ -916,8 +921,10 @@ export class Sky {
       act.checkView?.();
       act.checkList?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
-      return this.#withClipboard(act.text, act.format, () =>
-        this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0 })));
+      return this.#withClipboard(act.text, act.format, async () => {
+        await this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0 }));
+        return { how: "foreground" };
+      });
     };
     await this.#unlessPerson(send);
     this.screenTree = null;

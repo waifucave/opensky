@@ -1331,3 +1331,23 @@ test("a call on a tab that names no place or no text says so, and the forms that
     assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["click", { element_index: 3 }], ["click", { element_index: 5 }], ["type", "hi"], ["press", "Enter"], ["wait", { ms: 20 }], ["scroll", { deltaY: 50 }]]);
   });
 });
+
+test("a paste sent as keys leaves the app time to read it before the person's clipboard comes back; one the app took itself doesn't wait", async () => {
+  const run = async (act, how) => {
+    const backend = createMemoryBackend();
+    backend.configure("Notes", { isRunning: true });
+    backend.screen.front = "Notes";
+    const steps = [];
+    const { clipboardSet, pressKey, screenInput } = backend;
+    backend.clipboardSet = async (data) => { steps.push(data.text); return clipboardSet(data); };
+    backend.pressKey = async (args) => { steps.push("key"); await pressKey(args); return { how }; };
+    backend.screenInput = async (input) => { steps.push("key"); return screenInput(input); };
+    const sky = new Sky(backend, { sleep: async (ms) => { steps.push(ms); } });
+    await act(sky);
+    return steps;
+  };
+  const attached = (sky) => sky.paste({ app: "Notes", text: "hi", format: "text" });
+  assert.deepEqual(await run(attached, "foreground"), ["hi", "key", 300, "original-clipboard"]);
+  assert.deepEqual(await run(attached, "background"), ["hi", "key", "original-clipboard"]);
+  assert.deepEqual(await run(async (sky) => sky.screen_input(await sky.screenAct("paste", { text: "hi", format: "text" })), undefined), ["hi", "key", 300, "original-clipboard"]);
+});

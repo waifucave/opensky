@@ -4420,6 +4420,20 @@ func setValue(_ message: [String: Any], _ tree: ActionTree) throws {
     try fail("not_editable", "Element value did not change")
 }
 
+/// Where a text stands in a field's text. Accessibility counts UTF-16 units, so an emoji before it is two places and not one.
+func textPlaces(_ haystack: String, _ needle: String, _ prefix: String?, _ suffix: String?) -> [NSRange] {
+    var places: [NSRange] = []
+    var search = haystack.startIndex
+    while search <= haystack.endIndex, let range = haystack.range(of: needle, range: search..<haystack.endIndex) {
+        if prefix.map({ haystack[..<range.lowerBound].hasSuffix($0) }) ?? true, suffix.map({ haystack[range.upperBound...].hasPrefix($0) }) ?? true {
+            places.append(NSRange(range, in: haystack))
+        }
+        if needle.isEmpty { break }
+        search = haystack.index(after: range.lowerBound)
+    }
+    return places
+}
+
 func selectText(_ message: [String: Any], _ tree: ActionTree) throws -> [String: Any] {
     clearRecentCaret()
     let element = try elementAt(tree, Int(number(message["elementIndex"]) ?? -1))
@@ -4428,26 +4442,13 @@ func selectText(_ message: [String: Any], _ tree: ActionTree) throws -> [String:
     let suffix = text(message["suffix"])
     let mode = text(message["selectionType"]) ?? "text"
     let haystack = axCopy(element, AX.value) as? String ?? ""
-    var matches: [Int] = []
-    var search = haystack.startIndex
-    while search <= haystack.endIndex {
-        guard let range = haystack.range(of: needle, range: search..<haystack.endIndex) else { break }
-        let before = haystack[..<range.lowerBound]
-        let after = haystack[range.upperBound...]
-        let prefixOk = prefix == nil || before.hasSuffix(prefix!)
-        let suffixOk = suffix == nil || after.hasPrefix(suffix!)
-        if prefixOk && suffixOk {
-            matches.append(haystack.distance(from: haystack.startIndex, to: range.lowerBound))
-        }
-        search = haystack.index(after: range.lowerBound)
-        if needle.isEmpty { break }
-    }
+    let matches = textPlaces(haystack, needle, prefix, suffix)
     if matches.isEmpty { try fail("text_not_found", "No match for \(needle)") }
     if matches.count > 1 { try fail("ambiguous_match", "More than one match for \(needle)") }
-    let start = matches[0]
-    let end = mode == "cursor_before" ? start : start + needle.utf16.count
+    let start = matches[0].location
+    let end = mode == "cursor_before" ? start : NSMaxRange(matches[0])
     let caret = mode == "cursor_before" ? start : end
-    var range = CFRange(location: mode == "text" ? start : caret, length: mode == "text" ? needle.utf16.count : 0)
+    var range = CFRange(location: mode == "text" ? start : caret, length: mode == "text" ? matches[0].length : 0)
     if let value = AXValueCreate(.cfRange, &range) {
         let error = AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, value)
         if error != .success { try fail("select_failed", "Could not set the selection (\(error.rawValue))") }
@@ -5545,6 +5546,9 @@ func runSelfTest() -> Bool {
         changed[field] = field == "sheet" ? "another" as Any : 42 as Any
         check("a changed window refuses input: " + field, (try? aimedInput(requested, changed)) == nil)
     }
+    check("a text is found at its place behind emoji and a line's end", textPlaces("\u{1F338}\u{1F338} \r\nhello \u{1F1EF}\u{1F1F5} world", "world", nil, nil) == [NSRange(location: 18, length: 5)])
+    check("the text around it picks one of several places", textPlaces("a b a b", "b", "a b a ", nil) == [NSRange(location: 6, length: 1)]
+        && textPlaces("a b a b", "b", nil, " a") == [NSRange(location: 2, length: 1)] && textPlaces("a b a b", "b", nil, nil).count == 2 && textPlaces("a b", "c", nil, nil).isEmpty)
     let crop = SCStreamConfiguration()
     let secondary: [String: Any] = ["x": -1440, "y": -100, "width": 1440, "height": 900,
         "area": ["x": 51, "y": 17, "width": 300, "height": 200], "output": ["width": 600, "height": 400]]

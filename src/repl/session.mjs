@@ -257,16 +257,17 @@ export async function createReplSession(sky, options = {}) {
       calls.run(cell, () => options.resources ? options.resources.dispatch(sky, msg.name, msg.args, run) : run()).then(
         (value) => {
           try {
-            // The script gets the pixels in value.value. For automatic output
-            // it only needs to tell us where to put our original in the answer.
-            if (own === cell && !own.stopped && (msg.name === "app" || msg.name === "screen")) {
-              for (const item of value.emits ?? []) {
-                if (item.type !== "image") continue;
-                const pictures = own.pictures ??= new Map();
-                item.hostImage = pictures.size;
-                pictures.set(item.hostImage, item.bytes);
-                delete item.bytes;
-              }
+            // Return values still reach the script. Automatic output only
+            // needs a place in the ordered answer, even when the script throws.
+            if (own === cell && !own.stopped && value.emits?.length &&
+                (msg.name === "app" || msg.name === "screen" || msg.name === "getApp")) {
+              const parts = own.parts ??= new Map();
+              value.emits = value.emits.map((item, index) => {
+                const hostPart = msg.id + ":" + index;
+                parts.set(hostPart, item.type === "image" ? item.bytes : item.text);
+                return { type: item.type, mimeType: item.mimeType, hostPart };
+              });
+              if (msg.name === "getApp") value.value = { appId: value.value.appId };
             }
             answer({ op: "host-result", id: msg.id, ok: true, value });
           } catch {
@@ -291,15 +292,15 @@ export async function createReplSession(sky, options = {}) {
     if (msg.op === "result" || msg.op === "reset-done") {
       const item = pending.get(msg.id);
       if (!item) return;
-      if (cell?.pictures) {
-        for (const parts of [msg.images, msg.output]) {
+      if (cell?.parts) {
+        for (const parts of [msg.images, msg.emits, msg.output]) {
           for (const part of parts ?? []) {
-            if (part.type !== "image" || part.hostImage == null) continue;
-            part.bytes = cell.pictures.get(part.hostImage);
-            delete part.hostImage;
+            if (part.hostPart == null) continue;
+            part[part.type === "image" ? "bytes" : "text"] = cell.parts.get(part.hostPart);
+            delete part.hostPart;
           }
         }
-        cell.pictures.clear();
+        cell.parts.clear();
       }
       pending.delete(msg.id);
       item.resolve(msg);

@@ -139,11 +139,12 @@ function pushEmits(emits) {
   for (const item of emits ?? []) {
     if (item?.type === "image") {
       const image = { type: "image", mimeType: item.mimeType ?? "image/jpeg",
-        ...(item.hostImage == null ? { bytes: item.bytes } : { hostImage: item.hostImage }) };
+        ...(item.hostPart == null ? { bytes: item.bytes } : { hostPart: item.hostPart }) };
       state.images.push(image);
       state.output.push(image);
-    } else if (item?.text != null) {
-      const entry = { type: "text", text: String(item.text), kind: "emit" };
+    } else if (item?.text != null || item?.hostPart != null) {
+      const entry = { type: "text", kind: "emit",
+        ...(item.hostPart == null ? { text: String(item.text) } : { hostPart: item.hostPart }) };
       state.emits.push(entry);
       state.output.push(entry);
     }

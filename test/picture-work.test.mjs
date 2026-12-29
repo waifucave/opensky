@@ -6,6 +6,31 @@ import { createReplSession } from "../src/repl/session.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { Sky } from "../src/sky.mjs";
 
+test("the worker keeps the place of automatic lists without sending the text back", async () => {
+  const worker = new Worker(new URL("../src/repl/kernel-worker.mjs", import.meta.url), {
+    execArgv: ["--experimental-vm-modules", "--disable-warning=ExperimentalWarning"],
+  });
+  try {
+    const next = async (reply) => {
+      const receive = once(worker, "message");
+      worker.postMessage(reply);
+      return (await receive)[0];
+    };
+    await next({ op: "init", host: "moss" });
+    const text = "x".repeat(15000);
+    let request = await next({ op: "eval", id: 1, code: 'const a = await cua.getApp("Notes"); nodeRepl.write((await a.getAXState()).length); await cua.screen.getState()' });
+    for (const name of ["getApp", "app", "screen"]) {
+      assert.equal(request.name, name);
+      request = await next({ op: "host-result", id: request.id, ok: true, value: {
+        value: name === "getApp" ? { appId: "Notes" } : text, emits: [{ type: "text", hostPart: request.id }],
+      } });
+    }
+    assert.equal(request.text, "15000");
+    assert.equal(request.emits.length, 3);
+    assert.equal(request.emits.reduce((n, item) => n + (item.text?.length ?? 0), 0), 0);
+  } finally { await worker.terminate(); }
+});
+
 test("automatic pictures send no pixels back to the host that supplied them", async () => {
   const worker = new Worker(new URL("../src/repl/kernel-worker.mjs", import.meta.url), {
     execArgv: ["--experimental-vm-modules", "--disable-warning=ExperimentalWarning"],
@@ -23,12 +48,12 @@ test("automatic pictures send no pixels back to the host that supplied them", as
     for (const name of ["app", "screen"]) {
       assert.equal(request.name, name);
       const image = { bytes: new Uint8Array(262144), mimeType: "image/png" };
-      request = await answer(request, image, [{ ...image, type: "image", hostImage: request.id }]);
+      request = await answer(request, image, [{ type: "image", hostPart: request.id }]);
     }
     assert.equal(request.isError, false);
     assert.equal(request.output.length, 2);
     assert.equal(request.output.reduce((n, item) => n + (item.bytes?.length ?? 0), 0), 0);
-    assert.equal(request.images.every((item) => Number.isInteger(item.hostImage)), true);
+    assert.equal(request.images.every((item) => Number.isInteger(item.hostPart)), true);
   } finally { await worker.terminate(); }
 });
 

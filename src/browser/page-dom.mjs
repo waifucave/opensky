@@ -224,7 +224,8 @@ export function focusedSecureField() {
   return isSecure(element) ? "secure" : "";
 }
 
-export function collectNodes(onlyIndex) {
+export function collectNodes(onlyIndex, from) {
+  if (arguments.length === 1 && Array.isArray(onlyIndex)) [onlyIndex, from] = onlyIndex;
   const isSecure = (element) => {
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
@@ -237,15 +238,46 @@ export function collectNodes(onlyIndex) {
     if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
     return Boolean(element.isContentEditable);
   };
-  // An act goes to a place in the window, so an element that is scrolled away is brought there first.
-  const placeOf = (element) => {
-    const rect = element.getBoundingClientRect();
+  // Where a click lands on this element: its middle, or the middle of one of its lines. What is scrolled away, in the window or in a part of the page, is
+  // brought into view first. An element without such a place is hidden, out of reach (`away`), or has something else over it (`covered`).
+  const reach = (element) => {
     const across = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
     const down = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
-    const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
-    if ((x >= 0 && y >= 0 && x < across && y < down) || !element.scrollIntoView) return rect;
-    element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    return element.getBoundingClientRect();
+    const topAt = (root, x, y) => (root.elementsFromPoint ? [...root.elementsFromPoint(x, y)] : [root.elementFromPoint(x, y)]).find((one) => one && one.tagName !== "WINTER-AGENT-OVERLAY") || null;
+    let cover = null;
+    const lands = ({ x, y }) => {
+      if (!document.elementFromPoint) return true;
+      let top = topAt(document, x, y);
+      for (let depth = 0; top && top.shadowRoot && top.shadowRoot.elementFromPoint && depth < 50; depth += 1) {
+        const inner = topAt(top.shadowRoot, x, y);
+        if (!inner || inner === top) break;
+        top = inner;
+      }
+      cover = top;
+      for (let one = top; one; one = one.assignedSlot || one.parentElement || (one.getRootNode && one.getRootNode().host)) {
+        // (A click on a field's own label is one on the field.)
+        if (one === element || (one.tagName === "LABEL" && one.control === element)) return true;
+      }
+      return false;
+    };
+    if (typeof getComputedStyle === "function" && getComputedStyle(element).visibility === "hidden") return { hidden: true };
+    for (const brought of [false, true]) {
+      if (brought) {
+        if (!element.scrollIntoView) break;
+        element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      }
+      cover = null;
+      const rect = element.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0)) return { hidden: true };
+      const lines = element.getClientRects ? [...element.getClientRects()].slice(0, 8) : [];
+      for (const box of [rect, ...lines]) {
+        const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        if (box.width > 0 && box.height > 0 && at.x >= 0 && at.y >= 0 && at.x < across && at.y < down && lands(at)) return at;
+      }
+    }
+    if (!cover) return { away: true };
+    const said = String((cover.getAttribute && cover.getAttribute("aria-label")) || cover.innerText || "").trim().replace(/\s+/g, " ").slice(0, 60);
+    return { covered: `${cover.tagName.toLowerCase()}${said ? ` ${JSON.stringify(said)}` : ""}` };
   };
   const root = document.body || document.documentElement;
   const found = [];
@@ -296,6 +328,24 @@ export function collectNodes(onlyIndex) {
     if (interactive(element)) return 4;
     return 3;
   };
+  // What a snapshot says an element is.
+  const factsOf = (element) => {
+    const role = element.getAttribute("role") || "";
+    const label = (element.getAttribute("aria-label") || element.getAttribute("alt") || "").trim();
+    const textTag = element.tagName === "P" || /^H[1-6]$/.test(element.tagName) || element.tagName === "LI" || element.tagName === "BLOCKQUOTE" || element.tagName === "FIGCAPTION" || element.tagName === "TD" || element.tagName === "TH" || role === "heading" || role === "paragraph";
+    const raw = textTag || !element.childElementCount
+      ? String(element.innerText || element.textContent || "")
+      : "";
+    const said = (words) => words.trim().replace(/\s+/g, " ").slice(0, 160);
+    return {
+      role: role || element.tagName.toLowerCase(),
+      name: said(isSecure(element) ? label : (label || raw)),
+      // What a person writes in it doesn't make it another element.
+      known: said(isSecure(element) || element.isContentEditable || element.tagName === "TEXTAREA" ? label : (label || raw)),
+      label,
+      textTag,
+    };
+  };
   const visit = (element, depth) => {
     if (!element || element.nodeType !== 1 || skipTag(element) || hidden(element)) return;
     const kids = [];
@@ -303,24 +353,20 @@ export function collectNodes(onlyIndex) {
       for (const child of element.shadowRoot.children) kids.push(child);
     }
     for (const child of element.children || []) kids.push(child);
-    const role = element.getAttribute("role") || "";
-    const label = (element.getAttribute("aria-label") || element.getAttribute("alt") || "").trim();
+    const { role, name, known, label, textTag } = factsOf(element);
     const wrapperTag = element.tagName === "DIV" || element.tagName === "SPAN" || element.tagName === "SECTION" || element.tagName === "MAIN" || element.tagName === "ARTICLE" || element.tagName === "NAV" || element.tagName === "HEADER" || element.tagName === "FOOTER" || element.tagName === "ASIDE";
     const isInteractive = interactive(element);
-    const textTag = element.tagName === "P" || /^H[1-6]$/.test(element.tagName) || element.tagName === "LI" || element.tagName === "BLOCKQUOTE" || element.tagName === "FIGCAPTION" || element.tagName === "TD" || element.tagName === "TH" || role === "heading" || role === "paragraph";
-    const wrapper = wrapperTag && !label && !role && !isInteractive && !textTag;
+    const wrapper = wrapperTag && !label && !element.getAttribute("role") && !isInteractive && !textTag;
     if (!wrapper) {
       const rect = element.getBoundingClientRect();
-      const raw = textTag || !element.childElementCount
-        ? String(element.innerText || element.textContent || "")
-        : "";
       found.push({
         element,
         depth,
         order: order++,
         rect,
-        role: role || element.tagName.toLowerCase(),
-        name: (isSecure(element) ? label : (label || raw)).trim().replace(/\s+/g, " ").slice(0, 160),
+        role,
+        name,
+        known,
         interactive: isInteractive,
         // The sort compares each row many times. Its ancestors are fixed for this synchronous walk.
         section: zone(element),
@@ -329,29 +375,44 @@ export function collectNodes(onlyIndex) {
     }
     for (const child of kids) visit(child, wrapper ? depth : depth + 1);
   };
-  const describe = (item, index) => ({
-    index,
-    role: item.role,
-    name: item.name,
-    tag: item.element.tagName,
-    inputType: String(item.element.type || "").toLowerCase(),
-    secure: isSecure(item.element),
-    picker: item.element.tagName === "SELECT" || (item.element.tagName === "INPUT" && ["date", "time", "datetime-local", "month", "week", "color", "file"].includes(String(item.element.type || "").toLowerCase())),
-    depth: item.depth,
-    bounds: {
-      x: Math.round(item.rect.x),
-      y: Math.round(item.rect.y),
-      width: Math.round(item.rect.width),
-      height: Math.round(item.rect.height),
-    },
-  });
-  // A number belongs to the element the last snapshot of this document gave it to, whatever came, went or was scrolled since. (MOSS's browser
-  // and the extension run this in a world of their own, which the page can't see; the Playwright one in the page's.)
-  if (onlyIndex !== undefined) {
-    const item = Number.isInteger(onlyIndex) ? globalThis.openskyNumbered?.[onlyIndex] : undefined;
+  const describe = (item, index) => {
+    const { element } = item;
+    // A label stands for its field.
+    const field = element.tagName === "LABEL" ? element.control : element;
+    const type = String(element.type || "").toLowerCase();
+    return {
+      index,
+      role: item.role,
+      name: item.name,
+      tag: element.tagName,
+      inputType: type,
+      secure: isSecure(field || element),
+      picker: element.tagName === "SELECT" || (element.tagName === "INPUT" && ["date", "time", "datetime-local", "month", "week", "color", "file"].includes(type)),
+      takesText: Boolean(field) && !field.disabled && !field.readOnly && (field.tagName === "TEXTAREA" || Boolean(field.isContentEditable)
+        || (field.tagName === "INPUT" && ["", "text", "search", "email", "url", "tel", "number", "password"].includes(String(field.type || "").toLowerCase()))),
+      depth: item.depth,
+      bounds: {
+        x: Math.round(item.rect.x),
+        y: Math.round(item.rect.y),
+        width: Math.round(item.rect.width),
+        height: Math.round(item.rect.height),
+      },
+    };
+  };
+  // A number means the element a snapshot first gave it to, for as long as the page lives, whatever came, went or was scrolled since. An element that says
+  // something else now, as when a page uses it again for another row, gets a new one. `from` is where the numbers of a new page of the same tab begin, so that
+  // one from another page means nothing here. (MOSS's browser and the extension run this in a world of their own, which the page can't see; the Playwright
+  // one in the page's.)
+  const list = globalThis.openskyNumbered ?? (globalThis.openskyNumbered = { next: 0, items: new Map(), numbers: new WeakMap() });
+  if (onlyIndex != null) {
+    const item = Number.isInteger(onlyIndex) ? list.items.get(onlyIndex) : undefined;
     if (!item || item.element.isConnected === false) return [];
-    return [describe({ ...item, rect: placeOf(item.element) }, onlyIndex)];
+    const now = factsOf(item.element);
+    if (now.role !== item.role || now.known !== item.known) return [{ index: onlyIndex, changed: `${now.role} ${JSON.stringify(now.name)}`, was: `${item.role} ${JSON.stringify(item.name)}` }];
+    const at = reach(item.element);
+    return [{ ...describe({ ...item, name: now.name, rect: item.element.getBoundingClientRect() }, onlyIndex), at }];
   }
+  list.next = Math.max(list.next, Number.isInteger(from) ? from : 0);
   if (root) visit(root, 0);
   const viewW = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
   const viewH = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
@@ -373,8 +434,17 @@ export function collectNodes(onlyIndex) {
     kept.pop();
     kept.unshift(missingHeading);
   }
-  globalThis.openskyNumbered = kept;
-  return kept.map(describe);
+  for (const [index, item] of list.items) if (item.element.isConnected === false) list.items.delete(index);
+  return kept.map((item) => {
+    const had = list.numbers.get(item.element);
+    const same = had && had.role === item.role && had.known === item.known;
+    if (had && !same) list.items.delete(had.index);
+    const index = same ? had.index : list.next++;
+    const record = { index, element: item.element, role: item.role, name: item.name, known: item.known, depth: item.depth };
+    list.numbers.set(item.element, record);
+    list.items.set(index, record);
+    return describe(item, index);
+  });
 }
 
 export function paragraphMentions(nodes, subject) {
@@ -540,20 +610,48 @@ export function selectorPoint(selector) {
   }
   if (!element) element = pierce(selector);
   if (!element || isOverlay(element)) return null;
-  // An act goes to a place in the window, so an element that is scrolled away is brought there first.
-  const placeOf = (element) => {
-    const rect = element.getBoundingClientRect();
+  // Where a click lands on this element: its middle, or the middle of one of its lines. What is scrolled away, in the window or in a part of the page, is
+  // brought into view first. An element without such a place is hidden, out of reach (`away`), or has something else over it (`covered`).
+  const reach = (element) => {
     const across = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
     const down = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
-    const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
-    if ((x >= 0 && y >= 0 && x < across && y < down) || !element.scrollIntoView) return rect;
-    element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    return element.getBoundingClientRect();
+    const topAt = (root, x, y) => (root.elementsFromPoint ? [...root.elementsFromPoint(x, y)] : [root.elementFromPoint(x, y)]).find((one) => one && one.tagName !== "WINTER-AGENT-OVERLAY") || null;
+    let cover = null;
+    const lands = ({ x, y }) => {
+      if (!document.elementFromPoint) return true;
+      let top = topAt(document, x, y);
+      for (let depth = 0; top && top.shadowRoot && top.shadowRoot.elementFromPoint && depth < 50; depth += 1) {
+        const inner = topAt(top.shadowRoot, x, y);
+        if (!inner || inner === top) break;
+        top = inner;
+      }
+      cover = top;
+      for (let one = top; one; one = one.assignedSlot || one.parentElement || (one.getRootNode && one.getRootNode().host)) {
+        // (A click on a field's own label is one on the field.)
+        if (one === element || (one.tagName === "LABEL" && one.control === element)) return true;
+      }
+      return false;
+    };
+    if (typeof getComputedStyle === "function" && getComputedStyle(element).visibility === "hidden") return { hidden: true };
+    for (const brought of [false, true]) {
+      if (brought) {
+        if (!element.scrollIntoView) break;
+        element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      }
+      cover = null;
+      const rect = element.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0)) return { hidden: true };
+      const lines = element.getClientRects ? [...element.getClientRects()].slice(0, 8) : [];
+      for (const box of [rect, ...lines]) {
+        const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        if (box.width > 0 && box.height > 0 && at.x >= 0 && at.y >= 0 && at.x < across && at.y < down && lands(at)) return at;
+      }
+    }
+    if (!cover) return { away: true };
+    const said = String((cover.getAttribute && cover.getAttribute("aria-label")) || cover.innerText || "").trim().replace(/\s+/g, " ").slice(0, 60);
+    return { covered: `${cover.tagName.toLowerCase()}${said ? ` ${JSON.stringify(said)}` : ""}` };
   };
-  const rect = placeOf(element);
-  // What is hidden has no place: its middle would be the corner of the page.
-  if (!(rect.width > 0 && rect.height > 0)) return { hidden: true };
-  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  return reach(element);
 }
 
 export function serializeDocument() {

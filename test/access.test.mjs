@@ -1328,7 +1328,7 @@ test("a call on a tab that names no place or no text says so, and the forms that
     assert.deepEqual(calls, []);
     const done = await mcp.js("await tab.click(3); await tab.typeText(5, 'hi'); await tab.pressKey(null, 'Enter'); await tab.wait(20); await tab.scroll({ deltaY: 50 })");
     assert.equal(done.error, false, done.text);
-    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["click", { element_index: 3 }], ["click", { element_index: 5 }], ["type", "hi"], ["press", "Enter"], ["wait", { ms: 20 }], ["scroll", { deltaY: 50 }]]);
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["click", { element_index: 3 }], ["click", { element_index: 5, typing: true }], ["type", "hi"], ["press", "Enter"], ["wait", { ms: 20 }], ["scroll", { deltaY: 50 }]]);
   });
 });
 

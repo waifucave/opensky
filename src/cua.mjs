@@ -831,7 +831,7 @@ export function createDispatch(sky, hooks = {}) {
     if (!page) throw new Error("This tab has no page behind it; open a tab with browser.tabs.new(url) first.");
     checkTabCall(method, payload);
     // These two name their field first, by its number, and click it as app.typeText does; without one they go where the focus is.
-    if ((method === "paste" || method === "typeText") && payload.elementIndex != null) await page.click({ element_index: payload.elementIndex });
+    if ((method === "paste" || method === "typeText") && payload.elementIndex != null) await page.click({ element_index: payload.elementIndex, typing: true });
     if (method === "goto") {
       if (typeof page.goto !== "function") throw new Error("This tab cannot navigate; goto(url) is not available on it.");
       const landed = await page.goto(payload.url);

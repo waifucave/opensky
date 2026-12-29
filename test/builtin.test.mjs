@@ -50,7 +50,7 @@ function fakeBroker(socket) {
         if (expression.includes("setFieldBySelector") || expression.includes("setFieldAtPoint")) value = setterVerdict;
         else if (expression.includes("fieldFactsBySelector")) value = pickerFacts ? { secure: false, select: false, file: false, picker: true, editable: false } : { secure: false, select: false, file: false, picker: false, editable: false };
         else if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
-        else if (expression.includes("visit")) value = [{ index: 0, role: "link", name: "Go", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }];
+        else if (expression.includes("visit")) value = [{ index: 0, role: "link", name: "Go", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 }, at: { x: 5, y: 5 } }];
         else if (expression.includes("serialize")) value = "<html>ok</html>";
         else if (expression.includes("Boolean(")) value = true;
         else if (expression.includes("querySelector")) value = { x: 5, y: 6 };
@@ -165,7 +165,7 @@ test("each numbered click uses one live lookup for the check and the coordinates
       if (method === "create") return { tab: 1 };
       if (method === "eval") {
         reads++;
-        return { value: [{ index: 3, inputType: kind, picker: kind === "date", bounds: { x: reads * 10, y: 0, width: 4, height: 6 } }] };
+        return { value: [{ index: 3, inputType: kind, picker: kind === "date", bounds: { x: reads * 10, y: 0, width: 4, height: 6 }, at: { x: reads * 10 + 2, y: 3 } }] };
       }
       if (args.params.type === "mouseMoved") moves.push([args.params.x, args.params.y]);
       return {};

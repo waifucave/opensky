@@ -4,7 +4,7 @@ import path from "node:path";
 import { checkBrowserStep, refuseStopped } from "../call-context.mjs";
 import { SkyError } from "../errors.mjs";
 import { assertPageUrl } from "./cdp-policy.mjs";
-import { FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, NO_FOCUS_MESSAGE, placeOfNode, PICKER_MESSAGE, SECURE_FIELD_MESSAGE, pressChord } from "./extension-session.mjs";
+import { FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, NO_FOCUS_MESSAGE, checkNode, placeOf, placeOfNode, PICKER_MESSAGE, SECURE_FIELD_MESSAGE, pressChord } from "./extension-session.mjs";
 import { collectNodes, fieldFactsBySelector, focusedSecureField, selectorPoint, serializeDocument, setFieldAtPoint, setFieldBySelector } from "./page-dom.mjs";
 import { isPipePath } from "./paths.mjs";
 
@@ -341,9 +341,7 @@ class BuiltinTab {
     if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
       const node = (await this.#nodes(index)).find((item) => item.index === index);
-      if (node?.inputType === "file") throw new SkyError("not_allowed", FILE_CHOOSER_MESSAGE);
-      if (node?.picker) throw new SkyError("not_allowed", PICKER_MESSAGE);
-      return node;
+      return checkNode(node, index, target.typing === true);
     }
   }
 
@@ -418,13 +416,14 @@ class BuiltinTab {
   async #selectorPoint(selector) {
     const point = await this.#eval(`(${selectorPoint.toString()})(${JSON.stringify(selector)})`);
     if (!point) throw new SkyError("element_not_found", `No element matches ${selector}`);
-    if (point.hidden) throw new SkyError("element_not_in_view", `The first element that matches ${selector} is hidden on the page now, so nothing was clicked.`);
-    return point;
+    return placeOf(point, `The first element that matches ${selector}`);
   }
 
   async #nodes(index) {
     if (index !== undefined && !Number.isInteger(index)) return [];
-    return await this.#eval(`(${collectNodes.toString()})(${index ?? ""})`) ?? [];
+    const nodes = await this.#eval(`(${collectNodes.toString()})(${index ?? null},${this.nextNumber ?? 0})`) ?? [];
+    for (const node of nodes) this.nextNumber = Math.max(this.nextNumber ?? 0, node.index + 1);
+    return nodes;
   }
 
   async #refuseSecureFocus(typing = false) {

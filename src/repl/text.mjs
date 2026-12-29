@@ -125,13 +125,13 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 - \`app.paste(text, { format })\` uses the clipboard and puts it back. The format is required: "text", "md" or "html". If it says it may not have pasted, look.
 - \`app.setValue(element, value)\` writes a field directly.
 - \`app.selectText(element, text)\` selects text in a field. \`prefix\` and \`suffix\` pick among several matches; \`selectionType\` "cursor_before" or "cursor_after" places the caret instead.
-- \`app.pressKey("Return")\` or a chord like "super+c" (super is Command). A lone modifier is refused.
+- \`app.pressKey("Return")\` or a chord like "super+c" (super is Command). No lone modifier.
 - \`app.performSecondaryAction(element, name)\` runs an extra action the element lists, like "show menu".
 
 ### Working rules
 @@READ@@
 - Prefer element numbers; use a point, from a fresh picture, only for what the list lacks. A number means that one element; once it is gone the act is refused: read again.
-- A read after an action waits for loading; slow content may need another.
+- Slow content may need a second read.
 - @@REACH@@
 @@SCREEN@@@@BROWSER@@
 @@CLEANUP@@
@@ -150,7 +150,7 @@ const EXTENSION_LINE = ` If \`cua.browsers.list()\` includes \`extension\`, use 
 
 const mossBrowserSection = (extension) => `### Web pages
 - \`const browser = await cua.browsers.get("builtin")\` opens MOSS's browser. The person can watch or take over (calls refused until released).${extension ? EXTENSION_LINE : ""} \`cua.listTabs()\` lists yours.
-- \`const tab = await browser.tabs.new(url)\` prints the first snapshot. After acting, \`nodeRepl.write(await tab.snapshot())\` or just the relevant lines in the same call, after \`await tab.wait({ selector })\` if something will appear. Verify the result. A number means its element until that or its row is another; if refused, take a new snapshot or use a selector.
+- \`const tab = await browser.tabs.new(url)\` prints the first snapshot. After acting, \`nodeRepl.write(await tab.snapshot())\` or just the relevant lines in the same call, after \`await tab.wait({ selector })\` if something will appear. Verify the result. If a row changes, the press is refused. Check the current numbers in the refusal or take a new snapshot before acting.
 - \`tab.click({ selector })\`, a number or \`{x,y}\`. \`tab.type(text,{selector})\` also sets dates, times and colours; \`tab.typeText(n,text)\` needs a text field. \`tab.select({selector},option)\`, \`tab.press(key)\`, \`tab.scroll({deltaY})\`, \`tab.goto(url)\`, \`tab.url()\`, \`tab.title()\`, \`tab.content()\`, \`tab.close()\`. \`tab.screenshot()\` shows a picture.
 - Only the person fills password and payment fields. Values are omitted and typing refused. Other sign-in steps follow the rules below.`;
 

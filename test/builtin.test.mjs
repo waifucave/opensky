@@ -49,7 +49,7 @@ function fakeBroker(socket) {
         let value = null;
         if (expression.includes("setFieldBySelector") || expression.includes("setFieldAtPoint")) value = setterVerdict;
         else if (expression.includes("fieldFactsBySelector")) value = pickerFacts ? { secure: false, select: false, file: false, picker: true, editable: false } : { secure: false, select: false, file: false, picker: false, editable: false };
-        else if (expression.includes("activeElement")) value = secureFocus ? "secure" : "";
+        else if (expression.includes("activeElement") && !expression.includes("visit")) value = secureFocus ? "secure" : "";
         else if (expression.includes("visit")) value = [{ index: 0, role: "link", name: "Go", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 }, at: { x: 5, y: 5 } }];
         else if (expression.includes("serialize")) value = "<html>ok</html>";
         else if (expression.includes("Boolean(")) value = true;

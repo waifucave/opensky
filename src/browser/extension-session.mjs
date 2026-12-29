@@ -33,7 +33,12 @@ export function checkNode(node, index, typing = false) {
 
 /** Where a numbered element of the page is now. */
 export function placeOfNode(node, index) {
-  if (node?.changed) throw new SkyError("element_not_found", `Element ${index} was ${node.was} and is ${node.changed} now. Nothing was done; take a new snapshot and use its numbers, or name the element by a selector.`);
+  if (node?.changed) {
+    const next = node.current?.length ? "choose from the current controls below" : "take a new snapshot";
+    const why = node.reason ? " (" + node.reason + ")" : "";
+    const message = `Element ${index} was ${node.was} and is ${node.changed} now${why}, so nothing was done — ${next} or name the element by a selector.`;
+    throw new SkyError("element_not_found", [message, ...(node.current || [])].join("\n"));
+  }
   if (!node) throw new SkyError("element_not_found", `No element_index ${index} in the page's last snapshot, or it is gone since. Nothing was done; take a new snapshot and use its numbers.`);
   return placeOf(node.at, `Element ${index}`);
 }
@@ -566,7 +571,7 @@ class ExtensionTab {
   async #nodes(index) {
     if (index !== undefined && !Number.isInteger(index)) return [];
     const nodes = await this.#eval(`(${collectNodes.toString()})(${index ?? null},${this.nextNumber ?? 0})`) ?? [];
-    for (const node of nodes) this.nextNumber = Math.max(this.nextNumber ?? 0, node.index + 1);
+    for (const node of nodes) this.nextNumber = Math.max(this.nextNumber ?? 0, node.next ?? 0, node.index + 1);
     return nodes;
   }
 

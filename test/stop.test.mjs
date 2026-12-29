@@ -158,7 +158,7 @@ for (const [action, block, expected] of [
         const type = method === "eval" ? "lookup" : args.params.type;
         if (method === "cdp") sent.push(type + (args.params.key ? " " + args.params.key : ""));
         if (type === block && !resume) await new Promise((resolve) => { resume = resolve; });
-        if (method === "eval") return { value: [{ index: 1, name: "Run", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 } }] };
+        if (method === "eval") return { value: [{ index: 1, name: "Run", depth: 0, bounds: { x: 0, y: 0, width: 10, height: 10 }, at: { x: 5, y: 5 } }] };
         return {};
       },
     });

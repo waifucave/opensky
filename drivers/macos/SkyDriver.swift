@@ -4568,7 +4568,8 @@ func clipboardUnread(macOSAsks: Bool) -> String {
 }
 
 func macOSAsks(_ board: NSPasteboard) -> Bool {
-    if #available(macOS 15.4, *) { return board.accessBehavior == .ask || board.accessBehavior == .alwaysDeny }
+    // (Its default is to ask on the general clipboard, and to allow every other.)
+    if #available(macOS 15.4, *) { return board.accessBehavior == .ask || board.accessBehavior == .alwaysDeny || (board.accessBehavior == .default && board.name == .general) }
     return false
 }
 

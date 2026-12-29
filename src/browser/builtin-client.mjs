@@ -4,7 +4,7 @@ import path from "node:path";
 import { checkBrowserStep, refuseStopped } from "../call-context.mjs";
 import { SkyError } from "../errors.mjs";
 import { assertPageUrl } from "./cdp-policy.mjs";
-import { FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, PICKER_MESSAGE, SECURE_FIELD_MESSAGE, pressChord } from "./extension-session.mjs";
+import { FILE_CHOOSER_MESSAGE, FRAME_FOCUS_MESSAGE, NO_FOCUS_MESSAGE, placeOfNode, PICKER_MESSAGE, SECURE_FIELD_MESSAGE, pressChord } from "./extension-session.mjs";
 import { collectNodes, fieldFactsBySelector, focusedSecureField, selectorPoint, serializeDocument, setFieldAtPoint, setFieldBySelector } from "./page-dom.mjs";
 import { isPipePath } from "./paths.mjs";
 
@@ -290,8 +290,7 @@ class BuiltinTab {
       point = await this.#selectorPoint(target.selector);
       point = { ...point, button: target.button, clickCount: target.clickCount };
     } else if (target?.element_index != null) {
-      if (!node) throw new SkyError("element_not_found", `No element_index ${target.element_index}`);
-      point = { x: node.bounds.x + node.bounds.width / 2, y: node.bounds.y + node.bounds.height / 2, button: target.button, clickCount: target.clickCount };
+      point = { ...placeOfNode(node, target.element_index), button: target.button, clickCount: target.clickCount };
     }
     await this.#clickAt(point.x, point.y, point.button ?? "left", point.clickCount ?? 1, this.nextAct());
   }
@@ -307,7 +306,7 @@ class BuiltinTab {
       const point = await this.#selectorPoint(options.selector);
       await this.#clickAt(point.x, point.y, "left", 1, act);
     }
-    await this.#refuseSecureFocus();
+    await this.#refuseSecureFocus(true);
     await this.#cdp("Input.insertText", { text: String(text) }, act);
   }
 
@@ -319,9 +318,8 @@ class BuiltinTab {
       verdict = await this.#eval(`(${setFieldBySelector.toString()})(${JSON.stringify(target.selector)},${JSON.stringify(option)},"select")`);
     } else if (target?.element_index != null || typeof target === "number") {
       const index = typeof target === "number" ? target : target.element_index;
-      const node = (await this.#nodes(index)).find((item) => item.index === index);
-      if (!node) throw new SkyError("element_not_found", `No element_index ${index}`);
-      verdict = await this.#eval(`(${setFieldAtPoint.toString()})(${node.bounds.x + node.bounds.width / 2},${node.bounds.y + node.bounds.height / 2},${JSON.stringify(option)},"select")`);
+      const point = placeOfNode((await this.#nodes(index)).find((item) => item.index === index), index);
+      verdict = await this.#eval(`(${setFieldAtPoint.toString()})(${point.x},${point.y},${JSON.stringify(option)},"select")`);
     } else {
       throw new SkyError("invalid_argument", "select names a drop-down by selector or snapshot element number, like select({ selector: \"#country\" }, \"Canada\")");
     }
@@ -332,7 +330,7 @@ class BuiltinTab {
     throw new SkyError("not_allowed", "That isn't a drop-down that can be chosen in here; pass the drop-down's selector or snapshot element number.");
   }
 
-  // The checked node also supplies the point. Never resolve a number twice or reuse a previous snapshot.
+  // The checked node also supplies the point, so a number is looked up once: in the page's last snapshot.
   async #checkedClickNode(target) {
     if (target?.selector) {
       const facts = await this.#eval(`(${fieldFactsBySelector.toString()})(${JSON.stringify(target.selector)})`);
@@ -420,6 +418,7 @@ class BuiltinTab {
   async #selectorPoint(selector) {
     const point = await this.#eval(`(${selectorPoint.toString()})(${JSON.stringify(selector)})`);
     if (!point) throw new SkyError("element_not_found", `No element matches ${selector}`);
+    if (point.hidden) throw new SkyError("element_not_in_view", `The first element that matches ${selector} is hidden on the page now, so nothing was clicked.`);
     return point;
   }
 
@@ -428,10 +427,11 @@ class BuiltinTab {
     return await this.#eval(`(${collectNodes.toString()})(${index ?? ""})`) ?? [];
   }
 
-  async #refuseSecureFocus() {
+  async #refuseSecureFocus(typing = false) {
     const verdict = await this.#eval(`(${focusedSecureField.toString()})()`);
     if (verdict === "secure") throw new SkyError("not_allowed", SECURE_FIELD_MESSAGE);
     if (verdict === "frame") throw new SkyError("not_allowed", FRAME_FOCUS_MESSAGE);
+    if (typing && verdict === "none") throw new SkyError("not_editable", NO_FOCUS_MESSAGE);
   }
 
   async #clickAt(x, y, button, clickCount, act) {

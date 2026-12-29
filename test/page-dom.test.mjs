@@ -422,3 +422,39 @@ test("section ranking walks each row's ancestors only once and sees a new sectio
   b.tagName = "NAV";
   assert.equal(collect()[0].name, "0");
 });
+
+test("a number stays with its element after the page moved or grew, and names nothing once the element is gone or before a snapshot", () => {
+  const box = { x: 10, y: 20, width: 60, height: 20 };
+  const save = element("button", box, { text: "Save" });
+  const body = element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: [save] });
+  const collect = run(collectNodes, { document: { body }, window: { innerWidth: 800, innerHeight: 600 } });
+  assert.equal(collect(0).length, 0);
+  const at = collect().find((node) => node.name === "Save").index;
+  body.children.unshift(element("button", box, { text: "Delete" }));
+  assert.equal(collect(at)[0].name, "Save");
+  // Scrolled out of the window meanwhile: it is brought back before its place is told.
+  save.rect = { ...save.rect, y: 1500 };
+  save.scrollIntoView = () => { save.rect = { ...save.rect, y: 290 }; };
+  assert.equal(collect(at)[0].bounds.y, 290);
+  save.isConnected = false;
+  assert.equal(collect(at).length, 0);
+});
+
+test("a selector's element is brought into the window, and a hidden one is said to be hidden", () => {
+  const far = element("button", { x: 10, y: 1500, width: 60, height: 20 });
+  far.scrollIntoView = () => { far.rect = { ...far.rect, y: 290 }; };
+  const document = { nodeType: 9, querySelector: () => far };
+  const point = run(selectorPoint, { document, window: { innerWidth: 800, innerHeight: 600 } });
+  assert.equal(point("button").y, 300);
+  far.rect = { x: 0, y: 0, width: 0, height: 0 };
+  assert.equal(point("button").hidden, true);
+});
+
+test("with the focus nowhere there is nothing to type into", () => {
+  const body = field("body", {});
+  const verdict = (document) => run(focusedSecureField, { document })();
+  assert.equal(verdict({ body, activeElement: body }), "none");
+  assert.equal(verdict({ body, activeElement: null }), "none");
+  assert.equal(verdict({ body, activeElement: body, designMode: "on" }), "");
+  assert.equal(verdict({ body, activeElement: field("div", {}) }), "");
+});

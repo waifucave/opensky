@@ -219,7 +219,7 @@ export function focusedSecureField() {
   };
   let element = document.activeElement;
   while (element && element.shadowRoot && element.shadowRoot.activeElement) element = element.shadowRoot.activeElement;
-  if (!element) return "";
+  if (!element || element === document.body || element === document.documentElement) return document.designMode === "on" || (element && element.isContentEditable) ? "" : "none";
   if (element.tagName === "IFRAME" || element.tagName === "FRAME") return "frame";
   return isSecure(element) ? "secure" : "";
 }
@@ -236,6 +236,16 @@ export function collectNodes(onlyIndex) {
     if (tag === "TEXTAREA") return true;
     if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
     return Boolean(element.isContentEditable);
+  };
+  // An act goes to a place in the window, so an element that is scrolled away is brought there first.
+  const placeOf = (element) => {
+    const rect = element.getBoundingClientRect();
+    const across = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
+    const down = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
+    const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+    if ((x >= 0 && y >= 0 && x < across && y < down) || !element.scrollIntoView) return rect;
+    element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    return element.getBoundingClientRect();
   };
   const root = document.body || document.documentElement;
   const found = [];
@@ -319,6 +329,29 @@ export function collectNodes(onlyIndex) {
     }
     for (const child of kids) visit(child, wrapper ? depth : depth + 1);
   };
+  const describe = (item, index) => ({
+    index,
+    role: item.role,
+    name: item.name,
+    tag: item.element.tagName,
+    inputType: String(item.element.type || "").toLowerCase(),
+    secure: isSecure(item.element),
+    picker: item.element.tagName === "SELECT" || (item.element.tagName === "INPUT" && ["date", "time", "datetime-local", "month", "week", "color", "file"].includes(String(item.element.type || "").toLowerCase())),
+    depth: item.depth,
+    bounds: {
+      x: Math.round(item.rect.x),
+      y: Math.round(item.rect.y),
+      width: Math.round(item.rect.width),
+      height: Math.round(item.rect.height),
+    },
+  });
+  // A number belongs to the element the last snapshot of this document gave it to, whatever came, went or was scrolled since. (The attaches run this in a
+  // world of their own, which the page can't see.)
+  if (onlyIndex !== undefined) {
+    const item = Number.isInteger(onlyIndex) ? globalThis.openskyNumbered?.[onlyIndex] : undefined;
+    if (!item || item.element.isConnected === false) return [];
+    return [describe({ ...item, rect: placeOf(item.element) }, onlyIndex)];
+  }
   if (root) visit(root, 0);
   const viewW = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
   const viewH = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
@@ -340,27 +373,8 @@ export function collectNodes(onlyIndex) {
     kept.pop();
     kept.unshift(missingHeading);
   }
-  const describe = (item, index) => ({
-    index,
-    role: item.role,
-    name: item.name,
-    tag: item.element.tagName,
-    inputType: String(item.element.type || "").toLowerCase(),
-    secure: isSecure(item.element),
-    picker: item.element.tagName === "SELECT" || (item.element.tagName === "INPUT" && ["date", "time", "datetime-local", "month", "week", "color", "file"].includes(String(item.element.type || "").toLowerCase())),
-    depth: item.depth,
-    bounds: {
-      x: Math.round(item.rect.x),
-      y: Math.round(item.rect.y),
-      width: Math.round(item.rect.width),
-      height: Math.round(item.rect.height),
-    },
-  });
-  // Number after the same complete, fresh walk and ranking as snapshot(). Only the
-  // requested row needs to cross the browser connection for an indexed act.
-  if (onlyIndex === undefined) return kept.map(describe);
-  if (!Number.isInteger(onlyIndex) || onlyIndex < 0 || onlyIndex >= kept.length) return [];
-  return [describe(kept[onlyIndex], onlyIndex)];
+  globalThis.openskyNumbered = kept;
+  return kept.map(describe);
 }
 
 export function paragraphMentions(nodes, subject) {
@@ -526,7 +540,19 @@ export function selectorPoint(selector) {
   }
   if (!element) element = pierce(selector);
   if (!element || isOverlay(element)) return null;
-  const rect = element.getBoundingClientRect();
+  // An act goes to a place in the window, so an element that is scrolled away is brought there first.
+  const placeOf = (element) => {
+    const rect = element.getBoundingClientRect();
+    const across = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
+    const down = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
+    const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+    if ((x >= 0 && y >= 0 && x < across && y < down) || !element.scrollIntoView) return rect;
+    element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    return element.getBoundingClientRect();
+  };
+  const rect = placeOf(element);
+  // What is hidden has no place: its middle would be the corner of the page.
+  if (!(rect.width > 0 && rect.height > 0)) return { hidden: true };
   return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
 }
 

@@ -274,7 +274,7 @@ class Tab {
     throw new SkyError("not_allowed", "That isn't a drop-down OpenSky can choose in; pass the drop-down's selector or snapshot element number.");
   }
 
-  // The checked node also supplies the point. Never resolve a number twice or reuse a previous snapshot.
+  // The checked node also supplies the point, so a number is looked up once: in the page's last snapshot.
   async #checkedClickNode(target) {
     if (target?.selector) {
       const facts = await this.playwright.evaluate(fieldFactsBySelector, target.selector).catch(() => null);

@@ -14,7 +14,7 @@ import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
 import { htmlToPlain, markdownToHtml, markdownToPlain, preserveEdgeSpaces } from "./rich-text.mjs";
 import { isOmittedNonRunning, orderListedApps } from "./listed-apps.mjs";
-import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole, renderTreeRead } from "./tree.mjs";
+import { assignStableIds, canonicalAction, diffTrees, findNode, formatTree, humanRole, renderTreeRead, surelySame } from "./tree.mjs";
 
 function traceJs(event) {
   if (process.env.OPENSKY_TRACE !== "1" && !process.env.OPENSKY_TRACE_FILE) return;
@@ -752,12 +752,17 @@ export class Sky {
   }
 
   // A driver keeps one list for an app, its newest. A reading of the whole screen is one too, so the numbers this session has
-  // for the app from its own last list go on to mean the same elements in it. In another window they mean nothing.
+  // for the app from its own last list go on to mean the same elements in it. In another window they mean nothing, and neither does one whose element
+  // can't be told for sure in the new list. The app's next reading is then a whole one, with the numbers there are now.
   #sameList(appId, raw) {
     const had = this.trees.get(appId);
     if (!had) return;
     const table = this.#idTable(appId);
-    if (had.windowRef && raw.windowRef && !sameWindow(had.windowRef, raw.windowRef)) table.byKey.clear();
+    const sure = had.windowRef && raw.windowRef && !sameWindow(had.windowRef, raw.windowRef) ? new Set() : surelySame(had, assignStableIds(raw));
+    if (sure) {
+      for (const key of [...table.byKey.keys()]) if (!sure.has(key)) table.byKey.delete(key);
+      this.previousTextRead.delete(appId);
+    }
     this.trees.set(appId, assignStableIds(raw, table));
   }
 

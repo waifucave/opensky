@@ -69,3 +69,57 @@ test("a reading of the whole screen leaves an app's own numbers with the element
   const sent = backend.events.find((one) => one.type === "click");
   assert.deepEqual([sent.elementIndex, sent.x], [3, window.screenX + 60]);
 });
+
+// Notes with a list of rows without names, each with a text and its own Delete.
+const rows = (backend, ...names) => {
+  const { nodes } = backend.snapshot("Notes");
+  const list = [nodes[0], { index: 1, parentIndex: 0, role: "AXTable", name: "Notes", bounds: { x: 0, y: 40, width: 600, height: 300 } }];
+  for (const [i, name] of names.entries()) {
+    const row = list.length;
+    list.push({ index: row, parentIndex: 1, role: "AXRow", name: "", bounds: { x: 0, y: 40 + i * 40, width: 600, height: 40 } });
+    list.push({ index: row + 1, parentIndex: row, role: "AXStaticText", name: "", value: name, bounds: { x: 10, y: 45 + i * 40, width: 200, height: 20 } });
+    list.push({ index: row + 2, parentIndex: row, role: "AXButton", name: "Delete", actions: ["AXPress"], bounds: { x: 400, y: 45 + i * 40, width: 60, height: 20 } });
+  }
+  list.push({ index: list.length, parentIndex: 0, role: "AXButton", name: "Save", actions: ["AXPress"], bounds: { x: 20, y: 350, width: 80, height: 24 } });
+  backend.configure("Notes", { nodes: list, isRunning: true });
+};
+const numbersIn = (text, words) => [...text.matchAll(/^\s*(\d+) (.*)$/gm)].filter(([, , line]) => line.includes(words)).map(([, number]) => Number(number));
+
+test("after a reading of the whole screen a number of a row's button isn't one of another row's: it is refused, and the next reading of the app is whole", async () => {
+  const backend = createMemoryBackend();
+  backend.screen.front = "Notes";
+  rows(backend, "Bread", "Milk");
+  const sky = new Sky(backend);
+  const { text } = await sky.get_app_state({ app: "Notes" });
+  const [bread] = numbersIn(text, "Delete"), [save] = numbersIn(text, "Save");
+  // Nothing changed: each number is what it was.
+  await sky.screen_state();
+  await sky.click({ app: "Notes", element_index: bread });
+  assert.equal(backend.events.filter((one) => one.type === "click").length, 1);
+  rows(backend, "Eggs", "Bread", "Milk");
+  await sky.screen_state();
+  await assert.rejects(sky.click({ app: "Notes", element_index: bread }), { code: "element_not_found" });
+  assert.equal(backend.events.filter((one) => one.type === "click").length, 1);
+  // The one Save there is still is.
+  await sky.click({ app: "Notes", element_index: save });
+  const again = (await sky.get_app_state({ app: "Notes" })).text;
+  assert.equal(numbersIn(again, "Delete").length, 3);
+  assert.ok(numbersIn(again, "Delete").every((number) => ![...numbersIn(text, "Delete")].includes(number)));
+});
+
+test("a reading of the whole screen over another window of an app doesn't leave the first one without its text", async () => {
+  const backend = createMemoryBackend();
+  backend.configure("Notes", { isRunning: true });
+  backend.screen.front = "Notes";
+  const sky = new Sky(backend);
+  const { windowRef } = backend.snapshot("Notes");
+  const first = await sky.get_app_state({ app: "Notes" });
+  assert.match(first.text, /button Save/);
+  backend.configure("Notes", { windowId: windowRef.id + 1 });
+  await sky.screen_state();
+  backend.configure("Notes", { windowId: windowRef.id });
+  const back = await sky.get_app_state({ app: "Notes" });
+  const [save] = numbersIn(back.text, "button Save");
+  assert.ok(Number.isInteger(save), back.text);
+  await sky.click({ app: "Notes", element_index: save });
+});

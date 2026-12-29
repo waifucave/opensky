@@ -231,3 +231,48 @@ test("Windows: files and a formatted text the person had copied come back whole 
     }
   } finally { await backend.close(); }
 });
+
+test("Windows: a number stays with its element when the window moved and a point was clicked meanwhile", { skip: process.platform !== "win32", timeout: 120000 }, async () => {
+  const { spawn } = await import("node:child_process");
+  const { existsSync, readFileSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(tmpdir(), "opensky-numbers-"));
+  const at = (name) => path.join(dir, name);
+  // A window with one button. Once `go` is there another one comes in before it, and the window moves.
+  writeFileSync(at("numbers.cs"), `using System; using System.IO; using System.Windows.Forms; using System.Drawing;
+static class Program {
+  static string dir = AppDomain.CurrentDomain.BaseDirectory;
+  static Button Add(Form form, string name, int y) { var b = new Button { Text = name, Left = 20, Top = y, Width = 120, Height = 30 }; b.Click += (s, e) => File.AppendAllText(dir + "pressed", name + " "); form.Controls.Add(b); return b; }
+  [STAThread] static void Main() {
+    var form = new Form { Text = "Numbers", StartPosition = FormStartPosition.Manual, Location = new Point(80, 80), Size = new Size(360, 240) };
+    Add(form, "Save", 20);
+    var timer = new Timer { Interval = 100 };
+    timer.Tick += (s, e) => { if (!File.Exists(dir + "go")) return; timer.Stop(); form.Controls.SetChildIndex(Add(form, "Delete", 70), 0); form.Left += 60; File.WriteAllText(dir + "moved", ""); };
+    timer.Start();
+    Application.Run(form);
+  }
+}`);
+  execFileSync("powershell.exe", ["-NoProfile", "-Command", `Add-Type -Path '${at("numbers.cs")}' -ReferencedAssemblies System.Windows.Forms, System.Drawing -OutputType WindowsApplication -OutputAssembly '${at("opensky-numbers.exe")}'`]);
+  const program = spawn(at("opensky-numbers.exe"), { stdio: "ignore" });
+  const until = async (done) => { for (let n = 0; n < 200 && !(await done()); n += 1) await new Promise((resolve) => setTimeout(resolve, 100)); };
+  const backend = createWindowsBackend();
+  try {
+    let app = null;
+    await until(async () => (app = await backend.lookupRunning("opensky-numbers.exe")));
+    const sky = new Sky(backend);
+    const { text } = await sky.get_app_state({ app: app.id, capture: false });
+    const save = Number(/(\d+) button "?Save/.exec(text)?.[1]);
+    assert.ok(Number.isInteger(save), text);
+    writeFileSync(at("go"), "");
+    await until(() => existsSync(at("moved")));
+    // Nothing lies at that point: the driver looks what is there, and refuses.
+    await assert.rejects(sky.click({ app: app.id, x: 300, y: 200 }), { code: "no_background_way" });
+    await sky.click({ app: app.id, element_index: save });
+    await until(() => existsSync(at("pressed")));
+    assert.equal(readFileSync(at("pressed"), "utf8").trim(), "Save");
+  } finally {
+    await backend.close();
+    program.kill();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

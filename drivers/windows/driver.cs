@@ -1119,9 +1119,12 @@ namespace OpenSky {
         "minimized", Native.IsIconic(app.Window), "nodes", nodes);
     }
 
+    // The list the caller has, by app. `published` can be newer: where the window moved it is read again, to find what lies at a point.
+    static readonly Dictionary<string, List<Published>> numbered = new Dictionary<string, List<Published>>();
+
     static Published ElementAt(AppInfo app, int index) {
       List<Published> elements;
-      if (!published.TryGetValue(app.Id, out elements)) { Tree(app); elements = published[app.Id]; }
+      if (!numbered.TryGetValue(app.Id, out elements)) { Tree(app); elements = numbered[app.Id] = published[app.Id]; }
       if (index < 0 || index >= elements.Count) throw new DriverError("element_not_found", "No element_index " + index);
       var found = elements[index];
       // The number names the element that was read. If it is gone, or belongs to a window that is no longer the app's, say so.
@@ -1975,7 +1978,7 @@ namespace OpenSky {
         }
         case "pointer": Attached.Show(message); return Map();
         case "pointer_picture": return Attached.Picture(message);
-        case "tree": { var app = Resolve(query, true); var tree = Tree(app); Attached.Show(message, app); return Map("snapshot", tree); }
+        case "tree": { var app = Resolve(query, true); var tree = Tree(app); numbered[app.Id] = published[app.Id]; Attached.Show(message, app); return Map("snapshot", tree); }
         case "screenshot": { var app = Resolve(query, true); var shot = Screenshot(app, Text(message, "path")); Attached.Show(message, app); return shot; }
         case "click": { var app = PointerApp(message, query); return Act(message, app, () => Click(message, app)); }
         case "drag": { var app = PointerApp(message, query); return Act(message, app, () => Drag(message, app)); }

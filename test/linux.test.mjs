@@ -129,6 +129,21 @@ try:
 except driver["DriverError"] as exc:
     said.append([exc.error["code"], exc.error["message"]])
 driver["clipboard_form"] = form
+# A form that can't be put back is still held, for another try.
+driver["kept"].update(ours=None)
+open(os.path.join(board, "UTF8_STRING"), "wb").write(b"copied")
+saved = driver["clipboard_get"]()
+driver["clipboard_set"]({"text": "from the script", "format": "text"})
+os.rename(os.path.join(sys.argv[2], "xclip"), os.path.join(sys.argv[2], "kept-xclip"))
+open(os.path.join(sys.argv[2], "xclip"), "w").write("#!/bin/sh\\nfor a; do [ $a = -o ] && exec " + os.path.join(sys.argv[2], "kept-xclip") + ' "$@"; done\\ncat > /dev/null; exit 1\\n')
+os.chmod(os.path.join(sys.argv[2], "xclip"), 0o755)
+try:
+    driver["clipboard_set"]({**saved, "over": "from the script"})
+except driver["DriverError"] as exc:
+    said.append(exc.error["code"])
+os.rename(os.path.join(sys.argv[2], "kept-xclip"), os.path.join(sys.argv[2], "xclip"))
+said.append([driver["clipboard_set"]({**saved, "over": "from the script"}), driver["clipboard_text"]()])
+open(os.path.join(board, "UTF8_STRING"), "wb").write(b"newer")
 driver["kept"].update(ours=None)
 said.append([driver["clipboard_set"]({"kept": 1, "text": "its text", "rich": True, "over": "newer"}), driver["clipboard_text"]()])
 print(json.dumps(said))
@@ -145,6 +160,8 @@ print(json.dumps(said))
       ["newer", "newer"],
       ["newer", true],
       ["clipboard_unavailable", "What the person has copied can't be read now, and a paste would lose it. Nothing was pasted; type the text instead."],
+      "clipboard_unavailable",
+      ["whole", "copied"],
       ["part", "its text"],
     ]);
   } finally {

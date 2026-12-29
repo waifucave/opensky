@@ -111,6 +111,7 @@ const keyOf = (act, key) => ({ kind: "pressKey", ...key, app: act.app, ...(act.o
 const madeOf = (done) => (typeof done?.holds === "string" || done?.notes?.length ? { ...(typeof done.holds === "string" ? { holds: done.holds } : {}), ...(done.notes?.length ? { notes: done.notes } : {}) } : undefined);
 const NOT_SEEN_PASTED = "The app gave no sign that it took the paste, so it may not have been pasted. Look before going on.";
 const COPY_CUT = "Of what the person had copied before, only a part could be put back on their clipboard. Tell them.";
+const COPY_LEFT = "What the person had copied before was not put back on their clipboard: the same words were copied there again meanwhile. Tell them if they may still need it.";
 const COPY_GONE = "What the person had copied before could not be put back on their clipboard. Tell them if it still isn't there.";
 
 export class Sky {
@@ -605,7 +606,7 @@ export class Sky {
     try {
       const back = await this.backend.clipboardSet(this.clipboardDirty);
       this.clipboardDirty = null;
-      return back?.put === "part" ? COPY_CUT : undefined;
+      return { part: COPY_CUT, left: COPY_LEFT }[back?.put];
     } catch {
       return COPY_GONE;
     }

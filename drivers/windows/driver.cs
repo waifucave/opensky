@@ -1841,18 +1841,25 @@ namespace OpenSky {
     // (The numbers begin at the time, so that one an earlier driver gave means nothing here.)
     static Forms.DataObject kept;
     static int keptNumber = (int)(DateTime.UtcNow - new DateTime(2020, 1, 1)).TotalSeconds;
-    /// The clipboard's count after the script's own text was put there.
+    /// The clipboard's count after the script's own text was put there, and that text's forms beside the plain one.
     static uint ownClipboard;
+    static string[] ownForms = { };
+    static readonly string[] PlainForms = { "Text", "UnicodeText", "OEMText", "System.String", "Locale" };
+    static string[] MoreForms() {
+      return (string[])Retry(() => { var there = Forms.Clipboard.GetDataObject(); return there == null ? new string[0] : there.GetFormats(false).Where(form => !PlainForms.Contains(form)).ToArray(); });
+    }
     static void Keep() {
       keptNumber++;
       kept = new Forms.DataObject();
       var from = Forms.Clipboard.GetDataObject();
       if (from == null) return;
-      foreach (var format in from.GetFormats(false)) {
+      var formats = from.GetFormats(false);
+      foreach (var format in formats) {
         // (Drawings of the old kind are made anew for each asker, and some programs never finish one. Their other forms are kept.)
         if (format == Forms.DataFormats.EnhancedMetafile || format == Forms.DataFormats.MetafilePict) continue;
         try { var value = from.GetData(format, false); if (value != null) kept.SetData(format, false, value); } catch (Exception) { }
       }
+      if (formats.Length > 0 && kept.GetFormats(false).Length == 0) throw new DriverError("clipboard_unavailable", "What the person has copied can't be read now, and a paste would lose it. Nothing was pasted; type the text instead.");
     }
     static object PutBack() {
       return Retry(() => {
@@ -1862,29 +1869,30 @@ namespace OpenSky {
       });
     }
 
-    // Whether something newer than the script's own text is there: what the person copied before stays away then. The clipboard's count tells it, also where they
-    // copied the very same words; a driver that didn't put the text there goes by the words.
-    static bool CopiedSince(string over) {
-      if (ownClipboard != 0) return Native.GetClipboardSequenceNumber() != ownClipboard;
-      return (string)Retry(() => Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "") != over;
+    // What stands on the clipboard where the script's own text was put: "own", that text, also when a program wrote it there anew in the same forms; "left", the
+    // same words with more to them, as somebody copied them; "newer", something else. What the person copied before goes back over the first alone.
+    static string ClipboardSince(string over) {
+      if (ownClipboard != 0 && Native.GetClipboardSequenceNumber() == ownClipboard) return "own";
+      if ((string)Retry(() => Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "") != over) return "newer";
+      return ownClipboard == 0 || MoreForms().All(form => ownForms.Contains(form)) ? "own" : "left";
     }
 
-    // What came of it is in `put`: "whole"; "part" when only the text of what the person had copied is still known here; "newer" when nothing was put back
-    // over a newer copy.
+    // What came of it is in `put`: "whole"; "part" when only the text of what the person had copied is still known here; "newer" or "left" when nothing was put
+    // back (`ClipboardSince`).
     static object SetClipboard(Dictionary<string, object> message) {
-      if (Has(message, "over") && CopiedSince(Text(message, "over"))) {
+      var there = Has(message, "over") ? ClipboardSince(Text(message, "over")) : "own";
+      if (there != "own") {
         // (Only the copy that was meant is let go of.)
         if (Has(message, "kept") && (int)Number(message, "kept", 0) == keptNumber) kept = null;
-        return Map("ok", true, "put", "newer");
+        return Map("ok", true, "put", there);
       }
       if (Has(message, "kept") && (int)Number(message, "kept", 0) == keptNumber) return PutBack();
       ClipboardSet(Text(message, "text"), Text(message, "html"));
+      ownForms = MoreForms();
       ownClipboard = Native.GetClipboardSequenceNumber();
       object rich;
       return Map("ok", true, "put", message.TryGetValue("rich", out rich) && rich is bool && (bool)rich ? "part" : "whole");
     }
-
-    static readonly string[] PlainForms = { "Text", "UnicodeText", "OEMText", "System.String", "Locale" };
 
     static object ClipboardGet() {
       Retry(() => { Keep(); return null; });

@@ -68,6 +68,13 @@ test("a paste whose text couldn't be put on the clipboard says only that", async
   assert.equal(await copied(backend), "original-clipboard");
 });
 
+test("where the same words were copied anew, the script is told that the earlier copy stayed away", async () => {
+  const { backend, sky, paste } = notes();
+  const set = backend.clipboardSet;
+  backend.clipboardSet = async (data) => (data.over == null ? set(data) : { put: "left" });
+  assert.match((await sky.paste(paste)).notes.join(), /was not put back on their clipboard: the same words were copied there again meanwhile/);
+});
+
 test("while an earlier copy of the person's can't be put back, another paste is refused instead of losing it", async () => {
   const { backend, sky, paste } = notes();
   const set = backend.clipboardSet;

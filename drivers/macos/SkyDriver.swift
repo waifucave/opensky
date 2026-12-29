@@ -4558,11 +4558,25 @@ var keptClipboard: (number: Int, whole: KeptClipboard?) = (Int(Date().timeInterv
 /// The clipboard's count after the script's own text was put there, and that text's forms beside the plain one.
 var ownClipboard: (change: Int, more: Set<NSPasteboard.PasteboardType>) = (-1, [])
 
+/// Why a clipboard that holds something gave nothing. macOS asks the person before a program reads what another one copied, and says no by itself where they
+/// chose that.
+func clipboardUnread(macOSAsks: Bool) -> String {
+    let lost = "a paste would lose what the person has copied. Nothing was pasted; type the text instead."
+    return macOSAsks
+        ? "macOS did not let OpenSky Helper read the clipboard, and \(lost) The person can allow it in System Settings > Privacy & Security > Paste from Other Apps."
+        : "What is on the clipboard can't be read now, and \(lost)"
+}
+
+func macOSAsks(_ board: NSPasteboard) -> Bool {
+    if #available(macOS 15.4, *) { return board.accessBehavior == .ask || board.accessBehavior == .alwaysDeny }
+    return false
+}
+
 func clipboardGet() throws -> [String: Any] {
     let board = NSPasteboard.general
     let copied = KeptClipboard(board)
     if board.types?.isEmpty == false, copied.items.allSatisfy(\.isEmpty) {
-        try fail("clipboard_unavailable", "What the person has copied can't be read now, and a paste would lose it. Nothing was pasted; type the text instead.")
+        try fail("clipboard_unavailable", clipboardUnread(macOSAsks: macOSAsks(board)))
     }
     keptClipboard = (keptClipboard.number + 1, copied)
     return [
@@ -5682,6 +5696,9 @@ func runSelfTest() -> Bool {
     board.clearContents()
     board.writeObjects([anew])
     check("the same words copied with more to them stay, and that is said", clipboardSet(["kept": 10, "over": "pasted"], board) == "left" && board.string(forType: .html) == "<b>pasted</b>")
+    check("a clipboard that macOS keeps closed is said to be that, with where to allow it", !macOSAsks(board)
+        && clipboardUnread(macOSAsks: true).contains("macOS did not let OpenSky Helper read the clipboard") && clipboardUnread(macOSAsks: true).contains("Paste from Other Apps")
+        && !clipboardUnread(macOSAsks: false).contains("macOS"))
     _ = clipboardSet(["text": "pasted"], board)
     check("a helper that no longer has it puts the text back and says that it is a part", clipboardSet(["kept": 5, "over": "pasted", "text": "its text", "rich": true], board) == "part"
         && board.string(forType: .string) == "its text")

@@ -108,7 +108,10 @@ function menuRole(role) {
 const keyOf = (act, key) => ({ kind: "pressKey", ...key, app: act.app, ...(act.owner == null ? {} : { owner: act.owner }) });
 
 /** The app took the text and made something else of it: what the field holds now, for the caller to read. */
-const madeOf = (done) => (typeof done?.holds === "string" ? { holds: done.holds } : undefined);
+const madeOf = (done) => (typeof done?.holds === "string" || done?.notes?.length ? { ...(typeof done.holds === "string" ? { holds: done.holds } : {}), ...(done.notes?.length ? { notes: done.notes } : {}) } : undefined);
+const NOT_SEEN_PASTED = "The app gave no sign that it took the paste, so it may not have been pasted. Look before going on.";
+const COPY_CUT = "Of what the person had copied before, only a part could be put back on their clipboard. Tell them.";
+const COPY_GONE = "What the person had copied before could not be put back on their clipboard. Tell them if it still isn't there.";
 
 export class Sky {
   constructor(backend, options = {}) {
@@ -555,11 +558,9 @@ export class Sky {
       throw new SkyError("invalid_argument", "format must be text, md, or html");
     }
     required(args.text, "text");
-    let done;
-    await this.#track(this.#withClipboard(args.text, format, async () => {
+    const done = await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
-      done = await this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys }));
-      return done;
+      return this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys, paste: true }));
     }));
     this.#markAction(app.id);
     return madeOf(done);
@@ -567,18 +568,43 @@ export class Sky {
 
   async #withClipboard(text, format, paste) {
     this.refuseStopped();
+    // One that couldn't be put back before comes first: it would be lost with this one.
+    await this.#clipboardBack();
     const saved = await this.backend.clipboardGet();
     this.refuseStopped();
-    this.clipboardDirty = saved;
+    const ours = clipboardPayload(text, format);
+    this.clipboardDirty = { ...saved, over: ours.text };
+    const notes = [];
+    let done;
     try {
-      await this.backend.clipboardSet(clipboardPayload(text, format), { initial: true });
+      await this.backend.clipboardSet(ours, { initial: true });
       this.refuseStopped();
-      const done = await paste();
-      // A key press is over before the app has read the clipboard: put back at once, a slow app would paste what the person had copied.
-      if (done?.how === "foreground") await this.sleep(PASTE_READ_MS);
-    } finally {
-      await this.backend.clipboardSet(saved);
+      done = await paste();
+      // A key press is over before the app has read the clipboard: put back at once, a slow app would paste what the person had copied. A driver waits
+      // until it sees that the app took it (`taken`); an older one doesn't know that.
+      const keyed = done?.how === "foreground";
+      if (keyed && done.taken === undefined) await this.sleep(PASTE_READ_MS);
+      if (done?.taken === false || (keyed && done.taken !== true)) notes.push(NOT_SEEN_PASTED);
+    } catch (error) {
+      const lost = await this.#clipboardBack();
+      if (lost && error instanceof Error) error.message += ` ${lost}`;
+      throw error;
+    }
+    const lost = await this.#clipboardBack();
+    if (lost) notes.push(lost);
+    return { ...done, notes };
+  }
+
+  /** Puts back what the person had copied, unless something else than the script's text (`over`) is on the clipboard by then: that is a newer copy of
+   *  theirs. Says what went wrong; what couldn't be put back is tried again at the end of the call, in the same way. */
+  async #clipboardBack() {
+    if (!this.clipboardDirty) return undefined;
+    try {
+      const back = await this.backend.clipboardSet(this.clipboardDirty);
       this.clipboardDirty = null;
+      return back?.put === "part" ? COPY_CUT : undefined;
+    } catch {
+      return COPY_GONE;
     }
   }
 
@@ -926,13 +952,14 @@ export class Sky {
       act.checkView?.();
       act.checkList?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
-      return this.#withClipboard(act.text, act.format, async () => {
-        await this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0 }));
-        return { how: "foreground" };
-      });
+      return this.#withClipboard(act.text, act.format, async () => ({
+        ...await this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, paste: true })),
+        how: "foreground",
+      }));
     };
-    await this.#unlessPerson(send);
+    const done = await this.#unlessPerson(send);
     this.screenTree = null;
+    return madeOf(done);
   }
 
   // Text and keys for an attached app. Where the app takes them in no other way it has to come forward and be typed into with the person's keyboard: the

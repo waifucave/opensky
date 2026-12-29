@@ -356,6 +356,8 @@ export function createMemoryBackend() {
       return clone(clipboard);
     },
     async clipboardSet(next) {
+      // (`over`: what is put back only takes the place of the script's own text.)
+      if (next.over != null && clipboard.text !== next.over) return { put: "newer" };
       clipboard = {
         text: next.text ?? "",
         html: next.html ?? (next.format === "html" ? next.text : ""),

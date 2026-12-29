@@ -56,6 +56,7 @@ namespace OpenSky {
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc, IntPtr data);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc proc, IntPtr data);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
@@ -1634,6 +1635,36 @@ namespace OpenSky {
       return "foreground";
     }
 
+    // Whether the app was seen to take the paste of this request; null for a request that is none.
+    static bool? pasteTaken;
+    static string FieldState(AutomationElement field) {
+      try {
+        object pattern;
+        string caret = "";
+        if (field.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) {
+          var text = (TextPattern)pattern;
+          var selection = text.GetSelection();
+          if (selection.Length == 1) {
+            var lead = text.DocumentRange.Clone();
+            lead.MoveEndpointByRange(TextPatternRangeEndpoint.End, selection[0], TextPatternRangeEndpoint.Start);
+            caret = (lead.GetText(-1) ?? "").Length + " " + (selection[0].GetText(-1) ?? "").Length + " ";
+          }
+        }
+        var value = TextOf(field);
+        return value == null ? null : caret + value;
+      } catch (InvalidOperationException) { return null; } catch (ElementNotAvailableException) { return null; } catch (COMException) { return null; }
+    }
+    // Sends the keys of a paste and waits until the field with the focus has changed. A field that can't be read tells nothing: its app has a second then.
+    static void SeeingPaste(Dictionary<string, object> message, Action send) {
+      if (!Has(message, "paste")) { send(); return; }
+      var field = AutomationElement.FocusedElement;
+      var before = field == null ? null : FieldState(field);
+      send();
+      pasteTaken = false;
+      if (before == null) { Hold(1000); return; }
+      Until(() => { if (Stopped()) return true; var now = FieldState(field); pasteTaken = now != null && now != before; return pasteTaken.Value; }, 2000);
+    }
+
     static bool Writes(Dictionary<string, object> message) {
       var modifiers = Codes(message, "modifiers"); var keys = Codes(message, "keys");
       if (modifiers.Contains(0x11)) return keys.Contains(0x56);
@@ -1664,7 +1695,8 @@ namespace OpenSky {
         if (TakesCharacters(hwnd) && (chord != 0 || all)) {
           IntPtr result;
           if (Stopped()) return "background";
-          if (chord != 0) Native.SendMessageTimeout(hwnd, chord, IntPtr.Zero, IntPtr.Zero, 2, 2000, out result);
+          // (No answer in this time: the app hangs, and may take the paste later or never.)
+          if (chord != 0) { if (Native.SendMessageTimeout(hwnd, chord, IntPtr.Zero, IntPtr.Zero, 2, 2000, out result) == IntPtr.Zero && Has(message, "paste")) pasteTaken = false; }
           else if (WindowClass(hwnd) == "Scintilla") Native.SendMessageTimeout(hwnd, 2013, IntPtr.Zero, IntPtr.Zero, 2, 2000, out result);
           else Native.SendMessageTimeout(hwnd, 0x00B1, IntPtr.Zero, new IntPtr(-1), 2, 2000, out result);
           return "background";
@@ -1674,7 +1706,7 @@ namespace OpenSky {
       Foreground(app);
       if (chosen.ContainsKey(app.Id) && target != null) { try { target.SetFocus(); } catch (InvalidOperationException) { } Thread.Sleep(50); }
       if (Writes(message)) RefuseSecure(AutomationElement.FocusedElement);
-      PressKeys(message, () => Hold((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
+      SeeingPaste(message, () => PressKeys(message, () => Hold((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000))));
       byKeys = !KeepsFront(message);
       return "foreground";
     }
@@ -1806,8 +1838,11 @@ namespace OpenSky {
 
     // All that the person's clipboard held when it was last asked for, under the number the answer gave it: a picture or files come back whole after a
     // paste. Let go of once it is back there.
+    // (The numbers begin at the time, so that one an earlier driver gave means nothing here.)
     static Forms.DataObject kept;
-    static int keptNumber;
+    static int keptNumber = (int)(DateTime.UtcNow - new DateTime(2020, 1, 1)).TotalSeconds;
+    /// The clipboard's count after the script's own text was put there.
+    static uint ownClipboard;
     static void Keep() {
       keptNumber++;
       kept = new Forms.DataObject();
@@ -1823,13 +1858,32 @@ namespace OpenSky {
       return Retry(() => {
         if (kept != null) { if (kept.GetFormats(false).Length == 0) Forms.Clipboard.Clear(); else Forms.Clipboard.SetDataObject(kept, true); }
         kept = null;
-        return Map("ok", true);
+        return Map("ok", true, "put", "whole");
       });
     }
 
+    // Whether something newer than the script's own text is there: what the person copied before stays away then.
+    static bool CopiedSince(string over) {
+      if (over.Length == 0) return Native.GetClipboardSequenceNumber() != ownClipboard;
+      return (string)Retry(() => Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "") != over;
+    }
+
+    // What came of it is in `put`: "whole"; "part" when only the text of what the person had copied is still known here; "newer" when nothing was put back
+    // over a newer copy.
+    static object SetClipboard(Dictionary<string, object> message) {
+      if (Has(message, "over") && CopiedSince(Text(message, "over"))) { kept = null; return Map("ok", true, "put", "newer"); }
+      if (Has(message, "kept") && (int)Number(message, "kept", 0) == keptNumber) return PutBack();
+      ClipboardSet(Text(message, "text"), Text(message, "html"));
+      ownClipboard = Native.GetClipboardSequenceNumber();
+      object rich;
+      return Map("ok", true, "put", message.TryGetValue("rich", out rich) && rich is bool && (bool)rich ? "part" : "whole");
+    }
+
+    static readonly string[] PlainForms = { "Text", "UnicodeText", "OEMText", "System.String", "Locale" };
+
     static object ClipboardGet() {
       Retry(() => { Keep(); return null; });
-      return Retry(() => Map("kept", keptNumber, "text", Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "", "html", Forms.Clipboard.ContainsText(Forms.TextDataFormat.Html) ? Fragment(Forms.Clipboard.GetText(Forms.TextDataFormat.Html)) : "", "markdown", "", "format", "text"));
+      return Retry(() => Map("kept", keptNumber, "rich", kept.GetFormats(false).Any(form => !PlainForms.Contains(form)), "text", Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "", "html", Forms.Clipboard.ContainsText(Forms.TextDataFormat.Html) ? Fragment(Forms.Clipboard.GetText(Forms.TextDataFormat.Html)) : "", "markdown", "", "format", "text"));
     }
 
     static string Fragment(string html) {
@@ -1925,9 +1979,9 @@ namespace OpenSky {
       else if (kind == "drag") DragReal(x, y, Number(message, "toX", 0), Number(message, "toY", 0));
       else if (kind == "scroll") WheelReal(x, y, Text(message, "direction"), Number(message, "pages", 1));
       else if (kind == "typeText") TypeUnicode(Text(message, "text"));
-      else if (kind == "pressKey") PressKeys(message, () => Hold((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000)));
+      else if (kind == "pressKey") SeeingPaste(message, () => PressKeys(message, () => Hold((int)Math.Max(20, Math.Min(10, Number(message, "duration", 0)) * 1000))));
       else throw new DriverError("unknown_command", "Unknown screen input " + kind);
-      return Map("ok", true, "how", "foreground");
+      return pasteTaken == null ? Map("ok", true, "how", "foreground") : Map("ok", true, "how", "foreground", "taken", pasteTaken.Value);
     }
 
     static bool Loading(AppInfo app) {
@@ -1937,6 +1991,7 @@ namespace OpenSky {
 
     static object Done(string how) {
       var done = answered == null ? Map("ok", true, "how", how) : Map("ok", true, "how", how, "changed", answered.Value);
+      if (pasteTaken != null) done["taken"] = pasteTaken.Value;
       if (holds != null) done["holds"] = holds.Length > 2000 ? holds.Substring(0, 2000) : holds;
       return done;
     }
@@ -1957,6 +2012,7 @@ namespace OpenSky {
 
     static object Handle(Dictionary<string, object> message) {
       if (Stopped()) throw new DriverError("stopped", "The call was stopped.");
+      pasteTaken = null;
       var cmd = Text(message, "cmd"); var query = Text(message, "query");
       int index = (int)Number(message, "elementIndex", -1);
       switch (cmd) {
@@ -1994,7 +2050,7 @@ namespace OpenSky {
         }
         case "secondary": { var app = Resolve(query, true); return Act(message, app, () => Secondary(app, index, Text(message, "action"))); }
         case "clipboard_get": return ClipboardGet();
-        case "clipboard_set": return Has(message, "kept") && (int)Number(message, "kept", 0) == keptNumber ? PutBack() : ClipboardSet(Text(message, "text"), Text(message, "html"));
+        case "clipboard_set": return SetClipboard(message);
         case "is_loading": { var app = Running(query); return Map("loading", app != null && Loading(app)); }
         case "stop_act": lock (stoppedActs) stoppedActs.ExceptWith(ActsOf(message)); return Map("ok", true);
         case "release_keys": ReleaseKeys(); GiveBack(); return Map("ok", true);

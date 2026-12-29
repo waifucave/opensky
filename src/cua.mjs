@@ -576,11 +576,12 @@ export function createDispatch(sky, hooks = {}) {
 
   // The app made something else of the text: said once, with what the field holds, so that nobody types it again.
   function typed(done) {
-    if (done?.holds == null) return { value: null };
+    const notes = (done?.notes ?? []).map((text) => ({ type: "text", text }));
+    if (done?.holds == null) return { value: null, ...(notes.length ? { emits: notes } : {}) };
     const value = done.holds;
     const shown = value.slice(0, 300).replace(/[\uD800-\uDBFF]$/, "");
     const note = value.length > shown.length ? ` [${value.length - shown.length} of ${value.length} characters omitted. Read the field again.]` : "";
-    return { value: null, emits: [{ type: "text", text: `The app changed the text. The field holds ${JSON.stringify(shown)} now.${note}` }] };
+    return { value: null, emits: [{ type: "text", text: `The app changed the text. The field holds ${JSON.stringify(shown)} now.${note}` }, ...notes] };
   }
 
   async function appCall(args) {
@@ -766,10 +767,10 @@ export function createDispatch(sky, hooks = {}) {
       if (desktopOperation()) await beforeClaim();
       if (view.revision !== revision) throw new Error("The view changed. Look again.");
       act.owner = await claimScreen(act.shownOn ?? sky.screenDisplay);
-      await sky.screen_input(act);
+      const done = await sky.screen_input(act);
       if (Number.isFinite(act.x)) sky.screenPointer = { view, x: act.toX ?? act.x, y: act.toY ?? act.y };
       hooks.acted?.(callerKey(), FOREGROUND_ID);
-      return { value: null };
+      return typed(done);
     } catch (error) {
       if (error?.code === "display_changed") {
         // An older picture can be on a different display from the current lock.

@@ -301,8 +301,8 @@ export function createMacosBackend(options = {}) {
     async typeText({ app, text }) {
       return act("type_text", { query: app.id, text });
     },
-    async pressKey({ app, key, duration }) {
-      return act("press_key", { query: app.id, combo: toMacCombo(key), duration });
+    async pressKey({ app, key, duration, paste }) {
+      return act("press_key", { query: app.id, combo: toMacCombo(key), duration, paste });
     },
     async setValue({ app, elementIndex, value }) {
       return act("set_value", { query: app.id, elementIndex, value });

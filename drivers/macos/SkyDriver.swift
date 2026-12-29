@@ -4243,6 +4243,30 @@ func waitForOwnedText(_ app: NSRunningApplication) -> AXUIElement? {
     return ownedFocusedText(app)
 }
 
+/// Whether the app was seen to take the paste of this request; nil for a request that is none, or one whose text was read back.
+var pasteTaken: Bool?
+/// How long an app has to take a paste.
+let pasteBound = 2.0
+
+/// Sends the keys of a paste and waits until the field with the focus has changed. A field that can't be read tells nothing: its app has a second then.
+func seeingPaste(_ app: NSRunningApplication?, _ send: () -> Void) {
+    let field = app.flatMap(focusedBelongsToApp)
+    func state() -> String? {
+        guard let field, let value = axCopy(field, AX.value) as? String else { return nil }
+        let caret = selectedRange(field, (value as NSString).length)
+        return "\(caret.location) \(caret.length) " + value
+    }
+    let before = state()
+    send()
+    pasteTaken = false
+    guard let before else { hold(1); return }
+    let deadline = Date().addingTimeInterval(pasteBound)
+    while Date() < deadline, !stoppedActs.now {
+        if let now = state(), now != before { pasteTaken = true; return }
+        pump(0.05)
+    }
+}
+
 func deliverPaste(_ app: NSRunningApplication) throws {
     try refuseSecureField(focusedBelongsToApp(app))
     let rich = pasteboardHTML()
@@ -4253,10 +4277,11 @@ func deliverPaste(_ app: NSRunningApplication) throws {
         focusElement(focused, app)
         let before = (axCopy(focused, AX.value) as? String) ?? ""
         try postCommandV(app)
-        let deadline = Date().addingTimeInterval(0.6)
-        while Date() < deadline {
+        pasteTaken = false
+        let deadline = Date().addingTimeInterval(pasteBound)
+        while Date() < deadline, !stoppedActs.now {
             let after = (axCopy(focused, AX.value) as? String) ?? ""
-            if after != before { return }
+            if after != before { pasteTaken = true; return }
             pump(0.05)
         }
         return
@@ -4493,6 +4518,11 @@ struct KeptClipboard {
         items = (board.pasteboardItems ?? []).map { item in item.types.compactMap { type in item.data(forType: type).map { (type, $0) } } }
     }
 
+    /// Whether it held anything but plain text.
+    var rich: Bool {
+        items.contains { $0.contains { !$0.type.rawValue.contains("plain-text") && $0.type != .string && $0.type.rawValue != "NSStringPboardType" && !$0.type.rawValue.contains("54455854") } }
+    }
+
     func putBack(_ board: NSPasteboard) {
         board.clearContents()
         board.writeObjects(items.filter { !$0.isEmpty }.map { forms in
@@ -4503,14 +4533,18 @@ struct KeptClipboard {
     }
 }
 
-/// What the person's clipboard held when it was last asked for, under the number the answer gave it. Let go of once it is back there.
-var keptClipboard: (number: Int, whole: KeptClipboard?) = (0, nil)
+/// What the person's clipboard held when it was last asked for, under the number the answer gave it. Let go of once it is back there. (The numbers begin at
+/// the time, so that one an earlier helper gave means nothing here.)
+var keptClipboard: (number: Int, whole: KeptClipboard?) = (Int(Date().timeIntervalSince1970), nil)
+/// The clipboard's count after the script's own text was put there.
+var ownClipboardChange = -1
 
 func clipboardGet() -> [String: Any] {
     let board = NSPasteboard.general
     keptClipboard = (keptClipboard.number + 1, KeptClipboard(board))
     return [
         "kept": keptClipboard.number,
+        "rich": keptClipboard.whole?.rich == true,
         "text": board.string(forType: .string) ?? "",
         "html": board.string(forType: .html) ?? "",
         "markdown": board.string(forType: .string) ?? "",
@@ -4548,13 +4582,24 @@ func htmlPasteboard(_ fragment: String) -> String {
     return body
 }
 
-func clipboardSet(_ message: [String: Any]) {
-    let board = NSPasteboard.general
+/// Whether something newer than the script's own text is there: what the person copied before stays away then.
+func copiedSince(_ board: NSPasteboard, over: String, ownChange: Int) -> Bool {
+    over.isEmpty ? board.changeCount != ownChange : (board.string(forType: .string) ?? "") != over
+}
+
+/// What came of it: "whole"; "part" when only the text of what the person had copied is still known here; "newer" when nothing was put back over a newer copy.
+func clipboardSet(_ message: [String: Any], _ board: NSPasteboard = .general) -> String {
+    if let over = text(message["over"]), copiedSince(board, over: over, ownChange: ownClipboardChange) {
+        keptClipboard.whole = nil
+        return "newer"
+    }
     if let number = whole(message["kept"]), number == keptClipboard.number {
         keptClipboard.whole?.putBack(board)
         keptClipboard.whole = nil
-        return
+        return "whole"
     }
+    defer { ownClipboardChange = board.changeCount }
+    let put = message["rich"] as? Bool == true ? "part" : "whole"
     board.clearContents()
     let format = text(message["format"]) ?? "text"
     let value = text(message["text"]) ?? ""
@@ -4562,12 +4607,13 @@ func clipboardSet(_ message: [String: Any]) {
     if (format == "html" || format == "md"), !html.isEmpty {
         board.setString(htmlPasteboard(html), forType: .html)
         board.setString(value, forType: .string)
-        return
+        return put
     }
     if format == "html" {
         board.setString(htmlPasteboard(value), forType: .html)
     }
     board.setString(value, forType: .string)
+    return put
 }
 
 typealias AXWindowGetter = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -5577,6 +5623,18 @@ func runSelfTest() -> Bool {
     check("a picture, a formatted text and a file come back to the clipboard after a paste", board.pasteboardItems?.count == 2 && board.string(forType: .string) == nil
         && board.pasteboardItems?.first?.data(forType: .png) == Data([0x89, 0x50, 0x4E, 0x47]) && board.pasteboardItems?.first?.string(forType: .html) == "<b>kept</b>"
         && board.pasteboardItems?.last?.string(forType: .fileURL) == "file:///kept.txt")
+    // What is put back only takes the place of the script's own text.
+    keptClipboard = (7, kept)
+    _ = clipboardSet(["text": "pasted"], board)
+    check("what was copied comes back over the script's text", kept.rich && clipboardSet(["kept": 7, "over": "pasted"], board) == "whole" && board.pasteboardItems?.count == 2)
+    keptClipboard = (8, kept)
+    _ = clipboardSet(["text": "pasted"], board)
+    board.clearContents()
+    board.setString("copied meanwhile", forType: .string)
+    check("a newer copy stays", clipboardSet(["kept": 8, "over": "pasted"], board) == "newer" && board.string(forType: .string) == "copied meanwhile")
+    _ = clipboardSet(["text": "pasted"], board)
+    check("a helper that no longer has it puts the text back and says that it is a part", clipboardSet(["kept": 5, "over": "pasted", "text": "its text", "rich": true], board) == "part"
+        && board.string(forType: .string) == "its text")
     board.releaseGlobally()
     let crop = SCStreamConfiguration()
     let secondary: [String: Any] = ["x": -1440, "y": -100, "width": 1440, "height": 900,
@@ -8244,7 +8302,8 @@ func screenInput(_ message: [String: Any]) throws {
             for key in keys { foregroundType(keyGlyph(key.0) ?? key.0) }
             return
         }
-        holdingKeys(flags, codes) { hold(max(min(number(message["duration"]) ?? 0, 10), 0.02)) }
+        let press = { holdingKeys(flags, codes) { hold(max(min(number(message["duration"]) ?? 0, 10), 0.02)) } }
+        if message["paste"] as? Bool == true { seeingPaste(there, press) } else { press() }
     default:
         try fail("unknown_command", "Unknown screen input \(kind)")
     }
@@ -8839,8 +8898,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "clipboard_get":
         return clipboardGet()
     case "clipboard_set":
-        clipboardSet(message)
-        return ["ok": true]
+        return ["ok": true, "put": clipboardSet(message)]
     case "is_loading":
         let app = try resolve(text(message["query"]) ?? "", launch: false)
         return ["loading": cheapLoading(app)]
@@ -8922,9 +8980,11 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
     defer { pointers.finish(message) }
     do {
         lastActHow = nil
+        pasteTaken = nil
         stoppedActs.begin(asked, cmd == "screen_input" ? whole(message["owner"]) : nil)
         result = try await handle(message)
         if let how = lastActHow { result?["how"] = how }
+        if let pasteTaken { result?["taken"] = pasteTaken }
     } catch let error as DriverError {
         failure = ["code": error.code, "message": error.message]
         if let typing = error.typing {

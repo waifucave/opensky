@@ -1186,7 +1186,7 @@ def replace_selection(app, node, value):
 
 
 # What the app made of a text it took in the background, where that isn't what was put there; and by app the field a try changed nothing in, with what it held.
-made = {"holds": None}
+made = {"holds": None, "taken": None}
 tried = {}
 
 
@@ -1236,7 +1236,20 @@ def type_text(app, value, keys=None):
     return "foreground"
 
 
-def press_key(app, combo, duration, keys=None):
+def seeing_paste(node, send):
+    """Sends the keys of a paste and waits until the field with the focus has changed. A field that can't be read tells nothing: its app has a second then."""
+    def state():
+        return safe(lambda: (int(node.get_character_count()), Atspi.Text.get_caret_offset(node), full_text(node)))
+    before = None if node is None else state()
+    send()
+    if before is None:
+        hold(1)
+        made["taken"] = False
+    else:
+        made["taken"] = bool(until(lambda: stopped() or state() not in (None, before), 2)) and not stopped()
+
+
+def press_key(app, combo, duration, keys=None, paste=False):
     node = typing_target(app)
     if writes_text(combo):
         refuse_secure(node)
@@ -1250,7 +1263,8 @@ def press_key(app, combo, duration, keys=None):
                 safe(lambda: Atspi.Text.remove_selection(node, 0))
             if safe(lambda: node.add_selection(0, len(full_text(node)))):
                 return "background"
-        if key == "ctrl+v":
+        # (A formatted text of the script's is more than its words: the app itself takes it.)
+        if key == "ctrl+v" and not (paste and kept["ours"] and kept["ours"][0] == "text/html"):
             text = clipboard_text()
             if text and replace_selection(app, node, text):
                 return "background"
@@ -1263,7 +1277,10 @@ def press_key(app, combo, duration, keys=None):
     if app["id"] in chosen and node is not None:
         safe(node.grab_focus)
         time.sleep(0.05)
-    press_real(combo, duration)
+    if paste:
+        seeing_paste(node, lambda: press_real(combo, duration))
+    else:
+        press_real(combo, duration)
     gave_way["keys"] = not keeps_front(combo)
     return "foreground"
 
@@ -1387,32 +1404,85 @@ def secondary(app, index, action):
 # ---- clipboard
 
 
-# What the person had copied that is no text, when the clipboard was last asked for, under the number the answer gave it. xclip offers one form of a thing at
-# a time, so it is the one its takers ask for: files, a picture, else whatever it was first offered as. Let go of once it is back there.
-kept = {"number": 0, "kind": None, "data": None}
+# What the person had copied, in every form it was offered in, when the clipboard was last asked for, under the number the answer gave it. Let go of once it is
+# back there. (The numbers begin at the time, so that one an earlier driver gave means nothing here.) `ours`: a form of the script's own text, and its data.
+kept = {"number": int(time.time()), "forms": None, "whole": True, "ours": None}
 KEPT_FILES = "x-special/gnome-copied-files"
 KEPT_KINDS = ("image/png", "text/uri-list", "image/jpeg", "image/bmp", "image/tiff", "text/html")
 
 
-def keep_clipboard():
-    kept.update(number=kept["number"] + 1, kind=None, data=None)
-    offered = run(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], check=False).stdout.split()
-    if KEPT_FILES in offered:
-        kind = KEPT_FILES
-    elif any(one in ("UTF8_STRING", "STRING", "TEXT") or one.startswith("text/plain") for one in offered):
-        return False
-    else:
-        kind = next((one for one in KEPT_KINDS if one in offered), next((one for one in offered if "/" in one), None))
-    if kind is None:
-        return False
+def plain_kind(kind):
+    return kind in ("UTF8_STRING", "STRING") or kind.startswith("text/plain")
+
+
+def clipboard_form(kind, timeout=10):
     try:
-        done = subprocess.run(["xclip", "-selection", "clipboard", "-t", kind, "-o"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+        done = subprocess.run(["xclip", "-selection", "clipboard", "-t", kind, "-o"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    return None if done.returncode else done.stdout
+
+
+def keep_clipboard():
+    kept.update(number=kept["number"] + 1, forms=None, whole=True)
+    offered = [one.strip() for one in run(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], check=False).stdout.splitlines()]
+    # (The rest are X's own questions, not forms of what was copied.) What most takers ask for comes first: an app can take long to make them all.
+    forms = sorted({one for one in offered if "/" in one or plain_kind(one)}, key=lambda one: (one != KEPT_FILES, not plain_kind(one), one not in KEPT_KINDS))
+    end, found = time.monotonic() + 5, {}
+    for kind in forms:
+        left = end - time.monotonic()
+        data = clipboard_form(kind, left) if left > 0 else None
+        if data:
+            found[kind] = data
+        elif left <= 0 or time.monotonic() >= end:
+            kept["whole"] = False
+    kept["forms"] = found or None
+    return bool(found)
+
+
+def own_clipboard(forms):
+    """Puts these forms on the clipboard. False when only one of them could be: xclip offers one at a time, and stands in where GTK 3 isn't there."""
+    try:
+        child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--clipboard"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "GDK_BACKEND": "x11"})
+        child.stdin.write(json.dumps({kind: base64.b64encode(data).decode("ascii") for kind, data in forms.items()}).encode("ascii"))
+        child.stdin.close()
+        said = child.stdout.readline().strip()
+        child.stdout.close()
+        if said == b"ready":
+            return True
+        child.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    plain = next((one for one in ("UTF8_STRING", "STRING") if one in forms), next((one for one in forms if plain_kind(one)), None))
+    kind = KEPT_FILES if KEPT_FILES in forms else plain or next((one for one in KEPT_KINDS if one in forms), next(iter(forms)))
+    proc = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", kind], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        proc.communicate(forms[kind], timeout=2)
     except subprocess.TimeoutExpired:
         return False
-    if done.returncode or not done.stdout:
-        return False
-    kept.update(kind=kind, data=done.stdout)
-    return True
+    if proc.returncode not in (0, None):
+        fail("clipboard_unavailable", "xclip failed")
+    return all(one == kind or (plain_kind(one) and plain_kind(kind)) for one in forms)
+
+
+def clipboard_process():
+    """Holds the clipboard, in all the forms it is given, until something else is copied. It outlives the driver, as a copy outlives what was done after it."""
+    given = {kind: base64.b64decode(data) for kind, data in json.loads(sys.stdin.read()).items()}
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, Gtk
+    if not Gtk.init_check([])[0]:
+        return
+    board, window, kinds = Gdk.atom_intern("CLIPBOARD", False), Gtk.Invisible(), list(given)
+    window.realize()
+    for number, kind in enumerate(kinds):
+        Gtk.selection_add_target(window, board, Gdk.atom_intern(kind, False), number)
+    window.connect("selection-get", lambda _window, asked, number, _time: asked.set(asked.get_target(), 8, given[kinds[number]]))
+    window.connect("selection-clear-event", lambda *_: Gtk.main_quit())
+    if not Gtk.selection_owner_set(window, board, Gdk.CURRENT_TIME):
+        return
+    Gdk.Display.get_default().sync()
+    print("ready", flush=True)
+    Gtk.main()
 
 
 def clipboard_text():
@@ -1422,7 +1492,7 @@ def clipboard_text():
 def clipboard_get():
     if not which("xclip"):
         return {"text": "", "html": "", "markdown": "", "format": "text"}
-    whole = {"kept": kept["number"]} if keep_clipboard() else {}
+    whole = {"kept": kept["number"], "rich": any(not plain_kind(kind) for kind in kept["forms"])} if keep_clipboard() else {}
     text = clipboard_text()
     html = run(["xclip", "-selection", "clipboard", "-t", "text/html", "-o"], check=False).stdout
     return {"text": text, "html": html, "markdown": "", "format": "text", **whole}
@@ -1439,24 +1509,32 @@ def preserve_edge_spaces(fragment):
 
 
 def clipboard_set(data):
+    """What came of it: "whole"; "part" when not everything the person had copied could be put back; "newer" when nothing was put back over a newer copy."""
     if not which("xclip"):
         fail("clipboard_unavailable", "xclip is not installed")
-    html = data.get("html") or ""
-    rich = data.get("format") in ("html", "md") and html
-    kind, payload = ("text/html", preserve_edge_spaces(html)) if rich else ("UTF8_STRING", data.get("text") or "")
-    payload = payload.encode("utf-8")
+    if data.get("over") is not None:
+        kind, ours = kept["ours"] or ("UTF8_STRING", data["over"].encode("utf-8"))
+        there = clipboard_form(kind)
+        # (Nothing at all on it is no newer copy.)
+        if there != ours and (there or clipboard_form("TARGETS")):
+            kept["forms"] = None
+            return "newer"
     if data.get("kept") is not None and data["kept"] == kept["number"]:
-        if kept["data"] is None:
-            return
-        kind, payload = kept["kind"], kept["data"]
-        kept["data"] = None
-    proc = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", kind], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    try:
-        proc.communicate(payload, timeout=2)
-    except subprocess.TimeoutExpired:
-        return
-    if proc.returncode not in (0, None):
-        fail("clipboard_unavailable", "xclip failed")
+        forms, kept["forms"] = kept["forms"], None
+        return "whole" if forms is None or (own_clipboard(forms) and kept["whole"]) else "part"
+    html = data.get("html") or ""
+    text = (data.get("text") or "").encode("utf-8")
+    if data.get("format") in ("html", "md") and html:
+        forms = {"text/html": preserve_edge_spaces(html).encode("utf-8"), **({"UTF8_STRING": text, "text/plain;charset=utf-8": text} if text else {})}
+        # Without GTK the formatted one is what a paste is for.
+        if not own_clipboard(forms):
+            own_clipboard({"text/html": forms["text/html"]})
+        kept["ours"] = ("text/html", forms["text/html"])
+    else:
+        if not text or not own_clipboard({"UTF8_STRING": text, "STRING": text, "text/plain;charset=utf-8": text, "text/plain": text}):
+            own_clipboard({"UTF8_STRING": text})
+        kept["ours"] = ("UTF8_STRING", text)
+    return "part" if data.get("rich") else "whole"
 
 
 # ---- foreground mode: no app attached
@@ -2286,6 +2364,11 @@ def screen_input(message):
         wheel_real(x, y, message.get("direction"), message.get("pages"))
     elif kind == "typeText":
         type_real(message.get("text") or "")
+    elif kind == "pressKey" and message.get("paste"):
+        readable = there is not None and there.get("atspi") is not None
+        seeing_paste(next((node for node, _, _ in walk_tree(there) if "focused" in state_names(node) and is_text_field(node)), None) if readable else None,
+                     lambda: press_real(message.get("combo"), message.get("duration")))
+        return {"ok": True, "how": "foreground", "taken": made["taken"]}
     elif kind == "pressKey":
         press_real(message.get("combo"), message.get("duration"))
     else:
@@ -2442,8 +2525,7 @@ def handle(message):
     if cmd == "clipboard_get":
         return clipboard_get()
     if cmd == "clipboard_set":
-        clipboard_set(message)
-        return {"ok": True}
+        return {"ok": True, "put": clipboard_set(message)}
     if cmd == "cursor":
         need_pointer()
         place = dict(line.split("=", 1) for line in run(["xdotool", "getmouselocation", "--shell"]).stdout.splitlines() if "=" in line)
@@ -2507,7 +2589,7 @@ def handle(message):
         pill.pointer(pointer, message.get("windowRef"))
     if cmd == "select_text":
         return select_text(app, message)
-    made["holds"] = None
+    made.update(holds=None, taken=None)
     if cmd == "click":
         how = click(app, message)
     elif cmd == "drag":
@@ -2519,13 +2601,13 @@ def handle(message):
     elif cmd == "type_text":
         how = type_text(app, message.get("text") or "", message.get("keys"))
     elif cmd == "press_key":
-        how = press_key(app, message.get("combo"), message.get("duration") or 0, message.get("keys"))
+        how = press_key(app, message.get("combo"), message.get("duration") or 0, message.get("keys"), message.get("paste"))
     elif cmd == "set_value":
         how = set_value(app, int(message["elementIndex"]), message.get("value") or "")
     else:
         how = secondary(app, int(message["elementIndex"]), message["action"])
     holds = made["holds"]
-    return {"ok": True, "how": how, **({} if holds is None else {"holds": holds[:2000]})}
+    return {"ok": True, "how": how, **({} if holds is None else {"holds": holds[:2000]}), **({} if made["taken"] is None else {"taken": made["taken"]})}
 
 
 accessibility_asked = False
@@ -2561,6 +2643,8 @@ def main():
         return pointer_pictures(os.environ["OPENSKY_POINTER_PICTURES"])
     if "--pill" in sys.argv:
         return pill_process()
+    if "--clipboard" in sys.argv:
+        return clipboard_process()
     ready()
     lines = queue.Queue()
     threading.Thread(target=read_lines, args=(lines,), daemon=True).start()

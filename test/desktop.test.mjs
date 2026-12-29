@@ -226,9 +226,17 @@ test("Windows: files and a formatted text the person had copied come back whole 
       const saved = await backend.clipboardGet();
       await backend.clipboardSet({ text: "from the script", format: "text" });
       assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "from the script");
-      await backend.clipboardSet(JSON.parse(JSON.stringify(saved)));
+      assert.equal((await backend.clipboardSet({ ...JSON.parse(JSON.stringify(saved)), over: "from the script" })).put, "whole");
       assert.equal(shell(look), kept);
     }
+    // Something copied meanwhile stays; and a driver that no longer has what there was puts its text back.
+    const saved = await backend.clipboardGet();
+    await backend.clipboardSet({ text: "from the script", format: "text" });
+    shell("Set-Clipboard newer");
+    assert.equal((await backend.clipboardSet({ ...saved, over: "from the script" })).put, "newer");
+    assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "newer");
+    assert.equal((await backend.clipboardSet({ kept: 1, text: "its text", rich: true, over: "newer" })).put, "part");
+    assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "its text");
   } finally { await backend.close(); }
 });
 

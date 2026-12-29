@@ -216,7 +216,12 @@ export function createDispatch(sky, hooks = {}) {
 
   async function listBrowsers() {
     if (moss && !mossBrowser) return [];
-    return [...browsers.values()].filter((browser) => browser.id !== "extension" || connected()).map((browser) => publicBrowser(browser));
+    return reachable().map((browser) => publicBrowser(browser));
+  }
+
+  // The person's own browser is one of them only while its extension is connected.
+  function reachable() {
+    return [...browsers.values()].filter((browser) => browser.id !== "extension" || connected());
   }
 
   function publicBrowser(browser, withTabs = false) {
@@ -481,7 +486,7 @@ export function createDispatch(sky, hooks = {}) {
     if (name === "getState") {
       const apps = await listApps();
       await ensureBuiltinTabs();
-      const listed = moss && !mossBrowser ? [] : [...browsers.values()].map((browser) => publicBrowser(browser, true));
+      const listed = moss && !mossBrowser ? [] : reachable().map((browser) => publicBrowser(browser, true));
       for (const browser of listed) noteBrowser(browser.id);
       return { value: { apps, browsers: listed } };
     }

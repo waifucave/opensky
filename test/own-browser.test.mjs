@@ -39,7 +39,12 @@ test("a connected browser is there for the agent, MOSS hears of it, and both hea
   let seq = 0;
   const request = (method, params) => new Promise((resolve) => { replies.set(++seq, resolve); input.write(encodeMessage({ jsonrpc: "2.0", id: seq, method, params })); });
   const js = async (code) => (await request("tools/call", { name: "js", arguments: { code }, _meta: { "moss/session": "s1" } })).result.content.map((item) => item.text ?? "").join("\n");
-  const names = async () => (await js("nodeRepl.write('has: ' + (await cua.browsers.list()).map((b) => b.id).join())")).match(/has: (.*)/)[1];
+  // Both lists an agent can ask for say the same.
+  const names = async () => {
+    const [, listed, state] = (await js("const ids = (all) => all.map((b) => b.id).join(); nodeRepl.write('has: ' + ids(await cua.browsers.list()) + ' ' + ids((await cua.getState()).browsers))")).match(/has: (\S*) (\S*)/);
+    assert.equal(state, listed);
+    return listed;
+  };
   let browser;
   try {
     await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1, connect: true } } }, clientInfo: { name: "test", version: "0" } });

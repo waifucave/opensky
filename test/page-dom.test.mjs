@@ -549,44 +549,83 @@ test("with the focus nowhere there is nothing to type into", () => {
   assert.equal(verdict({ body, activeElement: field("div", {}) }), "");
 });
 
-// A list of rows, each with a text and its own Delete; `props` go on the row, and its neighbours are known to it.
-function listed(tag, texts, props = {}) {
+// An element of a page with the texts in it as nodes of their own: make("li", {}, "Milk", make("button", {}, "Delete")).
+function make(tag, props, ...kids) {
   const box = { x: 10, y: 20, width: 60, height: 20 };
-  const rows = texts.map((text) => {
-    const words = element("span", box, { text }), press = element("button", box, { text: "Delete" });
-    const row = Object.assign(element(tag, box, { children: [words, press] }), props);
-    Object.defineProperty(row, "textContent", { get: () => `${words.textContent} ${press.textContent}` });
-    return { row, words, press };
-  });
-  rows.forEach(({ row }, i) => { row.previousElementSibling = rows[i - 1]?.row ?? null; row.nextElementSibling = rows[i + 1]?.row ?? null; });
-  const list = element("section", { x: 0, y: 0, width: 800, height: 600 }, { children: rows.map((one) => one.row) });
-  return { rows, list, collect: run(collectNodes, { document: { body: element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: [list] }) }, window: view }) };
+  const nodes = kids.map((kid) => (typeof kid === "string" ? { nodeType: 3, textContent: kid } : kid));
+  const node = element(tag, box, { children: nodes.filter((kid) => kid.nodeType === 1), attrs: props.attrs });
+  node.childNodes = nodes;
+  for (const words of ["textContent", "innerText"]) Object.defineProperty(node, words, { get: () => node.childNodes.map((kid) => kid.textContent).join(""), set: (text) => { node.childNodes = [{ nodeType: 3, textContent: text }]; node.children.length = 0; }, configurable: true });
+  Object.defineProperty(node, "previousElementSibling", { get: () => node.parentElement?.children[node.parentElement.children.indexOf(node) - 1] ?? null });
+  Object.defineProperty(node, "nextElementSibling", { get: () => node.parentElement?.children[node.parentElement.children.indexOf(node) + 1] ?? null });
+  const { attrs: _, ...rest } = props;
+  return Object.assign(node, rest);
+}
+const drop = (node) => { const { children, childNodes } = node.parentElement; children.splice(children.indexOf(node), 1); childNodes.splice(childNodes.indexOf(node), 1); const gone = (one) => { one.isConnected = false; one.children.forEach(gone); }; gone(node); };
+/** The page with these in it: `number(control)` from a snapshot, `now(number)` as an act finds it. */
+function page(...kids) {
+  const body = make("body", {}, make("section", {}, ...kids));
+  const collect = run(collectNodes, { document: { body }, window: view });
+  const boxes = new Map();
+  const number = (control) => { const y = boxes.size + 1; control.rect = { ...control.rect, height: 20 + y }; boxes.set(control, 20 + y); return collect().find((node) => node.bounds.height === 20 + y).index; };
+  return { number, now: (index) => collect(index)[0] };
 }
 
 test("a row that a page uses again for something else makes its button another one, though the button says the same", () => {
-  for (const [tag, props] of [["li", {}], ["tr", {}], ["div", {}]]) {
-    const { rows, list, collect } = listed(tag, ["Bread", "Milk", "Eggs"], props);
-    const numbers = () => collect().filter((node) => node.name === "Delete").map((node) => node.index).sort((a, b) => a - b);
-    const [bread, milk, eggs] = numbers();
-    assert.equal(collect(milk)[0].name, "Delete");
-    // The first item goes: the page moves the others up and takes the last row away.
-    rows[0].words.textContent = "Milk"; rows[1].words.textContent = "Eggs"; rows[2].press.isConnected = false;
-    list.children.pop();
-    const refused = collect(milk)[0];
-    assert.deepEqual([refused.was, refused.changed, refused.at], ['button "Delete" in "Milk Delete"', 'button "Delete" in "Eggs Delete"', undefined], tag);
-    assert.equal(collect(eggs).length, 0);
-    const now = numbers();
-    assert.ok(now.every((number) => number > eggs), `${tag}: ${now}`);
-    assert.equal(collect(bread).length, 0);
+  for (const [tag, wrap, names] of [["li", "span", ["Bread", "Milk", "Eggs"]], ["tr", "td", ["Order 1000", "Order 1001", "Order 1002"]], ["div", "span", ["Bread", "Milk", "Eggs"]], ["li", null, ["Bread", "Milk", "Eggs"]]]) {
+    const rows = names.map((name) => { const words = wrap ? make(wrap, {}, name) : { nodeType: 3, textContent: name }; const press = make("button", {}, "Delete"); return { row: make(tag, {}, words, press), words, press }; });
+    const { number, now } = page(...rows.map(({ row }) => row));
+    const [first, second, third] = rows.map(({ press }) => number(press));
+    assert.equal(now(second).name, "Delete");
+    // The first item goes: the page writes the others into the rows that are left.
+    rows[0].words.textContent = names[1]; rows[1].words.textContent = names[2]; drop(rows[2].row);
+    assert.deepEqual([now(second).was, now(second).changed, now(second).at], [`button "Delete" in "${names[1]}"`, `button "Delete" in "${names[2]}"`, undefined], tag);
+    assert.equal(now(third), undefined);
+    assert.ok(rows.slice(0, 2).every(({ press }) => number(press) > third), tag);
+    assert.equal(now(first), undefined);
   }
 });
 
+test("a text that stands in several pieces names its row as one", () => {
+  for (const parts of [["Order ", { nodeType: 3, textContent: "1001" }], ["Order ", make("b", {}, "1001")]]) {
+    const press = make("button", {}, "Open");
+    const { number, now } = page(make("tr", {}, make("td", {}, ...parts), make("td", {}, press)));
+    const at = number(press);
+    parts.at(-1).textContent = "1002";
+    const row = now(at);
+    assert.equal(row.changed ?? "not refused", 'button "Open" in "Order 1002"');
+  }
+});
+
+const counter = () => { const count = make("b", {}, "1"); const more = make("button", {}, "+"); return { press: more, row: make("li", {}, "Milk ", make("button", {}, "−"), count, more), after: () => { count.textContent = "2"; } }; };
+for (const [name, build] of [
+  ["the + of a cart's counter, pressed twice", counter],
+  ["the + of a counter that stands before the name", () => { const count = make("span", {}, "1"), more = make("button", {}, "+"); return { press: more, row: make("li", {}, make("button", {}, "−"), count, more, make("span", {}, "Milk")), after: () => { count.textContent = "2"; } }; }],
+  ["Comment after Like in one post", () => { const likes = make("span", {}, "3 likes"), comment = make("button", {}, "Comment"); return { press: comment, row: make("li", {}, make("a", {}, "Ada"), make("p", {}, "A walk by the sea"), make("button", {}, "Like"), likes, comment), after: () => { likes.textContent = "4 likes"; } }; }],
+  ["a contact who begins to type, with a message more", () => { const badge = make("span", {}, "2"), said = make("span", {}, "See you there"), call = make("button", {}, "Call"); return { press: call, row: make("li", {}, badge, make("span", {}, "Ada"), said, call), after: () => { said.textContent = "typing…"; badge.textContent = "3"; } }; }],
+  ["Save beside a cell that was just typed in", () => { const cell = make("td", { isContentEditable: true, attrs: { contenteditable: "" } }, "12 g"), save = make("button", {}, "Save"); return { press: save, row: make("tr", {}, cell, make("td", {}, "Milk"), make("td", {}, save)), after: () => { cell.textContent = "14 g"; } }; }],
+  ["a row with a live price", () => { const price = make("td", {}, "61,204.10"), buy = make("button", {}, "Buy"); return { press: buy, row: make("tr", {}, make("td", {}, "Bitcoin"), price, make("td", {}, buy)), after: () => { price.textContent = "61,209.80"; } }; }],
+  ["a timer", () => { const left = make("span", {}, "4:59"), stop = make("button", {}, "Stop"); return { press: stop, row: make("li", {}, "Boil eggs", left, stop), after: () => { left.textContent = "4:58"; } }; }],
+  ["a download with its progress first", () => { const done = make("span", {}, "45%"), cancel = make("button", {}, "Cancel"); return { press: cancel, row: make("li", {}, done, make("span", {}, "holiday.zip"), cancel), after: () => { done.textContent = "46%"; } }; }],
+]) {
+  test(`${name}: the number goes on`, () => {
+    const { press, row, after } = build();
+    const { number, now } = page(row, build().row);
+    const at = number(press);
+    after();
+    assert.equal(now(at)?.changed, undefined);
+    assert.equal(now(at).tag, "BUTTON");
+    assert.equal(number(press), at);
+  });
+}
+
 test("a row that stays what it is keeps its button's number when the ones beside it go", () => {
-  const { rows, collect } = listed("div", ["Bread", "Milk"]);
-  const milk = collect().filter((node) => node.name === "Delete").map((node) => node.index).sort((a, b) => a - b)[1];
-  rows[0].press.isConnected = false;
-  rows[1].row.previousElementSibling = null;
-  assert.equal(collect(milk)[0].name, "Delete");
+  const rows = ["Bread", "Milk"].map((name) => { const press = make("button", {}, "Delete"); return { press, row: make("div", {}, make("span", {}, name), press) }; });
+  const { number, now } = page(...rows.map(({ row }) => row));
+  const milk = number(rows[1].press);
+  drop(rows[0].row);
+  assert.equal(now(milk).name, "Delete");
+  assert.equal(number(rows[1].press), milk);
 });
 
 test("the label of a file field, and what is in it, opens the file chooser as the field does", () => {

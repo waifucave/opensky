@@ -235,18 +235,24 @@ export function focusedSecureField() {
 
 export function collectNodes(onlyIndex, from) {
   if (arguments.length === 1 && Array.isArray(onlyIndex)) [onlyIndex, from] = onlyIndex;
-  const paymentSites = new Map();
+  const paymentDocuments = new Map(), invisible = new Set();
   const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
   const isSecure = (element) => {
-    const mask = typeof getComputedStyle === "function" ? getComputedStyle(element).webkitTextSecurity : "";
-    if ((mask && mask !== "none") || /-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute?.("style") || "")) return true;
+    const doc = element.ownerDocument ?? document;
+    if (!paymentDocuments.has(doc)) {
+      const host = String(doc.location?.hostname ?? (typeof location === "undefined" ? "" : location.hostname)).toLowerCase();
+      paymentDocuments.set(doc, paymentHosts.some(h => host === h || host.endsWith("." + h)));
+    }
+    if (paymentDocuments.get(doc)) return true;
+    const style = typeof getComputedStyle === "function" ? getComputedStyle(element) : null;
+    if (style && (style.display === "none" || style.visibility === "hidden")) invisible.add(element);
+    if (style?.webkitTextSecurity && style.webkitTextSecurity !== "none") return true;
     const tag = element.tagName;
-    if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
-    const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
-    if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
-    const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
-    if (!paymentSites.has(host)) paymentSites.set(host, paymentHosts.some(h => host === h || host.endsWith("." + h)));
-    if (paymentSites.get(host)) return true;
+    if (tag === "INPUT" && (element.type || element.getAttribute("type") || "").toLowerCase() === "password") return true;
+    if (element.hasAttributes?.() !== false) {
+      if (/-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute("style") || "")) return true;
+      if (/(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S*)(?:\s|$)/i.test(element.getAttribute("autocomplete") || "")) return true;
+    }
     if (tag === "IFRAME" || tag === "FRAME") {
       try {
         const site = new URL(element.src, element.ownerDocument?.baseURI).hostname;
@@ -303,16 +309,7 @@ export function collectNodes(onlyIndex, from) {
     const tag = element.tagName;
     return tag === "SCRIPT" || tag === "STYLE" || tag === "SVG" || tag === "NOSCRIPT" || tag === "TEMPLATE" || tag === "WINTER-AGENT-OVERLAY";
   };
-  const hidden = (element) => {
-    if (element.hidden || element.getAttribute("aria-hidden") === "true") return true;
-    if (typeof getComputedStyle !== "function") return false;
-    try {
-      const style = getComputedStyle(element);
-      return style.display === "none" || style.visibility === "hidden";
-    } catch {
-      return false;
-    }
-  };
+  const hidden = element => invisible.has(element) || element.hidden || element.getAttribute("aria-hidden") === "true";
   const interactive = (element) => {
     const tag = element.tagName;
     if (tag === "A" || tag === "BUTTON" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "SUMMARY" || tag === "LABEL") return true;
@@ -331,8 +328,7 @@ export function collectNodes(onlyIndex, from) {
       const tag = node.tagName;
       if (tag === "MAIN" || tag === "ARTICLE" || role === "main") return 0;
       if (tag === "NAV" || tag === "HEADER" || tag === "FOOTER" || tag === "ASIDE" || role === "navigation" || role === "banner" || role === "contentinfo") return 2;
-      const host = node.getRootNode && node.getRootNode() && node.getRootNode().host;
-      node = node.parentElement || (host && host !== node ? host : null);
+      node = above(node);
     }
     return 1;
   };
@@ -396,21 +392,29 @@ export function collectNodes(onlyIndex, from) {
     }
     return value;
   };
+  const identityAttributes = ["role", "aria-pressed", "aria-checked", "aria-selected", "aria-expanded", "href", "src", "formaction", "action", "id", "data-id", "data-key", "name", "for"];
   const walk = (element, button = false, counter = false) => {
     if (skipTag(element) || /^svg$/i.test(element.tagName)) return;
     const start = tokens.length;
+    let header;
     const attr = name => element.getAttribute(name);
     if (isSecure(element)) {
       protectedNodes.add(element);
       privateBelow.add(element);
       put("private", String(key(element)));
     } else {
+      if (hidden(element)) put("hidden", String(key(element)));
       button ||= presses(element);
-      const label = tidy(attr("aria-label") || "");
-      if (label) put("label", label);
-      for (const name of ["role", "aria-pressed", "aria-checked", "aria-selected", "aria-expanded", "href", "src", "formaction", "action", "id", "data-id", "data-key", "name", "for"]) {
-        const value = attr(name);
-        if (value != null) put(name, name === "href" ? element.href || value : value);
+      if (element.hasAttributes?.() !== false) {
+        const label = attr("aria-label");
+        if (label) put("label", tidy(label));
+        for (const name of identityAttributes) {
+          const value = attr(name);
+          if (value != null) put(name, name === "href" ? String(element.href || value) : value);
+        }
+        const picture = /url\([^)]*\)/.exec(attr("style") || "");
+        if (picture) put("picture", picture[0]);
+        if (attr("alt")) say(attr("alt"), button);
       }
       if (element.tagName === "LABEL" && element.control) {
         put("control", String(key(element.control)));
@@ -419,9 +423,6 @@ export function collectNodes(onlyIndex, from) {
         put("type", element.type || "text");
         if (ofType(element, /^(checkbox|radio)$/i)) put("checked", String(element.checked));
       }
-      const picture = /url\([^)]*\)/.exec(attr("style") || "");
-      if (picture) put("picture", picture[0]);
-      if (attr("alt")) say(attr("alt"), button);
       if (ofType(element, /^(submit|button|reset)$/i)) say(String(element.value || ""), true);
       else if (/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName) || element.isContentEditable) {
         privateBelow.add(element);
@@ -430,8 +431,16 @@ export function collectNodes(onlyIndex, from) {
           put("field", mark(String(value ?? "")), { field: key(element) });
         }
       } else {
-        const kids = [...(element.shadowRoot?.childNodes || []), ...(element.childNodes || element.children || [])]
-          .filter(kid => kid.nodeType === 1 || (kid.nodeType === 3 && kid.textContent.trim()));
+        header = tokens.length;
+        const kids = [];
+        const add = nodes => {
+          for (let i = 0; i < nodes.length; i++) {
+            const kid = nodes[i];
+            if (kid.nodeType === 1 || (kid.nodeType === 3 && kid.textContent.trim())) kids.push(kid);
+          }
+        };
+        if (element.shadowRoot) add(element.shadowRoot.childNodes);
+        add(element.childNodes || element.children);
         for (let i = 0; i < kids.length; i++) {
           const kid = kids[i];
           const between = counter || (i > 0 && i + 1 < kids.length && presses(kids[i - 1]) && presses(kids[i + 1]));
@@ -444,7 +453,7 @@ export function collectNodes(onlyIndex, from) {
         if (!kids.length && !element.childElementCount) say(element.innerText || element.textContent || "", button, counter, false);
       }
     }
-    ranges.set(element, [start, tokens.length]);
+    ranges.set(element, [start, tokens.length, header ?? tokens.length]);
   };
   if (root) walk(root);
 
@@ -489,9 +498,10 @@ export function collectNodes(onlyIndex, from) {
   const onlyRows = node => {
     if (!lists.has(node)) {
       const children = [...node.children];
-      const same = children.length && made(children[0]).some(way => !way.endsWith(".") && children.every(kid => made(kid).includes(way)));
+      const same = children.length > 1 && !interactive(children[0]) &&
+        (children.every(listed) || made(children[0]).some(way => !way.endsWith(".") && children.every(kid => made(kid).includes(way))));
       const plain = [...(node.childNodes || [])].some(kid => kid.nodeType === 3 && kid.textContent.trim());
-      lists.set(node, !plain && (children.every(listed) || (children.length > 1 && same && !interactive(children[0]))));
+      lists.set(node, !plain && (same || children.every(listed)));
     }
     return lists.get(node);
   };
@@ -500,7 +510,7 @@ export function collectNodes(onlyIndex, from) {
     let child = control;
     for (let node = above(control); node && node !== root; child = node, node = above(node)) {
       const [a, b] = ranges.get(node) || [0, 0], [c, d] = ranges.get(child) || [0, 0];
-      if (listed(node) || (!onlyRows(node) && (alike(node) || a < c || d < b))) rows.push(node);
+      if (listed(node) || (!onlyRows(node) && (a < c || d < b || alike(node)))) rows.push(node);
     }
     return rows;
   };
@@ -532,7 +542,21 @@ export function collectNodes(onlyIndex, from) {
     parts.set(node, part);
     return part;
   };
-  const identify = (node, rows) => [node, ...rows].map(partOf);
+  // A list is not itself a row. Its identity and label still count, even if a
+  // page moves a whole row unchanged into a different list.
+  const headers = new Map();
+  const identify = (node, rows) => {
+    const id = [node, ...rows].map(partOf);
+    for (let parent = above(node); parent && parent !== root; parent = above(parent)) {
+      if (rows.includes(parent)) continue;
+      if (!headers.has(parent)) {
+        const [start, , end] = ranges.get(parent) ?? [0, 0, 0];
+        headers.set(parent, { key: key(parent), all: tokens.slice(start, end) });
+      }
+      id.push(headers.get(parent));
+    }
+    return id;
+  };
   // Compare every part in order. Only an amount under the same unique name, or
   // the same field still focused at the press, can have different contents.
   const difference = (before, after, focus) => {
@@ -551,11 +575,6 @@ export function collectNodes(onlyIndex, from) {
   };
   const visit = (element, depth) => {
     if (!element || element.nodeType !== 1 || skipTag(element) || hidden(element)) return;
-    const kids = [];
-    if (element.shadowRoot) {
-      for (const child of element.shadowRoot.children) kids.push(child);
-    }
-    for (const child of element.children || []) kids.push(child);
     const { role, name, label, textTag } = factsOf(element);
     const wrapperTag = element.tagName === "DIV" || element.tagName === "SPAN" || element.tagName === "SECTION" || element.tagName === "MAIN" || element.tagName === "ARTICLE" || element.tagName === "NAV" || element.tagName === "HEADER" || element.tagName === "FOOTER" || element.tagName === "ASIDE";
     const isInteractive = interactive(element);
@@ -575,7 +594,10 @@ export function collectNodes(onlyIndex, from) {
         contentRank: contentRank(element),
       });
     }
-    if (!protectedNodes.has(element) && !element.isContentEditable) for (const child of kids) visit(child, wrapper ? depth : depth + 1);
+    if (protectedNodes.has(element) || element.isContentEditable) return;
+    const next = wrapper ? depth : depth + 1;
+    if (element.shadowRoot) for (const child of element.shadowRoot.children) visit(child, next);
+    for (const child of element.children) visit(child, next);
   };
   const describe = (item, index) => {
     const { element } = item;
@@ -666,6 +688,7 @@ export function collectNodes(onlyIndex, from) {
       const parent = item.parent?.deref();
       return refresh(item, null, scope && ranges.has(scope) ? scope : parent, caption(item, item.id[1], false), "gone");
     }
+    if (hidden(element)) return [{ index: onlyIndex, at: { hidden: true } }];
     const now = factsOf(element), rows = rowsOf(element);
     const id = identify(element, rows);
     const change = difference(item.id, id, focused && key(focused));

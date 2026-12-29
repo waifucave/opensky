@@ -1071,3 +1071,24 @@ test("no silent acceptance of changed digits in the name before a count", () => 
   label.textContent = "Order 125 (4)";
   again(p, n, "Pay");
 });
+
+test("a list's own name and the row's parent still count when all children are rows", () => {
+  for (const move of [false, true]) {
+    const pay = button("Pay"), row = make("li", {}, "Tea", pay);
+    const list = make("ul", { attrs: { "aria-label": "East" } }, row);
+    const other = make("ul", { attrs: { "aria-label": "West" } }, make("li", {}, "Milk", button("Pay")));
+    const p = page(list, other), n = p.number(pay);
+    if (move) {
+      list.children.length = list.childNodes.length = 0;
+      other.children.push(row); other.childNodes.push(row); row.parentElement = other;
+    } else list.attrs["aria-label"] = "North";
+    again(p, n, "Pay");
+  }
+});
+
+test("switching which of two names is visible changes the row", () => {
+  const a = make("span", {}, "Tea"), b = make("span", { hidden: true }, "Milk"), pay = button("Pay");
+  const p = page(make("li", {}, a, b, pay)), n = p.number(pay);
+  a.hidden = true; b.hidden = false;
+  again(p, n, "Pay");
+});

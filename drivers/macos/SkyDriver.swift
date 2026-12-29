@@ -107,6 +107,8 @@ struct DriverError: Error {
     let code: String
     let message: String
     var typing: (pid: pid_t, ms: Int)?
+    /// How far a text got that broke off.
+    var typed: (count: Int, of: Int)?
 }
 
 // MARK: - Request timing (measurement only)
@@ -3508,11 +3510,15 @@ func postChunks(_ value: String, _ app: NSRunningApplication) throws {
         if broughtForward && personIsActiveNow() {
             try fail("interrupted", "The person started to use the mouse or keyboard after \(typed) of \(value.count) characters were typed. Look before typing the rest.")
         }
-        if character == "\n" || character == "\r" {
-            try postKey(36, true, [], app)
-            try postKey(36, false, [], app)
-        } else {
-            try postUnicode(String(character), app)
+        do {
+            if character == "\n" || character == "\r" {
+                try postKey(36, true, [], app)
+                try postKey(36, false, [], app)
+            } else {
+                try postUnicode(String(character), app)
+            }
+        } catch let error as DriverError where typed > 0 {
+            throw DriverError(code: error.code, message: "The app took no more keys after \(typed) of \(value.count) characters were typed. Look before typing the rest.", typed: (typed, value.count))
         }
         pump(0.012)
     }
@@ -8949,6 +8955,7 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
         if let typing = error.typing {
             failure?["typingInFront"] = ["pid": Int(typing.pid), "ms": typing.ms]
         }
+        if let typed = error.typed { failure?["typed"] = ["count": typed.count, "of": typed.of] }
     } catch {
         failure = ["code": "driver_error", "message": error.localizedDescription]
     }

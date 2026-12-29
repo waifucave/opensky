@@ -1006,12 +1006,16 @@ export class Sky {
   async turnEnded(payload = {}, { releaseKeys = true } = {}) {
     if (payload.hook_event_name !== "js_call_end") this.pointer.end("done");
     this.turnEvents.push({ ...payload, at: this.now() });
-    if (releaseKeys) await this.backend.releaseKeys?.();
-    if (this.clipboardDirty) {
-      await this.backend.clipboardSet(this.clipboardDirty);
-      this.clipboardDirty = null;
-    }
     this.heldKeys = [];
+    // Keys that couldn't be let go don't keep the person's clipboard from coming back.
+    try {
+      if (releaseKeys) await this.backend.releaseKeys?.();
+    } finally {
+      if (this.clipboardDirty) {
+        await this.backend.clipboardSet(this.clipboardDirty);
+        this.clipboardDirty = null;
+      }
+    }
     return {
       ok: true,
       hook_event_name: payload.hook_event_name ?? null,

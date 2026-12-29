@@ -73,21 +73,23 @@ function missingGrants(state) {
   return Object.keys(GRANT_PLACES).filter((name) => state?.[name] !== true);
 }
 
-function grantWords(missing, asked) {
+const NOTHING_DONE = "Nothing was done in the app.";
+
+function grantWords(missing, asked, done = NOTHING_DONE) {
   const names = missing.map((name) => GRANT_PLACES[name].name);
   const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names[0];
   const lead = asked
     ? `macOS is asking for ${list} for ${HELPER_NAME}.`
     : `${HELPER_NAME} does not have ${list} yet.`;
   const steps = missing.map((name) => GRANT_PLACES[name].steps).join(" ");
-  return `${lead} ${steps} Then run the code again. Nothing was done in the app.`;
+  return `${lead} ${steps} Then run the code again. ${done}`;
 }
 
 // The same where the host asks: what is missing, and that the answer is the person's.
-function hostGrantWords(name, missing) {
+function hostGrantWords(name, missing, done = NOTHING_DONE) {
   const names = missing.map((grant) => GRANT_PLACES[grant].name);
   return `${name} does not have ${names.join(" and ")} yet. MOSS asks the person for ${names.length === 2 ? "them" : "it"} in a window of its own; ` +
-    "if they closed it, they can open it again in MOSS's Settings, under Devices. Run the code again once they have answered; trying before that changes nothing, so tell them in one line and end the turn or do something else. Nothing was done in the app.";
+    `if they closed it, they can open it again in MOSS's Settings, under Devices. Run the code again once they have answered; trying before that changes nothing, so tell them in one line and end the turn or do something else. ${done}`;
 }
 
 // The host's app doesn't run while the person is being asked, so nothing listening is mostly that.
@@ -102,6 +104,9 @@ const HELPER_DOWN_WORDS =
 /** How a request fails, with nothing done, when the helper can't see an app's windows. */
 const WITHOUT_ACCESSIBILITY = new Set(["no_window", "window_changed", "no_focused_element", "permission_missing"]);
 const PICTURES = new Set(["screenshot", "screen_picture"]);
+/** What only cleans up or says who uses the screen: the person's clipboard put back, an act stopped, keys let go, the sign changed or taken down. None of
+ *  it needs a permission, and all of it is owed also after one was taken back. */
+const CLEAN_UP = new Set(["ping", "clipboard_set", "stop_act", "release_keys", "pill", "pill_card", "pointer", "overlay"]);
 
 // MOSS mode: the helper starts at the first call, so macOS's prompts for its permissions come then too. Until both
 // grants are there, a request is answered in words and not sent; the helper is asked to show macOS's prompts once for
@@ -122,25 +127,26 @@ export function guardGrants(client, { dontLaunch = false, hostName = null } = {}
     }
   };
   // A permission the person takes back while the helper runs leaves an app without windows to it, and a picture without its reason: one look then
-  // tells the two apart. (The failures that did nothing are the only ones looked at.)
-  const takenBack = async () => {
+  // tells the two apart. (Only failures that did nothing are looked at, and a text that broke off: the helper says how far it got.)
+  const takenBack = async (error) => {
     const state = await send("ping", { prompt: false }).catch(() => null);
     granted = !state || !missingGrants(state).length;
-    if (!granted) refuse(missingGrants(state));
+    const typed = error?.details?.typed;
+    if (!granted) refuse(missingGrants(state), typed ? `${typed.count} of ${typed.of} characters were typed before that. Look before typing the rest.` : undefined);
   };
   const checked = async (cmd, params, timeoutMs) => {
     let result;
     try {
       result = await send(cmd, params, timeoutMs);
     } catch (error) {
-      if (WITHOUT_ACCESSIBILITY.has(error?.code)) await takenBack();
+      if (WITHOUT_ACCESSIBILITY.has(error?.code)) await takenBack(error);
       throw error;
     }
     if (PICTURES.has(cmd) && result?.error) await takenBack();
     return result;
   };
   client.request = async (cmd, params, timeoutMs) => {
-    if (cmd === "ping") return send(cmd, params, timeoutMs);
+    if (CLEAN_UP.has(cmd)) return send(cmd, params, timeoutMs);
     if (granted) return checked(cmd, params, timeoutMs);
     const state = await send("ping", { prompt: false });
     const missing = missingGrants(state);
@@ -155,9 +161,9 @@ export function guardGrants(client, { dontLaunch = false, hostName = null } = {}
     }
     refuse(missing);
   };
-  function refuse(missing) {
-    if (hostName) throw new SkyError("permission_missing", hostGrantWords(hostName, missing), { missing });
-    throw new SkyError("permission_missing", grantWords(missing, false), { missing });
+  function refuse(missing, done) {
+    if (hostName) throw new SkyError("permission_missing", hostGrantWords(hostName, missing, done), { missing });
+    throw new SkyError("permission_missing", grantWords(missing, false, done), { missing });
   }
   return client;
 }

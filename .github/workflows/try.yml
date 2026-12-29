@@ -1,7 +1,7 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/hunt-opensky-2"]
 
 permissions:
   contents: read

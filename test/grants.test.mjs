@@ -89,6 +89,26 @@ test("once the person grants them, the next request goes through and nothing is 
   assert.equal(pings(client).length, 3);
 });
 
+test("a permission the person takes back is named at the next call that fails for it, and an ordinary failure stays what it is", async () => {
+  const fake = fakeClient({ accessibility: true, screenRecording: true });
+  const plain = fake.request;
+  const answers = { click: () => { throw new SkyError("window_changed", "The window changed or closed."); }, screenshot: () => ({ error: "The picture failed." }) };
+  fake.request = async (cmd, params) => { const done = await plain(cmd, params); return answers[cmd] ? answers[cmd]() : done; };
+  const client = guardGrants(fake, { dontLaunch: true, hostName: "MOSS Screen" });
+  await client.request("tree");
+  await assert.rejects(client.request("click"), { code: "window_changed" });
+  assert.equal((await client.request("screenshot")).error, "The picture failed.");
+  client.state.accessibility = false;
+  await assert.rejects(client.request("click"), (error) => error.code === "permission_missing" && /^MOSS Screen does not have Accessibility yet/.test(error.message));
+  // From then on it is looked at before a request, as at the beginning.
+  await assert.rejects(client.request("tree"), { code: "permission_missing" });
+  Object.assign(client.state, { accessibility: true });
+  assert.equal((await client.request("tree")).cmd, "tree");
+  client.state.screenRecording = false;
+  await assert.rejects(client.request("screenshot"), /Screen Recording/);
+  assert.ok(pings(client).every((one) => one.prompt === false));
+});
+
 test("where the host asks for its own app, macOS is never made to ask: each call only looks, and the words name that app and the host's window", async () => {
   const client = guardGrants(fakeClient({ accessibility: false, screenRecording: false }), { dontLaunch: true, hostName: "MOSS Screen" });
   for (let i = 0; i < 2; i += 1) {

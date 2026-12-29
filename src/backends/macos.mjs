@@ -99,6 +99,10 @@ const hostDownWords = (name) =>
 const HELPER_DOWN_WORDS =
   "OpenSky Helper is not running right now. MOSS starts it again on its own within a few seconds; run the code again then. If this keeps happening, turn OpenSky off and on in MOSS.";
 
+/** How a request fails, with nothing done, when the helper can't see an app's windows. */
+const WITHOUT_ACCESSIBILITY = new Set(["no_window", "window_changed", "no_focused_element", "permission_missing"]);
+const PICTURES = new Set(["screenshot", "screen_picture"]);
+
 // MOSS mode: the helper starts at the first call, so macOS's prompts for its permissions come then too. Until both
 // grants are there, a request is answered in words and not sent; the helper is asked to show macOS's prompts once for
 // this server, and later requests only look (a ping without a prompt) and say again what is missing. Once both are
@@ -117,20 +121,44 @@ export function guardGrants(client, { dontLaunch = false, hostName = null } = {}
       throw error;
     }
   };
+  // A permission the person takes back while the helper runs leaves an app without windows to it, and a picture without its reason: one look then
+  // tells the two apart. (The failures that did nothing are the only ones looked at.)
+  const takenBack = async () => {
+    const state = await send("ping", { prompt: false }).catch(() => null);
+    granted = !state || !missingGrants(state).length;
+    if (!granted) refuse(missingGrants(state));
+  };
+  const checked = async (cmd, params, timeoutMs) => {
+    let result;
+    try {
+      result = await send(cmd, params, timeoutMs);
+    } catch (error) {
+      if (WITHOUT_ACCESSIBILITY.has(error?.code)) await takenBack();
+      throw error;
+    }
+    if (PICTURES.has(cmd) && result?.error) await takenBack();
+    return result;
+  };
   client.request = async (cmd, params, timeoutMs) => {
-    if (granted || cmd === "ping") return send(cmd, params, timeoutMs);
+    if (cmd === "ping") return send(cmd, params, timeoutMs);
+    if (granted) return checked(cmd, params, timeoutMs);
     const state = await send("ping", { prompt: false });
     const missing = missingGrants(state);
     if (!missing.length) {
       granted = true;
       return send(cmd, params, timeoutMs);
     }
-    if (hostName) throw new SkyError("permission_missing", hostGrantWords(hostName, missing), { missing });
-    const first = !asked;
-    asked = true;
-    if (first) await send("ping", { prompt: true }).catch(() => {});
-    throw new SkyError("permission_missing", grantWords(missing, first), { missing });
+    if (!hostName && !asked) {
+      asked = true;
+      await send("ping", { prompt: true }).catch(() => {});
+      throw new SkyError("permission_missing", grantWords(missing, true), { missing });
+    }
+    refuse(missing);
   };
+  function refuse(missing) {
+    if (hostName) throw new SkyError("permission_missing", hostGrantWords(hostName, missing), { missing });
+    throw new SkyError("permission_missing", grantWords(missing, false), { missing });
+  }
   return client;
 }
 

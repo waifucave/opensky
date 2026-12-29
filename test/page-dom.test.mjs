@@ -548,3 +548,55 @@ test("with the focus nowhere there is nothing to type into", () => {
   assert.equal(verdict({ body, activeElement: body, designMode: "on" }), "");
   assert.equal(verdict({ body, activeElement: field("div", {}) }), "");
 });
+
+// A list of rows, each with a text and its own Delete; `props` go on the row, and its neighbours are known to it.
+function listed(tag, texts, props = {}) {
+  const box = { x: 10, y: 20, width: 60, height: 20 };
+  const rows = texts.map((text) => {
+    const words = element("span", box, { text }), press = element("button", box, { text: "Delete" });
+    const row = Object.assign(element(tag, box, { children: [words, press] }), props);
+    Object.defineProperty(row, "textContent", { get: () => `${words.textContent} ${press.textContent}` });
+    return { row, words, press };
+  });
+  rows.forEach(({ row }, i) => { row.previousElementSibling = rows[i - 1]?.row ?? null; row.nextElementSibling = rows[i + 1]?.row ?? null; });
+  const list = element("section", { x: 0, y: 0, width: 800, height: 600 }, { children: rows.map((one) => one.row) });
+  return { rows, list, collect: run(collectNodes, { document: { body: element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: [list] }) }, window: view }) };
+}
+
+test("a row that a page uses again for something else makes its button another one, though the button says the same", () => {
+  for (const [tag, props] of [["li", {}], ["tr", {}], ["div", {}]]) {
+    const { rows, list, collect } = listed(tag, ["Bread", "Milk", "Eggs"], props);
+    const numbers = () => collect().filter((node) => node.name === "Delete").map((node) => node.index).sort((a, b) => a - b);
+    const [bread, milk, eggs] = numbers();
+    assert.equal(collect(milk)[0].name, "Delete");
+    // The first item goes: the page moves the others up and takes the last row away.
+    rows[0].words.textContent = "Milk"; rows[1].words.textContent = "Eggs"; rows[2].press.isConnected = false;
+    list.children.pop();
+    const refused = collect(milk)[0];
+    assert.deepEqual([refused.was, refused.changed, refused.at], ['button "Delete" in "Milk Delete"', 'button "Delete" in "Eggs Delete"', undefined], tag);
+    assert.equal(collect(eggs).length, 0);
+    const now = numbers();
+    assert.ok(now.every((number) => number > eggs), `${tag}: ${now}`);
+    assert.equal(collect(bread).length, 0);
+  }
+});
+
+test("a row that stays what it is keeps its button's number when the ones beside it go", () => {
+  const { rows, collect } = listed("div", ["Bread", "Milk"]);
+  const milk = collect().filter((node) => node.name === "Delete").map((node) => node.index).sort((a, b) => a - b)[1];
+  rows[0].press.isConnected = false;
+  rows[1].row.previousElementSibling = null;
+  assert.equal(collect(milk)[0].name, "Delete");
+});
+
+test("the label of a file field, and what is in it, opens the file chooser as the field does", () => {
+  const box = { x: 10, y: 20, width: 60, height: 20 };
+  const file = Object.assign(element("input", box), { type: "file" });
+  const inside = element("p", box, { text: "Upload" });
+  const label = Object.assign(element("label", box, { children: [inside] }), { control: file });
+  for (const one of [label, inside]) one.closest = (what) => (what === "label" ? label : null);
+  const body = element("body", { x: 0, y: 0, width: 800, height: 600 }, { children: [label] });
+  const nodes = run(collectNodes, { document: { body }, window: view })();
+  assert.deepEqual(nodes.filter((node) => node.inputType === "file").map((node) => node.tag).sort().join(), "LABEL,P");
+  assert.equal(run(fieldFactsBySelector, { document: { querySelector: () => label } })("label").file, true);
+});

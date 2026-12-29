@@ -38,10 +38,11 @@ export function fieldFactsBySelector(selector) {
   if (!element) return null;
   const tag = element.tagName;
   const type = String(element.type || "").toLowerCase();
+  const label = element.closest ? element.closest("label") : null;
   return {
     secure: isSecure(element),
     select: tag === "SELECT",
-    file: tag === "INPUT" && type === "file",
+    file: (tag === "INPUT" && type === "file") || Boolean(label && label.control && label.control.type === "file"),
     picker: tag === "SELECT" || (tag === "INPUT" && (["date", "time", "datetime-local", "month", "week", "color"].includes(type) || type === "file")),
     editable: Boolean(element.isContentEditable) && tag !== "SELECT",
   };
@@ -346,6 +347,31 @@ export function collectNodes(onlyIndex, from) {
       textTag,
     };
   };
+  // The row a control stands in: a page can use one, its Delete with it, again for something else. It is a list's or a table's, or one of several parts beside
+  // each other that are made alike, and says more than the control itself in a few words.
+  const texts = new Map();
+  const wordsOf = (element) => {
+    if (!texts.has(element)) texts.set(element, String(element.textContent || "").trim().replace(/\s+/g, " ").slice(0, 301));
+    return texts.get(element);
+  };
+  const made = (element) => `${element.tagName} ${(element.getAttribute("class") || "").trim().split(/\s+/)[0]} ${[...(element.children || [])].map((child) => child.tagName)}`;
+  const rowOf = (element) => {
+    const own = wordsOf(element);
+    let part = null;
+    for (let one = element.parentElement, depth = 0; one && one !== root && depth < 8; one = one.parentElement, depth += 1) {
+      const words = wordsOf(one);
+      if (!words || words === own) continue;
+      if (one.tagName === "TR" || one.tagName === "LI" || /^(row|listitem|option|treeitem)$/.test(one.getAttribute("role") || "")) return one;
+      if (!part && words.length <= 300 && [one.previousElementSibling, one.nextElementSibling].some((other) => other && made(other) === made(one))) part = one;
+    }
+    return part;
+  };
+  // Whether an element still stands in the row it was numbered in, and the row still says the same.
+  const rowStays = (item) => {
+    if (!item.row) return true;
+    for (let one = item.element.parentElement; one; one = one.parentElement) if (one === item.row) return wordsOf(one) === item.rowWords;
+    return false;
+  };
   const visit = (element, depth) => {
     if (!element || element.nodeType !== 1 || skipTag(element) || hidden(element)) return;
     const kids = [];
@@ -377,9 +403,10 @@ export function collectNodes(onlyIndex, from) {
   };
   const describe = (item, index) => {
     const { element } = item;
-    // A label stands for its field.
+    // A label stands for its field; a click on it, or on what is in it, opens a file field's chooser.
     const field = element.tagName === "LABEL" ? element.control : element;
-    const type = String(element.type || "").toLowerCase();
+    const label = element.closest ? element.closest("label") : null;
+    const type = label && label.control && label.control.type === "file" ? "file" : String(element.type || "").toLowerCase();
     return {
       index,
       role: item.role,
@@ -400,15 +427,18 @@ export function collectNodes(onlyIndex, from) {
     };
   };
   // A number means the element a snapshot first gave it to, for as long as the page lives, whatever came, went or was scrolled since. An element that says
-  // something else now, as when a page uses it again for another row, gets a new one. `from` is where the numbers of a new page of the same tab begin, so that
+  // something else now, or whose row does, as when a page uses it again for another one, gets a new one. `from` is where the numbers of a new page of the same tab begin, so that
   // one from another page means nothing here. (MOSS's browser and the extension run this in a world of their own, which the page can't see; the Playwright
   // one in the page's.)
   const list = globalThis.openskyNumbered ?? (globalThis.openskyNumbered = { next: 0, items: new Map(), numbers: new WeakMap() });
   if (onlyIndex != null) {
     const item = Number.isInteger(onlyIndex) ? list.items.get(onlyIndex) : undefined;
     if (!item || item.element.isConnected === false) return [];
-    const now = factsOf(item.element);
-    if (now.role !== item.role || now.known !== item.known) return [{ index: onlyIndex, changed: `${now.role} ${JSON.stringify(now.name)}`, was: `${item.role} ${JSON.stringify(item.name)}` }];
+    const now = factsOf(item.element), stays = rowStays(item);
+    if (now.role !== item.role || now.known !== item.known || !stays) {
+      const said = (one, words) => `${one.role} ${JSON.stringify(one.name)}${stays || !words ? "" : ` in ${JSON.stringify(words.slice(0, 80))}`}`;
+      return [{ index: onlyIndex, was: said(item, item.rowWords), changed: said(now, wordsOf(rowOf(item.element) || item.element)) }];
+    }
     const at = reach(item.element);
     return [{ ...describe({ ...item, name: now.name, rect: item.element.getBoundingClientRect() }, onlyIndex), at }];
   }
@@ -437,10 +467,11 @@ export function collectNodes(onlyIndex, from) {
   for (const [index, item] of list.items) if (item.element.isConnected === false) list.items.delete(index);
   return kept.map((item) => {
     const had = list.numbers.get(item.element);
-    const same = had && had.role === item.role && had.known === item.known;
+    const same = had && had.role === item.role && had.known === item.known && rowStays(had);
     if (had && !same) list.items.delete(had.index);
     const index = same ? had.index : list.next++;
-    const record = { index, element: item.element, role: item.role, name: item.name, known: item.known, depth: item.depth };
+    const row = item.interactive ? rowOf(item.element) : null;
+    const record = { index, element: item.element, role: item.role, name: item.name, known: item.known, row, rowWords: row ? wordsOf(row) : "", depth: item.depth };
     list.numbers.set(item.element, record);
     list.items.set(index, record);
     return describe(item, index);

@@ -235,8 +235,14 @@ test("Windows: files and a formatted text the person had copied come back whole 
     shell("Set-Clipboard newer");
     assert.equal((await backend.clipboardSet({ ...saved, over: "from the script" })).put, "newer");
     assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "newer");
-    assert.equal((await backend.clipboardSet({ kept: 1, text: "its text", rich: true, over: "newer" })).put, "part");
+    const next = createWindowsBackend();
+    try { assert.equal((await next.clipboardSet({ kept: 1, text: "its text", rich: true, over: "newer" })).put, "part"); } finally { await next.close(); }
     assert.equal(shell("[System.Windows.Forms.Clipboard]::GetText()"), "its text");
+    // The very same words copied anew are a newer copy too.
+    const again = await backend.clipboardGet();
+    await backend.clipboardSet({ text: "from the script", format: "text" });
+    shell("Set-Clipboard 'from the script'");
+    assert.equal((await backend.clipboardSet({ ...again, over: "from the script" })).put, "newer");
   } finally { await backend.close(); }
 });
 

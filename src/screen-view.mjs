@@ -93,7 +93,8 @@ export class ScreenView {
     this.checkLayout(displays);
     if (lock != null && typeof lock !== "boolean") throw new SkyError("invalid_argument", "lock must be true or false");
     if (lock && area == null) throw new SkyError("missing_argument", "lock needs an area");
-    const index = wanted ?? this.lock?.pinned ?? displays.indexOf(fallback);
+    // A locked area stays on its display, also when the app in front has gone to another one.
+    const index = wanted ?? (this.lock ? this.frame.index : displays.indexOf(fallback));
     const display = displays[index];
     if (!Number.isInteger(index) || !display) throw new SkyError("no_display", "There is no display " + index + ", counted from 0");
     const switching = this.frame && this.frame.index !== index;
@@ -110,7 +111,7 @@ export class ScreenView {
         }
         if (switching) this.clear("display changed");
         else if (area === null) this.clear("reset");
-        if (lock) this.lock = { area: crop, pinned: wanted };
+        if (lock) this.lock = { area: crop };
         // Even when a crop falls out of the history, we cannot tell whether an
         // unlabelled pair was copied from it. Only a new use of the screen starts clean.
         this.numbered = !legacy && (this.numbered || Boolean(crop) || this.changedDisplay(display));

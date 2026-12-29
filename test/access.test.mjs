@@ -1142,6 +1142,18 @@ test("a failed request on a second display leaves the first lock intact", () => 
   assert.match((await screenPicture(mcp)).text, /Area \[1,2,70,80\] locked on display 0/);
 }));
 
+test("a locked area stays where it is when the app in front moves to another display", () => using({ person: () => "always" }, async (mcp) => {
+  mcp.backend.screen.displays.push({ id: 2, x: 800, y: 0, width: 600, height: 500 });
+  mcp.backend.configure("Notes", { isRunning: true });
+  mcp.backend.screen.front = "Notes";
+  await screenPicture(mcp, "{area:[1,2,70,80],lock:true}");
+  mcp.backend.configure("Notes", { window: { screenX: 850, screenY: 40, width: 320, height: 200 } });
+  const same = await screenPicture(mcp);
+  assert.match(same.text, /Area \[1,2,70,80\] locked on display 0/);
+  assert.match((await screenPicture(mcp, "{area:null}")).text, /unlocked \(reset\)/);
+  assert.match((await screenPicture(mcp)).text, /Whole display 1/);
+}));
+
 test("a crop still needs the screen card and checks the actual app at the translated point", async () => {
   await using({ person: () => "refuse" }, async (mcp) => {
     const refused = await mcp.js("await cua.screen.getScreenshot({area:[20,20,60,60],lock:true})");

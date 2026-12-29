@@ -7,6 +7,8 @@
 
 export function fieldFactsBySelector(selector) {
   const isSecure = (element) => {
+    const mask = typeof getComputedStyle === "function" ? getComputedStyle(element).webkitTextSecurity : "";
+    if ((mask && mask !== "none") || /-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute?.("style") || "")) return true;
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
     const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
@@ -52,6 +54,8 @@ export function setFieldBySelector(selector, value, mode) {
   // Playwright passes one argument to evaluate. The two browser attaches call this directly.
   if (arguments.length === 1 && Array.isArray(selector)) [selector, value, mode] = selector;
   const isSecure = (element) => {
+    const mask = typeof getComputedStyle === "function" ? getComputedStyle(element).webkitTextSecurity : "";
+    if ((mask && mask !== "none") || /-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute?.("style") || "")) return true;
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
     const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
@@ -133,6 +137,8 @@ export function setFieldBySelector(selector, value, mode) {
 export function setFieldAtPoint(x, y, value, mode) {
   if (arguments.length === 1 && Array.isArray(x)) [x, y, value, mode] = x;
   const isSecure = (element) => {
+    const mask = typeof getComputedStyle === "function" ? getComputedStyle(element).webkitTextSecurity : "";
+    if ((mask && mask !== "none") || /-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute?.("style") || "")) return true;
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
     const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
@@ -209,6 +215,8 @@ export function focusedSecureField() {
     return Boolean(element.isContentEditable);
   };
   const isSecure = (element) => {
+    const mask = typeof getComputedStyle === "function" ? getComputedStyle(element).webkitTextSecurity : "";
+    if ((mask && mask !== "none") || /-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute?.("style") || "")) return true;
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
     const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
@@ -227,17 +235,25 @@ export function focusedSecureField() {
 
 export function collectNodes(onlyIndex, from) {
   if (arguments.length === 1 && Array.isArray(onlyIndex)) [onlyIndex, from] = onlyIndex;
+  const paymentSites = new Map();
+  const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
   const isSecure = (element) => {
+    const mask = typeof getComputedStyle === "function" ? getComputedStyle(element).webkitTextSecurity : "";
+    if ((mask && mask !== "none") || /-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute?.("style") || "")) return true;
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
     const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
     if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
     const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
-    const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
-    if (!paymentHosts.some((h) => host === h || host.endsWith("." + h))) return false;
-    if (tag === "TEXTAREA") return true;
-    if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
-    return Boolean(element.isContentEditable);
+    if (!paymentSites.has(host)) paymentSites.set(host, paymentHosts.some(h => host === h || host.endsWith("." + h)));
+    if (paymentSites.get(host)) return true;
+    if (tag === "IFRAME" || tag === "FRAME") {
+      try {
+        const site = new URL(element.src, element.ownerDocument?.baseURI).hostname;
+        return paymentHosts.some(h => site === h || site.endsWith("." + h));
+      } catch { return false; }
+    }
+    return false;
   };
   // Where a click lands on this element: its middle, or the middle of one of its lines. What is scrolled away, in the window or in a part of the page, is
   // brought into view first. An element without such a place is hidden, out of reach (`away`), or has something else over it (`covered`).
@@ -277,7 +293,7 @@ export function collectNodes(onlyIndex, from) {
       }
     }
     if (!cover) return { away: true };
-    const said = String((cover.getAttribute && cover.getAttribute("aria-label")) || cover.innerText || "").trim().replace(/\s+/g, " ").slice(0, 60);
+    const said = protectedNodes.has(cover) || !ranges.has(cover) ? "" : tidy(wordsOf(cover)).slice(0, 60);
     return { covered: `${cover.tagName.toLowerCase()}${said ? ` ${JSON.stringify(said)}` : ""}` };
   };
   const root = document.body || document.documentElement;
@@ -329,206 +345,209 @@ export function collectNodes(onlyIndex, from) {
     if (interactive(element)) return 4;
     return 3;
   };
-  // What a snapshot says an element is.
-  const factsOf = (element) => {
-    const role = element.getAttribute("role") || "";
-    const label = (element.getAttribute("aria-label") || element.getAttribute("alt") || "").trim();
-    const textTag = element.tagName === "P" || /^H[1-6]$/.test(element.tagName) || element.tagName === "LI" || element.tagName === "BLOCKQUOTE" || element.tagName === "FIGCAPTION" || element.tagName === "TD" || element.tagName === "TH" || role === "heading" || role === "paragraph";
-    const raw = textTag || !element.childElementCount
-      ? String(element.innerText || element.textContent || "")
-      : "";
-    const said = (words) => words.trim().replace(/\s+/g, " ").slice(0, 160);
-    return {
-      role: role || element.tagName.toLowerCase(),
-      name: said(isSecure(element) ? label : (label || raw)),
-      // What a person writes in it doesn't make it another element.
-      known: said(isSecure(element) || element.isContentEditable || element.tagName === "TEXTAREA" ? label : (label || raw)),
-      label,
-      textTag,
-    };
+  // Page-local numbers and object identities. Nothing in an index record owns a DOM node.
+  const list = globalThis.openskyNumbered ??= { next: 0, items: new Map(), numbers: new WeakMap(), keys: new WeakMap(), serial: 0 };
+  list.next = Math.max(list.next, Number.isInteger(from) ? from : 0);
+  const key = (node) => {
+    if (!list.keys.has(node)) list.keys.set(node, ++list.serial);
+    return list.keys.get(node);
   };
-  // What identifies a control: a page can use a row, its Delete with it, again for something else, and a press on the wrong thing is worse than a refusal.
-  // The first text of a row (or of the control itself) names it if no other row of its list has that text; else everything it says does, and where there is no
-  // text, everything there is: numbers, buttons' words and states, links, pictures and a mark of what stands in its fields (never that itself, and none of a
-  // password or a payment). `identify` says it at the snapshot and at the press, `another` compares.
+  const above = (node) => node.parentElement || node.getRootNode?.().host || null;
+  let focused = document.activeElement;
+  while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+
+  // A token's full spelling is compared. Only names for display are shortened. Fields contribute
+  // a mark of the whole value, never the value itself. The index of a field survives only on that node.
+  const mark = (value) => {
+    let a = 7, b = 3;
+    for (let i = 0; i < value.length; i++) {
+      a = Math.imul(a ^ value.charCodeAt(i), 16777619);
+      b = Math.imul(b + value.charCodeAt(i), 1540483477) ^ (b >>> 13);
+    }
+    return [value.length, a, b].join();
+  };
   const COUNT = /^[\s×#＃(（[［]*(\p{Nd}{1,2}\+?|\p{Nd}{1,3}\s*[%％٪件個通人名回枚点本])[\s.．、)）\]］]*$/u;
-  // A price, a time: what a page keeps writing anew behind a name.
   const VALUE = /^[\s\p{Sc}+−-]*\p{Nd}+([.,:٫٬．，：]\p{Nd}+)+[\s%％٪\p{Sc}]*$/u;
   const TAIL = /\s*([(（]\s*\p{Nd}{1,3}\+?\s*[件個通人名回枚点本]?\s*[)）]|[×✕]\s*\p{Nd}{1,3})$/u;
-  const PLAIN = /^(B|STRONG|EM|I|MARK|CODE|BDI)$/;
   const tidy = (text) => text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim().replace(/\s+/g, " ");
-  const above = (element) => element.parentElement || (element.getRootNode && element.getRootNode().host) || null;
-  const ofType = (node, types) => node.tagName === "INPUT" && types.test(String(node.type || (node.getAttribute && node.getAttribute("type")) || "text"));
-  const presses = (node) => node.tagName === "BUTTON" || ofType(node, /^(submit|button|reset|image)$/i) || /^(button|switch)$/.test((node.getAttribute && node.getAttribute("role")) || "");
-  // All the page says, once, in order, and which part of that each element has.
-  let page = null;
-  const seen = () => {
-    if (page) return page;
-    const tokens = [], ranges = new Map();
-    const mark = (text) => {
-      const words = text.length > 2000 ? `${text.length} ${text.slice(0, 1000)}${text.slice(-1000)}` : text;
-      let a = 7, b = 3;
-      for (let at = 0; at < words.length; at += 1) { a = Math.imul(a ^ words.charCodeAt(at), 16777619); b = Math.imul(b + words.charCodeAt(at), 1540483477) ^ (b >>> 13); }
-      return [a, b];
-    };
-    // `held`: the rows of a long list it stands in.
-    let held = [];
-    const put = (kind, text, more) => tokens.push({ kind, text, mark: mark(`${kind} ${text}`), held, ...more });
-    // `base` is a text without the count or the value behind it (its `amount`). One without letters names nothing; `passes`: it says how far something is.
-    const say = (raw, front, button, counter) => {
-      const full = tidy(raw).slice(0, 300);
-      if (!full) return;
-      const kind = button ? "button" : "text", number = /\p{Nd}/u.test(full) && (!/\p{L}/u.test(full) || COUNT.test(full));
-      if (number || !/[\p{L}\p{N}]/u.test(full)) return void put(kind, full, { number, passes: number && (counter || /[%％٪]/.test(full)) });
-      const base = tidy(front ?? full).replace(TAIL, "") || full;
-      put(kind, full, { base, ...(base === full ? {} : { amount: full.slice(base.length), rest: mark(`${kind} ${base}`) }) });
-    };
-    const joined = (node) => node.nodeType === 3 || (PLAIN.test(node.tagName) && !node.childElementCount && !interactive(node));
-    const walk = (element, button, counter) => {
-      const from = tokens.length, has = (name) => element.getAttribute(name);
-      if (skipTag(element) || /^svg$/i.test(element.tagName)) return;
-      const label = tidy(has("aria-label") || "");
-      const states = ["aria-pressed", "aria-checked"].map((name) => has(name)).filter((state) => state != null).join();
-      if (presses(element)) button = true;
-      if (states) put("state", states);
-      if (label) { if (button || (element.tagName === "A" && !/[\p{L}\p{N}]/u.test(element.textContent || ""))) say(label, null, button); else put("label", label); }
-      if (element.tagName === "A" && has("href") != null) put("link", has("href"));
-      if (element.tagName === "IMG" || ofType(element, /^image$/i)) { put("picture", has("src") || ""); say(has("alt") || "", null, button); }
-      const drawn = /url\([^)]*\)/.exec(has("style") || "");
-      if (drawn) put("picture", drawn[0]);
-      if (ofType(element, /^(submit|button|reset)$/i)) say(String(element.value || ""), null, true);
-      else if (/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName) || element.isContentEditable) {
-        if (!isSecure(element) && !ofType(element, /^(checkbox|radio|file|hidden|image|password)$/i)) tokens.push({ kind: "field", text: "", field: element, mark: mark(String((element.isContentEditable ? element.textContent : element.value) || "")).join(), held });
-      } else {
-        const kids = [...((element.shadowRoot && element.shadowRoot.childNodes) || []), ...(element.childNodes || [])].filter((kid) => kid.nodeType === 1 || (kid.nodeType === 3 && kid.textContent.trim()));
-        for (let at = 0; at < kids.length; at += 1) {
-          // (The number of a counter stands between two buttons.)
-          const between = counter || Boolean(kids[at - 1] && kids[at + 1] && presses(kids[at - 1]) && presses(kids[at + 1]));
-          if (!joined(kids[at])) {
-            const outside = held;
-            if (longRow(kids[at])) held = [...held, kids[at]];
-            walk(kids[at], button, between);
-            held = outside;
-            continue;
-          }
-          // One piece of text can stand in several nodes beside each other; a number of its own before it, or behind it, is no part of its name.
-          let full = "", front = null;
-          for (; at < kids.length && joined(kids[at]); at += 1) {
-            const one = tidy(kids[at].textContent), number = VALUE.test(one) || (kids[at].nodeType === 1 && COUNT.test(one));
-            if (number && /\p{L}/u.test(full)) front ??= full;
-            else if (number) { say(full, null, button); say(one, null, button, between); full = ""; continue; }
-            full += kids[at].textContent;
-          }
-          at -= 1;
-          say(full, front, button, between);
-        }
-      }
-      ranges.set(element, [from, tokens.length]);
-    };
-    if (root) walk(root, false, false);
-    page = { tokens, ranges };
-    return page;
+  const ofType = (node, types) => node.tagName === "INPUT" && types.test(String(node.type || node.getAttribute("type") || "text"));
+  const presses = (node) => node.tagName === "BUTTON" || ofType(node, /^(submit|button|reset|image)$/i) || /^(button|switch)$/.test(node.getAttribute?.("role") || "");
+  const tokens = [], ranges = new Map(), protectedNodes = new Set(), privateBelow = new Set();
+  const put = (kind, text, more) => tokens.push({ kind, text, ...more });
+  const say = (raw, button, counter, inline) => {
+    const text = tidy(raw);
+    if (!text) return;
+    const number = /\p{Nd}/u.test(text) && (!/\p{L}/u.test(text) || COUNT.test(text));
+    const base = !number && /[\p{L}\p{N}]/u.test(text) ? text.replace(TAIL, "") || text : null;
+    const passes = number && (counter || /[%％٪]/.test(text));
+    const variable = passes || VALUE.test(text) || (inline && COUNT.test(text)) || base && base !== text || /^\p{Nd}+ likes?$/u.test(text);
+    const fixed = base && base !== text ? base : "";
+    const amount = variable ? fixed + text.slice(fixed.length).replace(/\p{Nd}+/gu, "#") : null;
+    put(button ? "button" : "text", text, { base, number, passes, amount });
   };
-  // Whether another row of a row's list has a text.
-  const lists = new Map();
-  const elsewhere = (row, base) => {
-    const kidsOf = (list) => [...((list.shadowRoot && list.shadowRoot.children) || []), ...(list.children || [])];
-    let list = above(row);
-    while (list && list !== root && kidsOf(list).length === 1) list = above(list);
-    if (!list) return false;
-    if (!lists.has(list)) {
-      const counts = new Map(), { tokens, ranges } = seen();
-      for (const kid of kidsOf(list)) for (const text of new Set(tokens.slice(...(ranges.get(kid) ?? [0, 0])).map((token) => token.base))) if (text) counts.set(text, (counts.get(text) ?? 0) + 1);
-      lists.set(list, counts);
+  // Walk once, keeping the range for each subtree. Never flatten an ancestor's innerText
+  // over a private region, even for an error message or an accessibility name.
+  const editorText = node => {
+    if (!node.childElementCount) return node.textContent || "";
+    let value = "";
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) value += child.textContent;
+      else if (child.nodeType === 1 && !skipTag(child) && !isSecure(child)) value += editorText(child);
     }
-    return lists.get(list).get(base) > 1;
+    return value;
   };
-  // The rows around a control: a list's or a table's, and parts of the page that have one made alike beside them. Where there is none, the nearest part around
-  // it that says something has to keep its name: a lone card.
+  const walk = (element, button = false, counter = false) => {
+    if (skipTag(element) || /^svg$/i.test(element.tagName)) return;
+    const start = tokens.length;
+    const attr = name => element.getAttribute(name);
+    if (isSecure(element)) {
+      protectedNodes.add(element);
+      privateBelow.add(element);
+      put("private", String(key(element)));
+    } else {
+      button ||= presses(element);
+      const label = tidy(attr("aria-label") || "");
+      if (label) put("label", label);
+      for (const name of ["role", "aria-pressed", "aria-checked", "aria-selected", "aria-expanded", "href", "src", "formaction", "action", "id", "data-id", "data-key", "name", "for"]) {
+        const value = attr(name);
+        if (value != null) put(name, name === "href" ? element.href || value : value);
+      }
+      if (element.tagName === "LABEL" && element.control) {
+        put("control", String(key(element.control)));
+      }
+      if (element.tagName === "INPUT") {
+        put("type", element.type || "text");
+        if (ofType(element, /^(checkbox|radio)$/i)) put("checked", String(element.checked));
+      }
+      const picture = /url\([^)]*\)/.exec(attr("style") || "");
+      if (picture) put("picture", picture[0]);
+      if (attr("alt")) say(attr("alt"), button);
+      if (ofType(element, /^(submit|button|reset)$/i)) say(String(element.value || ""), true);
+      else if (/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName) || element.isContentEditable) {
+        privateBelow.add(element);
+        if (!ofType(element, /^(file|image)$/i)) {
+          const value = element.isContentEditable ? editorText(element) : element.value;
+          put("field", mark(String(value ?? "")), { field: key(element) });
+        }
+      } else {
+        const kids = [...(element.shadowRoot?.childNodes || []), ...(element.childNodes || element.children || [])]
+          .filter(kid => kid.nodeType === 1 || (kid.nodeType === 3 && kid.textContent.trim()));
+        for (let i = 0; i < kids.length; i++) {
+          const kid = kids[i];
+          const between = counter || (i > 0 && i + 1 < kids.length && presses(kids[i - 1]) && presses(kids[i + 1]));
+          if (kid.nodeType === 3) say(kid.textContent, button, between, /^(B|STRONG|EM|I|MARK|CODE|BDI)$/.test(element.tagName));
+          else {
+            walk(kid, button, between);
+            if (privateBelow.has(kid)) privateBelow.add(element);
+          }
+        }
+        if (!kids.length && !element.childElementCount) say(element.innerText || element.textContent || "", button, counter, false);
+      }
+    }
+    ranges.set(element, [start, tokens.length]);
+  };
+  if (root) walk(root);
+
+  const wordsOf = (element) => {
+    const range = ranges.get(element);
+    if (!range) return "";
+    if (!privateBelow.has(element)) return element.innerText || element.textContent || "";
+    return tokens.slice(...range).filter(t => t.kind === "text" || t.kind === "button").map(t => t.text).join(" ");
+  };
+  const factsOf = (element) => {
+    const role = element.getAttribute("role") || "";
+    const label = !ranges.has(element) || protectedNodes.has(element) ? "" : (element.getAttribute("aria-label") || element.getAttribute("alt") || "").trim();
+    const textTag = /^(P|H[1-6]|LI|BLOCKQUOTE|FIGCAPTION|TD|TH)$/.test(element.tagName) || role === "heading" || role === "paragraph";
+    const raw = textTag || !element.childElementCount ? wordsOf(element) : "";
+    const name = tidy(label || raw).slice(0, 160);
+    return { role: role || element.tagName.toLowerCase(), name, label, textTag };
+  };
+
+  const listed = node => /^(TR|LI)$/.test(node.tagName) || /^(row|listitem|option|treeitem)$/.test(node.getAttribute("role") || "");
   const kin = new Map();
-  const listed = (element) => element.tagName === "TR" || element.tagName === "LI" || /^(row|listitem|option|treeitem)$/.test(element.getAttribute("role") || "");
-  const made = (one) => [`${one.tagName}.${(one.getAttribute("class") || "").trim().split(/\s+/)[0]}`, `${one.tagName} ${[...(one.children || [])].map((kid) => kid.tagName)}`];
-  const kinOf = (parent) => {
+  const shapes = new Map();
+  const made = node => {
+    if (!shapes.has(node)) shapes.set(node, [
+      node.tagName + "." + (node.getAttribute("class") || "").trim().split(/\s+/)[0],
+      node.tagName + " " + [...node.children].map(c => c.tagName),
+    ]);
+    return shapes.get(node);
+  };
+  const alike = (node) => {
+    const parent = node.parentElement;
+    if (!parent || /^T[DH]$/.test(node.tagName)) return false;
     if (!kin.has(parent)) {
       const counts = new Map();
-      for (const one of parent.children) for (const way of [...made(one), ...(listed(one) ? ["listed"] : [])]) counts.set(way, (counts.get(way) ?? 0) + 1);
+      for (const child of parent.children) for (const way of made(child)) counts.set(way, (counts.get(way) || 0) + 1);
       kin.set(parent, counts);
     }
-    return kin.get(parent);
+    return made(node).some(way => !way.endsWith(".") && kin.get(parent).get(way) > 1);
   };
-  const alike = (element) => {
-    const parent = element.parentElement;
-    if (!parent || /^T[DH]$/.test(element.tagName)) return false;
-    return made(element).some((way) => !way.endsWith(".") && kinOf(parent).get(way) > 1);
+  // Each enclosing row counts, including a card around a list. A list's other rows
+  // are not ancestors of this control. A lone card has no siblings to identify it by.
+  const lists = new Map();
+  const onlyRows = node => {
+    if (!lists.has(node)) {
+      const children = [...node.children];
+      const same = children.length && made(children[0]).some(way => !way.endsWith(".") && children.every(kid => made(kid).includes(way)));
+      const plain = [...(node.childNodes || [])].some(kid => kid.nodeType === 3 && kid.textContent.trim());
+      lists.set(node, !plain && (children.every(listed) || (children.length > 1 && same && !interactive(children[0]))));
+    }
+    return lists.get(node);
   };
-  // One of the many rows of a long list, as a chat's messages.
-  const longRow = (element) => {
-    const parent = element.parentElement;
-    if (!parent || parent.children.length < 8 || /^T[DH]$/.test(element.tagName)) return false;
-    return (listed(element) ? ["listed"] : made(element)).some((way) => !/[. ]$/.test(way) && kinOf(parent).get(way) >= 8);
-  };
-  const rowsOf = (control) => {
+  const rowsOf = control => {
     const rows = [];
-    for (let one = above(control), depth = 0; one && one !== root && depth < 10; one = above(one), depth += 1) if (listed(one) || alike(one)) rows.push(one);
-    if (rows.length) return rows;
-    const { tokens, ranges } = seen(), [start, end] = ranges.get(control) ?? [0, 0];
-    for (let one = above(control), depth = 0; one && one !== root && depth < 10; one = above(one), depth += 1) {
-      const [from, to] = ranges.get(one) ?? [0, 0];
-      if ([...tokens.slice(from, start), ...tokens.slice(end, to)].some((token) => token.kind === "text" && token.base)) return [one];
+    let child = control;
+    for (let node = above(control); node && node !== root; child = node, node = above(node)) {
+      const [a, b] = ranges.get(node) || [0, 0], [c, d] = ranges.get(child) || [0, 0];
+      if (listed(node) || (!onlyRows(node) && (alike(node) || a < c || d < b))) rows.push(node);
     }
     return rows;
   };
-  const identify = (control, rows = rowsOf(control)) => {
-    const { tokens, ranges } = seen(), around = new Set();
-    for (let one = control; one; one = above(one)) around.add(one);
-    const parts = [control, ...rows].map((part) => {
-      if (!around.has(part)) return null;
-      const own = part === control, [from, to] = ranges.get(part) ?? [0, 0], [start, end] = own ? [to, to] : ranges.get(control) ?? [to, to];
-      const counts = (token) => token.kind === "text" || (own && token.kind === "button");
-      let there = [...tokens.slice(from, start), ...tokens.slice(end, to)].filter((token) => !own || token.kind !== "state");
-      // What the long list in a large part says comes and goes: the part is what it says beside that, where it says something.
-      const beside = own ? there : there.filter((token) => token.held.every((row) => around.has(row)));
-      if (beside.some((token) => token.base && counts(token))) there = beside;
-      const said = there.filter((token) => token.kind !== "field");
-      const first = said.find((token) => token.base && counts(token));
-      const name = first ? [...said.slice(0, said.indexOf(first)).filter((token) => token.number && !token.passes && counts(token)).map((token) => token.text), first.base].join(" ") : null;
-      const print = (marks) => { let a = 7, b = 3; for (const one of marks) { a = Math.imul(a ^ one[0], 16777619) + 1; b = Math.imul(b + one[1], 1540483477) ^ (b >>> 15); } return `${marks.length} ${a} ${b}`; };
-      return {
-        part, own, name, base: first?.base, amount: first?.amount,
-        shared: Boolean(first) && (own ? [part, ...rows] : [part]).some((row) => elsewhere(row, first.base)),
-        all: print(said.map((token) => token.mark)),
-        links: print(said.filter((token) => token.kind === "link").map((token) => token.mark)),
-        fields: there.filter((token) => token.kind === "field").map((token) => [token.field, token.mark]),
-        rest: first?.amount ? print(said.map((token) => (token === first ? token.rest : token.mark))) : "",
-        still: first ? "" : print(said.filter((token) => !token.passes).map((token) => token.mark)),
-        words: said.filter((token) => /^(text|button)$/.test(token.kind)).slice(0, 20).map((token) => token.text).join(" ").slice(0, 120),
-      };
-    });
-    // Once a row is known by a text that no part of the page around it has too, those around it have to keep their name and no more.
-    const outside = parts.slice(1);
-    let known = rows.length === 1 && !listed(rows[0]) && !alike(rows[0]);
-    outside.forEach((part, at) => { if (!part) return; part.outer = known; known = known || (part.name != null && !rows.slice(at + 1).some((row) => elsewhere(row, part.base))); });
-    return { parts, rows, named: outside.some((part) => part && part.name != null && !part.shared) };
-  };
-  // The first part that is another one now, as [what it was, what it is]; null where all are what they were.
-  const another = (was, now) => {
-    const same = (one, other) => {
-      if (!other) return false;
-      const alike = one.all === other.all;
-      if (one.outer && other.outer) return alike || one.name == null || one.shared || one.name === other.name;
-      if (one.name != null && other.name != null && !one.shared && !other.shared) {
-        return alike || (one.name === other.name && one.links === other.links && (one.amount === other.amount || Boolean(one.amount && other.amount && one.rest === other.rest)));
+  // A changing amount needs an unambiguous name. Two rows called "Version" with
+  // different numbers must never trade places as the same item.
+  const names = new Map();
+  const unique = (part, base) => {
+    if (!base) return false;
+    let parent = above(part);
+    while (parent && parent !== root && parent.children.length === 1) parent = above(parent);
+    if (!parent) return true;
+    if (!names.has(parent)) {
+      const counts = new Map();
+      for (const child of [...(parent.shadowRoot?.children || []), ...parent.children]) {
+        const words = new Set(tokens.slice(...(ranges.get(child) || [0, 0])).map(t => t.base).filter(Boolean));
+        for (const word of words) counts.set(word, (counts.get(word) || 0) + 1);
       }
-      // Nothing names it. What is being typed, or was when a number was last used, makes it no other one.
-      const named = was.named && now.named;
-      if (!(one.own && named) && !(one.fields.length === other.fields.length && one.fields.every(([field, mark], at) => {
-        const [there, now] = other.fields[at];
-        return mark === now || (field === there && (field === focused || list.typed.get(field) === now));
-      }))) return false;
-      return alike || (one.name == null && other.name == null && named && one.still === other.still);
-    };
-    const at = was.parts.findIndex((one, index) => !same(one, now.parts[index]));
-    return at < 0 ? null : [was.parts[at], now.parts[at]];
+      names.set(parent, counts);
+    }
+    return names.get(parent).get(base) === 1;
+  };
+  const parts = new Map();
+  const partOf = (node) => {
+    if (parts.has(node)) return parts.get(node);
+    const all = tokens.slice(...(ranges.get(node) || [0, 0]));
+    const first = all.findIndex(t => t.kind === "text" && t.base);
+    const named = first >= 0 && all.some(t => t.amount) && unique(node, all[first].base);
+    const part = { key: key(node), all, first, named };
+    parts.set(node, part);
+    return part;
+  };
+  const identify = (node, rows) => [node, ...rows].map(partOf);
+  // Compare every part in order. Only an amount under the same unique name, or
+  // the same field still focused at the press, can have different contents.
+  const difference = (before, after, focus) => {
+    for (let i = 0; i < before.length; i++) {
+      const a = before[i], b = after[i];
+      if (!b || a.key !== b.key || a.all.length !== b.all.length) return i;
+      for (let j = 0; j < a.all.length; j++) {
+        const x = a.all[j], y = b.all[j];
+        if (x.kind !== y.kind || x.field !== y.field) return i;
+        if (x.text === y.text || (x.field && x.field === focus)) continue;
+        if (a.named && b.named && x.amount && x.amount === y.amount && (x.passes || j >= a.first)) continue;
+        return i;
+      }
+    }
+    return before.length === after.length ? -1 : before.length;
   };
   const visit = (element, depth) => {
     if (!element || element.nodeType !== 1 || skipTag(element) || hidden(element)) return;
@@ -537,7 +556,7 @@ export function collectNodes(onlyIndex, from) {
       for (const child of element.shadowRoot.children) kids.push(child);
     }
     for (const child of element.children || []) kids.push(child);
-    const { role, name, known, label, textTag } = factsOf(element);
+    const { role, name, label, textTag } = factsOf(element);
     const wrapperTag = element.tagName === "DIV" || element.tagName === "SPAN" || element.tagName === "SECTION" || element.tagName === "MAIN" || element.tagName === "ARTICLE" || element.tagName === "NAV" || element.tagName === "HEADER" || element.tagName === "FOOTER" || element.tagName === "ASIDE";
     const isInteractive = interactive(element);
     const wrapper = wrapperTag && !label && !element.getAttribute("role") && !isInteractive && !textTag;
@@ -550,14 +569,13 @@ export function collectNodes(onlyIndex, from) {
         rect,
         role,
         name,
-        known,
         interactive: isInteractive,
         // The sort compares each row many times. Its ancestors are fixed for this synchronous walk.
         section: zone(element),
         contentRank: contentRank(element),
       });
     }
-    for (const child of kids) visit(child, wrapper ? depth : depth + 1);
+    if (!protectedNodes.has(element) && !element.isContentEditable) for (const child of kids) visit(child, wrapper ? depth : depth + 1);
   };
   const describe = (item, index) => {
     const { element } = item;
@@ -571,7 +589,7 @@ export function collectNodes(onlyIndex, from) {
       name: item.name,
       tag: element.tagName,
       inputType: type,
-      secure: isSecure(field || element),
+      secure: protectedNodes.has(element) || Boolean(field && field !== element && isSecure(field)),
       picker: element.tagName === "SELECT" || (element.tagName === "INPUT" && ["date", "time", "datetime-local", "month", "week", "color", "file"].includes(type)),
       takesText: Boolean(field) && !field.disabled && !field.readOnly && (field.tagName === "TEXTAREA" || Boolean(field.isContentEditable)
         || (field.tagName === "INPUT" && ["", "text", "search", "email", "url", "tel", "number", "password"].includes(String(field.type || "").toLowerCase()))),
@@ -584,33 +602,88 @@ export function collectNodes(onlyIndex, from) {
       },
     };
   };
-  // A number means the element a snapshot first gave it to, for as long as the page lives, whatever came, went or was scrolled since. An element that says
-  // something else now, or that `identify` finds to be another one, gets a new one. `from` is where the numbers of a new page of the same tab begin, so that
-  // one from another page means nothing here. (MOSS's browser and the extension run this in a world of their own, which the page can't see; the Playwright
-  // one in the page's.)
-  const list = globalThis.openskyNumbered ?? (globalThis.openskyNumbered = { next: 0, items: new Map(), numbers: new WeakMap() });
-  list.typed ??= new WeakMap();
-  let focused = document.activeElement;
-  while (focused && focused.shadowRoot && focused.shadowRoot.activeElement) focused = focused.shadowRoot.activeElement;
+  // Numbering a refreshed part uses exactly the snapshot rule, without a focus exemption.
+  const register = item => {
+    const { element, role, name, depth } = item;
+    const rows = rowsOf(element);
+    const id = identify(element, rows);
+    const had = list.numbers.get(element);
+    const same = had && list.items.get(had.index) === had && had.role === role && difference(had.id, id, null) === -1;
+    if (had && !same) list.items.delete(had.index);
+    const index = same ? had.index : list.next++;
+    const record = { index, ref: new WeakRef(element), role, name, id, depth };
+    const scope = rows[0] || above(element);
+    if (scope && scope !== root) {
+      record.scope = new WeakRef(scope);
+      const parent = above(scope);
+      if (parent && parent !== root) record.parent = new WeakRef(parent);
+    }
+    list.numbers.set(element, record);
+    list.items.set(index, record);
+    return describe(item, index);
+  };
+  const caption = (item, part, own) => {
+    const self = new Set(own ? [] : item.id?.[0].all);
+    const words = (part?.all || []).filter(t => !self.has(t) && (t.kind === "text" || t.kind === "button"));
+    const text = words.filter(t => t.kind === "text" && !t.passes);
+    const details = text.length ? text : words;
+    const name = details.map(t => t.text).join(" ").slice(0, 120);
+    const label = item.name || (own ? name : "");
+    return item.role + " " + JSON.stringify(label) + (!own && name ? " in " + JSON.stringify(name) : "");
+  };
+  // Give the caller a small live list in the refusal itself. Only a later, explicit
+  // action can use it. The original number can never be brought back by an undo.
+  const refresh = (item, element, scope, was, changed, reason) => {
+    list.items.delete(item.index);
+    if (element && list.numbers.get(element) === item) list.numbers.delete(element);
+    if (scope && scope.isConnected !== false && ranges.has(scope)) {
+      visit(scope, 0);
+      // A mail list may have put the requested message into the neighbouring slot.
+      if (listed(scope) || alike(scope)) {
+        for (const neighbour of [scope.previousElementSibling, scope.nextElementSibling]) {
+          if (neighbour && ranges.has(neighbour)) visit(neighbour, 0);
+        }
+      }
+    }
+    const choices = found.filter(row => row.interactive || row.element === element);
+    const target = choices.findIndex(row => row.element === element);
+    const offset = Math.max(0, target - 6);
+    const near = choices.slice(offset, offset + 16);
+    const current = near.map(row => {
+      const node = register(row);
+      const record = list.items.get(node.index);
+      return "[" + node.index + "] " + caption(record, record.id[1] || record.id[0], record.id.length === 1);
+    });
+    if (!element && !current.length) return [];
+    return [{ index: item.index, was, changed, reason, current, next: list.next }];
+  };
   if (onlyIndex != null) {
     const item = Number.isInteger(onlyIndex) ? list.items.get(onlyIndex) : undefined;
-    if (!item || item.element.isConnected === false) return [];
-    const typing = seen().tokens.find((token) => token.field && token.field === focused);
-    if (typing) list.typed.set(focused, typing.mark);
-    const now = factsOf(item.element), other = item.id && another(item.id, identify(item.element, item.id.rows));
-    if (now.role !== item.role || now.known !== item.known || other) {
-      const [before, after] = other || [];
-      const said = (one, part) => {
-        const words = part && (part.name != null && !part.shared ? part.name + (part.amount || "") : part.words);
-        return `${one.role} ${JSON.stringify(one.name || (part?.own && words) || "")}${part && !part.own && words ? ` in ${JSON.stringify(words)}` : ""}`;
-      };
-      const was = said(item, before), is = other && !after ? `${said(now)} in another row` : said(now, after);
-      return [{ index: onlyIndex, was, changed: was === is ? `${is} with something else beside it` : is }];
+    if (!item) return [];
+    const element = item.ref.deref();
+    if (!element || element.isConnected === false) {
+      const scope = item.scope?.deref();
+      const parent = item.parent?.deref();
+      return refresh(item, null, scope && ranges.has(scope) ? scope : parent, caption(item, item.id[1], false), "gone");
     }
-    const at = reach(item.element);
-    return [{ ...describe({ ...item, name: now.name, rect: item.element.getBoundingClientRect() }, onlyIndex), at }];
+    const now = factsOf(element), rows = rowsOf(element);
+    const id = identify(element, rows);
+    const change = difference(item.id, id, focused && key(focused));
+    if (change >= 0 || item.role !== now.role || !ranges.has(element)) {
+      const i = Math.max(0, change);
+      const was = caption(item, item.id[i], i === 0);
+      const is = caption({ ...now, id }, id[i], i === 0);
+      const old = item.id[i], fresh = id[i];
+      const changed = old?.all.find((t, j) => t.kind !== fresh?.all[j]?.kind || t.text !== fresh.all[j].text);
+      const reason = !old || !fresh || old.key !== fresh.key ? "the row changed"
+        : changed?.kind === "field" ? "a field changed"
+        : changed?.kind === "href" ? "a link changed" : "the contents changed";
+      return refresh(item, element, rows[i - 1] || rows[0] || element, was,
+        was === is ? is + " with something else beside it" : is, was === is ? reason : undefined);
+    }
+    const at = reach(element);
+    return [{ ...describe({ element, role: now.role, name: now.name, depth: item.depth, rect: element.getBoundingClientRect() }, onlyIndex), at }];
   }
-  list.next = Math.max(list.next, Number.isInteger(from) ? from : 0);
   if (root) visit(root, 0);
   const viewW = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
   const viewH = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
@@ -632,18 +705,11 @@ export function collectNodes(onlyIndex, from) {
     kept.pop();
     kept.unshift(missingHeading);
   }
-  for (const [index, item] of list.items) if (item.element.isConnected === false) list.items.delete(index);
-  return kept.map((item) => {
-    const had = list.numbers.get(item.element);
-    const same = had && had.role === item.role && had.known === item.known && !(had.id && another(had.id, identify(item.element, had.id.rows)));
-    if (had && !same) list.items.delete(had.index);
-    const index = same ? had.index : list.next++;
-    const id = item.interactive || listed(item.element) || /^T[DH]$/.test(item.element.tagName) ? identify(item.element) : null;
-    const record = { index, element: item.element, role: item.role, name: item.name, known: item.known, id, depth: item.depth };
-    list.numbers.set(item.element, record);
-    list.items.set(index, record);
-    return describe(item, index);
-  });
+  for (const [index, item] of list.items) {
+    const element = item.ref.deref();
+    if (!element || element.isConnected === false) list.items.delete(index);
+  }
+  return kept.map(register);
 }
 
 export function paragraphMentions(nodes, subject) {
@@ -847,7 +913,27 @@ export function selectorPoint(selector) {
       }
     }
     if (!cover) return { away: true };
-    const said = String((cover.getAttribute && cover.getAttribute("aria-label")) || cover.innerText || "").trim().replace(/\s+/g, " ").slice(0, 60);
+    const isSecure = (element) => {
+      const mask = typeof getComputedStyle === "function" ? getComputedStyle(element).webkitTextSecurity : "";
+      if ((mask && mask !== "none") || /-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute?.("style") || "")) return true;
+      const tag = element.tagName;
+      if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
+      const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+      if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
+      const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
+      const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
+      if (paymentHosts.some(h => host === h || host.endsWith("." + h))) return true;
+      if (tag === "IFRAME" || tag === "FRAME") {
+        try {
+          const site = new URL(element.src, element.ownerDocument?.baseURI).hostname;
+          return paymentHosts.some(h => site === h || site.endsWith("." + h));
+        } catch { return false; }
+      }
+      return false;
+    };
+    let privateCover = cover.childElementCount > 0;
+    for (let node = cover; node && !privateCover; node = node.parentElement || node.getRootNode?.().host) privateCover = isSecure(node);
+    const said = privateCover ? "" : String(cover.innerText || "").trim().replace(/\s+/g, " ").slice(0, 60);
     return { covered: `${cover.tagName.toLowerCase()}${said ? ` ${JSON.stringify(said)}` : ""}` };
   };
   return reach(element);
@@ -855,27 +941,32 @@ export function selectorPoint(selector) {
 
 export function serializeDocument() {
   const isSecure = (element) => {
+    const mask = typeof getComputedStyle === "function" ? getComputedStyle(element).webkitTextSecurity : "";
+    if ((mask && mask !== "none") || /-webkit-text-security\s*:\s*(disc|circle|square)/i.test(element.getAttribute?.("style") || "")) return true;
     const tag = element.tagName;
     if (tag === "INPUT" && String(element.type || "").toLowerCase() === "password") return true;
     const tokens = String(element.getAttribute && element.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
     if (tokens.some((t) => t === "current-password" || t === "new-password" || t === "one-time-code" || t.startsWith("cc-"))) return true;
     const host = String((element.ownerDocument && element.ownerDocument.location && element.ownerDocument.location.hostname) || (typeof location !== "undefined" ? location.hostname : "")).toLowerCase();
     const paymentHosts = ["stripe.com", "stripe.network", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "checkout.com", "paypal.com", "paypalobjects.com", "squareup.com", "squarecdn.com", "recurly.com", "chargebee.com", "klarna.com", "spreedly.com", "authorize.net", "worldpay.com", "globalpay.com", "pay.google.com", "payments.amazon.com", "afterpay.com", "affirm.com"];
-    if (!paymentHosts.some((h) => host === h || host.endsWith("." + h))) return false;
-    if (tag === "TEXTAREA") return true;
-    if (tag === "INPUT") return ["", "text", "search", "email", "url", "tel", "number", "password", "date", "datetime-local", "month", "week", "time"].includes(String(element.type || "").toLowerCase());
-    return Boolean(element.isContentEditable);
+    if (paymentHosts.some(h => host === h || host.endsWith("." + h))) return true;
+    if (tag === "IFRAME" || tag === "FRAME") {
+      try {
+        const site = new URL(element.src, element.ownerDocument?.baseURI).hostname;
+        return paymentHosts.some(h => site === h || site.endsWith("." + h));
+      } catch { return false; }
+    }
+    return false;
   };
   const serialize = (node) => {
     if (!node) return "";
     if (node.nodeType === 3) return node.textContent ?? "";
     if (node.nodeType !== 1) return "";
     if (node.tagName === "WINTER-AGENT-OVERLAY") return "";
-    const secure = isSecure(node);
+    if (isSecure(node)) return "";
     const attrs = [...node.attributes]
-      .filter((attr) => !(secure && attr.name.toLowerCase() === "value"))
       .map((attr) => ` ${attr.name}="${String(attr.value).replaceAll('"', "&quot;")}"`).join("");
-    const children = secure && node.tagName === "TEXTAREA" ? "" : [...node.childNodes].map(serialize).join("");
+    const children = [...node.childNodes].map(serialize).join("");
     const shadow = node.shadowRoot
       ? `<template shadowrootmode="open">${[...node.shadowRoot.childNodes].map(serialize).join("")}</template>`
       : "";

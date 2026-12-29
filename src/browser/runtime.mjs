@@ -343,7 +343,7 @@ class Tab {
   async #nodes(index) {
     if (index !== undefined && !Number.isInteger(index)) return [];
     const nodes = await this.playwright.evaluate(collectNodes, [index ?? null, this.nextNumber ?? 0]);
-    for (const node of nodes) this.nextNumber = Math.max(this.nextNumber ?? 0, node.index + 1);
+    for (const node of nodes) this.nextNumber = Math.max(this.nextNumber ?? 0, node.next ?? 0, node.index + 1);
     return nodes;
   }
 }

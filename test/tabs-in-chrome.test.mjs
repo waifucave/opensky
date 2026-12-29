@@ -103,6 +103,17 @@ test("in Chrome a tab's numbers go to their own elements, or are refused in word
     await assert.rejects(tab.click({ selector: "button" }), /covered by something else/);
     await run("cover.remove(), gone.style.visibility = 'hidden', true");
     await assert.rejects(click("button Later"), /is hidden on the page now/);
+    // Hiding Later changed the form. Use the replacement numbers in the refusal,
+    // including the fields, without another page read.
+    const form = {};
+    await assert.rejects(click("button Save"), error => {
+      assert.match(error.message, /was button "Save".*nothing was done/);
+      for (const [, n, role, name] of error.message.matchAll(/^\[(\d+)\] (\w+) "([^"]*)"/gm)) form[role + " " + name] = Number(n);
+      return ["button Save", "input Name", "input Off"].every(name => Number.isInteger(form[name]) && form[name] !== first[name]);
+    });
+    assert.equal(await hits(), "");
+    await tab.click({ element_index: form["button Save"] });
+    assert.equal(await hits(), "Save");
     await run("pane.children[2].firstChild.textContent = 'row 99', true");
     await assert.rejects(click("button row 2"), /was button "row 2" and is button "row 99" now/);
     // The first item of a list goes, and the page writes the others into the rows that are left.
@@ -147,11 +158,11 @@ test("in Chrome a tab's numbers go to their own elements, or are refused in word
     await assert.rejects(tab.click({ selector: "#upload" }), /opens a file chooser/);
     assert.equal(await hits(), "");
     // Text goes to a field, or a field's label, and nowhere else.
-    for (const name of ["button Save", "input Off", "a a link that is broken over lines"]) await assert.rejects(tab.click({ element_index: first[name], typing: true }), /is no field that takes text/);
-    await tab.click({ element_index: first["input Name"], typing: true });
+    for (const name of ["button Save", "input Off", "a a link that is broken over lines"]) await assert.rejects(tab.click({ element_index: form[name] ?? first[name], typing: true }), /is no field that takes text/);
+    await tab.click({ element_index: form["input Name"], typing: true });
     await tab.type("Ada");
     assert.equal(await run("document.querySelector('input').value"), "Ada");
-    await click("button Save");
+    await tab.click({ element_index: form["button Save"] });
     assert.equal(await hits(), "Save");
     // A masked editor and its descendants contribute nothing to the containing row or page text.
     await run("document.body.insertAdjacentHTML('beforeend', '<ul><li>Public <div contenteditable style=-webkit-text-security:disc><span>private sample</span></div></li></ul>'), true");

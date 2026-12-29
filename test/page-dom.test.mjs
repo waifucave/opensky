@@ -1092,3 +1092,13 @@ test("switching which of two names is visible changes the row", () => {
   a.hidden = true; b.hidden = false;
   again(p, n, "Pay");
 });
+
+test("hiding a neighbouring action gives the whole form fresh numbers", () => {
+  const save = button("Save"), later = button("Later"), field = make("input", { type: "text", attrs: { "aria-label": "Name" } });
+  const p = page(make("div", {}, save, later, field)), at = p.number(save), prior = p.number(field);
+  later.hidden = true;
+  const message = again(p, at, "Save");
+  const next = Number(message.match(/\[(\d+)\] input "Name"/)?.[1]);
+  assert.ok(Number.isInteger(next) && next !== prior);
+  assert.ok(p.now(next).takesText);
+});

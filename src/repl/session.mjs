@@ -252,10 +252,23 @@ export async function createReplSession(sky, options = {}) {
       const asked = worker;
       const answer = (reply) => { if (asked === worker) worker?.postMessage(reply); };
       if (!cell || cell.stopped) return;
+      const own = cell;
       const run = () => dispatch.dispatch(msg.name, msg.args);
       calls.run(cell, () => options.resources ? options.resources.dispatch(sky, msg.name, msg.args, run) : run()).then(
         (value) => {
           try {
+            // Return values still reach the script. Automatic output only
+            // needs a place in the ordered answer, even when the script throws.
+            if (own === cell && !own.stopped && value.emits?.length &&
+                (msg.name === "app" || msg.name === "screen" || msg.name === "getApp")) {
+              const parts = own.parts ??= new Map();
+              value.emits = value.emits.map((item, index) => {
+                const hostPart = msg.id + ":" + index;
+                parts.set(hostPart, item.type === "image" ? item.bytes : item.text);
+                return { type: item.type, mimeType: item.mimeType, hostPart };
+              });
+              if (msg.name === "getApp") value.value = { appId: value.value.appId };
+            }
             answer({ op: "host-result", id: msg.id, ok: true, value });
           } catch {
             // The worker may already have been reset after a timeout.
@@ -279,6 +292,16 @@ export async function createReplSession(sky, options = {}) {
     if (msg.op === "result" || msg.op === "reset-done") {
       const item = pending.get(msg.id);
       if (!item) return;
+      if (cell?.parts) {
+        for (const parts of [msg.images, msg.emits, msg.output]) {
+          for (const part of parts ?? []) {
+            if (part.hostPart == null) continue;
+            part[part.type === "image" ? "bytes" : "text"] = cell.parts.get(part.hostPart);
+            delete part.hostPart;
+          }
+        }
+        cell.parts.clear();
+      }
       pending.delete(msg.id);
       item.resolve(msg);
     }

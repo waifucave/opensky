@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   locked:
-    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast'
+    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/hunt-opensky'
     name: Locked apps on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
@@ -63,6 +63,9 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - name: Numbers, covered and hidden elements, and a page Chrome kept, in the built-in browser's own code
+        shell: bash
+        run: OPENSKY_CHROME="$(command -v google-chrome)" node --test --test-reporter=tap test/tabs-in-chrome.test.mjs | tee tabs.tap && grep -q '^# pass 1$' tabs.tap
       - name: The same local page, Chrome binary and harness on both revisions
         run: |
           export TMPDIR="$RUNNER_TEMP"

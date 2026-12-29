@@ -1,0 +1,123 @@
+// The built-in browser's own page code in a real Chrome, headless, on pages served from this computer. OPENSKY_CHROME names the program; without it nothing is
+// started (the Try workflow gives it).
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { BuiltinBrowser } from "../src/browser/builtin-client.mjs";
+
+const PAGE = `<!doctype html><title>First</title><style>button,input{display:inline-block;height:24px}</style>
+<h1>First page</h1>
+<div style="position:relative"><button onclick="hit('Save')">Save</button><button id="gone" onclick="hit('Later')">Later</button>
+<input aria-label="Name"><input aria-label="Off" disabled><label>City <input id="city"></label></div>
+<div id="pane" style="height:80px;width:300px;overflow:auto">${Array.from({ length: 40 }, (_, i) => `<div><button onclick="hit('row ${i}')">row ${i}</button></div>`).join("")}</div>
+<p style="width:200px;font:16px/20px monospace">some words <a href="#x" onclick="hit('link')">a link that is broken over lines</a></p>
+<fancy-box></fancy-box><div style="height:2000px"></div><button onclick="hit('Far')">Far</button>
+<script>
+hits = []; hit = (name) => hits.push(name); shown = 0;
+addEventListener("pageshow", (event) => { shown = event.persisted ? "kept" : "loaded"; });
+customElements.define("fancy-box", class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<button aria-label=Inner>In <slot></slot></button>"; this.shadowRoot.firstChild.onclick = () => hit("Inner"); } });
+</script>`;
+const OTHER = `<!doctype html><title>Second</title><h1>Second page</h1>${Array.from({ length: 60 }, (_, i) => `<button>other ${i}</button>`).join(" ")}`;
+
+async function open() {
+  const server = http.createServer((request, reply) => { reply.setHeader("content-type", "text/html"); reply.end(request.url === "/second" ? OTHER : PAGE); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const profile = await mkdtemp(path.join(os.tmpdir(), "opensky-chrome-"));
+  const child = spawn(process.env.OPENSKY_CHROME, ["--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+    "--password-store=basic", "--use-mock-keychain", "--mute-audio", "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  const waiting = new Map(), listeners = new Set();
+  let id = 0, rest = Buffer.alloc(0);
+  child.stdio[4].on("data", (chunk) => {
+    rest = Buffer.concat([rest, chunk]);
+    for (let at; (at = rest.indexOf(0)) >= 0; rest = rest.subarray(at + 1)) {
+      const message = JSON.parse(rest.subarray(0, at).toString("utf8"));
+      if (message.id == null) for (const one of listeners) one(message);
+      else { waiting.get(message.id)?.(message); waiting.delete(message.id); }
+    }
+  });
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    waiting.set(++id, (message) => (message.error ? reject(new Error(`${method}: ${message.error.message}`)) : resolve(message.result)));
+    child.stdio[3].write(`${JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })}\0`);
+  });
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 700, deviceScaleFactor: 1, mobile: false }, sessionId);
+  await send("Page.enable", {}, sessionId);
+  const run = async (expression) => {
+    const reply = await send("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+    if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
+    return reply.result.value;
+  };
+  const until = async (expression) => { for (let n = 0; n < 200; n += 1) { if (await run(expression).catch(() => false)) return; await new Promise((resolve) => setTimeout(resolve, 50)); } throw new Error(`never: ${expression}`); };
+  const browser = new BuiltinBrowser({
+    onRelease() {},
+    async request(method, args) {
+      if (method === "eval") return { value: await run(args.expression) };
+      if (method === "cdp") return send(args.cdpMethod, args.params, sessionId);
+      assert.equal(method, "back");
+      const { currentIndex, entries } = await send("Page.getNavigationHistory", {}, sessionId);
+      await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex - 1].id }, sessionId);
+      await until("document.title === 'First' && document.readyState === 'complete' && shown");
+      return { url: `${base}/`, title: "First" };
+    },
+  });
+  return {
+    run,
+    tab: browser.tabById(targetId),
+    go: async (where) => { await send("Page.navigate", { url: base + where }, sessionId); await until(`location.pathname === ${JSON.stringify(where)} && document.readyState === "complete"`); },
+    close: async () => { child.kill("SIGKILL"); server.close(); server.closeAllConnections(); await new Promise((resolve) => (child.exitCode == null && child.signalCode == null ? child.once("exit", resolve) : resolve())); await rm(profile, { recursive: true, force: true, maxRetries: 5 }).catch(() => {}); },
+  };
+}
+
+test("in Chrome a tab's numbers go to their own elements, or are refused in words", { skip: !process.env.OPENSKY_CHROME, timeout: 120000 }, async (t) => {
+  const { run, tab, go, close } = await open();
+  try {
+    await go("/");
+    const numbers = async () => Object.fromEntries([...(await tab.snapshot()).matchAll(/^\s*\[(\d+)\] (\S+) "(.*)" bounds/gm)].map(([, number, role, name]) => [`${role} ${name}`, Number(number)]));
+    const hits = () => run("hits.splice(0).join()");
+    const first = await numbers();
+    const click = (name) => tab.click({ element_index: first[name] });
+    for (const [name, hit] of [["button Save", "Save"], ["button row 1", "row 1"], ["button row 35", "row 35"], ["button Far", "Far"], ["a a link that is broken over lines", "link"], ["button Inner", "Inner"], ["button Save", "Save"]]) {
+      assert.ok(Number.isInteger(first[name]), `${name} in ${JSON.stringify(first)}`);
+      await click(name);
+      assert.equal(await hits(), hit);
+    }
+    // Scrolled since, and read again: the numbers are the ones there were.
+    await run("scrollTo(0, 5000), true");
+    assert.deepEqual(await numbers(), first);
+    await run("scrollTo(0, 0), true");
+    await run("cover = document.body.appendChild(document.createElement('div')), cover.textContent = 'We use cookies', cover.style = 'position:fixed;inset:0;background:#fff', true");
+    await assert.rejects(click("button Save"), /covered by something else on the page now: div "We use cookies"/);
+    await assert.rejects(tab.click({ selector: "button" }), /covered by something else/);
+    await run("cover.remove(), gone.style.visibility = 'hidden', true");
+    await assert.rejects(click("button Later"), /is hidden on the page now/);
+    await run("pane.children[2].firstChild.textContent = 'row 99', true");
+    await assert.rejects(click("button row 2"), /was button "row 2" and is button "row 99" now/);
+    assert.equal(await hits(), "");
+    // Text goes to a field, or a field's label, and nowhere else.
+    for (const name of ["button Save", "input Off", "a a link that is broken over lines"]) await assert.rejects(tab.click({ element_index: first[name], typing: true }), /is no field that takes text/);
+    await tab.click({ element_index: first["input Name"], typing: true });
+    await tab.type("Ada");
+    assert.equal(await run("document.querySelector('input').value"), "Ada");
+    await click("button Save");
+    assert.equal(await hits(), "Save");
+    // Another page, and back to this one, which Chrome may have kept as it was.
+    await go("/second");
+    const second = await numbers();
+    assert.ok(Math.min(...Object.values(second)) > Math.max(...Object.values(first)));
+    await tab.back();
+    t.diagnostic(`the first page was ${await run("shown")}`);
+    for (const name of ["button other 0", "button other 40"]) await assert.rejects(tab.click({ element_index: second[name] }), /No element_index/);
+    assert.equal(await hits(), "");
+    const again = await numbers();
+    await tab.click({ element_index: again["button Save"] });
+    assert.equal(await hits(), "Save");
+  } finally {
+    await close();
+  }
+});

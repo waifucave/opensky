@@ -1330,10 +1330,15 @@ def set_value(app, index, value):
     if stopped():
         fail("stopped", "The call was stopped.")
     try:
-        Atspi.Value.set_current_value(node, float(value))
-        return "background"
+        wanted, before = float(value), Atspi.Value.get_current_value(node)
+        Atspi.Value.set_current_value(node, wanted)
+        # A bar that only shows how far something is takes the call and stays as it is.
+        taken = wanted == before or until(lambda: Atspi.Value.get_current_value(node) != before, 0.4)
     except Exception:
         fail("not_editable", f"Element {index} did not accept a new value")
+    if not taken:
+        fail("not_editable", "Element value did not change")
+    return "background"
 
 
 def locate_span(haystack, needle, prefix, suffix):

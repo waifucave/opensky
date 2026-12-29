@@ -1,6 +1,7 @@
 """The numbers of a list on fake controls, without an input or display connection."""
 import json
 import runpy
+import sys
 from types import SimpleNamespace
 
 driver = runpy.run_path("drivers/linux/driver.py")["handle"].__globals__
@@ -45,6 +46,18 @@ def press(index):
     except driver["DriverError"] as error:
         return error.error["code"] + ": " + error.error["message"]
 
+
+if len(sys.argv) > 1:
+    def turned(takes):
+        held = {"value": 30.0}
+        driver["Atspi"].Value = SimpleNamespace(get_current_value=lambda _: held["value"], set_current_value=lambda _, value: held.update(value=value) if takes else True)
+        try:
+            return [driver["set_value"](app, 1, "70"), held["value"]]
+        except driver["DriverError"] as error:
+            return [error.error["message"], held["value"]]
+
+    print(json.dumps([turned(True), turned(False)]))
+    sys.exit()
 
 driver["build_tree"](app)
 items.insert(1, Item("Delete"))

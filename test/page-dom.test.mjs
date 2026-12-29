@@ -565,10 +565,11 @@ const drop = (node) => { const { children, childNodes } = node.parentElement; ch
 /** The page with these in it: `number(control)` from a snapshot, `now(number)` as an act finds it. */
 function page(...kids) {
   const body = make("body", {}, make("section", {}, ...kids));
-  const collect = run(collectNodes, { document: { body }, window: view });
+  const document = { body, activeElement: body };
+  const collect = run(collectNodes, { document, window: view });
   const boxes = new Map();
   const number = (control) => { const y = boxes.size + 1; control.rect = { ...control.rect, height: 20 + y }; boxes.set(control, 20 + y); return collect().find((node) => node.bounds.height === 20 + y).index; };
-  return { number, now: (index) => collect(index)[0] };
+  return { number, now: (index) => collect(index)[0], focus: (field) => { document.activeElement = field; } };
 }
 
 test("a row that a page uses again for something else makes its button another one, though the button says the same", () => {
@@ -599,10 +600,10 @@ test("a text that stands in several pieces names its row as one", () => {
 
 // A list of rows, `[the row's parts, its control]` each: the number of the first one's control after `change`, as an act finds it.
 const after = (rows, change, list = "ul", row = "li") => {
-  const { number, now } = page(make(list, {}, ...rows.map(([kids]) => make(row, {}, ...kids))));
+  const { number, now, focus } = page(make(list, {}, ...rows.map(([kids]) => make(row, {}, ...kids))));
   const at = number(rows[0][1]);
   assert.equal(now(at).changed, undefined);
-  change();
+  change({ focus, press: () => assert.equal(now(at).changed, undefined) });
   const { was, changed } = now(at);
   // A snapshot goes by the same rule.
   assert.equal(number(rows[0][1]) === at, !changed);
@@ -740,6 +741,66 @@ test("a card made of plain parts is a row like any other, also around a list of 
   const bought = span("Order 1001"), remove = button("Remove");
   const goods = (press) => make("ul", {}, make("li", {}, "Milk", press), make("li", {}, "Eggs", button("Remove")));
   assert.equal(after([[[bought, goods(remove)], remove], [[span("Order 1002"), make("ul", {}, make("li", {}, "Bread", button("Remove")))], null]], () => { bought.textContent = "Order 1003"; }), 'button "Remove" in "Order 1001" -> button "Remove" in "Order 1003"');
+});
+
+test("a row that only its fields tell apart is what stands in them, which is not said", () => {
+  const input = (value, more) => make("input", { type: "text", value, ...more });
+  const rows = (one, ...others) => { const control = button("Delete"); return [[[one, control], control], ...others.map((other) => [[other, button("Delete")], null])]; };
+  const other = 'button "Delete" -> button "Delete" with something else beside it';
+  for (const make_ of [(value) => input(value), (value) => make("textarea", { value }), (value) => make("div", { isContentEditable: true }, value)]) {
+    const set = (field, value) => { if (field.isContentEditable) field.textContent = value; else field.value = value; };
+    let field = make_("Milk");
+    assert.equal(after(rows(field, make_("Eggs")), () => set(field, "Eggs")).replaceAll(' in "Delete"', ""), other);
+    // Typed in, and the button beside it pressed; and with a second field typed in after it, between two presses.
+    field = make_("Milk");
+    assert.equal(after(rows(field, make_("Eggs")), ({ focus }) => { focus(field); set(field, "Oat milk"); }), "goes on");
+    field = make_("Milk");
+    assert.equal(after(rows(field, make_("Eggs")), ({ focus, press }) => { focus(field); set(field, "Oat milk"); press(); focus(null); }), "goes on");
+    field = make_("Milk");
+    assert.equal(after(rows(field, make_("Eggs")), ({ focus, press }) => { focus(field); set(field, "Oat milk"); press(); focus(null); set(field, "Eggs"); }), other);
+  }
+  // A password's or a card's is not looked at.
+  for (const more of [{ type: "password" }, { attrs: { autocomplete: "cc-number" } }, { attrs: { autocomplete: "one-time-code" } }]) {
+    const field = input("one", more);
+    Object.defineProperty(field, "value", { get: () => { throw new Error("read"); } });
+    assert.equal(after(rows(field, input("Eggs")), () => {}), "goes on");
+  }
+  // Where a text names the row, what stands in its field may change.
+  const amount = input("1"), control = button("Add");
+  assert.equal(after([[["Milk", amount, control], control], [["Eggs", input("1"), button("Add")], null]], () => { amount.value = "2"; }), "goes on");
+});
+
+test("what an input's button says is a button's words", () => {
+  const press = (value) => make("input", { type: "submit", value });
+  let one = press("Delete Milk");
+  assert.equal(after([[[one], one], [[press("Delete Eggs")], null]], () => { one.value = "Delete Eggs"; }), 'input "Delete Milk" -> input "Delete Eggs"');
+  one = make("input", { type: "button", value: "Milk" });
+  const control = press("Delete");
+  assert.equal(after([[[one, control], control], [[make("input", { type: "button", value: "Eggs" }), press("Delete")], null]], () => { one.value = "Eggs"; }), 'input "" in "Milk" -> input "" in "Eggs"');
+});
+
+test("a row inside a row is asked for the one around it once its own name stands elsewhere too", () => {
+  const span = (text) => make("span", {}, text);
+  const card = (number, goods, press = button("Remove")) => [[make("div", {}, span("Order"), number), make("ul", {}, make("li", {}, goods, press), make("li", {}, "Tea", button("Remove")))], press];
+  const first = span("1001"), second = span("1002"), goods = says("Bread"), remove = button("Remove");
+  // Another order with milk comes on top, and the page writes the first into the second card.
+  assert.match(after([card(first, "Milk", remove), card(second, goods)], () => { first.textContent = "1003"; second.textContent = "1001"; goods.textContent = "Milk"; }), /^button "Remove" in "Order 1001.*" -> button "Remove" in "Order 1003.*"$/);
+});
+
+test("a row known by its first text is another one where its links lead elsewhere", () => {
+  const link = make("a", { attrs: { href: "/orders/1" } }, "Details"), pay = button("Pay"), said = make("span", {}, "Hello");
+  const rows = () => [[["Ada", link, said, pay], pay], [["Grace", make("a", { attrs: { href: "/orders/2" } }, "Details"), button("Pay")], null]];
+  assert.equal(after(rows(), () => { said.textContent = "typing…"; }), "goes on");
+  assert.match(after(rows(), () => { link.attrs.href = "/orders/3"; }), / -> /);
+});
+
+test("a large part of a page goes on while the long list in it does", () => {
+  const send = button("Send"), message = (text) => make("div", { attrs: { class: "message" } }, make("a", { attrs: { href: `/${text}` } }, "Ada"), make("span", {}, text));
+  const messages = Array.from({ length: 9 }, (_, at) => message(`message ${at}`)), who = make("h2", {}, "Ada");
+  const chat = [[who, make("div", {}, ...messages), make("div", {}, make("input", { type: "text", value: "" }), send)], send];
+  const beside = [[make("h2", {}, "Ada"), make("div", {}, "Her page"), make("div", {}, "Her pictures")], null];
+  assert.equal(after([chat, beside], () => { messages[0].childNodes[1].textContent = "a new one"; messages[0].childNodes[0].attrs.href = "/new"; }, "div", "div"), "goes on");
+  assert.match(after([chat, beside], () => { who.textContent = "Grace"; }, "div", "div"), / -> /);
 });
 
 test("a link that is only a picture is where it leads and what it shows", () => {

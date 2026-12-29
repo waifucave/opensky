@@ -349,7 +349,8 @@ export function collectNodes(onlyIndex, from) {
   };
   // What identifies a control: a page can use a row, its Delete with it, again for something else, and a press on the wrong thing is worse than a refusal.
   // The first text of a row (or of the control itself) names it if no other row of its list has that text; else everything it says does, and where there is no
-  // text, everything there is: numbers, buttons' words and states, links and pictures. `identify` says it at the snapshot and at the press, `another` compares.
+  // text, everything there is: numbers, buttons' words and states, links, pictures and a mark of what stands in its fields (never that itself, and none of a
+  // password or a payment). `identify` says it at the snapshot and at the press, `another` compares.
   const COUNT = /^[\s×#＃(（[［]*(\p{Nd}{1,2}\+?|\p{Nd}{1,3}\s*[%％٪件個通人名回枚点本])[\s.．、)）\]］]*$/u;
   // A price, a time: what a page keeps writing anew behind a name.
   const VALUE = /^[\s\p{Sc}+−-]*\p{Nd}+([.,:٫٬．，：]\p{Nd}+)+[\s%％٪\p{Sc}]*$/u;
@@ -357,7 +358,8 @@ export function collectNodes(onlyIndex, from) {
   const PLAIN = /^(B|STRONG|EM|I|MARK|CODE|BDI)$/;
   const tidy = (text) => text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim().replace(/\s+/g, " ");
   const above = (element) => element.parentElement || (element.getRootNode && element.getRootNode().host) || null;
-  const presses = (node) => node.tagName === "BUTTON" || /^(button|switch)$/.test((node.getAttribute && node.getAttribute("role")) || "");
+  const ofType = (node, types) => node.tagName === "INPUT" && types.test(String(node.type || (node.getAttribute && node.getAttribute("type")) || "text"));
+  const presses = (node) => node.tagName === "BUTTON" || ofType(node, /^(submit|button|reset|image)$/i) || /^(button|switch)$/.test((node.getAttribute && node.getAttribute("role")) || "");
   // All the page says, once, in order, and which part of that each element has.
   let page = null;
   const seen = () => {
@@ -369,7 +371,9 @@ export function collectNodes(onlyIndex, from) {
       for (let at = 0; at < words.length; at += 1) { a = Math.imul(a ^ words.charCodeAt(at), 16777619); b = Math.imul(b + words.charCodeAt(at), 1540483477) ^ (b >>> 13); }
       return [a, b];
     };
-    const put = (kind, text, more) => tokens.push({ kind, text, mark: mark(`${kind} ${text}`), ...more });
+    // `held`: the rows of a long list it stands in.
+    let held = [];
+    const put = (kind, text, more) => tokens.push({ kind, text, mark: mark(`${kind} ${text}`), held, ...more });
     // `base` is a text without the count or the value behind it (its `amount`). One without letters names nothing; `passes`: it says how far something is.
     const say = (raw, front, button, counter) => {
       const full = tidy(raw).slice(0, 300);
@@ -389,15 +393,24 @@ export function collectNodes(onlyIndex, from) {
       if (states) put("state", states);
       if (label) { if (button || (element.tagName === "A" && !/[\p{L}\p{N}]/u.test(element.textContent || ""))) say(label, null, button); else put("label", label); }
       if (element.tagName === "A" && has("href") != null) put("link", has("href"));
-      if (element.tagName === "IMG") { put("picture", has("src") || ""); say(has("alt") || "", null, button); }
+      if (element.tagName === "IMG" || ofType(element, /^image$/i)) { put("picture", has("src") || ""); say(has("alt") || "", null, button); }
       const drawn = /url\([^)]*\)/.exec(has("style") || "");
       if (drawn) put("picture", drawn[0]);
-      if (!/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName) && !element.isContentEditable) {
+      if (ofType(element, /^(submit|button|reset)$/i)) say(String(element.value || ""), null, true);
+      else if (/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName) || element.isContentEditable) {
+        if (!isSecure(element) && !ofType(element, /^(checkbox|radio|file|hidden|image|password)$/i)) tokens.push({ kind: "field", text: "", field: element, mark: mark(String((element.isContentEditable ? element.textContent : element.value) || "")).join(), held });
+      } else {
         const kids = [...((element.shadowRoot && element.shadowRoot.childNodes) || []), ...(element.childNodes || [])].filter((kid) => kid.nodeType === 1 || (kid.nodeType === 3 && kid.textContent.trim()));
         for (let at = 0; at < kids.length; at += 1) {
           // (The number of a counter stands between two buttons.)
           const between = counter || Boolean(kids[at - 1] && kids[at + 1] && presses(kids[at - 1]) && presses(kids[at + 1]));
-          if (!joined(kids[at])) { walk(kids[at], button, between); continue; }
+          if (!joined(kids[at])) {
+            const outside = held;
+            if (longRow(kids[at])) held = [...held, kids[at]];
+            walk(kids[at], button, between);
+            held = outside;
+            continue;
+          }
           // One piece of text can stand in several nodes beside each other; a number of its own before it, or behind it, is no part of its name.
           let full = "", front = null;
           for (; at < kids.length && joined(kids[at]); at += 1) {
@@ -434,15 +447,25 @@ export function collectNodes(onlyIndex, from) {
   // it that says something has to keep its name: a lone card.
   const kin = new Map();
   const listed = (element) => element.tagName === "TR" || element.tagName === "LI" || /^(row|listitem|option|treeitem)$/.test(element.getAttribute("role") || "");
-  const alike = (element) => {
-    const parent = element.parentElement, made = (one) => [`${one.tagName}.${(one.getAttribute("class") || "").trim().split(/\s+/)[0]}`, `${one.tagName} ${[...(one.children || [])].map((kid) => kid.tagName)}`];
-    if (!parent || /^T[DH]$/.test(element.tagName)) return false;
+  const made = (one) => [`${one.tagName}.${(one.getAttribute("class") || "").trim().split(/\s+/)[0]}`, `${one.tagName} ${[...(one.children || [])].map((kid) => kid.tagName)}`];
+  const kinOf = (parent) => {
     if (!kin.has(parent)) {
       const counts = new Map();
-      for (const one of parent.children) for (const way of made(one)) counts.set(way, (counts.get(way) ?? 0) + 1);
+      for (const one of parent.children) for (const way of [...made(one), ...(listed(one) ? ["listed"] : [])]) counts.set(way, (counts.get(way) ?? 0) + 1);
       kin.set(parent, counts);
     }
-    return made(element).some((way) => !way.endsWith(".") && kin.get(parent).get(way) > 1);
+    return kin.get(parent);
+  };
+  const alike = (element) => {
+    const parent = element.parentElement;
+    if (!parent || /^T[DH]$/.test(element.tagName)) return false;
+    return made(element).some((way) => !way.endsWith(".") && kinOf(parent).get(way) > 1);
+  };
+  // One of the many rows of a long list, as a chat's messages.
+  const longRow = (element) => {
+    const parent = element.parentElement;
+    if (!parent || parent.children.length < 8 || /^T[DH]$/.test(element.tagName)) return false;
+    return (listed(element) ? ["listed"] : made(element)).some((way) => !/[. ]$/.test(way) && kinOf(parent).get(way) >= 8);
   };
   const rowsOf = (control) => {
     const rows = [];
@@ -461,8 +484,12 @@ export function collectNodes(onlyIndex, from) {
     const parts = [control, ...rows].map((part) => {
       if (!around.has(part)) return null;
       const own = part === control, [from, to] = ranges.get(part) ?? [0, 0], [start, end] = own ? [to, to] : ranges.get(control) ?? [to, to];
-      const said = [...tokens.slice(from, start), ...tokens.slice(end, to)].filter((token) => !own || token.kind !== "state");
       const counts = (token) => token.kind === "text" || (own && token.kind === "button");
+      let there = [...tokens.slice(from, start), ...tokens.slice(end, to)].filter((token) => !own || token.kind !== "state");
+      // What the long list in a large part says comes and goes: the part is what it says beside that, where it says something.
+      const beside = own ? there : there.filter((token) => token.held.every((row) => around.has(row)));
+      if (beside.some((token) => token.base && counts(token))) there = beside;
+      const said = there.filter((token) => token.kind !== "field");
       const first = said.find((token) => token.base && counts(token));
       const name = first ? [...said.slice(0, said.indexOf(first)).filter((token) => token.number && !token.passes && counts(token)).map((token) => token.text), first.base].join(" ") : null;
       const print = (marks) => { let a = 7, b = 3; for (const one of marks) { a = Math.imul(a ^ one[0], 16777619) + 1; b = Math.imul(b + one[1], 1540483477) ^ (b >>> 15); } return `${marks.length} ${a} ${b}`; };
@@ -470,6 +497,8 @@ export function collectNodes(onlyIndex, from) {
         part, own, name, base: first?.base, amount: first?.amount,
         shared: Boolean(first) && (own ? [part, ...rows] : [part]).some((row) => elsewhere(row, first.base)),
         all: print(said.map((token) => token.mark)),
+        links: print(said.filter((token) => token.kind === "link").map((token) => token.mark)),
+        fields: there.filter((token) => token.kind === "field").map((token) => [token.field, token.mark]),
         rest: first?.amount ? print(said.map((token) => (token === first ? token.rest : token.mark))) : "",
         still: first ? "" : print(said.filter((token) => !token.passes).map((token) => token.mark)),
         words: said.filter((token) => /^(text|button)$/.test(token.kind)).slice(0, 20).map((token) => token.text).join(" ").slice(0, 120),
@@ -485,11 +514,18 @@ export function collectNodes(onlyIndex, from) {
   const another = (was, now) => {
     const same = (one, other) => {
       if (!other) return false;
-      if (one.all === other.all) return true;
-      if (one.outer) return one.name == null || one.shared || one.name === other.name;
-      if (one.name == null || other.name == null) return one.name === other.name && was.named && now.named && one.still === other.still;
-      if (one.shared || other.shared || one.name !== other.name) return false;
-      return one.amount === other.amount || Boolean(one.amount && other.amount && one.rest === other.rest);
+      const alike = one.all === other.all;
+      if (one.outer && other.outer) return alike || one.name == null || one.shared || one.name === other.name;
+      if (one.name != null && other.name != null && !one.shared && !other.shared) {
+        return alike || (one.name === other.name && one.links === other.links && (one.amount === other.amount || Boolean(one.amount && other.amount && one.rest === other.rest)));
+      }
+      // Nothing names it. What is being typed, or was when a number was last used, makes it no other one.
+      const named = was.named && now.named;
+      if (!(one.own && named) && !(one.fields.length === other.fields.length && one.fields.every(([field, mark], at) => {
+        const [there, now] = other.fields[at];
+        return mark === now || (field === there && (field === focused || list.typed.get(field) === now));
+      }))) return false;
+      return alike || (one.name == null && other.name == null && named && one.still === other.still);
     };
     const at = was.parts.findIndex((one, index) => !same(one, now.parts[index]));
     return at < 0 ? null : [was.parts[at], now.parts[at]];
@@ -553,9 +589,14 @@ export function collectNodes(onlyIndex, from) {
   // one from another page means nothing here. (MOSS's browser and the extension run this in a world of their own, which the page can't see; the Playwright
   // one in the page's.)
   const list = globalThis.openskyNumbered ?? (globalThis.openskyNumbered = { next: 0, items: new Map(), numbers: new WeakMap() });
+  list.typed ??= new WeakMap();
+  let focused = document.activeElement;
+  while (focused && focused.shadowRoot && focused.shadowRoot.activeElement) focused = focused.shadowRoot.activeElement;
   if (onlyIndex != null) {
     const item = Number.isInteger(onlyIndex) ? list.items.get(onlyIndex) : undefined;
     if (!item || item.element.isConnected === false) return [];
+    const typing = seen().tokens.find((token) => token.field && token.field === focused);
+    if (typing) list.typed.set(focused, typing.mark);
     const now = factsOf(item.element), other = item.id && another(item.id, identify(item.element, item.id.rows));
     if (now.role !== item.role || now.known !== item.known || other) {
       const [before, after] = other || [];

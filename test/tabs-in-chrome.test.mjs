@@ -18,6 +18,7 @@ const PAGE = `<!doctype html><title>First</title><style>button,input{display:inl
 <ul id="list">${["Bread", "Milk", "Eggs"].map((name) => `<li><span>${name}</span> <button onclick="hit('delete ${name}')">Delete</button></li>`).join("")}<li>Tea <button>−</button> <b id="count">1</b> <button aria-label="More tea" onclick="count.textContent = 1 + Number(count.textContent)">+</button></li></ul>
 <ul id="wares">${["Rice", "Salt"].map((name, at) => `<li><a href="#w" onclick="hit(this.textContent)"><span>${name}</span></a> <svg width="9" height="9"><title>icon ${at}</title></svg> <button aria-label="Buy ${name}" onclick="hit('buy ${name}')">Buy</button></li>`).join("")}<li>Gold <b id="price">61,204.10</b> <button aria-label="Buy gold" onclick="hit('gold')">Buy</button></li></ul>
 <section id="orders">${[1001, 1002, 1003].map((id) => `<div class="card"><div><span>Order</span> <span class="id">${id}</span></div><div><button onclick="hit('pay')">Pay</button></div></div>`).join("")}</section>
+<ul id="fields">${["Oats", "Rye"].map((name) => `<li><input value="${name}"> <button onclick="hit('drop ' + this.previousElementSibling.value)">Drop</button></li>`).join("")}</ul>
 <label id="upload">Upload <input type="file" style="width:1px"></label>
 <fancy-box></fancy-box><div style="height:2000px"></div><button onclick="hit('Far')">Far</button>
 <script>
@@ -120,6 +121,13 @@ test("in Chrome a tab's numbers go to their own elements, or are refused in word
     assert.equal(await hits(), "Rice");
     await run("wares.querySelector('a span').textContent = 'Salt', true");
     await assert.rejects(tab.click({ element_index: links[0] }), /was a "Rice" and is a "Salt" now/);
+    // Rows that only a field names: typed in, the button beside it goes on; written anew by the page, it doesn't.
+    const drops = [...(await tab.snapshot()).matchAll(/\[(\d+)\] button "Drop"/g)].map(([, number]) => Number(number)).sort((a, b) => a - b);
+    await run("fields.querySelector('input').focus(), fields.querySelector('input').value = 'Oat milk', true");
+    await tab.click({ element_index: drops[0] });
+    assert.equal(await hits(), "drop Oat milk");
+    await run("document.activeElement.blur(), fields.querySelector('input').value = 'Rye', true");
+    await assert.rejects(tab.click({ element_index: drops[0] }), (error) => /is button "Drop" with something else beside it now/.test(error.message) && !/Rye|Oat/.test(error.message));
     // Cards that begin alike: the first order goes, and the page writes the next one into its card.
     const pays = [...(await tab.snapshot()).matchAll(/\[(\d+)\] button "Pay"/g)].map(([, number]) => Number(number)).sort((a, b) => a - b);
     assert.equal(pays.length, 3);

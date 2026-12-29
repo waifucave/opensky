@@ -597,6 +597,92 @@ test("a text that stands in several pieces names its row as one", () => {
   }
 });
 
+// A list of rows, `[the row's parts, its control]` each: the number of the first one's control after `change`, as an act finds it.
+const after = (rows, change) => {
+  const { number, now } = page(make("ul", {}, ...rows.map(([kids]) => make("li", {}, ...kids))));
+  const at = number(rows[0][1]);
+  assert.equal(now(at).changed, undefined);
+  change();
+  const { was, changed } = now(at);
+  // A snapshot goes by the same rule.
+  assert.equal(number(rows[0][1]) === at, !changed);
+  return changed ? `${was} -> ${changed}` : "goes on";
+};
+const says = (textContent) => ({ nodeType: 3, textContent });
+const button = (text, attrs) => make("button", { attrs }, text);
+
+test("a value or a count that stands with a row's name is no part of it", () => {
+  for (const [kids, live, next] of [
+    [["Bitcoin "], make("b", {}, "61,204.10"), "61,209.80"],
+    [["Boil eggs "], make("strong", {}, "4:59"), "4:58"],
+    [["Bitcoin "], says("$61,204.10"), "$61,209.80"],
+    [[], says("Milk × 2"), "Milk × 3"],
+    [["Milk "], make("b", {}, "2"), "3"],
+    [[], says("Inbox (3)"), "Inbox (4)"],
+    [[], says("受信トレイ（３）"), "受信トレイ（４）"],
+    [[], says("受信トレイ（3件）"), "受信トレイ（4件）"],
+    [[], says("البريد (٣)\u200f"), "البريد (٤)\u200f"],
+    [[], says("\u200fالبريد \u2067(٣)\u2069"), "\u200fالبريد \u2067(٤)\u2069"],
+  ]) {
+    const press = button("Open");
+    assert.equal(after([[[...kids, live, press], press], [["Eggs", button("Open")], null]], () => { live.textContent = next; }), "goes on", next);
+  }
+  // What only counts stands before the name.
+  for (const [count, next] of [["３件", "４件"], ["٣", "٤"], ["1.", "2."], ["#1", "#2"], ["（３）", "（４）"]]) {
+    const press = button("Delete"), place = make("span", {}, count), name = make("span", {}, "Milk");
+    assert.equal(after([[[place, name, press], press]], () => { place.textContent = next; }), "goes on", next);
+    name.textContent = "Milk";
+    assert.equal(after([[[place, name, press], press]], () => { name.textContent = "Eggs"; }), 'button "Delete" in "Milk" -> button "Delete" in "Eggs"', count);
+  }
+});
+
+test("a count or a value is part of the name where another row of the list differs by that alone", () => {
+  for (const [name, first, second] of [["Untitled ", "(2)", "(3)"], ["Version ", "1.2", "1.3"], ["Table ", "× 2", "× 3"]]) {
+    const press = button("Delete"), text = says(first);
+    const said = after([[[name, text, press], press], [[name, says(second), button("Delete")], null]], () => { text.textContent = second; });
+    assert.equal(said, `button "Delete" in "${name}${first}" -> button "Delete" in "${name}${second}"`);
+  }
+});
+
+test("a name in two texts with a comment between them is one", () => {
+  const press = button("Open"), number = says("1001");
+  assert.equal(after([[["Order ", { nodeType: 8, textContent: " " }, number, press], press]], () => { number.textContent = "1002"; }), 'button "Open" in "Order 1001" -> button "Open" in "Order 1002"');
+});
+
+test("a control whose words stand in a part of it is another one once they name something else", () => {
+  const link = (...kids) => make("a", {}, ...kids);
+  let name = make("span", {}, "Milk"), a = link(name);
+  assert.equal(after([[[a, button("Delete")], a], [[link(make("span", {}, "Bread"))], null]], () => { name.textContent = "Eggs"; }), 'a "Milk" -> a "Eggs"');
+  // Two that begin alike are told apart by all they say.
+  let order = make("span", {}, "1001");
+  a = link(make("span", {}, "Order"), order);
+  assert.equal(after([[[a], a], [[link(make("span", {}, "Order"), make("span", {}, "1002"))], null]], () => { order.textContent = "1002"; }), 'a "Order 1001" -> a "Order 1002"');
+  // A contact who begins to type stays who it is, and so does a field in its label.
+  const said = make("span", {}, "See you there");
+  a = link(make("span", {}, "Ada"), said);
+  assert.equal(after([[[a], a], [[link(make("span", {}, "Grace"), make("span", {}, "Hello"))], null]], () => { said.textContent = "typing…"; }), "goes on");
+});
+
+test("what a button says of its state doesn't name its row", () => {
+  const rows = (first, attrs) => { const press = button("Mute"), follow = button(first, attrs); return { press, follow, row: [[follow, press], press] }; };
+  // Said by the page; the same in another row; one word in two forms, with no other row, or one that differs.
+  for (const [before, next, attrs, others] of [["Play", "Pause", { "aria-pressed": "false" }, []], ["Join", "Leave", { role: "switch" }, []], ["Follow", "Requested", {}, ["Follow"]], ["Follow", "Following", {}, []], ["Following", "Follow", {}, ["Follow"]]]) {
+    const { press, follow, row } = rows(before, attrs);
+    assert.equal(after([row, ...others.map((one) => rows(one).row)], () => { follow.textContent = next; press.textContent = "Mute"; }), "goes on", next);
+  }
+  // A button that says what the row is does.
+  const { follow, row } = rows("Milk");
+  assert.equal(after([row, rows("Bread").row], () => { follow.textContent = "Eggs"; }), 'button "Mute" in "Milk" -> button "Mute" in "Eggs"');
+});
+
+test("the title of a drawing in the page is not its row's name", () => {
+  const icon = make("svg", {}, make("title", {}, "Loading")), name = make("span", {}, "Milk"), press = button("Delete");
+  icon.tagName = "svg";
+  const change = (what, text) => after([[[icon, name, press], press]], () => { what.textContent = text; });
+  assert.equal(change(icon.children[0], "Done"), "goes on");
+  assert.equal(change(name, "Eggs"), 'button "Delete" in "Milk" -> button "Delete" in "Eggs"');
+});
+
 const counter = () => { const count = make("b", {}, "1"); const more = make("button", {}, "+"); return { press: more, row: make("li", {}, "Milk ", make("button", {}, "−"), count, more), after: () => { count.textContent = "2"; } }; };
 for (const [name, build] of [
   ["the + of a cart's counter, pressed twice", counter],

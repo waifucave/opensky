@@ -16,6 +16,7 @@ const PAGE = `<!doctype html><title>First</title><style>button,input{display:inl
 <div id="pane" style="height:80px;width:300px;overflow:auto">${Array.from({ length: 40 }, (_, i) => `<div><button onclick="hit('row ${i}')">row ${i}</button></div>`).join("")}</div>
 <p style="width:200px;font:16px/20px monospace">some words <a href="#x" onclick="hit('link')">a link that is broken over lines</a></p>
 <ul id="list">${["Bread", "Milk", "Eggs"].map((name) => `<li><span>${name}</span> <button onclick="hit('delete ${name}')">Delete</button></li>`).join("")}<li>Tea <button>−</button> <b id="count">1</b> <button aria-label="More tea" onclick="count.textContent = 1 + Number(count.textContent)">+</button></li></ul>
+<ul id="wares">${["Rice", "Salt"].map((name, at) => `<li><a href="#w" onclick="hit(this.textContent)"><span>${name}</span></a> <svg width="9" height="9"><title>icon ${at}</title></svg> <button aria-label="Buy ${name}" onclick="hit('buy ${name}')">Buy</button></li>`).join("")}<li>Gold <b id="price">61,204.10</b> <button aria-label="Buy gold" onclick="hit('gold')">Buy</button></li></ul>
 <label id="upload">Upload <input type="file" style="width:1px"></label>
 <fancy-box></fancy-box><div style="height:2000px"></div><button onclick="hit('Far')">Far</button>
 <script>
@@ -107,6 +108,15 @@ test("in Chrome a tab's numbers go to their own elements, or are refused in word
     await assert.rejects(tab.click({ element_index: deletes[1] }), /was button "Delete" in "Milk" and is button "Delete" in "Eggs" now.*or name the element by a selector/);
     for (let n = 0; n < 2; n += 1) await tab.click({ element_index: first["button More tea"] });
     assert.equal(await run("count.textContent"), "3");
+    // A price beside a name goes on; a link whose words stand in a part of it is another one with other words.
+    await run("price.textContent = '61,209.80', wares.children[0].querySelector('title').textContent = 'icon 7', true");
+    for (const [name, hit] of [["button Buy gold", "gold"], ["button Buy Rice", "buy Rice"]]) { await click(name); assert.equal(await hits(), hit); }
+    const links = [...(await tab.snapshot()).matchAll(/\[(\d+)\] a ""/g)].map(([, number]) => Number(number)).sort((a, b) => a - b);
+    assert.equal(links.length, 2);
+    await tab.click({ element_index: links[0] });
+    assert.equal(await hits(), "Rice");
+    await run("wares.querySelector('a span').textContent = 'Salt', true");
+    await assert.rejects(tab.click({ element_index: links[0] }), /was a "Rice" and is a "Salt" now/);
     await assert.rejects(tab.click({ element_index: first["label Upload"] ?? (await numbers())["label "] }), /opens a file chooser/);
     await assert.rejects(tab.click({ selector: "#upload" }), /opens a file chooser/);
     assert.equal(await hits(), "");

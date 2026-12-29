@@ -570,6 +570,7 @@ export class Sky {
     this.refuseStopped();
     // One that couldn't be put back before comes first: it would be lost with this one.
     await this.#clipboardBack();
+    if (this.clipboardDirty) throw new SkyError("clipboard_unavailable", "What the person had copied before the last paste still can't be put back on their clipboard, and another paste would lose it. Nothing was pasted. Type the text instead, or try again later.");
     const saved = await this.backend.clipboardGet();
     this.refuseStopped();
     const ours = clipboardPayload(text, format);

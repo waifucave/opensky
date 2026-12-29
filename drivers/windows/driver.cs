@@ -1862,16 +1862,21 @@ namespace OpenSky {
       });
     }
 
-    // Whether something newer than the script's own text is there: what the person copied before stays away then.
+    // Whether something newer than the script's own text is there: what the person copied before stays away then. The clipboard's count tells it, also where they
+    // copied the very same words; a driver that didn't put the text there goes by the words.
     static bool CopiedSince(string over) {
-      if (over.Length == 0) return Native.GetClipboardSequenceNumber() != ownClipboard;
+      if (ownClipboard != 0) return Native.GetClipboardSequenceNumber() != ownClipboard;
       return (string)Retry(() => Forms.Clipboard.ContainsText() ? Forms.Clipboard.GetText() : "") != over;
     }
 
     // What came of it is in `put`: "whole"; "part" when only the text of what the person had copied is still known here; "newer" when nothing was put back
     // over a newer copy.
     static object SetClipboard(Dictionary<string, object> message) {
-      if (Has(message, "over") && CopiedSince(Text(message, "over"))) { kept = null; return Map("ok", true, "put", "newer"); }
+      if (Has(message, "over") && CopiedSince(Text(message, "over"))) {
+        // (Only the copy that was meant is let go of.)
+        if (Has(message, "kept") && (int)Number(message, "kept", 0) == keptNumber) kept = null;
+        return Map("ok", true, "put", "newer");
+      }
       if (Has(message, "kept") && (int)Number(message, "kept", 0) == keptNumber) return PutBack();
       ClipboardSet(Text(message, "text"), Text(message, "html"));
       ownClipboard = Native.GetClipboardSequenceNumber();

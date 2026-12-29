@@ -4582,15 +4582,17 @@ func htmlPasteboard(_ fragment: String) -> String {
     return body
 }
 
-/// Whether something newer than the script's own text is there: what the person copied before stays away then.
+/// Whether something newer than the script's own text is there: what the person copied before stays away then. The clipboard's count tells it, also where
+/// they copied the very same words; a helper that didn't put the text there goes by the words.
 func copiedSince(_ board: NSPasteboard, over: String, ownChange: Int) -> Bool {
-    over.isEmpty ? board.changeCount != ownChange : (board.string(forType: .string) ?? "") != over
+    ownChange >= 0 ? board.changeCount != ownChange : (board.string(forType: .string) ?? "") != over
 }
 
 /// What came of it: "whole"; "part" when only the text of what the person had copied is still known here; "newer" when nothing was put back over a newer copy.
 func clipboardSet(_ message: [String: Any], _ board: NSPasteboard = .general) -> String {
     if let over = text(message["over"]), copiedSince(board, over: over, ownChange: ownClipboardChange) {
-        keptClipboard.whole = nil
+        // (Only the copy that was meant is let go of.)
+        if whole(message["kept"]) == keptClipboard.number { keptClipboard.whole = nil }
         return "newer"
     }
     if let number = whole(message["kept"]), number == keptClipboard.number {
@@ -5631,7 +5633,13 @@ func runSelfTest() -> Bool {
     _ = clipboardSet(["text": "pasted"], board)
     board.clearContents()
     board.setString("copied meanwhile", forType: .string)
-    check("a newer copy stays", clipboardSet(["kept": 8, "over": "pasted"], board) == "newer" && board.string(forType: .string) == "copied meanwhile")
+    check("a newer copy stays, and another one's kept copy with it", clipboardSet(["kept": 4, "over": "pasted"], board) == "newer" && keptClipboard.whole != nil
+        && clipboardSet(["kept": 8, "over": "pasted"], board) == "newer" && keptClipboard.whole == nil && board.string(forType: .string) == "copied meanwhile")
+    keptClipboard = (9, kept)
+    _ = clipboardSet(["text": "pasted"], board)
+    board.clearContents()
+    board.setString("pasted", forType: .string)
+    check("the very same words copied anew are a newer copy too", clipboardSet(["kept": 9, "over": "pasted"], board) == "newer" && board.pasteboardItems?.count == 1)
     _ = clipboardSet(["text": "pasted"], board)
     check("a helper that no longer has it puts the text back and says that it is a part", clipboardSet(["kept": 5, "over": "pasted", "text": "its text", "rich": true], board) == "part"
         && board.string(forType: .string) == "its text")

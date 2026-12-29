@@ -116,6 +116,19 @@ saved = driver["clipboard_get"]()
 driver["clipboard_set"]({"text": "from the script", "format": "text"})
 open(os.path.join(board, "UTF8_STRING"), "wb").write(b"newer")
 said.append([driver["clipboard_set"]({**saved, "over": "from the script"}), driver["clipboard_text"]()])
+# Another one's kept copy isn't let go of with that.
+driver["clipboard_get"]()
+driver["clipboard_set"]({"text": "from the script", "format": "text"})
+open(os.path.join(board, "UTF8_STRING"), "wb").write(b"newer")
+said.append([driver["clipboard_set"]({"kept": 1, "over": "from the script"}), driver["kept"]["forms"] is not None])
+# What can't be read in time is not taken for nothing.
+form = driver["clipboard_form"]
+driver["clipboard_form"], driver["time"].monotonic = lambda *_: None, iter([0, 1, 6, 7, 8, 9, 10]).__next__
+try:
+    driver["clipboard_get"]()
+except driver["DriverError"] as exc:
+    said.append([exc.error["code"], exc.error["message"]])
+driver["clipboard_form"] = form
 driver["kept"].update(ours=None)
 said.append([driver["clipboard_set"]({"kept": 1, "text": "its text", "rich": True, "over": "newer"}), driver["clipboard_text"]()])
 print(json.dumps(said))
@@ -130,6 +143,8 @@ print(json.dumps(said))
       ["from the script", "whole", { UTF8_STRING: hex("花 kept") }],
       ["from the script", "whole", { UTF8_STRING: "" }],
       ["newer", "newer"],
+      ["newer", true],
+      ["clipboard_unavailable", "What the person has copied can't be read now, and a paste would lose it. Nothing was pasted; type the text instead."],
       ["part", "its text"],
     ]);
   } finally {

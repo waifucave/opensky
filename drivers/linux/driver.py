@@ -1436,6 +1436,8 @@ def keep_clipboard():
             found[kind] = data
         elif left <= 0 or time.monotonic() >= end:
             kept["whole"] = False
+    if not found and not kept["whole"]:
+        fail("clipboard_unavailable", "What the person has copied can't be read now, and a paste would lose it. Nothing was pasted; type the text instead.")
     kept["forms"] = found or None
     return bool(found)
 
@@ -1525,7 +1527,9 @@ def clipboard_set(data):
         there = clipboard_form(kind)
         # (Nothing at all on it is no newer copy.)
         if there != ours and (there or clipboard_form("TARGETS")):
-            kept["forms"] = None
+            # (Only the copy that was meant is let go of.)
+            if data.get("kept") == kept["number"]:
+                kept["forms"] = None
             return "newer"
     if data.get("kept") is not None and data["kept"] == kept["number"]:
         forms, kept["forms"] = kept["forms"], None

@@ -796,6 +796,8 @@ export function createDispatch(sky, hooks = {}) {
     if (typeof sky.backend.screenWindow !== "function") {
       throw new Error(`Attaching a window in the foreground is not available on this system (${sky.target}). Use cua.screen for the whole display.`);
     }
+    // One of an earlier use may still be on its way back.
+    await sky.windowsBack();
     if (method === "detach") {
       await sky.windowDetach(payload.attached, view);
       return { value: null };
@@ -822,13 +824,14 @@ export function createDispatch(sky, hooks = {}) {
       return { value, emits: [{ type: "text", text }] };
     }
     const win = sky.attachedWindow(payload.attached, view);
+    const live = sky.windowUse(win, view, ends);
     if (method === "getScreenshot") {
       if (payload.area !== undefined || payload.lock !== undefined || payload.display !== undefined) throw new Error("A picture of an attached window is always the whole window. For an area of the display, use cua.screen.getScreenshot({ area }).");
       await askBoth("get_screenshot", win.app);
       if (desktopOperation()) await beforeClaim();
       view.checkUse(ends);
       await claimScreen(sky.screenDisplay);
-      const shot = await win.picture();
+      const shot = await win.picture(live);
       const image = await readShot(shot);
       const { id, caption } = shot.publish();
       view.checkUse(ends);
@@ -838,18 +841,18 @@ export function createDispatch(sky, hooks = {}) {
     if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown method ${method} of an attached window`);
     const { attached, ...options } = payload;
     // Its arguments and its picture first, with nothing asked and nothing moved.
-    let act = await sky.windowAct(win, method, options);
+    let act = await sky.windowAct(win, live, method, options);
     await askForeground(SCREEN_ACTS.get(method), win.app);
     sky.refuseStopped();
     await hooks.useApps?.([win.app.id], "act");
     if (desktopOperation()) await beforeClaim();
     view.checkUse(ends);
     const owner = await claimScreen(act.shownOn ?? sky.screenDisplay);
-    act = await sky.windowAct(win, method, options, act.places.length > 0);
+    act = await sky.windowAct(win, live, method, options, act.places.length > 0);
     let cover = await win.cover(act.places);
     // The host's own small window steps aside where it can, as for any other act.
     if (cover?.app && isOffLimits(cover.app) && (await hostWindow(SCREEN_ACTS.get(method), act.places)).there) {
-      act = await sky.windowAct(win, method, options);
+      act = await sky.windowAct(win, live, method, options);
       cover = await win.cover(act.places);
     }
     if (cover) win.refuseCovered(cover);

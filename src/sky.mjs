@@ -57,6 +57,8 @@ const DIRECTIONS = new Map([
   ["right", "right"], ["r", "right"],
 ]);
 
+/** How many windows a session's pictures are kept of. */
+const WINDOWS = 20;
 const PERSON_WAIT_MS = 400;
 /** How long an app has to take a paste that was sent to it as keys, before the clipboard is the person's again. */
 const PASTE_READ_MS = 300;
@@ -730,10 +732,15 @@ export class Sky {
     this.pointer.end(reason === "screen use ended" ? "done" : "hide");
     const view = this.screenViews.get(session);
     if (!view) return;
-    for (const win of view.windows.values()) this.#leaving(win.end("The use of the screen was ended."));
-    view.windows.clear();
+    for (const win of view.windows.values()) this.#leaving(win.rest());
+    // As the pictures of a display, a window's count on after a turn, and after no other end.
+    if (reason !== "screen use ended") {
+      for (const win of view.windows.values()) win.open = false;
+      view.windows.clear();
+    }
     view.end(reason);
-    if (!view.notice) this.screenViews.delete(session);
+    if (this.screenPointer?.view === view) this.screenPointer = null;
+    if (!view.notice && !view.frames.size && !view.windows.size) this.screenViews.delete(session);
     if (view === this.screenTree?.view) this.screenTree = null;
   }
 
@@ -766,11 +773,15 @@ export class Sky {
     await this.unlessPerson(() => this.backend.screenWindow({ app: said.app, id, front: true }));
     this.refuseStopped();
     view.checkUse(ends);
+    win.open = true;
+    view.windows.delete(id);
     view.windows.set(id, win);
+    for (const [other, one] of view.windows) if (view.windows.size > WINDOWS && !one.open) view.windows.delete(other);
+    const live = this.windowUse(win, view, ends);
     let now;
     win.attaching = true;
     try {
-      now = await win.makeRoom(await win.now(), { smaller: true, wait: true });
+      now = await win.makeRoom(await win.now(live), live, { smaller: true, wait: true });
     } finally {
       win.attaching = false;
     }
@@ -783,25 +794,35 @@ export class Sky {
 
   attachedWindow(id, view = this.screenView()) {
     const win = view.windows.get(id);
-    if (!win) throw new SkyError("window_detached", "This window is not attached any more. Attach it again with cua.screen.attach(name) if you still need it.");
+    if (!win?.open) throw new SkyError("window_detached", "This window is not attached any more. Attach it again with cua.screen.attach(name) if you still need it.");
     return win;
+  }
+
+  /** Throws once this use of the window is over: the host ended it, or the window was detached. */
+  windowUse(win, view = this.screenView(), ends = view.ends) {
+    return () => {
+      this.refuseStopped();
+      view.checkUse(ends);
+      if (!win.open) throw new SkyError("window_detached", "The window was detached meanwhile. Nothing more was done.");
+    };
   }
 
   async windowDetach(id, view = this.screenView()) {
     const win = view.windows.get(id);
-    view.windows.delete(id);
-    if (win) await this.#leaving(win.end("The window was detached."));
+    if (!win) return;
+    win.open = false;
+    await this.#leaving(win.rest());
   }
 
   /** An act in an attached window, for its place now. `room`: it may be moved from under what covers it first. */
-  async windowAct(win, method, payload, room = false) {
+  async windowAct(win, live, method, payload, room = false) {
     const act = { kind: method, points: [] };
     const point = (target) => { act.points.push(win.point(target)); };
     if (["click", "move", "scroll"].includes(method)) point(payload.target);
     if (method === "drag") { point(payload.from); point(payload.to); }
     this.#screenOptions(act, method, payload);
-    let now = await win.now();
-    if (room) now = await win.makeRoom(now, { wait: true });
+    let now = await win.now(live);
+    if (room) now = await win.makeRoom(now, live, { wait: true });
     act.app = win.app;
     act.places = win.aim(act, now);
     const { displays } = await this.backend.screenInfo();
@@ -809,7 +830,7 @@ export class Sky {
     delete act.points;
     for (const [name, value] of Object.entries({
       places: act.places, landsIn: [win.app], shownOn: displayOf(displays, now)?.id,
-      checkView: () => { if (win.over) throw win.over; if (frames.some((frame) => win.frames.get(frame.id) !== frame)) throw new SkyError("screen_changed", "That picture is too old. Look again."); },
+      checkView: () => { live(); if (frames.some((frame) => win.frames.get(frame.id) !== frame)) throw new SkyError("screen_changed", "That picture is too old. Look again."); },
     })) Object.defineProperty(act, name, { value, enumerable: false });
     return act;
   }
@@ -962,6 +983,7 @@ export class Sky {
     const act = { kind: method };
     let endElementApp;
     const view = this.screenView();
+    const ends = view.ends;
     const frames = [];
     const point = (target) => {
       const at = this.#screenPoint(target, view);
@@ -998,7 +1020,7 @@ export class Sky {
       if (frames.length === 2 && !sameDisplay(frames[1].display, act.display)) {
         Object.defineProperty(act, "spansDisplays", { value: true });
       }
-      Object.defineProperty(act, "checkView", { value: () => frames.forEach((frame) => view.check(frame)) });
+      Object.defineProperty(act, "checkView", { value: () => frames.forEach((frame) => view.check(frame, ends)) });
     }
     // Keys go to the app in front, on the display it is on.
     const info = onKeys ? await this.backend.screenInfo() : null;

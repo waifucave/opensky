@@ -211,13 +211,116 @@ test("the end of the use puts it back too, and so do Stop and a closing server",
     if (how === "close") { await request("ping"); return; }
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.deepEqual(place(), [100, 80, 320, 200], how);
-    if (how === "ended") await no("await win.click([5, 5])", /not attached any more/);
+    if (how === "ended") await no("await win.click([5, 5])", /Look at the window first/);
   }, { windows: [SMALL, GAME], stopped: true });
   let screen;
   await using(async ({ ok, place, backend }) => { await ok(ATTACH); screen = backend.screen; assert.notDeepEqual(place(), [100, 80, 320, 200]); }, { windows: [SMALL, GAME] });
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.deepEqual([screen.windows.find((one) => one.id === 7).x, screen.windows.find((one) => one.id === 7).y], [100, 80]);
 });
+
+const turnEnds = async (send) => {
+  send({ jsonrpc: "2.0", method: "notifications/opensky/screen-ended", params: { _meta: { "moss/session": "s1" } } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+};
+
+test("a numbered point of an earlier turn's picture is the window's, wherever it went since", () => using(async ({ ok, no, send, at, acts }) => {
+  const shot = await ok(`${ATTACH} await win.getScreenshot()`);
+  await turnEnds(send);
+  await no("await win.click([10, 20])", /Look at the window first/);
+  await ok(`await win.click([10, 20, ${shot.view}])`);
+  assert.deepEqual([last(acts()).x, last(acts()).y], [110, 100]);
+  await turnEnds(send);
+  Object.assign(at(7), { x: 300, y: 250 });
+  await ok(`await win.drag([10, 20, ${shot.view}], [30, 40, ${shot.view}])`);
+  assert.deepEqual([last(acts()).x, last(acts()).y, last(acts()).toX, last(acts()).toY], [310, 270, 330, 290]);
+  // Detached and attached again, it is the same window.
+  await ok("await win.detach()");
+  await no(`await win.click([10, 20, ${shot.view}])`, /not attached any more/);
+  await turnEnds(send);
+  await ok(`const again = await cua.screen.attach('Notes'); await again.click([10, 20, ${shot.view}])`);
+  assert.deepEqual([last(acts()).x, last(acts()).y], [310, 270]);
+  // Another size is another picture, also in a later turn.
+  await turnEnds(send);
+  at(7).height = 260;
+  await no(`await win.click([10, 20, ${shot.view}])`, /changed its size since that picture/);
+  const fresh = await ok("await win.getScreenshot(); await win.click([10, 255])");
+  assert.deepEqual(fresh.sizes, [[320, 260]]);
+}));
+
+test("a window that was moved, or made smaller, and put back at the turn's end", async () => {
+  await using(async ({ ok, send, place, acts }) => {
+    const shot = await ok(`${ATTACH} await win.getScreenshot()`);
+    const aside = place();
+    await turnEnds(send);
+    assert.deepEqual(place(), [100, 80, 320, 200]);
+    // Still under the small window: it is moved for the click again, and goes back with this turn too.
+    await ok(`await win.click([300, 190, ${shot.view}])`);
+    assert.deepEqual(place(), aside);
+    assert.deepEqual([last(acts()).x, last(acts()).y], [aside[0] + 300, aside[1] + 190]);
+    await turnEnds(send);
+    assert.deepEqual(place(), [100, 80, 320, 200]);
+  }, { windows: [SMALL, GAME] });
+  await using(async ({ ok, no, send, place }) => {
+    const shot = await ok(`${ATTACH} await win.getScreenshot()`);
+    assert.notDeepEqual(place(), [10, 10, 780, 580]);
+    await turnEnds(send);
+    assert.deepEqual(place(), [10, 10, 780, 580]);
+    await no(`await win.click([10, 20, ${shot.view}])`, /changed its size since that picture/);
+  }, { windows: [{ ...SMALL, x: 580, y: 420 }, { ...GAME, x: 10, y: 10, width: 780, height: 580 }] });
+});
+
+test("a point of an earlier turn is refused where something covers it or the window is gone, and the display's own count on beside it", () => using(async ({ ok, no, send, backend, drop, acts }) => {
+  const own = await ok(`${ATTACH} await win.getScreenshot()`), whole = await ok("await cua.screen.getScreenshot({ area: [200, 150, 300, 180] })");
+  await turnEnds(send);
+  backend.screen.windows.unshift({ id: 30, app: "Finder", title: "Files", x: 200, y: 180, width: 300, height: 300 });
+  await no(`await win.click([150, 150, ${own.view}])`, /Finder covers that place/);
+  await ok(`await cua.screen.click([40, 8, ${whole.view}])`);
+  assert.deepEqual([last(acts()).x, last(acts()).y], [240, 158]);
+  drop(7);
+  await no(`await win.click([5, 5, ${own.view}])`, /was closed\. Nothing was done/);
+}));
+
+test("a refusal of the screen forgets the window and its pictures", () => using(async ({ ok, no, store }) => {
+  const shot = await ok(`${ATTACH} await win.getScreenshot()`);
+  store.set("foreground", "refuse");
+  await no("await win.getScreenshot()", /does not allow/);
+  store.set("foreground", "always");
+  await no(`await win.click([1, 1, ${shot.view}])`, /not attached any more/);
+  await no(`await cua.screen.attach('Notes'); await win.click([1, 1, ${shot.view}])`, /no picture of this window/);
+}));
+
+test("the card for attaching is foreground's: one yes for a turn covers it, its pictures and its acts, and the next turn asks again", async () => {
+  await using(async ({ ok, no, store, asked, send }) => {
+    await ok(`${ATTACH} await win.getScreenshot(); await win.click([1, 1]); await cua.screen.getScreenshot()`);
+    assert.deepEqual(store.cards.map(({ kind, id, action, app }) => [kind, id, action, app?.id]), [["foreground", "foreground", "attach_window", NOTES]]);
+    assert.deepEqual(asked.filter((one) => one.action === "attach_window").map((one) => one.app?.id ?? null), [NOTES, null]);
+    store.endTurn("s1");
+    await turnEnds(send);
+    await ok("await win.getScreenshot()");
+    assert.equal(store.cards.length, 2);
+  }, { person: () => "once" });
+  // An app that is already allowed brings no yes for the screen with it.
+  await using(async ({ no, store, events }) => {
+    store.set(NOTES, "always");
+    await no(ATTACH, /does not allow/);
+    assert.deepEqual(store.cards.map(({ id, app }) => [id, app]), [["foreground", null]]);
+    assert.equal(events("window_front").length, 0);
+  }, { person: () => "refuse" });
+});
+
+test("Stop ends an attached window's use, and nothing is done for it until the host says that the use is over", () => using(async ({ ok, js, send, backend, acts, place, notices }) => {
+  const shot = await ok(`${ATTACH} await win.getScreenshot(); await win.move([5, 5])`);
+  backend.pressStop();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(place(), [100, 80, 320, 200]);
+  assert.equal(notices.filter((one) => one.method === "notifications/opensky/screen-stopped").length, 1);
+  const from = acts().length;
+  assert.match((await js(ATTACH)).text, /pressed Stop/);
+  assert.equal(acts().length, from);
+  await turnEnds(send);
+  await ok(`const later = await cua.screen.attach('Notes'); await later.click([10, 20, ${shot.view}])`);
+}, { windows: [SMALL, GAME], stopped: true }));
 
 test("a reset runtime attaches again to the window as it is, and its first place is not forgotten", () => using(async ({ ok, request, place }) => {
   await ok(ATTACH);
@@ -335,12 +438,14 @@ test("a system without it names the whole display", () => using(async ({ no, bac
   await no(ATTACH, /not available on this system.*Use cua\.screen for the whole display/);
 }));
 
-test("the guide teaches the window first, the whole display for several apps, and is no longer than it was", async () => {
+test("the guide teaches the window first, the whole display for several apps, and fits on every system", async () => {
   const { ACCESS_SECTION } = await import("../src/repl/text.mjs");
   assert.match(ACCESS_SECTION, /For one app attach its window: `const win = await cua\.screen\.attach\("App"\)`/);
   assert.match(ACCESS_SECTION, /the whole display, only if more than one app matters/);
+  assert.match(ACCESS_SECTION, /last 50\. Look again after changes/);
   assert.match(ACCESS_SECTION, /area:\[x,y,w,h\],lock:true/);
-  assert.ok(ACCESS_SECTION.length <= 682, String(ACCESS_SECTION.length));
+  const { listedTools } = await import("../src/repl/server.mjs");
+  for (const system of ["mac", "windows", "linux"]) for (const modules of [true, false]) for (const text of Object.values(listedTools("moss", false, true, modules, system)[0]._meta["moss/descriptionByLevel"])) assert.ok(text.length < 8192, `${system}: ${text.length}`);
 });
 
 test("the nearest free place", () => {

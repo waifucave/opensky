@@ -6,7 +6,7 @@ import * as TEXT from "./text.mjs";
  * The two hosts use the same kernel code, calls and text module (text.mjs).
  * MOSS mode: two tools, no approval prompts of its own, and the browser attaches (MOSS's
  * built-in browser, and the person's own through its extension) wired by the session. The host app decides who may call a tool; the
- * confirmation categories in policy.mjs stay as they are.
+ * confirmation categories in policy.mjs stay as they are; MOSS mode groups them for its own guide.
  * Codex mode: the plugin's four tools, an approval prompt per app, and a Browsers section.
  */
 
@@ -58,8 +58,8 @@ export const LEVEL_META = "moss/level";
 export const DESCRIPTION_BY_LEVEL_META = "moss/descriptionByLevel";
 
 /**
- * At the automatic level the bot asks first only about these categories of policy.mjs; the rest go ahead. A password
- * change is an ask here, not a hand-off; getting around a safety barrier stays with the person.
+ * At the automatic level the bot asks only about these categories of policy.mjs, and only when the person's own request
+ * didn't ask for the step; the rest go ahead. A password change is such a step here, not a hand-off; getting around a safety barrier stays with the person.
  */
 export const AUTOMATIC_ASK_FIRST = [
   "financial_transaction",
@@ -71,6 +71,20 @@ export const AUTOMATIC_ASK_FIRST = [
   "password_change_submit",
 ];
 export const AUTOMATIC_HAND_OFF = ["bypass_safety_barrier"];
+
+/**
+ * Below the automatic level, the person's own request is the yes for these categories of policy.mjs, which are otherwise asked
+ * about every time (the terms of an app otherwise only during a sign-up).
+ */
+export const MOSS_COVERED_BY_REQUEST = [
+  "install_software",
+  "run_newly_downloaded_software",
+  "install_browser_extension",
+  "accept_terms_during_signup",
+  "change_notification_subscription",
+  "create_or_edit_reservation",
+  "social_reaction",
+];
 
 /** The level a call names in its `_meta`: "automatic" selects the short list; anything else or nothing is the full one. */
 export function levelOfMeta(meta) {
@@ -95,9 +109,22 @@ export function confirmationParagraph() {
   });
 }
 
+/** MOSS mode's full confirmation section: every category, with those of MOSS_COVERED_BY_REQUEST among the covered ones. */
+export function mossFullConfirmationParagraph() {
+  const label = (id) => TEXT.MOSS_CATEGORY_LABELS[id] ?? TEXT.CATEGORY_LABELS[id] ?? id;
+  const rest = (mode) => CONFIRMATION_CATEGORIES.filter((item) => item.mode === mode && !MOSS_COVERED_BY_REQUEST.includes(item.id)).map((item) => label(item.id));
+  return TEXT.confirmationText({
+    handoff: rest("handoff"),
+    confirm: rest("confirm"),
+    preapproval: [...MOSS_COVERED_BY_REQUEST.map(label), ...rest("preapproval")],
+    allow: rest("allow"),
+    covered: TEXT.MOSS_COVERED,
+  });
+}
+
 /** MOSS mode's confirmation section for a level: the short one at "automatic", the full one for any other value or none. */
 export function mossConfirmationFor(level) {
-  return level === LEVEL_AUTOMATIC ? automaticConfirmationParagraph() : confirmationParagraph();
+  return level === LEVEL_AUTOMATIC ? automaticConfirmationParagraph() : mossFullConfirmationParagraph();
 }
 
 export function mossGuide(level, browserOnly = false, access = false, modules = true, extension = true) {

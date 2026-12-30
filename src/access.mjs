@@ -17,7 +17,9 @@
 //              it; "foreground" for the mouse and keyboard
 //     name     the name to show
 //     system   "mac", "windows" or "linux"
-//     action   what the call is about to do, such as "get_app_state" or "click"
+//     action   what the call is about to do, such as "get_app_state" or "click". Not a fixed list: a new one comes under the kind and id it belongs to,
+//              and acts unless it is one of READ_ACTIONS. "attach_window" (cua.screen.attach) is foreground's: it brings an app's window forward and
+//              may move it. It is asked first with the app and then with `app: null`, under the one id "foreground", so one answer covers both
 //     locked   true only for an app read/open or a press in its menus while the Mac is locked
 //     session  the calling session, as the host named it in the call's `_meta["moss/session"]`, or null
 //     note     only when there is one: a line to show with the question, such as "This app can run commands."

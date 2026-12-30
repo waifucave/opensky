@@ -91,6 +91,8 @@ export class AttachedWindow {
   refused = null;
   signSeen = false;
   attaching = false;
+  /** Attached, and not detached since. */
+  open = false;
   notice = "";
 
   constructor(sky, app, id) {
@@ -98,10 +100,9 @@ export class AttachedWindow {
   }
 
   /** Where the window is now; a window that isn't on the screen ends in a plain answer. */
-  async now(options = {}) {
-    const said = await this.sky.backend.screenWindow({ app: this.app, id: this.id, ...options });
-    this.sky.refuseStopped();
-    if (this.over) throw this.over;
+  async now(live) {
+    const said = await this.sky.backend.screenWindow({ app: this.app, id: this.id });
+    live();
     if (said.now?.title !== undefined) this.title = said.now.title;
     if (!said.now) throw notThere(this, said.app ? said.windows?.find((one) => one.id === this.id)?.state ?? "closed" : "quit");
     // One that isn't where it was put was moved since, and not by us: it is left there.
@@ -115,7 +116,7 @@ export class AttachedWindow {
   }
 
   /** Moves the window from under what stays on top of all others, or onto its display. Resolves to where it is then. */
-  async makeRoom(now, { smaller = false, wait = false } = {}) {
+  async makeRoom(now, live, { smaller = false, wait = false } = {}) {
     // An open menu would close, or stay behind.
     if (this.stays || (now.parts ?? []).length) return now;
     const { displays } = await this.sky.backend.screenInfo();
@@ -136,7 +137,7 @@ export class AttachedWindow {
     // What the app didn't take once isn't tried again.
     const wanted = to && JSON.stringify(to);
     if (!to || wanted === this.refused) return now;
-    const from = boxOf(now);
+    const from = boxOf(now), home = this.home;
     const place = (box) => this.sky.backend.screenWindowPlace({ app: this.app, id: this.id, ...box });
     let put;
     try {
@@ -146,22 +147,25 @@ export class AttachedWindow {
       if (!wait && error?.code === "person_active") return now;
       throw error;
     }
-    if (this.over) { await place({ ...from, back: true }); throw this.over; }
+    try { live(); } catch (error) {
+      await place({ ...(home ?? from), back: true });
+      throw error;
+    }
     // An app that keeps its size or its place may end up no better than before.
     if (sameBox(put, from) || over.some((one) => overlap(one, put))) {
       if (!sameBox(put, from)) await place({ ...from, back: true });
       this.refused = wanted;
-      return this.now();
+      return this.now(live);
     }
     this.home ??= from;
     this.placed = boxOf(put);
     const why = covered.length ? ` out from under ${[...new Set(covered.map((one) => one.app?.displayName ?? "another window"))].join(" and ")}` : off ? " onto the display" : "";
     this.notice = `The window was moved${why}${put.width < from.width - 2 || put.height < from.height - 2 ? ` and made smaller, ${Math.round(put.width)}x${Math.round(put.height)}` : ""}; it goes back when you detach. `;
-    return this.now();
+    return this.now(live);
   }
 
-  async picture() {
-    let now = await this.makeRoom(await this.now(), { smaller: true });
+  async picture(live) {
+    let now = await this.makeRoom(await this.now(live), live, { smaller: true });
     for (let turn = 0; turn < TRIES; turn += 1) {
       const parts = now.parts ?? [];
       const { displays } = await this.sky.backend.screenInfo();
@@ -176,10 +180,10 @@ export class AttachedWindow {
         display: { ...display, area: { ...box, x: box.x - display.x, y: box.y - display.y }, output: size },
         windows: [this.id, ...parts.map((one) => one.id)], window: boxOf(now),
       });
-      if (this.over) throw this.over;
-      if (image.changed) { now = await this.now(); continue; }
+      live();
+      if (image.changed) { now = await this.now(live); continue; }
       if (image.error) return image;
-      return { ...image, publish: () => { this.sky.refuseStopped(); if (this.over) throw this.over; return this.#publish(now, box, size, image, parts); } };
+      return { ...image, publish: () => { live(); return this.#publish(now, box, size, image, parts); } };
     }
     throw new SkyError("window_changed", "The window kept changing while its picture was taken. Look again.");
   }
@@ -268,8 +272,12 @@ export class AttachedWindow {
     if (said.now && sameBox(said.now, placed)) await this.sky.backend.screenWindowPlace({ app: this.app, id: this.id, ...home, back: true });
   }
 
-  end(reason) {
-    this.over = new SkyError("window_detached", `${reason} Attach the window again if you still need it.`);
+  /** The use is over. The window goes back; its numbered pictures count on, and a plain pair waits for a new one. */
+  rest() {
+    this.frame = null;
+    this.numbered = this.signSeen = this.stays = false;
+    this.refused = this.pointer = null;
+    this.notice = "";
     return this.putBack().catch(() => {});
   }
 }

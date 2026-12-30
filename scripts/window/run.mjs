@@ -188,6 +188,19 @@ try {
   now = await stage.tell("report");
   check("detached, it is back where it was", same(now.frame, before), [before, now.frame]);
 
+  // A turn ends: the window goes back, and a picture of that turn still means its places.
+  await cover.tell("place 480 250 200 160");
+  win = await attach(app);
+  shot = await picture(win, "8b-before-the-turn-ends");
+  sky.endScreen("proof");
+  await sky.windowsBack();
+  check("the end of a turn puts it back", same((await stage.tell("report")).frame, before));
+  const [first, own] = [stage.rows.length, cover.rows.length];
+  await win.click([300 * scale, 130 * scale, shot.view]);
+  got = (await until(() => stage.said("press", first), 3000))?.press;
+  check("a point of that turn's picture is the window's in the next, moved clear again", got && same(got, [300, 130]) && !cover.said("press", own), got);
+  await win.detach();
+
   // The person moves it meanwhile.
   await cover.tell("place 480 250 200 160");
   win = await attach(app);

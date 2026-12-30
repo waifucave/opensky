@@ -40,7 +40,7 @@ function start(command, args) {
 const swift = (name, ...to) => { execFileSync("swiftc", [path.join(here, `${name}.swift`), "-o", file(to[0] ?? name)], { stdio: "inherit" }); for (const other of to.slice(1)) copyFileSync(file(to[0]), file(other)); };
 if (mac) { swift("stage", "Stage", "Cover"); swift("display"); execFileSync("swiftc", [path.join(here, "../pill/person.swift"), "-o", file("person")], { stdio: "inherit" }); }
 if (windows) {
-  const csc = path.join(process.env.WINDIR, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"), needs = ["/nologo", "/target:winexe", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll"];
+  const csc = path.join(process.env.WINDIR, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"), needs = ["/nologo", "/target:exe", "/r:System.Core.dll", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll"];
   for (const name of ["Stage", "Cover"]) execFileSync(csc, [...needs, `/out:${file(`${name}.exe`)}`, path.join(here, "stage.cs")], { stdio: "inherit" });
   execFileSync(csc, [...needs, `/out:${file("person.exe")}`, path.join(here, "../pill/tools.cs")], { stdio: "inherit" });
 }

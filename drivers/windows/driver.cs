@@ -59,6 +59,8 @@ namespace OpenSky {
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentProcessId();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -218,6 +220,8 @@ namespace OpenSky {
     }
     /// The act is over: one that found no place is there again.
     public static void Back() { if (thread != null) OnThread(() => { if (shown && away) { points = new double[0][]; Put(); } }); }
+    /// Where it stands, empty while it is not there.
+    public static Rectangle Where() { var there = Rectangle.Empty; if (thread != null) OnThread(() => { if (shown && !away) there = at; }); return there; }
     static void Put() { Place(); if (!away) Draw(); words.Show(!away); stop.Show(!away); }
 
     // While the driver holds a mouse button, Windows gives every press to the window that button went down on, the person's press on Stop too. For that long
@@ -1928,6 +1932,187 @@ namespace OpenSky {
       }
     }
 
+    // ---- foreground mode on one window (src/screen-window.mjs)
+
+    static readonly uint ownPid = Native.GetCurrentProcessId();
+
+    static Rectangle Box(IntPtr hwnd) { var f = Frame(hwnd); return new Rectangle((int)f.X, (int)f.Y, (int)f.Width, (int)f.Height); }
+    static Dictionary<string, object> Rect(Rectangle box) { return Map("x", box.X, "y", box.Y, "width", box.Width, "height", box.Height); }
+    static bool Shown(IntPtr hwnd) { return Native.IsWindowVisible(hwnd) && !Native.IsIconic(hwnd) && !Cloaked(hwnd); }
+    static bool OnTop(IntPtr hwnd) { return (Native.GetWindowLong(hwnd, -20) & 0x8) != 0; }
+
+    // What is shown, the front one first, without the windows this driver draws itself.
+    static List<IntPtr> Stack() {
+      var found = new List<IntPtr>();
+      Native.EnumWindows((hwnd, data) => {
+        if (Shown(hwnd) && PidOf(hwnd) != ownPid) { var box = Box(hwnd); if (box.Width >= 4 && box.Height >= 4) found.Add(hwnd); }
+        return true;
+      }, IntPtr.Zero);
+      return found;
+    }
+
+    // A menu, a dialog or a popup of the app, and no window somebody would name.
+    static bool Belongs(IntPtr hwnd) { return !IsAppWindow(hwnd) || Native.GetWindow(hwnd, 4) != IntPtr.Zero; }
+
+    // What lies over a window: what of its app belongs to it, and everything else. False where it isn't on the screen.
+    static bool Around(IntPtr target, List<IntPtr> parts, List<IntPtr> above) {
+      var stack = Stack(); int at = stack.IndexOf(target);
+      if (at < 0) return false;
+      var pid = PidOf(target);
+      foreach (var hwnd in stack.Take(at)) {
+        // What is drawn over others and lets every press through covers nothing.
+        if ((Native.GetWindowLong(hwnd, -20) & 0x20) != 0) continue;
+        if (PidOf(hwnd) == pid && Belongs(hwnd)) parts.Add(hwnd); else above.Add(hwnd);
+      }
+      return true;
+    }
+
+    static IntPtr WindowOf(Dictionary<string, object> message, string key) { return new IntPtr((long)Number(message, key, 0)); }
+
+    static object ScreenWindow(Dictionary<string, object> message) {
+      var pid = (uint)Number(message, "pid", 0);
+      var app = pid != 0 ? Windows().FirstOrDefault(a => a.Pid == pid) : Running(Text(message, "query"));
+      if (app == null) return Map("app", null, "windows", new object[0], "now", null);
+      var target = WindowOf(message, "window");
+      if (Has(message, "front") && (bool)message["front"]) {
+        LeaveToPerson();
+        ToFront(target);
+        if (Native.GetForegroundWindow() != target && Native.GetWindow(Native.GetForegroundWindow(), 4) != target) throw new DriverError("not_in_front", "Windows did not let " + app.Name + " come to the front. Nothing was done.");
+        personWindow = IntPtr.Zero;
+      }
+      var front = Native.GetForegroundWindow();
+      // Those on another desktop are cloaked, and no app windows to the rest of this driver.
+      var named = new List<IntPtr>();
+      Native.EnumWindows((hwnd, data) => {
+        int cloaked; bool away = Native.DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0 && (cloaked & 2) != 0;
+        if (Native.IsWindowVisible(hwnd) && (IsAppWindow(hwnd) || (away && WindowText(hwnd).Length > 0 && (Native.GetWindowLong(hwnd, -20) & 0x80) == 0)) && Native.GetWindow(hwnd, 4) == IntPtr.Zero && AppOf(hwnd).Pid == app.Pid) named.Add(hwnd);
+        return true;
+      }, IntPtr.Zero);
+      if (named.Count == 0) named.Add(app.Window);
+      var windows = named.Select(hwnd => (object)Map("id", hwnd.ToInt64(), "title", WindowText(hwnd), "state", Native.IsIconic(hwnd) ? "minimized" : Cloaked(hwnd) ? "elsewhere" : "open", "main", hwnd == front)).ToArray();
+      var said = Map("app", Public(app), "windows", windows, "now", null);
+      var parts = new List<IntPtr>(); var above = new List<IntPtr>();
+      if (target == IntPtr.Zero || !Around(target, parts, above)) return said;
+      var box = Box(target); bool top = OnTop(target), full = false;
+      foreach (var screen in Forms.Screen.AllScreens) full = full || (box.Contains(screen.Bounds) && (Native.GetWindowLong(target, -16) & 0xC00000) != 0xC00000);
+      var covers = above.Select(hwnd => {
+        var one = Rect(Box(hwnd)); var owner = AppOf(hwnd);
+        one["id"] = hwnd.ToInt64(); one["app"] = Public(owner); one["stays"] = OnTop(hwnd) && !top; one["sign"] = false;
+        one["prompt"] = Prompts.Contains(Path.GetFileNameWithoutExtension(owner.Path).ToLowerInvariant());
+        return one;
+      }).ToList();
+      var sign = Pill.Where();
+      if (!sign.IsEmpty) { var one = Rect(sign); one["id"] = 0; one["app"] = null; one["stays"] = true; one["sign"] = true; one["prompt"] = false; covers.Add(one); }
+      var now = Rect(box);
+      now["id"] = target.ToInt64(); now["title"] = WindowText(target); now["front"] = front == target || parts.Contains(front); now["fullScreen"] = full;
+      now["movable"] = !full && !Native.IsZoomed(target); now["resizable"] = !full && !Native.IsZoomed(target) && (Native.GetWindowLong(target, -16) & 0x40000) != 0;
+      now["parts"] = parts.Select(hwnd => { var one = Rect(Box(hwnd)); one["id"] = hwnd.ToInt64(); return (object)one; }).ToArray();
+      now["above"] = covers.Cast<object>().ToArray();
+      said["now"] = now;
+      return said;
+    }
+    // The programs that show Windows' own permission and password windows (src/app-rules.mjs holds the rule).
+    static readonly HashSet<string> Prompts = new HashSet<string> { "consent", "credentialuibroker", "logonui", "lockapp" };
+
+    static object PlaceWindow(Dictionary<string, object> message) {
+      if (!(Has(message, "back") && (bool)message["back"])) LeaveToPerson();
+      var target = WindowOf(message, "window");
+      if (!Native.IsWindow(target)) throw WindowChanged();
+      // The frame that is seen lies inside of the one that Windows moves.
+      Native.RECT outer; Native.GetWindowRect(target, out outer); var seen = Box(target);
+      int left = seen.X - outer.Left, top = seen.Y - outer.Top, wide = outer.Right - outer.Left - seen.Width, high = outer.Bottom - outer.Top - seen.Height;
+      Native.SetWindowPos(target, IntPtr.Zero, (int)Number(message, "x", 0) - left, (int)Number(message, "y", 0) - top, (int)Number(message, "width", 0) + wide, (int)Number(message, "height", 0) + high, 0x4u | 0x10u | 0x200u);
+      var last = Box(target);
+      for (int same = 0, i = 0; same < 3 && i < 40; i++) { Thread.Sleep(20); var box = Box(target); same = box == last ? same + 1 : 0; last = box; }
+      return Rect(last);
+    }
+
+    // Whose window takes a press at this place, and whether it is this one or something of it.
+    static AppInfo Hit(double x, double y, IntPtr target, out bool part) {
+      var parts = new List<IntPtr>(); part = false;
+      var hwnd = Native.WindowFromPoint(new Native.POINT { X = (int)Math.Floor(x), Y = (int)Math.Floor(y) });
+      if (hwnd == IntPtr.Zero || !Around(target, parts, new List<IntPtr>())) return null;
+      var top = Native.GetAncestor(hwnd, 2);
+      part = top == target || parts.Contains(top);
+      return AppOf(part ? target : top);
+    }
+
+    // The message's places where the window is now, once nothing else takes a press there and the window has the keys for typing.
+    static void AimInWindow(Dictionary<string, object> message, bool onKeys) {
+      if (!Has(message, "inWindow")) return;
+      var window = (Dictionary<string, object>)message["inWindow"]; var target = WindowOf(window, "id"); var box = Box(target);
+      var parts = new List<IntPtr>();
+      if (!Around(target, parts, new List<IntPtr>()) || box.Width != Number(window, "width", -1) || box.Height != Number(window, "height", -1)) throw WindowChanged();
+      if (onKeys) {
+        var front = Native.GetForegroundWindow();
+        if (front != target && !parts.Contains(front)) throw new DriverError("front_changed", "Another window is in front now. Nothing was done. Attach the window again to bring it to the front.");
+        return;
+      }
+      var places = new List<double[]>();
+      foreach (var pair in new[] { new[] { "x", "y" }, new[] { "toX", "toY" } }) {
+        if (!Has(message, pair[0])) continue;
+        message[pair[0]] = Number(message, pair[0], 0) + box.X - Number(window, "x", 0);
+        message[pair[1]] = Number(message, pair[1], 0) + box.Y - Number(window, "y", 0);
+        places.Add(new[] { Number(message, pair[0], 0), Number(message, pair[1], 0) });
+      }
+      Pill.StandClear(places.ToArray());
+      foreach (var place in places) {
+        bool part; var there = Hit(place[0], place[1], target, out part);
+        if (!part) throw new DriverError("front_changed", (there == null ? "Something else" : there.Name) + " covers that place now. Nothing was done. Look again.");
+      }
+    }
+
+    // The window as it draws itself, whatever covers it.
+    static Bitmap Drawn(IntPtr hwnd, Rectangle box, bool open) {
+      Native.RECT outer; Native.GetWindowRect(hwnd, out outer);
+      var part = new Bitmap(box.Width, box.Height, PixelFormat.Format24bppRgb);
+      using (var graphics = Graphics.FromImage(part)) {
+        bool drawn = false;
+        if (WindowClass(hwnd) != "#32768") using (var whole = new Bitmap(Math.Max(1, outer.Right - outer.Left), Math.Max(1, outer.Bottom - outer.Top), PixelFormat.Format32bppRgb)) {
+          using (var inner = Graphics.FromImage(whole)) { var hdc = inner.GetHdc(); drawn = Native.PrintWindow(hwnd, hdc, 2); inner.ReleaseHdc(hdc); }
+          // Some games hand Windows an empty picture of themselves.
+          if (drawn && !(open && OneColor(whole))) graphics.DrawImageUnscaled(whole, outer.Left - box.X, outer.Top - box.Y); else drawn = false;
+        }
+        // An open menu lies over everything: the screen has it.
+        if (!drawn) graphics.CopyFromScreen(box.X, box.Y, 0, 0, box.Size);
+      }
+      return part;
+    }
+
+    static bool OneColor(Bitmap picture) {
+      var first = picture.GetPixel(picture.Width / 2, picture.Height / 2);
+      for (int i = 1; i < 24; i++) for (int j = 1; j < 24; j++) if (picture.GetPixel(picture.Width * i / 24, picture.Height * j / 24) != first) return false;
+      return true;
+    }
+
+    static object WindowPicture(Dictionary<string, object> message) {
+      var place = (Dictionary<string, object>)message["display"]; var area = (Dictionary<string, object>)place["area"]; var expected = (Dictionary<string, object>)message["window"];
+      var windows = new List<IntPtr>(); foreach (var one in (IEnumerable)message["windows"]) windows.Add(new IntPtr(Convert.ToInt64(one)));
+      int width = (int)Number(area, "width", 0), height = (int)Number(area, "height", 0);
+      int left = (int)(Number(place, "x", 0) + Number(area, "x", 0)), top = (int)(Number(place, "y", 0) + Number(area, "y", 0));
+      var changed = Map("changed", true); var before = windows.Select(Box).ToArray(); var together = windows.Count > 1;
+      if (!windows.All(Shown) || before[0].Width != Number(expected, "width", -1) || before[0].Height != Number(expected, "height", -1)
+          || (together && (before[0].X != Number(expected, "x", 0) || before[0].Y != Number(expected, "y", 0)))) return changed;
+      if (!together) { left = before[0].X; top = before[0].Y; }
+      var above = new List<IntPtr>(); if (!Around(windows[0], new List<IntPtr>(), above)) return changed;
+      using (var picture = new Bitmap(width, height, PixelFormat.Format24bppRgb)) {
+        using (var graphics = Graphics.FromImage(picture)) {
+          graphics.Clear(Color.Black);
+          // The front one is painted last.
+          var stack = Stack();
+          foreach (var hwnd in windows.OrderByDescending(one => stack.IndexOf(one))) {
+            var box = before[windows.IndexOf(hwnd)];
+            using (var part = Drawn(hwnd, box, !above.Any(one => Box(one).IntersectsWith(box)))) graphics.DrawImageUnscaled(part, box.X - left, box.Y - top);
+          }
+        }
+        if (!windows.All(Shown)) return changed;
+        var after = windows.Select(Box).ToArray();
+        if (together ? !after.SequenceEqual(before) : after[0].Size != before[0].Size) return changed;
+        picture.Save(Text(message, "path"), ImageFormat.Png);
+      }
+      return Map("path", Text(message, "path"), "width", width, "height", height, "fileWritten", true, "area", true);
+    }
+
     // ---- foreground mode: no app attached
 
     static object Rect(System.Windows.Rect rect) { return Map("x", (int)rect.X, "y", (int)rect.Y, "width", (int)rect.Width, "height", (int)rect.Height); }
@@ -1941,7 +2126,7 @@ namespace OpenSky {
 
     static object ScreenInfo() {
       var displays = new List<object>();
-      foreach (var screen in Forms.Screen.AllScreens) displays.Add(Map("id", screen.DeviceName, "x", screen.Bounds.X, "y", screen.Bounds.Y, "width", screen.Bounds.Width, "height", screen.Bounds.Height, "main", screen.Primary));
+      foreach (var screen in Forms.Screen.AllScreens) displays.Add(Map("id", screen.DeviceName, "x", screen.Bounds.X, "y", screen.Bounds.Y, "width", screen.Bounds.Width, "height", screen.Bounds.Height, "main", screen.Primary, "work", Rect(screen.WorkingArea)));
       var front = Front();
       Dictionary<string, object> shown = null;
       if (front != null) { shown = Public(front); shown["window"] = Rect(Frame(front.Window)); }
@@ -1960,6 +2145,7 @@ namespace OpenSky {
     static object ScreenPicture(Dictionary<string, object> message) {
       var place = (Dictionary<string, object>)message["display"]; var path = Text(message, "path");
       CheckDisplay(place);
+      if (Has(message, "windows")) return WindowPicture(message);
       var cropped = Has(place, "area");
       var area = cropped ? (Dictionary<string, object>)place["area"] : place;
       int width = (int)Number(area, "width", 0), height = (int)Number(area, "height", 0);
@@ -1974,12 +2160,13 @@ namespace OpenSky {
 
     static object ScreenInput(Dictionary<string, object> message) {
       var kind = Text(message, "kind");
-      double x = Number(message, "x", 0), y = Number(message, "y", 0);
-      bool onKeys = kind == "typeText" || kind == "pressKey";
+      bool onKeys = kind == "typeText" || kind == "pressKey", inWindow = Has(message, "inWindow");
       LeaveToPerson();
-      if (kind == "drag") Pill.StandClear(new[] { x, y }, new[] { Number(message, "toX", 0), Number(message, "toY", 0) }); else if (!onKeys) Pill.StandClear(new[] { x, y });
+      AimInWindow(message, onKeys);
+      double x = Number(message, "x", 0), y = Number(message, "y", 0);
+      if (inWindow) { } else if (kind == "drag") Pill.StandClear(new[] { x, y }, new[] { Number(message, "toX", 0), Number(message, "toY", 0) }); else if (!onKeys) Pill.StandClear(new[] { x, y });
       if (Has(message, "display")) CheckDisplay((Dictionary<string, object>)message["display"]);
-      var there = onKeys ? Front() : AppAt(x, y);
+      var there = onKeys ? Front() : inWindow ? AppOf(WindowOf((Dictionary<string, object>)message["inWindow"], "id")) : AppAt(x, y);
       if (Has(message, "expect") && (there == null || !Same(there.Id, Text(message, "expect")))) throw new DriverError("front_changed", "Another app is there now. Nothing was done; look at the screen again.");
       if (Has(message, "windowRef")) {
         var front = Front();
@@ -2076,7 +2263,10 @@ namespace OpenSky {
         case "pill": return SignIs(message);
         case "pill_card": Pill.CardIs(CardOf(message)); return Map();
         case "pill_picture": Pill.Picture(Text(message, "path")); return Map();
-        case "screen_app_at": Pill.StandClear(new[] { Number(message, "x", 0), Number(message, "y", 0) }); { var app = AppAt(Number(message, "x", 0), Number(message, "y", 0)); return Map("app", app == null ? null : Public(app)); }
+        case "screen_app_at": Pill.StandClear(new[] { Number(message, "x", 0), Number(message, "y", 0) }); if (Has(message, "inWindow")) { bool part; var hit = Hit(Number(message, "x", 0), Number(message, "y", 0), WindowOf((Dictionary<string, object>)message["inWindow"], "id"), out part); return Map("app", hit == null ? null : Public(hit), "part", part); }
+          { var app = AppAt(Number(message, "x", 0), Number(message, "y", 0)); return Map("app", app == null ? null : Public(app)); }
+        case "screen_window": return ScreenWindow(message);
+        case "screen_window_place": return PlaceWindow(message);
         case "screen_picture": return ScreenPicture(message);
         case "screen_input": try { return ScreenInput(message); } finally { Pill.Back(); }
         default: throw new DriverError("unknown_command", "Unknown command " + cmd);

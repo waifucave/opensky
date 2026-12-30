@@ -13,14 +13,14 @@ const NOTES = "com.opensky.Notes", MOSS = "com.waifucave.moss.code";
 const GAME = { id: 7, app: "Notes", title: "Level 3", x: 100, y: 80, width: 320, height: 200 };
 const SMALL = { id: 90, app: MOSS, title: "", x: 380, y: 200, width: 200, height: 150, layer: 3 };
 
-async function using(run, { person = () => "always", windows = [GAME], aside, stopped = false } = {}) {
+async function using(run, { person = () => "always", windows = [GAME], aside, stopped = false, look = false } = {}) {
   const backend = createMemoryBackend();
   backend.configure("Notes", { isRunning: true });
   backend.screen.displays[0].id = 1;
   backend.screen.windows.push(...windows.map((one) => ({ ...one })));
   const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
   const store = createMemoryAccessHost(person);
-  const input = new PassThrough(), output = new PassThrough(), replies = new Map(), asked = [];
+  const input = new PassThrough(), output = new PassThrough(), replies = new Map(), asked = [], notices = [];
   const send = (message) => input.write(encodeMessage(message));
   const parser = createFrameParser(async (message) => {
     if (message.method === "elicitation/create") {
@@ -29,13 +29,13 @@ async function using(run, { person = () => "always", windows = [GAME], aside, st
       const answer = request.kind === "aside" ? "accept" : { allow: "accept", refuse: "decline", later: "cancel" }[await store.ask(request)];
       if (request.kind === "aside") aside?.(request, backend);
       send({ jsonrpc: "2.0", id: message.id, result: { action: answer, ...(request.kind === "aside" ? { content: { window: 90 } } : {}) } });
-    } else replies.get(message.id)?.(message);
+    } else if (message.method) notices.push(message); else replies.get(message.id)?.(message);
   });
   output.on("data", (chunk) => parser(chunk));
   const attached = await attachMcp({ input, output, sky, host: "moss" });
   let seq = 0;
   const request = (method, params) => new Promise((resolve) => { const id = ++seq; replies.set(id, resolve); send({ jsonrpc: "2.0", id, method, params }); });
-  await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1, ...(aside ? { aside: true } : {}), ...(stopped ? { stopped: true } : {}) } } } });
+  await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1, ...(aside ? { aside: true } : {}), ...(stopped ? { stopped: true } : {}), ...(look ? { look: true } : {}) } } } });
   const js = async (code, session = "s1") => {
     const { result } = await request("tools/call", { name: "js", arguments: { code }, _meta: { "moss/session": session } });
     const text = result.content.filter((one) => one.type === "text").map((one) => one.text).join("\n");
@@ -49,7 +49,7 @@ async function using(run, { person = () => "always", windows = [GAME], aside, st
   const at = (id) => backend.screen.windows.find((one) => one.id === id);
   const place = (id = 7) => { const { x, y, width, height } = at(id); return [x, y, width, height]; };
   const drop = (id) => backend.screen.windows.splice(backend.screen.windows.indexOf(at(id)), 1);
-  try { await run({ backend, sky, store, asked, request, send, js, ok, no, events, acts, at, place, drop }); } finally { attached.close(); }
+  try { await run({ backend, sky, store, asked, notices, request, send, js, ok, no, events, acts, at, place, drop }); } finally { attached.close(); }
 }
 const last = (list) => list.at(-1);
 const ATTACH = "const win = await cua.screen.attach('Notes');";
@@ -171,7 +171,7 @@ test("full screen, a fixed window, and one with a least size stay, the reply say
     const shot = await ok(`${ATTACH} await win.getScreenshot()`);
     assert.deepEqual(place(), [0, 0, 800, 600], JSON.stringify(more));
     assert.match(shot.text, /Over it, not shown here: com\.waifucave\.moss\.code at \[580,420,200,150\]/);
-    await no("await win.click([600, 450])", /off limits: only the person works there\. Nothing was done/);
+    await no("await win.click([600, 450])", /covers that place, and it is off limits: only the person works there\. Nothing was done/);
     await ok("await win.click([20, 30])");
     assert.equal(acts().length, 1);
   }, { windows: [{ ...SMALL, x: 580, y: 420 }, { ...GAME, x: 0, y: 0, width: 800, height: 600, ...more }] });
@@ -296,6 +296,16 @@ test("one session has the screen, and a window is its own", () => using(async ({
   assert.match((await js(ATTACH, "s2")).text, /is using the screen/);
   await long;
 }));
+
+test("a host that hears of looks is told the app, the window's title and the place in its picture", () => using(async ({ ok, notices }) => {
+  await ok(`${ATTACH} await win.getScreenshot(); await win.click([160, 50])`);
+  const told = () => notices.filter((one) => one.method === "notifications/opensky/look").map((one) => one.params._meta[ACCESS_META]);
+  // (One a second at most: the click is told in the next one.)
+  for (let turn = 0; turn < 40 && told().length < 2; turn += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  const [first, second] = told();
+  assert.deepEqual([first.app, first.title, first.display, typeof first.image], ["Notes", "Level 3", undefined, "string"]);
+  assert.deepEqual([second.app, second.pointer], ["Notes", { x: 0.5, y: 0.25 }]);
+}, { look: true }));
 
 test("a picture of a window that keeps changing ends in words, and one change is taken up", () => using(async ({ ok, js, backend }) => {
   await ok(ATTACH);

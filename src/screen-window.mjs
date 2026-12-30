@@ -1,5 +1,5 @@
 import { SkyError } from "./errors.mjs";
-import { isOffLimits, refuseOffLimits } from "./app-rules.mjs";
+import { isOffLimits } from "./app-rules.mjs";
 import { nextPicture, pictureSize } from "./screen-view.mjs";
 
 // Foreground mode on one window (`cua.screen.attach`). The mouse and keyboard are the person's, as in the rest of foreground mode; only what the pictures
@@ -253,7 +253,7 @@ export class AttachedWindow {
   }
 
   refuseCovered({ app }) {
-    if (app && isOffLimits(app)) refuseOffLimits(app);
+    if (app && isOffLimits(app)) throw new SkyError("off_limits", `${JSON.stringify(app.displayName || app.id)} covers that place, and it is off limits: only the person works there. Nothing was done.`);
     const what = !app ? "Nothing of the window is at that place now"
       : app.id === this.app.id ? `Another window of ${app.displayName} covers that place` : `${app.displayName || app.id} covers that place`;
     throw new SkyError("front_changed", `${what}. Nothing was done. Look again; attaching again brings the window to the front.`);

@@ -95,6 +95,28 @@ The Windows and Linux drivers still handle native requests in order. Some Mac re
 
 It is asked for once, as "your mouse and keyboard". An app that is already allowed needs no second card when the act lands in it. An app the person refused stays refused. A screen picture of any size always needs the foreground answer itself. An act waits up to about three seconds for the person to stop using the mouse or keyboard and then gives up, with nothing done, and it is not sent when another app has come to that place in the meantime.
 
+### One window
+
+For one app, attach its window. The mouse and the keyboard are the person's, as above; pictures and points are that window's alone.
+
+```js
+const win = await cua.screen.attach("Chess")           // or attach("Chess", { window: "Game 2" }), by title or by the number the reply lists
+await win.getScreenshot()                              // that window and nothing else, wherever it is now
+await win.click([120, 80])                             // a point of that picture is a point of the window
+await win.detach()                                     // and the window goes back where it was
+```
+
+`win` has `getScreenshot`, `click`, `move`, `drag`, `scroll`, `typeText`, `paste` and `pressKey`, with the same arguments as `cua.screen`, and `detach`. It has no element list and takes no `area`, `lock` or `display`; `cua.screen` goes on working beside it. `src/screen-window.mjs` holds the rules, and the workflow One window runs them with real windows on GitHub's Macs, Windows and Linux.
+
+- **Asking** is that of foreground mode. Attaching and each picture ask for the screen itself, and for the app too, so that one the person refused stays refused. Attaching has an action of its own, `attach_window`, which acts. Bringing the window forward, moving it and every act wait for the person to stop using the mouse and keyboard; the sign and Stop are the same.
+- **The picture** follows the window when it moves or changes its size, at up to its display's own pixels. A point of an older picture goes to the same place of the window after a move; after a change of size it is refused, and a new picture is needed. A menu, sheet, dialog or popup of the app that reaches outside makes the picture larger. Once pictures differ in what they show, points take the picture's number, `[x,y,view]`, as above.
+- **In front of it**: another app's window, or another ordinary window of the same app, is named in the caption with the part it covers, and isn't shown. So is a permission or password window of the system.
+- **Out of the way**: under a window that stays on top, such as the host's own small one, the attached window is moved to the nearest free place on its display when it is attached, before a picture and before an act. It is made smaller only where it fits nowhere, never below half its size, and not for an act. It goes back at `detach()` or at the end of the use, unless it was moved since. A window that is maximized on Windows or Linux, in full screen, or not movable stays, and the caption says what covers which part.
+- **A press** goes out only when the driver finds the window, or something that belongs to it, at that place in that moment. Otherwise it is refused with what is there, and nothing is done. The host's small window is asked to step aside first. Typing needs the window in front.
+- **Gone**: a window that was closed or minimised, is hidden or on another space, or whose app has quit, is answered in one line. Attaching again brings back one that still exists.
+
+A Wayland session has none of this, as nothing there uses the screen.
+
 ### Looking closer in MOSS
 
 Ask for an area in pixels of the **whole display**, from its top left. The four integers are x, y, width and height. The area must fit one display and be at least 2 by 2. `display` is a zero-based index. These work on Mac, Windows and X11.
@@ -139,7 +161,7 @@ Password fields are never read or typed into, in an attached app or in the foreg
 
 ## What works where
 
-An attached app never uses the person's mouse: the pointer isn't moved, hidden or borrowed, not for a moment either. A click, a scroll or a drag the app takes in no other way is refused before anything is done, in one line that names `cua.screen`, which works with the person's own mouse and which the agent has to choose. Only typing and keys that an app takes in no other way bring its window forward for a moment.
+An attached app never uses the person's mouse: the pointer isn't moved, hidden or borrowed, not for a moment either. A click, a scroll or a drag the app takes in no other way is refused before anything is done, in one line that names `cua.screen.attach`, which works with the person's own mouse and which the agent has to choose. Only typing and keys that an app takes in no other way bring its window forward for a moment.
 
 "Background" leaves the person's pointer, keyboard and front window alone; "forward" is the app in front for the act, after which the person's window goes back; "brief" is an app that came to the front by itself for a moment and was put back. `scripts/desktop-proof.mjs` runs the rows, for Windows and Linux on GitHub's runners (workflow `Desktop`) and for macOS on a Mac with Stage Manager on, with another window in front whose text box has to stay empty.
 

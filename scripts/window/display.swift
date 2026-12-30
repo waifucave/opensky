@@ -11,18 +11,29 @@ for (key, value) in ["maxPixelsWide": 2560, "maxPixelsHigh": 1600, "productID": 
 about.setValue(NSValue(size: NSSize(width: 300, height: 190)), forKey: "sizeInMillimeters")
 let display = (type("CGVirtualDisplay").perform(NSSelectorFromString("alloc")).takeUnretainedValue() as AnyObject)
     .perform(NSSelectorFromString("initWithDescriptor:"), with: about).takeUnretainedValue() as! NSObject
-let mode = type("CGVirtualDisplayMode").perform(NSSelectorFromString("alloc")).takeUnretainedValue() as AnyObject
-let start = NSSelectorFromString("initWithWidth:height:refreshRate:")
-let make = unsafeBitCast(class_getMethodImplementation(object_getClass(mode), start)!, to: Made.self)
-let made = make(mode, start, 1280, 800, 60)!.takeUnretainedValue()
+func mode(_ width: UInt32, _ height: UInt32) -> AnyObject {
+    let empty = type("CGVirtualDisplayMode").perform(NSSelectorFromString("alloc")).takeUnretainedValue() as AnyObject
+    let start = NSSelectorFromString("initWithWidth:height:refreshRate:")
+    return unsafeBitCast(class_getMethodImplementation(object_getClass(empty), start)!, to: Made.self)(empty, start, width, height, 60)!.takeUnretainedValue()
+}
 let settings = type("CGVirtualDisplaySettings").init()
 settings.setValue(1, forKey: "hiDPI")
-settings.setValue([made], forKey: "modes")
+settings.setValue([mode(2560, 1600), mode(1280, 800)], forKey: "modes")
 _ = display.perform(NSSelectorFromString("applySettings:"), with: settings)
 let id = (display.value(forKey: "displayID") as! NSNumber).uint32Value
 var last = ""
+var tries = 0
+/// Some versions of macOS begin with one pixel a point there.
+func sharpen() {
+    let all = CGDisplayCopyAllDisplayModes(id, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] ?? []
+    tries += 1
+    if tries == 10 { fputs("display: its modes \(all.map { "\($0.width)x\($0.height) of \($0.pixelWidth)x\($0.pixelHeight)" })\n", stderr) }
+    guard let sharp = all.filter({ $0.pixelWidth == 2 * $0.width }).max(by: { $0.width < $1.width }) else { return }
+    CGDisplaySetDisplayMode(id, sharp, nil)
+}
 Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
     let frame = CGDisplayBounds(id), mode = CGDisplayCopyDisplayMode(id)
+    if let mode, mode.pixelWidth != 2 * mode.width, tries < 30 { sharpen() }
     let now = "{\"id\":\(id),\"x\":\(Int(frame.minX)),\"y\":\(Int(frame.minY)),\"width\":\(Int(frame.width)),\"height\":\(Int(frame.height)),\"scale\":\(Double(mode?.pixelWidth ?? 0) / Double(max(mode?.width ?? 1, 1)))}"
     if now != last { last = now; print(now) }
 }

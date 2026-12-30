@@ -261,7 +261,7 @@ try {
   // At two pixels a point.
   if (mac) {
     sharp = start(file("display"), []);
-    const there = await until(() => sharp.said("id")?.width > 0 && sharp.said("id"), 10000);
+    const there = await until(() => sharp.said("id")?.scale === 2 && sharp.said("id"), 10000) || sharp.said("id");
     await sleep(2000);
     const at = (await sky.backend.screenInfo()).displays.find((one) => one.id === there?.id);
     if (at) {

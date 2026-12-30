@@ -58,8 +58,8 @@ export const LEVEL_META = "moss/level";
 export const DESCRIPTION_BY_LEVEL_META = "moss/descriptionByLevel";
 
 /**
- * At the automatic level the bot asks first only about these categories of policy.mjs; the rest go ahead. A password
- * change is an ask here, not a hand-off; getting around a safety barrier stays with the person.
+ * At the automatic level the bot asks only about these categories of policy.mjs, and only when the person's own request
+ * didn't ask for the step; the rest go ahead. A password change is such a step here, not a hand-off; getting around a safety barrier stays with the person.
  */
 export const AUTOMATIC_ASK_FIRST = [
   "financial_transaction",

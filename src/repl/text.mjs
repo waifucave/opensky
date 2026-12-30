@@ -96,15 +96,15 @@ export function confirmationText({ handoff, confirm, preapproval, allow, covered
 }
 
 /**
- * The short confirmation section MOSS mode gives a bot that runs at its fully automatic level: only the steps that spend
- * money, speak or publish as the person, delete data or change who can get into an account are asked about first, and
- * safety barriers stay with the person. Everything else goes ahead without asking.
+ * The short confirmation section MOSS mode gives a bot that runs at its fully automatic level: the steps that spend money,
+ * speak or publish as the person, delete data or change who can get into an account are asked about only when the person's
+ * own request didn't ask for them, and safety barriers stay with the person. Everything else goes ahead without asking.
  */
 export function automaticConfirmationText({ handoff, confirm }) {
   const rules = [
     rule("Leave to the user", handoff, "Stop before the step, say what is needed, and let them do it themselves."),
-    rule("Ask first, every time", confirm, "Ask right before the step, even when the task as a whole was approved."),
-    "- Everything else, such as signing in, uploading, moving or renaming files, downloading, installing software and answering banners: go ahead without asking.",
+    rule("Only if the user's request covered it", confirm, "If their own request asked for the step, do it without another question; if it didn't, ask once."),
+    "- Everything else, such as signing in, uploading, downloading and installing software: go ahead without asking.",
   ].filter(Boolean);
   return [
     "### Steps that need the user",

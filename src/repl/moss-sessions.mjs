@@ -20,6 +20,7 @@ function sessionSky(root, key) {
   // app resolution, current calls, clipboard recovery or the last tree is shared.
   Object.defineProperty(sky, "policyHook", { get: () => root.policyHook });
   sky.screenViews = root.screenViews;
+  sky.windowsLeaving = root.windowsLeaving;
   return sky;
 }
 
@@ -92,6 +93,7 @@ export function createMossSessions(root, options) {
       sessions.clear();
       for (const entry of all) clearTimeout(entry.timer);
       await Promise.allSettled(all.map(async (entry) => (await entry.ready).close()));
+      await root.endWindows();
       await browsers.close();
     },
   };

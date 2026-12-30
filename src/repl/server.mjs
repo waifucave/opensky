@@ -371,6 +371,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       if (!finishedTurns.has(key)) {
         finishedTurns.add(key);
         await sky.setOverlay?.(false);
+        await sky.endWindows?.();
         await sky.turnEnded(args);
       }
       return { content: [{ type: "text", text: "{}" }], isError: false };
@@ -390,6 +391,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     closing ??= (async () => {
       if (moss) await session.close();
       try {
+        if (!moss) await sky.endWindows?.();
         await sky.turnEnded({ hook_event_name: "server_shutdown" });
       } catch {
         // The helper may already be gone.

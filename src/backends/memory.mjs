@@ -75,7 +75,20 @@ export function createMemoryBackend() {
   }
   seed();
   // The screen for foreground mode: one display, the app in front, and a person who may be at the keyboard.
-  const screen = { displays: [{ x: 0, y: 0, width: 800, height: 600, main: true }], front: null, personActive: 0 };
+  // `windows`: what stands on it, the front one first, for an attached window (screen-window.mjs):
+  // { id, app, title, x, y, width, height, layer?, part?, state?, fullScreen?, fixed?, least?, sign?, prompt? }.
+  const screen = { displays: [{ x: 0, y: 0, width: 800, height: 600, main: true }], front: null, personActive: 0, windows: [] };
+  const box = ({ x, y, width, height }) => ({ x, y, width, height });
+  const open = (one) => (one.state ?? "open") === "open";
+  const holds = (one, x, y) => open(one) && x >= one.x && y >= one.y && x < one.x + one.width && y < one.y + one.height;
+  const whose = (one) => { const app = resolve(one.app); return app ? publicApp(app) : { id: one.app, displayName: one.app }; };
+  const partOf = (one, id, pid) => one.id === id || (one.part === true && whose(one).pid === pid);
+  const windowAt = (x, y) => screen.windows.find((one) => !one.sign && holds(one, x, y));
+  function leaveScreenToPerson() {
+    if (screen.personActive <= 0) return;
+    screen.personActive -= 1;
+    throw new SkyError("person_active", "The person is using the mouse or keyboard");
+  }
 
   function publicApp(app) {
     return { id: app.id, displayName: app.displayName, path: app.path, pid: app.pid, isRunning: app.isRunning };
@@ -156,14 +169,56 @@ export function createMemoryBackend() {
         front: front ? { ...publicApp(front), window: { x: front.window.screenX, y: front.window.screenY, width: front.window.width, height: front.window.height } } : null,
       };
     },
-    async screenAppAt({ x, y }) {
+    async screenWindow({ app, id, front = false }) {
+      const found = resolve(app.id);
+      if (!found?.isRunning) return { app: null, windows: [], now: null };
+      const own = screen.windows.filter((one) => resolve(one.app) === found && !one.part);
+      let at = screen.windows.find((one) => one.id === id && resolve(one.app) === found);
+      if (front && at) {
+        leaveScreenToPerson();
+        if (at.state === "minimized") at.state = "open";
+        const above = screen.windows.filter((one) => one !== at && (one.layer ?? 0) > (at.layer ?? 0));
+        screen.windows.splice(0, screen.windows.length, ...above, at, ...screen.windows.filter((one) => one !== at && !above.includes(one)));
+        screen.front = found.id;
+        record("window_front", { id });
+      }
+      if (at && !open(at)) at = null;
+      const over = at ? screen.windows.slice(0, screen.windows.indexOf(at)).filter(open) : [];
+      return {
+        app: publicApp(found),
+        windows: own.map((one, index) => ({ id: one.id, title: one.title, state: one.state ?? "open", main: index === 0 })),
+        now: at ? {
+          id: at.id, title: at.title, ...box(at), front: screen.front != null && resolve(screen.front) === found, fullScreen: at.fullScreen === true, movable: at.fixed !== true, resizable: at.fixed !== true,
+          parts: over.filter((one) => partOf(one, at.id, found.pid)).map((one) => ({ id: one.id, ...box(one) })),
+          above: over.filter((one) => !partOf(one, at.id, found.pid)).map((one) => ({ id: one.id, app: whose(one), ...box(one), stays: (one.layer ?? 0) > (at.layer ?? 0), sign: one.sign === true, prompt: one.prompt === true })),
+        } : null,
+      };
+    },
+    async screenWindowPlace({ id, back = false, ...to }) {
+      const at = screen.windows.find((one) => one.id === id);
+      if (!at) throw new SkyError("window_changed", "The window closed.");
+      if (!back) leaveScreenToPerson();
+      Object.assign(at, { x: to.x, y: to.y, width: Math.max(to.width, at.least?.width ?? 0), height: Math.max(to.height, at.least?.height ?? 0) });
+      record("window_place", { id, ...box(at), back });
+      return box(at);
+    },
+    async screenAppAt({ x, y, inWindow }) {
+      if (inWindow) {
+        const one = windowAt(x, y);
+        return one ? { ...whose(one), part: partOf(one, inWindow.id, inWindow.pid) } : null;
+      }
       const front = screen.front ? resolve(screen.front) : null;
       const inside = (app) => app?.isRunning && x >= app.window.screenX && y >= app.window.screenY
         && x < app.window.screenX + app.window.width && y < app.window.screenY + app.window.height;
       const found = inside(front) ? front : [...apps.values()].find(inside);
       return found ? publicApp(found) : null;
     },
-    async screenPicture({ display }) {
+    async screenPicture({ display, windows, window }) {
+      if (windows) {
+        const at = screen.windows.find((one) => one.id === windows[0]);
+        if (!at || !open(at) || Object.keys(window).some((key) => (windows.length > 1 || key === "width" || key === "height") && at[key] !== window[key])) return { changed: true };
+        record("window_picture", { windows, area: display.area });
+      }
       const { width, height } = display.output ?? display;
       return { bytes: solidPng(width, height), width, height, area: display.area };
     },
@@ -171,9 +226,23 @@ export function createMemoryBackend() {
       if (act.display && !screen.displays.some((display) => sameDisplay(display, act.display))) {
         throw new SkyError("display_changed", "Display changed. Look at the screen again.");
       }
-      if (screen.personActive > 0) {
-        screen.personActive -= 1;
-        throw new SkyError("person_active", "The person is using the mouse or keyboard");
+      leaveScreenToPerson();
+      if (act.inWindow) {
+        const { id, pid, ...was } = act.inWindow;
+        const at = screen.windows.find((one) => one.id === id && open(one));
+        if (!at || at.width !== was.width || at.height !== was.height) throw new SkyError("window_changed", "The window changed or closed. Look again before acting.");
+        const moved = { x: at.x - was.x, y: at.y - was.y };
+        act = { ...act };
+        if (act.x === undefined) {
+          if (resolve(screen.front)?.pid !== pid) throw new SkyError("front_changed", "Another app is in front now. Nothing was done.");
+        } else for (const [x, y] of [["x", "y"], ["toX", "toY"]]) {
+          if (act[x] === undefined) continue;
+          act[x] += moved.x;
+          act[y] += moved.y;
+          const there = windowAt(act[x], act[y]);
+          if (!there || !partOf(there, id, pid)) throw new SkyError("front_changed", "Another window covers that place now. Nothing was done.");
+        }
+        delete act.inWindow;
       }
       if (act.windowRef) {
         const front = resolve(screen.front);

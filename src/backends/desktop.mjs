@@ -88,8 +88,14 @@ export function createDesktopBackend({ platform, client, combo }) {
     async cursor() { return client.request("cursor"); },
     ...pillOf(client),
     async screenInfo() { return client.request("screen_info", {}, 60000); },
-    async screenAppAt({ x, y }) { return (await client.request("screen_app_at", { x, y })).app || null; },
-    async screenPicture({ display, path: file }) { return client.request("screen_picture", { display, path: file }); },
+    async screenAppAt({ x, y, inWindow }) {
+      const said = await client.request("screen_app_at", { x, y, inWindow });
+      return inWindow ? (said.app || said.part ? { ...said.app, part: said.part === true } : null) : said.app || null;
+    },
+    /** Where an app's window is and what lies over it; `front`: it is brought there first. Without an `id`, the app's windows (../screen-window.mjs). */
+    async screenWindow({ app, id, front }) { return client.request("screen_window", { query: app.id, pid: app.pid, window: id, front }); },
+    async screenWindowPlace({ app, id, ...to }) { return client.request("screen_window_place", { ...to, pid: app.pid, window: id }); },
+    async screenPicture({ display, path: file, windows, window }) { return client.request("screen_picture", { display, path: file, windows, window }, windows ? 20000 : undefined); },
     async screenInput({ app, key, modifiers, ...input }) {
       return act("screen_input", { ...input, expect: app?.id, combo: chord(key ?? modifiers) }, 60000);
     },

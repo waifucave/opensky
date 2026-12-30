@@ -1,0 +1,331 @@
+// Foreground mode on one window, on the stand-in screen: what its pictures show, where its points land, and what is refused.
+import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
+import test from "node:test";
+import { ACCESS_META, createMemoryAccessHost } from "../src/access.mjs";
+import { createMemoryBackend } from "../src/backends/memory.mjs";
+import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
+import { freePlace, overlap } from "../src/screen-window.mjs";
+import { Sky } from "../src/sky.mjs";
+import { pngSize } from "../src/png.mjs";
+
+const NOTES = "com.opensky.Notes", MOSS = "com.waifucave.moss.code";
+const GAME = { id: 7, app: "Notes", title: "Level 3", x: 100, y: 80, width: 320, height: 200 };
+const SMALL = { id: 90, app: MOSS, title: "", x: 380, y: 200, width: 200, height: 150, layer: 3 };
+
+async function using(run, { person = () => "always", windows = [GAME], aside, stopped = false } = {}) {
+  const backend = createMemoryBackend();
+  backend.configure("Notes", { isRunning: true });
+  backend.screen.displays[0].id = 1;
+  backend.screen.windows.push(...windows.map((one) => ({ ...one })));
+  const sky = new Sky(backend, { sleep: async () => {}, now: () => 0 });
+  const store = createMemoryAccessHost(person);
+  const input = new PassThrough(), output = new PassThrough(), replies = new Map(), asked = [];
+  const send = (message) => input.write(encodeMessage(message));
+  const parser = createFrameParser(async (message) => {
+    if (message.method === "elicitation/create") {
+      const request = message.params._meta[ACCESS_META];
+      asked.push(request);
+      const answer = request.kind === "aside" ? "accept" : { allow: "accept", refuse: "decline", later: "cancel" }[await store.ask(request)];
+      if (request.kind === "aside") aside?.(request, backend);
+      send({ jsonrpc: "2.0", id: message.id, result: { action: answer, ...(request.kind === "aside" ? { content: { window: 90 } } : {}) } });
+    } else replies.get(message.id)?.(message);
+  });
+  output.on("data", (chunk) => parser(chunk));
+  const attached = await attachMcp({ input, output, sky, host: "moss" });
+  let seq = 0;
+  const request = (method, params) => new Promise((resolve) => { const id = ++seq; replies.set(id, resolve); send({ jsonrpc: "2.0", id, method, params }); });
+  await request("initialize", { protocolVersion: "2025-06-18", capabilities: { experimental: { [ACCESS_META]: { version: 1, ...(aside ? { aside: true } : {}), ...(stopped ? { stopped: true } : {}) } } } });
+  const js = async (code, session = "s1") => {
+    const { result } = await request("tools/call", { name: "js", arguments: { code }, _meta: { "moss/session": session } });
+    const text = result.content.filter((one) => one.type === "text").map((one) => one.text).join("\n");
+    const sizes = result.content.filter((one) => one.type === "image").map((one) => { const { width, height } = pngSize(Buffer.from(one.data, "base64")); return [width, height]; });
+    return { error: result.isError, text, sizes, view: Number(/Points \[x,y,(\d+)\]/.exec(text)?.[1]) };
+  };
+  const ok = async (code, session) => { const said = await js(code, session); assert.equal(said.error, false, `${code}: ${said.text.slice(-400)}`); return said; };
+  const no = async (code, words) => { const from = acts().length, said = await js(code); assert.equal(said.error, true, code); assert.match(said.text, words, code); assert.equal(acts().length, from, "nothing was done"); return said; };
+  const events = (type) => backend.events.filter((one) => one.type === type);
+  const acts = () => events("screen");
+  const at = (id) => backend.screen.windows.find((one) => one.id === id);
+  const place = (id = 7) => { const { x, y, width, height } = at(id); return [x, y, width, height]; };
+  const drop = (id) => backend.screen.windows.splice(backend.screen.windows.indexOf(at(id)), 1);
+  try { await run({ backend, sky, store, asked, request, send, js, ok, no, events, acts, at, place, drop }); } finally { attached.close(); }
+}
+const last = (list) => list.at(-1);
+const ATTACH = "const win = await cua.screen.attach('Notes');";
+
+test("a window's pictures show that window only, and a point in one is a point in it, also after it moved", () => using(async ({ ok, acts, at, events, backend }) => {
+  const first = await ok(`${ATTACH} await win.getScreenshot()`);
+  assert.match(first.text, /Attached to the window "Level 3" of Notes, 320x200\./);
+  assert.match(first.text, /Window "Level 3" of Notes, picture 320x200\. Points \[x,y,\d+\]\./);
+  assert.deepEqual(first.sizes, [[320, 200]]);
+  assert.deepEqual(last(events("window_picture")), { type: "window_picture", windows: [7], area: { x: 100, y: 80, width: 320, height: 200 } });
+  await ok("await win.click([10, 20])");
+  assert.deepEqual([last(acts()).kind, last(acts()).x, last(acts()).y, last(acts()).app], ["click", 110, 100, NOTES]);
+  Object.assign(at(7), { x: 300, y: 250 });
+  await ok("await win.click([10, 20])");
+  assert.deepEqual([last(acts()).x, last(acts()).y], [310, 270]);
+  await ok("await win.getScreenshot()");
+  assert.deepEqual([last(events("window_picture")).area.x, last(events("window_picture")).area.y], [300, 250]);
+  // One that moves between the plan and the press: the driver goes by where it is then.
+  const input = backend.screenInput;
+  backend.screenInput = async (act) => { at(7).x += 5; return input(act); };
+  await ok("await win.click([10, 20])");
+  assert.equal(last(acts()).x, 315);
+}));
+
+test("every call of the screen works in the window, by the same mouse and keyboard", () => using(async ({ ok, acts }) => {
+  await ok(`${ATTACH} await win.getScreenshot(); await win.move([1,2]); await win.drag([5,6],[50,60]); await win.scroll([9,9],'down',2); await win.click([3,3],{mouseButton:'right',clickCount:2,key:'shift'}); await win.typeText('hi'); await win.pressKey('Return'); await win.paste('there',{format:'text'})`);
+  assert.deepEqual(acts().map((one) => one.kind), ["move", "drag", "scroll", "click", "typeText", "pressKey", "paste"].map((one) => (one === "paste" ? "pressKey" : one)));
+  assert.deepEqual([acts()[1].x, acts()[1].y, acts()[1].toX, acts()[1].toY], [105, 86, 150, 140]);
+  assert.deepEqual([acts()[2].direction, acts()[2].pages, acts()[3].button, acts()[3].count, acts()[3].modifiers], ["down", 2, "right", 2, "shift"]);
+  assert.equal(acts()[4].text, "hi");
+}));
+
+test("on a display with scale 2 the picture is sharper and its points still are the window's", () => using(async ({ ok, acts, backend, at }) => {
+  backend.screen.displays.push({ id: 2, x: -800, y: 0, width: 800, height: 600, scale: 2 });
+  at(7).x = -700;
+  const shot = await ok(`${ATTACH} await win.getScreenshot()`);
+  assert.deepEqual(shot.sizes, [[640, 400]]);
+  await ok("await win.click([20, 40])");
+  assert.deepEqual([last(acts()).x, last(acts()).y], [-690, 100]);
+}));
+
+test("a menu or dialog that reaches outside is in the picture, can be clicked there, and a pair without a number is then asked for one", () => using(async ({ ok, no, acts, backend, events, drop }) => {
+  const plain = await ok(`${ATTACH} await win.getScreenshot()`);
+  backend.screen.windows.unshift({ id: 8, app: "Notes", title: "", x: 60, y: 260, width: 100, height: 120, layer: 101, part: true });
+  const grown = await ok("await win.getScreenshot()");
+  assert.deepEqual(grown.sizes, [[360, 300]]);
+  assert.match(grown.text, /also shows what the app opened outside the window/);
+  assert.deepEqual(last(events("window_picture")), { type: "window_picture", windows: [7, 8], area: { x: 60, y: 80, width: 360, height: 300 } });
+  await no("await win.click([5, 290])", /Use \[x,y,view\] with the picture's number\. Newest first: /);
+  await ok(`await win.click([5, 290, ${grown.view}])`);
+  assert.deepEqual([last(acts()).x, last(acts()).y], [65, 370]);
+  await ok(`await win.click([5, 6, ${plain.view}])`);
+  assert.deepEqual([last(acts()).x, last(acts()).y], [105, 86]);
+  drop(8);
+  await no(`await win.click([5, 290, ${grown.view}])`, /Nothing of the window is at that place now\. Nothing was done/);
+}));
+
+test("a second window of the app is chosen by title or number, and it is no menu: over the target it is refused", () => using(async ({ ok, no, backend, acts }) => {
+  const said = await ok(ATTACH);
+  assert.match(said.text, /"Level 3" of Notes.*Its other windows: "Scores" \(9\); attach\("Notes", \{ window: title or number \}\) takes one\./);
+  await ok("const scores = await cua.screen.attach('Notes', { window: 'scores' }); nodeRepl.write(scores.title)");
+  assert.equal(backend.screen.windows[0].id, 9);
+  await ok("await win.getScreenshot()");
+  await no("await win.click([100, 100])", /Another window of Notes covers that place\. Nothing was done/);
+  await ok("const again = await cua.screen.attach('Notes', { window: 7 }); await again.getScreenshot(); await again.click([100, 100])");
+  assert.equal(acts().length, 1);
+  await no("await cua.screen.attach('Notes', { window: 'Nope' })", /has no window "Nope"\. It has: "Level 3" \(7\), "Scores" \(9\)/);
+}, { windows: [GAME, { id: 9, app: "Notes", title: "Scores", x: 150, y: 120, width: 200, height: 150 }] }));
+
+test("another app's window and a system prompt are said, not shown", () => using(async ({ ok, no, backend, events }) => {
+  await ok(ATTACH);
+  backend.screen.windows.unshift({ id: 30, app: "Finder", title: "Files", x: 200, y: 180, width: 300, height: 300 }, { id: 31, app: "com.apple.SecurityAgent", title: "", x: 600, y: 20, width: 100, height: 100, layer: 8, prompt: true });
+  backend.screen.front = null;
+  const shot = await ok("await win.getScreenshot()");
+  assert.match(shot.text, /Over it, not shown here: Finder at \[100,100,220,100\]\./);
+  assert.match(shot.text, /permission or password window of the system is open: only the person answers it/);
+  assert.match(shot.text, /Another window is in front: attach again before typing/);
+  assert.deepEqual(last(events("window_picture")).windows, [7]);
+  await no("await win.click([150, 150])", /Finder covers that place\. Nothing was done/);
+  await no("await win.drag([5, 5], [150, 150])", /Finder covers that place/);
+  await no("await win.typeText('secret')", /Another app is in front now\. Nothing was done/);
+}));
+
+test("it is moved from under what stays on top before the first click, and goes back at detach", () => using(async ({ ok, no, acts, place, events }) => {
+  const said = await ok(ATTACH);
+  assert.match(said.text, /moved out from under com\.waifucave\.moss\.code; it goes back when you detach/);
+  assert.equal(overlap({ x: place()[0], y: place()[1], width: 320, height: 200 }, SMALL), null);
+  assert.deepEqual(place().slice(2), [320, 200], "it fits, so it keeps its size");
+  const [x, y] = place();
+  await ok("await win.getScreenshot(); await win.click([300, 190])");
+  assert.deepEqual([last(acts()).x, last(acts()).y], [x + 300, y + 190]);
+  await ok("await win.detach()");
+  assert.deepEqual(place(), [100, 80, 320, 200]);
+  assert.equal(last(events("window_place")).back, true);
+  await no("await win.click([1, 1])", /not attached any more/);
+}, { windows: [SMALL, GAME] }));
+
+test("a small window that comes later: it moves for the click, whose point still is the window's", () => using(async ({ ok, acts, place, backend }) => {
+  await ok(`${ATTACH} await win.getScreenshot()`);
+  backend.screen.windows.unshift({ ...SMALL });
+  await ok("await win.click([310, 150])");
+  const [x, y] = place();
+  assert.notDeepEqual([x, y], [100, 80]);
+  assert.deepEqual([last(acts()).x, last(acts()).y], [x + 310, y + 150]);
+}));
+
+test("one that can't fit is made smaller, and gets its size back", () => using(async ({ ok, place }) => {
+  const said = await ok(ATTACH);
+  assert.match(said.text, /made smaller, \d+x\d+/);
+  const [x, y, width, height] = place();
+  assert.ok(width < 780 || height < 580);
+  assert.equal(overlap({ x, y, width, height }, { ...SMALL, x: 580, y: 420 }), null);
+  await ok("await win.detach()");
+  assert.deepEqual(place(), [10, 10, 780, 580]);
+}, { windows: [{ ...SMALL, x: 580, y: 420 }, { ...GAME, x: 10, y: 10, width: 780, height: 580 }] }));
+
+test("full screen, a fixed window, and one with a least size stay, the reply says what covers which part, and a click there is refused", async () => {
+  for (const more of [{ fullScreen: true }, { fixed: true }, { least: { width: 700, height: 560 } }]) await using(async ({ ok, no, place, acts }) => {
+    const shot = await ok(`${ATTACH} await win.getScreenshot()`);
+    assert.deepEqual(place(), [0, 0, 800, 600], JSON.stringify(more));
+    assert.match(shot.text, /Over it, not shown here: com\.waifucave\.moss\.code at \[580,420,200,150\]/);
+    await no("await win.click([600, 450])", /off limits: only the person works there\. Nothing was done/);
+    await ok("await win.click([20, 30])");
+    assert.equal(acts().length, 1);
+  }, { windows: [{ ...SMALL, x: 580, y: 420 }, { ...GAME, x: 0, y: 0, width: 800, height: 600, ...more }] });
+});
+
+test("the host's small window steps aside for a click where the window itself can't", () => using(async ({ ok, acts, asked }) => {
+  await ok(`${ATTACH} await win.getScreenshot(); await win.click([600, 450])`);
+  assert.deepEqual(last(asked.filter((one) => one.kind === "aside")).points, [[600, 450]]);
+  assert.equal(acts().length, 1);
+}, { windows: [{ ...SMALL, x: 580, y: 420 }, { ...GAME, x: 0, y: 0, width: 800, height: 600, fullScreen: true }],
+  aside: (request, backend) => { if (request.points) backend.screen.windows.find((one) => one.id === 90).x = 0; } }));
+
+test("one the person moved meanwhile is left there, now and at the end", () => using(async ({ ok, no, at, place }) => {
+  await ok(`${ATTACH} await win.getScreenshot()`);
+  Object.assign(at(7), { x: 300, y: 180 });
+  await no("await win.click([200, 100])", /off limits/);
+  await ok("await win.detach()");
+  assert.deepEqual(place(), [300, 180, 320, 200]);
+}, { windows: [SMALL, GAME] }));
+
+test("the end of the use puts it back too, and so do Stop and a closing server", async () => {
+  for (const how of ["ended", "stop", "close"]) await using(async ({ ok, no, send, place, backend, request }) => {
+    await ok(`${ATTACH} await win.getScreenshot(); await win.move([5, 5])`);
+    assert.notDeepEqual(place(), [100, 80, 320, 200]);
+    if (how === "ended") send({ jsonrpc: "2.0", method: "notifications/opensky/screen-ended", params: { _meta: { "moss/session": "s1" } } });
+    if (how === "stop") backend.pressStop();
+    if (how === "close") { await request("ping"); return; }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(place(), [100, 80, 320, 200], how);
+    if (how === "ended") await no("await win.click([5, 5])", /not attached any more/);
+  }, { windows: [SMALL, GAME], stopped: true });
+  let screen;
+  await using(async ({ ok, place, backend }) => { await ok(ATTACH); screen = backend.screen; assert.notDeepEqual(place(), [100, 80, 320, 200]); }, { windows: [SMALL, GAME] });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual([screen.windows.find((one) => one.id === 7).x, screen.windows.find((one) => one.id === 7).y], [100, 80]);
+});
+
+test("a reset runtime attaches again to the window as it is, and its first place is not forgotten", () => using(async ({ ok, request, place }) => {
+  await ok(ATTACH);
+  const moved = place();
+  await request("tools/call", { name: "js_reset", arguments: {}, _meta: { "moss/session": "s1" } });
+  await ok(ATTACH);
+  assert.deepEqual(place(), moved);
+  await ok("await win.detach()");
+  assert.deepEqual(place(), [100, 80, 320, 200]);
+}, { windows: [SMALL, GAME] }));
+
+test("closed, minimised, on another space, hidden, or its app gone: a plain answer, and the whole display goes on", async () => {
+  for (const [state, words] of [["minimized", /is minimised\. Nothing was done\. `cua\.screen\.attach\("Notes"\)` brings it back/], ["elsewhere", /is on another space/], ["hidden", /Notes is hidden/], ["closed", /was closed\. Nothing was done/], ["quit", /Notes has quit/]]) await using(async ({ ok, no, at, drop, backend, acts }) => {
+    await ok(`${ATTACH} await win.getScreenshot()`);
+    if (state === "closed") drop(7); else if (state === "quit") backend.configure("Notes", { isRunning: false }); else at(7).state = state;
+    for (const call of ["getScreenshot()", "click([5, 5])", "typeText('x')"]) assert.match((await no(`await win.${call}`, words)).text, /`cua\.screen` still shows and works on the whole display/);
+    const whole = await ok("await cua.screen.getScreenshot()");
+    assert.deepEqual(whole.sizes, [[800, 600]]);
+    await ok(`await cua.screen.click([700, 500, ${whole.view}])`);
+    assert.equal(acts().length, 1);
+    await ok("await win.detach()");
+  });
+  await using(async ({ no }) => { await no(ATTACH, /Notes has no window/); }, { windows: [] });
+  await using(async ({ no, backend }) => { backend.configure("Notes", { isRunning: false }); await no(ATTACH, /Notes is not running\. Open it first/); });
+});
+
+test("the whole display works in the middle of it, each picture with its own numbers", () => using(async ({ ok, no, acts }) => {
+  const own = await ok(`${ATTACH} await win.getScreenshot()`);
+  const whole = await ok("await cua.screen.getScreenshot()");
+  await ok("await cua.screen.click([10, 20]); await win.click([10, 20])");
+  assert.deepEqual(acts().map((one) => [one.x, one.y]), [[10, 20], [110, 100]]);
+  await no(`await win.click([10, 20, ${whole.view}])`, /no picture of this window/);
+  await no(`await cua.screen.click([10, 20, ${own.view}])`, /Unknown or changed view/);
+  await no("await win.click(3)", /a point \[x, y\] of its picture/);
+  await no("await win.getScreenshot({ area: [0, 0, 9, 9] })", /always the whole window/);
+}));
+
+test("a window that changed its size asks for a new picture", () => using(async ({ ok, no, at, acts }) => {
+  const old = await ok(`${ATTACH} await win.getScreenshot()`);
+  at(7).width = 400;
+  await no("await win.click([10, 20])", /changed its size since that picture/);
+  const fresh = await ok("await win.getScreenshot()");
+  assert.deepEqual(fresh.sizes, [[400, 200]]);
+  await no(`await win.click([10, 20, ${old.view}])`, /changed its size/);
+  await ok(`await win.click([399, 20, ${fresh.view}])`);
+  assert.equal(last(acts()).x, 499);
+}));
+
+test("nothing about permission is less: the same cards, a refused app stays refused, and a person at the keyboard comes first", async () => {
+  await using(async ({ ok, store, asked }) => {
+    await ok(`${ATTACH} await win.getScreenshot(); await win.click([1, 1])`);
+    assert.deepEqual(store.cards.map((one) => one.kind), ["foreground"]);
+    // Each picture asks for the screen itself, as a picture of it does.
+    assert.ok(asked.some((one) => one.action === "get_screenshot" && one.app === null));
+  }, { person: () => "session" });
+  await using(async ({ no, store, place, events }) => {
+    store.set(NOTES, "refuse");
+    await no(ATTACH, /does not allow/);
+    store.set(NOTES, "always");
+    await no(ATTACH, /does not allow/);
+    assert.deepEqual(place(), [100, 80, 320, 200]);
+    assert.equal(events("window_front").length, 0);
+  }, { person: () => "refuse", windows: [SMALL, GAME] });
+  await using(async ({ ok, store, no }) => {
+    await ok(`${ATTACH} await win.getScreenshot()`);
+    store.set(NOTES, "refuse");
+    await no("await win.getScreenshot()", /does not allow/);
+  });
+  await using(async ({ no, ok, backend, events }) => {
+    backend.screen.personActive = 1000;
+    await no(ATTACH, /The person is using the mouse or keyboard/);
+    assert.equal(events("window_front").length, 0);
+    backend.screen.personActive = 1;
+    await ok(`${ATTACH} await win.getScreenshot()`);
+    backend.screen.personActive = 1000;
+    await no("await win.click([1, 1])", /The person is using the mouse or keyboard/);
+  });
+  await using(async ({ no }) => { await no("await cua.screen.attach('MOSS Code')", /off limits|Invalid app/); });
+});
+
+test("one session has the screen, and a window is its own", () => using(async ({ ok, js }) => {
+  await ok(`${ATTACH} await win.getScreenshot()`);
+  assert.match((await js("await win.click([1, 1])", "s2")).text, /win is not defined/);
+  const long = js("await win.move([2, 2]); await new Promise((done) => setTimeout(done, 300))");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.match((await js(ATTACH, "s2")).text, /is using the screen/);
+  await long;
+}));
+
+test("a picture of a window that keeps changing ends in words, and one change is taken up", () => using(async ({ ok, js, backend }) => {
+  await ok(ATTACH);
+  const take = backend.screenPicture;
+  let turns = 0;
+  backend.screenPicture = async (args) => (turns++ ? take(args) : { changed: true });
+  await ok("await win.getScreenshot()");
+  backend.screenPicture = async () => ({ changed: true });
+  assert.match((await js("await win.getScreenshot()")).text, /kept changing while its picture was taken/);
+}));
+
+test("a system without it names the whole display", () => using(async ({ no, backend }) => {
+  delete backend.screenWindow;
+  await no(ATTACH, /not available on this system.*Use cua\.screen for the whole display/);
+}));
+
+test("the guide teaches the window first, the whole display for several apps, and is no longer than it was", async () => {
+  const { ACCESS_SECTION } = await import("../src/repl/text.mjs");
+  assert.match(ACCESS_SECTION, /For one app attach its window: `const win = await cua\.screen\.attach\("App"\)`/);
+  assert.match(ACCESS_SECTION, /the whole display, only if more than one app matters/);
+  assert.match(ACCESS_SECTION, /area:\[x,y,w,h\],lock:true/);
+  assert.ok(ACCESS_SECTION.length <= 682, String(ACCESS_SECTION.length));
+});
+
+test("the nearest free place", () => {
+  const work = { x: 0, y: 25, width: 1000, height: 700 };
+  const window = { x: 600, y: 400, width: 300, height: 200 };
+  assert.deepEqual(freePlace(window, work, []), window);
+  assert.deepEqual(freePlace(window, work, [{ x: 850, y: 500, width: 150, height: 225 }]), { ...window, x: 542 });
+  assert.equal(freePlace({ ...window, width: 1000 }, work, [{ x: 0, y: 200, width: 1000, height: 400 }]), null);
+  assert.equal(freePlace(window, work, [work], true), null);
+  assert.deepEqual(freePlace({ x: 0, y: 25, width: 1000, height: 700 }, work, [{ x: 800, y: 600, width: 200, height: 125 }], true), { x: 0, y: 25, width: 1000, height: 567 });
+});

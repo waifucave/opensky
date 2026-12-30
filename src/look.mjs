@@ -89,6 +89,14 @@ export function lookOf(sky, name, args, result) {
   }
   if (name === "screen" && !waylandHere()) {
     const view = sky.screenView();
+    if (method === "attach" || method === "detach") return null;
+    if (payload.attached != null) {
+      const win = view.windows.get(payload.attached);
+      if (!win) return null;
+      const seen = win.frame, at = win.pointer;
+      const pointer = seen && at ? inFrame(at, { display: { x: 0, y: 0 }, crop: { x: seen.left, y: seen.top, width: seen.wide, height: seen.high } }) : undefined;
+      return { app: win.app.displayName, ...(win.title ? { title: win.title } : {}), ...(pointer ? { pointer } : {}), ...image };
+    }
     const frame = view.frame;
     if (!frame) return null;
     const pointer = sky.screenPointer?.view === view ? inFrame(sky.screenPointer, frame) : undefined;

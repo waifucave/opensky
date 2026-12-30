@@ -33,10 +33,10 @@ const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because th
 /** What the agent reads after a click or a drag that went to the app as mouse events and changed nothing in its window. */
 export function unansweredAct(what, screen) {
   return `The ${what} was sent. Within a second, nothing in its window changed enough to confirm the result. Check before repeating it.`
-    + (screen ? " If the app needs foreground input, `cua.screen` works on the whole screen with the person's own mouse and its own card." : "");
+    + (screen ? " If the app needs foreground input, `cua.screen.attach(name)` works in its window with the person's own mouse and its own card." : "");
 }
 
-const SCREEN_INSTEAD = " `cua.screen` is the other way: it works on the whole screen with the person's own mouse and has its own card.";
+const SCREEN_INSTEAD = " `cua.screen.attach(name)` is the other way: it works in the app's window with the person's own mouse and has its own card.";
 
 function finitePair(value, label) {
   if (!Array.isArray(value) || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) {
@@ -712,6 +712,12 @@ export function createDispatch(sky, hooks = {}) {
     if (typeof sky.backend.screenInfo !== "function") throw new Error(`Foreground mode is not available on this system (${sky.target}).`);
     const session = callerKey();
     const view = sky.screenView(session);
+    if (method === "attach" || method === "detach" || payload.attached != null) {
+      try { return await windowCall(method, payload, view); } catch (error) {
+        if (method === "getScreenshot" && (error?.code === "access_refused" || error?.code === "access_pending")) sky.endScreen(session, "access ended");
+        throw plainError(error);
+      }
+    }
     const revision = view.revision, ends = view.ends;
     // A look that took its time names nobody when the host has ended this use of the screen meanwhile.
     const looked = async () => {
@@ -782,6 +788,77 @@ export function createDispatch(sky, hooks = {}) {
       }
       throw plainError(error);
     }
+  }
+
+  // Foreground mode on one window. It is asked for as the rest of foreground mode is: an act by the app it lands in, a picture by the screen itself, and an
+  // app the person refused stays refused for both.
+  async function windowCall(method, payload, view) {
+    if (typeof sky.backend.screenWindow !== "function") {
+      throw new Error(`Attaching a window in the foreground is not available on this system (${sky.target}). Use cua.screen for the whole display.`);
+    }
+    if (method === "detach") {
+      await sky.windowDetach(payload.attached, view);
+      return { value: null };
+    }
+    const askBoth = async (action, app) => {
+      await askForeground(action, app);
+      await askForeground(action, null);
+      sky.refuseStopped();
+    };
+    const ends = view.ends;
+    if (method === "attach") {
+      if (typeof payload.app !== "string" || !payload.app.trim()) throw new Error("attach takes the app's name first: cua.screen.attach(\"App\", { window: \"title\" }).");
+      const app = await sky.identifyApp(payload.app);
+      if (!app) throw new Error(`Invalid app: ${payload.app}`);
+      refuseOffLimits(app);
+      // Where the screen can't be used at all, that is said before the person is asked.
+      await sky.backend.screenInfo();
+      await askBoth("attach_window", app);
+      await hooks.useApps?.([app.id], "picture");
+      if (desktopOperation()) await beforeClaim();
+      view.checkUse(ends);
+      await claimScreen(sky.screenDisplay);
+      const { text, ...value } = await sky.windowAttach(app, payload.window, view);
+      return { value, emits: [{ type: "text", text }] };
+    }
+    const win = sky.attachedWindow(payload.attached, view);
+    if (method === "getScreenshot") {
+      if (payload.area !== undefined || payload.lock !== undefined || payload.display !== undefined) throw new Error("A picture of an attached window is always the whole window. For an area of the display, use cua.screen.getScreenshot({ area }).");
+      await askBoth("get_screenshot", win.app);
+      if (desktopOperation()) await beforeClaim();
+      view.checkUse(ends);
+      await claimScreen(sky.screenDisplay);
+      const shot = await win.picture();
+      const image = await readShot(shot);
+      const { id, caption } = shot.publish();
+      view.checkUse(ends);
+      const emits = [{ type: "text", text: caption }, { type: "image", ...image }];
+      return { value: { ...image, view: id, caption }, emits: payload.emit === false ? [] : emits };
+    }
+    if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown method ${method} of an attached window`);
+    const { attached, ...options } = payload;
+    // Its arguments and its picture first, with nothing asked and nothing moved.
+    let act = await sky.windowAct(win, method, options);
+    await askForeground(SCREEN_ACTS.get(method), win.app);
+    sky.refuseStopped();
+    await hooks.useApps?.([win.app.id], "act");
+    if (desktopOperation()) await beforeClaim();
+    view.checkUse(ends);
+    const owner = await claimScreen(act.shownOn ?? sky.screenDisplay);
+    act = await sky.windowAct(win, method, options, act.places.length > 0);
+    let cover = await win.cover(act.places);
+    // The host's own small window steps aside where it can, as for any other act.
+    if (cover?.app && isOffLimits(cover.app) && (await hostWindow(SCREEN_ACTS.get(method), act.places)).there) {
+      act = await sky.windowAct(win, method, options);
+      cover = await win.cover(act.places);
+    }
+    if (cover) win.refuseCovered(cover);
+    view.checkUse(ends);
+    act.owner = owner;
+    const done = await sky.screen_input(act);
+    win.pointer = act.places.length ? { frame: win.frame, x: act.places.at(-1)[0] - act.inWindow.x, y: act.places.at(-1)[1] - act.inWindow.y } : win.pointer;
+    hooks.acted?.(callerKey(), FOREGROUND_ID);
+    return typed(done);
   }
 
   async function computerCall(args) {

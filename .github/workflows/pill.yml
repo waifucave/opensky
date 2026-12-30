@@ -4,7 +4,7 @@ name: The pill
 on:
   workflow_call:
   push:
-    branches: ["lane/using-pill", "lane/step-two", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers"]
+    branches: ["lane/using-pill", "lane/step-two", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/screen-one-window"]
   pull_request:
     paths: ["drivers/macos/**", "scripts/pill/**", "src/pill.mjs", ".github/workflows/pill.yml"]
 

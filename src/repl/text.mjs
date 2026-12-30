@@ -179,9 +179,11 @@ const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without 
 
 /** Shown only to a host that asks the person for access (../access.mjs): what is asked, and foreground mode. */
 export const ACCESS_SECTION = `### Foreground
-- First use shows a card. If refused, go on without it. If unanswered, try later.
-- Only if attaching falls short, \`cua.screen\` uses their mouse and keyboard with its own card and waits while they're active. Passwords are theirs. Use \`getState()\`, \`getScreenshot()\`, \`click(target,opts)\`, \`move\`, \`drag(from,to)\`, \`scroll(target,direction,pages)\`, \`typeText\`, \`paste\`, \`pressKey\`.
-- \`getScreenshot({display:0,area:[x,y,w,h]})\` crops once in whole-display pixels. Add \`lock:true\` to keep it, use \`area:null\` to see outside. Use picture pixels \`[x,y,view]\` (caption or buffer.view), required after crops or display changes. Last 50 this turn. Look again after changes.
+- First use shows a card. Refused: go on without it. Unanswered: try later.
+- Only if \`getApp\` falls short: their mouse and keyboard, own card, waits while they're active. Passwords are theirs.
+- For one app attach its window: \`const win = await cua.screen.attach("App")\`. Pictures and points are the window's. End: \`win.detach()\`. \`cua.screen\`, the whole display, only if more than one app matters.
+- Both have \`getScreenshot\`, \`move(target)\` and an app's \`click\`, \`drag\`, \`scroll\`, \`typeText\`, \`paste\`, \`pressKey\`. If pictures differ, \`[x,y,view]\` (caption/.view).
+- Display: \`getState()\`, \`getScreenshot({display:0,area:[x,y,w,h],lock:true})\`, \`area:null\` resets.
 `;
 
 /** The same for a system where only the person's own browser is asked about. */

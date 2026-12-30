@@ -2305,12 +2305,21 @@ def screen_displays():
     shown = Gdk.Display.get_default()
     # xdotool and the root pixbuf use device pixels. GDK geometry uses application pixels.
     scale = Gdk.get_default_root_window().get_scale_factor()
+    with windows() as x:
+        desktop = (x.read(x.root, "_NET_CURRENT_DESKTOP") or [0])[0]
+        free = x.read(x.root, "_NET_WORKAREA")[4 * desktop:4 * desktop + 4]
     displays = []
     for index in range(shown.get_n_monitors()):
         monitor = shown.get_monitor(index)
         place = monitor.get_geometry()
         displays.append({"id": GdkX11.X11Monitor.get_output(monitor), "x": place.x * scale, "y": place.y * scale,
                          "width": place.width * scale, "height": place.height * scale, "main": monitor.is_primary() or shown.get_n_monitors() == 1})
+        # Without panels: one area for all displays together.
+        whole, left, top = displays[-1], max(place.x * scale, free[0]) if free else 0, max(place.y * scale, free[1]) if free else 0
+        if free and free[2] > 0:
+            right, bottom = min(whole["x"] + whole["width"], free[0] + free[2]), min(whole["y"] + whole["height"], free[1] + free[3])
+            if right > left and bottom > top:
+                whole["work"] = {"x": left, "y": top, "width": right - left, "height": bottom - top}
     return displays
 
 
@@ -2345,18 +2354,358 @@ def app_at(x, y):
     return None
 
 
+# ---- foreground mode on one window (src/screen-window.mjs)
+
+
+class XAttributes(ctypes.Structure):
+    _fields_ = ([(name, ctypes.c_int) for name in ("x", "y", "width", "height", "border", "depth")] + [("visual", ctypes.c_void_p), ("root", ctypes.c_ulong)]
+                + [(name, ctypes.c_int) for name in ("kind", "bits", "gravity", "store")] + [("planes", ctypes.c_ulong), ("pixel", ctypes.c_ulong), ("under", ctypes.c_int), ("colormap", ctypes.c_ulong)]
+                + [(name, ctypes.c_int) for name in ("installed", "shown")] + [(name, ctypes.c_long) for name in ("all_events", "own_events", "kept_events")]
+                + [("override", ctypes.c_int), ("screen", ctypes.c_void_p)])
+
+
+class Windows:
+    """The windows of the screen as the X server and the window manager have them, override-redirect menus among them. A window can go at any time; what is
+    asked about one that did is empty."""
+
+    def __init__(self):
+        need_pointer()
+        self.x11 = x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+        many, one = ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong
+        for name, result, arguments in (
+            ("XOpenDisplay", ctypes.c_void_p, [ctypes.c_char_p]), ("XDefaultRootWindow", one, [ctypes.c_void_p]), ("XFree", ctypes.c_int, [ctypes.c_void_p]),
+            ("XQueryTree", ctypes.c_int, [ctypes.c_void_p, one, many, many, ctypes.POINTER(many), ctypes.POINTER(ctypes.c_uint)]),
+            ("XGetWindowAttributes", ctypes.c_int, [ctypes.c_void_p, one, ctypes.POINTER(XAttributes)]),
+            ("XTranslateCoordinates", ctypes.c_int, [ctypes.c_void_p, one, one, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), many]),
+            ("XInternAtom", one, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]), ("XSync", ctypes.c_int, [ctypes.c_void_p, ctypes.c_int]),
+            ("XGetWindowProperty", ctypes.c_int, [ctypes.c_void_p, one, one, ctypes.c_long, ctypes.c_long, ctypes.c_int, one, many, ctypes.POINTER(ctypes.c_int), many, many, ctypes.POINTER(ctypes.c_void_p)]),
+            ("XSetErrorHandler", ctypes.c_void_p, [ctypes.c_void_p]),
+        ):
+            call = getattr(x11, name)
+            call.restype, call.argtypes = result, arguments
+        self.quiet = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda *_: 0)
+        self.link = x11.XOpenDisplay(None)
+        if not self.link:
+            fail("no_display", "Pictures and pointing need an X11 session; this one has none.")
+        self.root = x11.XDefaultRootWindow(self.link)
+        self.atoms = {}
+        try:
+            self.shape = ctypes.CDLL(ctypes.util.find_library("Xext"))
+            self.shape.XShapeGetRectangles.restype = ctypes.c_void_p
+            self.shape.XShapeGetRectangles.argtypes = [ctypes.c_void_p, one, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+        except Exception:
+            self.shape = None
+
+    def __enter__(self):
+        # An error of Xlib's ends the program where nobody takes it, and GTK takes only its own.
+        self.before = self.x11.XSetErrorHandler(ctypes.cast(self.quiet, ctypes.c_void_p))
+        return self
+
+    def __exit__(self, *_):
+        self.x11.XSync(self.link, 0)
+        self.x11.XSetErrorHandler(self.before)
+
+    def children(self, window):
+        found, count, none, parent = ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint(), ctypes.c_ulong(), ctypes.c_ulong()
+        if not self.x11.XQueryTree(self.link, window, ctypes.byref(none), ctypes.byref(parent), ctypes.byref(found), ctypes.byref(count)) or not found:
+            return []
+        numbers = [found[index] for index in range(count.value)]
+        self.x11.XFree(found)
+        return numbers
+
+    def atom(self, name):
+        if name not in self.atoms:
+            self.atoms[name] = self.x11.XInternAtom(self.link, name.encode(), 0)
+        return self.atoms[name]
+
+    def read(self, window, name):
+        """A property: its numbers, or its bytes where it is text. Empty where there is none."""
+        kind, form, count, left, data = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        if self.x11.XGetWindowProperty(self.link, window, self.atom(name), 0, 4096, 0, 0, ctypes.byref(kind), ctypes.byref(form), ctypes.byref(count), ctypes.byref(left), ctypes.byref(data)) or not data:
+            return []
+        value = ctypes.string_at(data, count.value) if form.value == 8 else list(ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[:count.value]) if form.value == 32 else []
+        self.x11.XFree(data)
+        return value
+
+    def frame(self, window):
+        """Its place on the screen, whether it is shown there, and whether the window manager leaves it alone (menus)."""
+        about = XAttributes()
+        if not self.x11.XGetWindowAttributes(self.link, window, ctypes.byref(about)):
+            return None
+        x, y, none = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+        self.x11.XTranslateCoordinates(self.link, window, self.root, 0, 0, ctypes.byref(x), ctypes.byref(y), ctypes.byref(none))
+        size = {"x": x.value, "y": y.value, "width": about.width, "height": about.height}
+        # Viewable, and with something to show.
+        return size, about.shown == 2 and about.kind == 1, bool(about.override)
+
+    def takes_presses(self, window):
+        if not self.shape:
+            return True
+        count, order = ctypes.c_int(), ctypes.c_int()
+        found = self.shape.XShapeGetRectangles(self.link, window, 2, ctypes.byref(count), ctypes.byref(order))
+        if found:
+            self.x11.XFree(found)
+        return count.value > 0
+
+    def client(self, top, depth=0):
+        """The program's own window in a window manager's frame."""
+        if self.read(top, "WM_STATE"):
+            return top
+        for child in self.children(top) if depth < 3 else []:
+            found = self.client(child, depth + 1)
+            if found:
+                return found
+        return None
+
+    def names(self, window, name):
+        return {atom for atom in self.read(window, name)}
+
+    def about(self, client, top=None):
+        pid = self.read(client, "_NET_WM_PID") or next((found for leader in self.read(client, "WM_CLIENT_LEADER")[:1] for found in [self.read(leader, "_NET_WM_PID")]), [])
+        states, kinds = self.names(client, "_NET_WM_STATE"), self.names(client, "_NET_WM_WINDOW_TYPE")
+        placed = self.frame(client)
+        override = bool(placed and placed[2])
+        has = lambda where, *names: any(self.atom(name) in where for name in names)
+        desktop, current = self.read(client, "_NET_WM_DESKTOP"), self.read(self.root, "_NET_CURRENT_DESKTOP")
+        hints = self.read(client, "WM_NORMAL_HINTS")
+        title = self.read(client, "_NET_WM_NAME") or self.read(client, "WM_NAME")
+        away = bool(desktop and current and desktop[0] not in (current[0], 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF))
+        return {
+            "id": client, "top": top or client, "pid": pid[0] if pid else None, "box": placed[0] if placed else None, "shown": bool(placed and placed[1]),
+            "title": title.decode("utf-8", "replace") if isinstance(title, bytes) else "",
+            "minimized": (self.read(client, "WM_STATE") or [1])[0] == 3 and not away, "away": away,
+            "stays": override or has(states, "_NET_WM_STATE_ABOVE") or has(kinds, "_NET_WM_WINDOW_TYPE_DOCK"),
+            "below": has(kinds, "_NET_WM_WINDOW_TYPE_DESKTOP"), "full": has(states, "_NET_WM_STATE_FULLSCREEN"),
+            "held": has(states, "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"),
+            # Its least and its greatest size are one: it keeps its size.
+            "fixed": len(hints) > 8 and hints[0] & 48 == 48 and hints[5:7] == hints[7:9],
+            "belongs": override or bool(self.read(client, "WM_TRANSIENT_FOR")) or has(kinds, *("_NET_WM_WINDOW_TYPE_" + name for name in ("DIALOG", "MENU", "POPUP_MENU", "DROPDOWN_MENU", "TOOLTIP", "UTILITY", "COMBO", "SPLASH"))),
+        }
+
+    def stack(self):
+        """What is shown, the front one first."""
+        found = []
+        for top in reversed(self.children(self.root)):
+            placed = self.frame(top)
+            if not placed or not placed[1] or placed[0]["width"] < 4 or placed[0]["height"] < 4:
+                continue
+            found.append({**self.about(self.client(top) or top, top), "outer": placed[0]})
+        return found
+
+
+_windows = []
+
+
+def windows():
+    if not _windows:
+        _windows.append(Windows())
+    return _windows[0]
+
+
+def lies_over(a, b):
+    return a["x"] < b["x"] + b["width"] and b["x"] < a["x"] + a["width"] and a["y"] < b["y"] + b["height"] and b["y"] < a["y"] + a["height"]
+
+
+def named_windows(x, pid, stack):
+    """The windows of an app somebody would name, also those that aren't shown now, the front one first."""
+    listed = x.read(x.root, "_NET_CLIENT_LIST_STACKING") or x.read(x.root, "_NET_CLIENT_LIST")
+    all_of_them = [x.about(client) for client in reversed(listed)] if listed else [one for one in stack if not one["below"]]
+    own = [one for one in all_of_them if one["pid"] == pid]
+    return [one for one in own if not one["belongs"]] or own
+
+
+def surroundings(x, number, pid, stack=None):
+    """The window, what of its app belongs to it, and what else lies over it; None where it isn't on the screen."""
+    stack = stack or x.stack()
+    at = next((index for index, one in enumerate(stack) if one["id"] == number and one["pid"] == pid), None)
+    if at is None:
+        return None
+    signs = {pill.window, *(place for place, _ in pill.pointers.values())}
+    over = [one for one in stack[:at] if one["top"] not in signs]
+    parts = [one for one in over if one["pid"] == pid and one["belongs"]]
+    return stack[at], parts, [one for one in over if one not in parts], [one for one in stack[:at] if one["top"] == pill.window]
+
+
+def screen_window(message):
+    app = next((one for one in running_apps() if one["pid"] == message["pid"]), None) if message.get("pid") else find_running(message.get("query"))
+    if not app or not app.get("pid"):
+        return {"app": None, "windows": [], "now": None}
+    with windows() as x:
+        number, pid = message.get("window"), app["pid"]
+        if message.get("front"):
+            forward(x, app, number)
+        stack = x.stack()
+        named = named_windows(x, pid, stack)
+        active = active_window()
+        state = lambda one: "minimized" if one["minimized"] else "elsewhere" if one["away"] or not one["shown"] else "open"
+        said = {"app": public_app(app), "now": None, "windows": [{"id": one["id"], "title": one["title"], "state": state(one), "main": str(one["id"]) == active} for one in named]}
+        around = surroundings(x, number, pid, stack) if number else None
+        if not around:
+            return said
+        at, parts, above, signs = around
+        whole = {"x": 0, "y": 0, **{key: value for key, value in x.frame(x.root)[0].items() if key in ("width", "height")}}
+        covers = []
+        for one in above:
+            box = one["outer"]
+            # Something clear over everything, as some helpers keep it, lets presses through.
+            if box["width"] >= whole["width"] and box["height"] >= whole["height"] and one["stays"] and not x.takes_presses(one["top"]):
+                continue
+            owner = app_for_window(str(one["id"])) or {"id": "", "displayName": one["title"] or "another window"}
+            covers.append({"id": one["id"], "app": public_app(owner), **box, "stays": one["stays"], "sign": False, "prompt": False})
+        covers += [{"id": one["id"], "app": None, **one["outer"], "stays": True, "sign": True, "prompt": False} for one in signs]
+        said["now"] = {"id": number, "title": at["title"], **at["box"], "front": active == str(number) or any(active == str(one["id"]) for one in parts), "fullScreen": at["full"],
+                       "movable": not at["held"], "resizable": not at["held"] and not at["fixed"], "parts": [{"id": one["id"], **one["box"]} for one in parts], "above": covers}
+        return said
+
+
+def forward(x, app, number):
+    leave_to_person()
+    if active_window() != str(number):
+        run(["xdotool", "windowactivate", "--sync", str(number)], check=False, timeout=5)
+    # (One that has the keys may still lie under a window that takes none.)
+    run(["xdotool", "windowraise", str(number)], check=False)
+    # (Told of the front, a window manager may still be raising it.)
+    until(lambda: active_window() == str(number), 1)
+    if active_window() != str(number):
+        fail("not_in_front", f"{app.get('displayName')} did not come to the front. Nothing was done.")
+    gave_way["person"] = None
+    until(lambda: x.frame(number) and x.frame(number)[1], 1)
+
+
+def screen_window_place(message):
+    if not message.get("back"):
+        leave_to_person()
+    number, wanted = message["window"], {key: int(message[key]) for key in ("x", "y", "width", "height")}
+    with windows() as x:
+        def now():
+            last, same = None, 0
+            for _ in range(30):
+                placed = x.frame(number)
+                if not placed:
+                    fail("window_changed", "The window changed or closed. Look again before acting.")
+                same = same + 1 if placed[0] == last else 0
+                last = placed[0]
+                if same >= 3:
+                    break
+                time.sleep(0.02)
+            return last
+        before = now()
+        if (before["width"], before["height"]) != (wanted["width"], wanted["height"]):
+            run(["xdotool", "windowsize", str(number), str(wanted["width"]), str(wanted["height"])], check=False)
+            now()
+        # Whether a place is the frame's or the window's own differs between window managers: what it missed by is taken off the second time.
+        at = dict(wanted)
+        for _ in range(3):
+            run(["xdotool", "windowmove", str(number), str(at["x"]), str(at["y"])], check=False)
+            placed = now()
+            if placed["x"] == wanted["x"] and placed["y"] == wanted["y"]:
+                break
+            at = {key: at[key] + wanted[key] - placed[key] for key in ("x", "y")}
+        return placed
+
+
+def window_hit(x, place, number, pid):
+    """Whose window takes a press at this place, and whether it is this one or something of it."""
+    around = surroundings(x, number, pid)
+    if not around:
+        return None, False
+    at, parts, above, _ = around
+    within = lambda one: one["x"] <= place[0] < one["x"] + one["width"] and one["y"] <= place[1] < one["y"] + one["height"]
+    for one in order_of(x, [*parts, *above]):
+        if within(one["outer"]) and x.takes_presses(one["top"]):
+            return app_for_window(str(one["id"])) or {"id": "", "displayName": one["title"] or "another window"}, one in parts
+    return (app_for_window(str(number)), True) if within(at["box"]) else (None, False)
+
+
+def order_of(x, some):
+    order = {top: index for index, top in enumerate(reversed(x.children(x.root)))}
+    return sorted(some, key=lambda one: order.get(one["top"], len(order)))
+
+
+def aim_in_window(message, on_keys):
+    """The message with its places where the window is now, once nothing else takes a press there and the window has the keys for typing."""
+    window = message.get("inWindow")
+    if not window:
+        return message
+    with windows() as x:
+        around = surroundings(x, window["id"], window["pid"])
+        if not around or any(around[0]["box"][key] != window[key] for key in ("width", "height")):
+            fail("window_changed", "The window changed or closed. Look again before acting.")
+        at, parts, _, _ = around
+        if on_keys:
+            active = active_window()
+            if active != str(window["id"]) and not any(active == str(one["id"]) for one in parts):
+                fail("front_changed", "Another window is in front now. Nothing was done. Attach the window again to bring it to the front.")
+            return message
+        aimed, places = dict(message), []
+        for across, down in (("x", "y"), ("toX", "toY")):
+            if aimed.get(across) is not None:
+                aimed[across] += at["box"]["x"] - window["x"]
+                aimed[down] += at["box"]["y"] - window["y"]
+                places.append((aimed[across], aimed[down]))
+        pill.stand_clear(*places)
+        for place in places:
+            there, part = window_hit(x, place, window["id"], window["pid"])
+            if not part:
+                fail("front_changed", f"{there['displayName'] if there else 'Something else'} covers that place now. Nothing was done. Look again.")
+        return aimed
+
+
+def window_picture(message):
+    """The window by itself, whatever covers it, and with it the menus and dialogs of its app that are named beside it."""
+    Gdk, GdkX11 = gdk()
+    from gi.repository import GdkPixbuf
+    place, numbers, expected = message["display"], message["windows"], message["window"]
+    area = place["area"]
+    left, top, width, height = place["x"] + area["x"], place["y"] + area["y"], area["width"], area["height"]
+    for number in numbers:
+        keep_contents(str(number))
+    with windows() as x:
+        frames = lambda: [placed[0] if placed and placed[1] else None for placed in map(x.frame, numbers)]
+        def unchanged(them):
+            return all(them) and all(them[0][key] == expected[key] for key in (("x", "y", "width", "height") if len(numbers) > 1 else ("width", "height")))
+        before = frames()
+        if not unchanged(before):
+            return {"changed": True}
+        if len(numbers) == 1:
+            left, top = before[0]["x"], before[0]["y"]
+        scale = Gdk.get_default_root_window().get_scale_factor()
+        whole = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, width, height)
+        whole.fill(0x000000FF)
+        # The front one is painted last.
+        order = [one["id"] for one in order_of(x, [{"id": number, "top": next((top for top in x.children(x.root) if top == number or x.client(top) == number), number)} for number in numbers])]
+        for number in reversed(order):
+            box = before[numbers.index(number)]
+            source = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), number)
+            part = source and Gdk.pixbuf_get_from_window(source, 0, 0, -(-box["width"] // scale), -(-box["height"] // scale))
+            if not part:
+                return {"changed": True}
+            x0, y0 = max(box["x"], left), max(box["y"], top)
+            wide, high = min(box["x"] + box["width"], left + width) - x0, min(box["y"] + box["height"], top + height) - y0
+            if wide > 0 and high > 0:
+                part.composite(whole, x0 - left, y0 - top, wide, high, box["x"] - left, box["y"] - top, 1, 1, GdkPixbuf.InterpType.NEAREST, 255)
+        after = frames()
+        if after != before and not (len(numbers) == 1 and unchanged(after)):
+            return {"changed": True}
+    whole.savev(message["path"], "png", [], [])
+    return {"path": message["path"], "width": width, "height": height, "fileWritten": True, "area": True}
+
+
 def screen_input(message):
     kind = message.get("kind")
-    x, y = message.get("x") or 0, message.get("y") or 0
     need_pointer()
     leave_to_person()
-    if kind == "drag":
+    message = aim_in_window(message, kind in ("typeText", "pressKey"))
+    x, y = message.get("x") or 0, message.get("y") or 0
+    if message.get("inWindow"):
+        pass
+    elif kind == "drag":
         pill.stand_clear((x, y), (message["toX"], message["toY"]))
     elif kind not in ("typeText", "pressKey"):
         pill.stand_clear((x, y))
     if message.get("display"):
         check_display(message["display"])
-    there = app_for_window(active_window()) if kind in ("typeText", "pressKey") else app_at(x, y)
+    there = app_for_window(active_window()) if kind in ("typeText", "pressKey") else app_for_window(str(message["inWindow"]["id"])) if message.get("inWindow") else app_at(x, y)
     if message.get("expect") and (there is None or there["id"] != message["expect"]):
         fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
     if message.get("windowRef"):
@@ -2451,6 +2800,9 @@ def opaque(pixels, width, height, stride):
 
 
 def screen_picture(message):
+    if message.get("windows"):
+        check_display(message["display"])
+        return window_picture(message)
     # Freeze placement before reading the stack. Without a compositor the
     # windows are unmapped and XSync'ed before getting the root pixels.
     pill.pointer({"kind": "pause"})
@@ -2557,8 +2909,18 @@ def handle(message):
         return {}
     if cmd == "screen_app_at":
         pill.stand_clear((message["x"], message["y"]))
+        if message.get("inWindow"):
+            with windows() as x:
+                app, part = window_hit(x, (message["x"], message["y"]), message["inWindow"]["id"], message["inWindow"]["pid"])
+            return {"app": public_app(app) if app else None, "part": part}
         app = app_at(message["x"], message["y"])
         return {"app": public_app(app) if app else None}
+    if cmd == "screen_window":
+        need_pointer()
+        return screen_window(message)
+    if cmd == "screen_window_place":
+        need_pointer()
+        return screen_window_place(message)
     if cmd == "screen_picture":
         return screen_picture(message)
     if cmd == "screen_input":

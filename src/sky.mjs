@@ -9,6 +9,7 @@ import { SkyError } from "./errors.mjs";
 import { AttachedPointer } from "./pointer.mjs";
 import { calls, refuseStopped } from "./call-context.mjs";
 import { ScreenView, sameDisplay } from "./screen-view.mjs";
+import { AttachedWindow, chooseWindow, displayOf } from "./screen-window.mjs";
 import { durationSeconds, secondsOf, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
@@ -150,6 +151,7 @@ export class Sky {
     this.turnEvents = [];
     this.acting = new Set();
     this.screenViews = new Map();
+    this.windowsLeaving = new Set();
     /** The display the last picture or reading of the screen was of, by the driver's id. */
     this.screenDisplay = undefined;
     /** Set where the host wants the sign: takes the person's keyboard for the call that runs, on this display, and returns `{ owner, release }` (cua.mjs). */
@@ -478,7 +480,7 @@ export class Sky {
       if (!menu || this.lockedMenus.get(op.app.id)?.get(args.element_index) !== menu) throw lockedRefusal();
       await this.#guard("click", args);
       this.lockedMenus.delete(op.app.id);
-      await this.#unlessPerson(() => this.backend.pressLockedMenu(op.app.id, menu));
+      await this.unlessPerson(() => this.backend.pressLockedMenu(op.app.id, menu));
       return;
     }
     const app = await this.#app(args?.app, true);
@@ -520,7 +522,7 @@ export class Sky {
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
     const target = this.#observation(app, from.windowRef, look, ["drag", from.x, from.y, to.x, to.y]);
-    const seen = await this.#unlessPerson(() => this.backend.drag({
+    const seen = await this.unlessPerson(() => this.backend.drag({
       app,
       windowRef: from.windowRef,
       fromX: from.screenX,
@@ -728,9 +730,88 @@ export class Sky {
     this.pointer.end(reason === "screen use ended" ? "done" : "hide");
     const view = this.screenViews.get(session);
     if (!view) return;
+    for (const win of view.windows.values()) this.#leaving(win.end("The use of the screen was ended."));
+    view.windows.clear();
     view.end(reason);
     if (!view.notice) this.screenViews.delete(session);
     if (view === this.screenTree?.view) this.screenTree = null;
+  }
+
+  // A window goes back to its place by itself; a driver is closed after that.
+  #leaving(done) {
+    this.windowsLeaving.add(done);
+    void done.finally(() => this.windowsLeaving.delete(done));
+    return done;
+  }
+
+  /** Every window that was moved out of the way is back, as far as it can be. */
+  async windowsBack() {
+    await Promise.allSettled([...this.windowsLeaving]);
+  }
+
+  /** Every session's use of its windows is over. */
+  async endWindows() {
+    for (const key of [...this.screenViews.keys()]) if (this.screenViews.get(key).windows.size) this.endScreen(key);
+    await this.windowsBack();
+  }
+
+  async windowAttach(app, wanted, view = this.screenView()) {
+    const ends = view.ends;
+    let said = await this.backend.screenWindow({ app });
+    this.refuseStopped();
+    if (!said.app) throw new SkyError("app_not_running", `${app.displayName} is not running. Open it first, with cua.getApp(${JSON.stringify(app.displayName)}).`);
+    const { id } = chooseWindow(said.app, said.windows, wanted);
+    const win = view.windows.get(id) ?? new AttachedWindow(this, said.app, id);
+    win.title = said.windows.find((one) => one.id === id)?.title ?? "";
+    await this.unlessPerson(() => this.backend.screenWindow({ app: said.app, id, front: true }));
+    this.refuseStopped();
+    view.checkUse(ends);
+    view.windows.set(id, win);
+    let now;
+    win.attaching = true;
+    try {
+      now = await win.makeRoom(await win.now(), { smaller: true, wait: true });
+    } finally {
+      win.attaching = false;
+    }
+    const others = said.windows.filter((one) => one.id !== id).slice(0, 12).map((one) => `${JSON.stringify(one.title)} (${one.id})`);
+    const text = `${win.notice}Attached to the window ${JSON.stringify(win.title)} of ${said.app.displayName}, ${Math.round(now.width)}x${Math.round(now.height)}.`
+      + (others.length ? ` Its other windows: ${others.join(", ")}; attach(${JSON.stringify(said.app.displayName)}, { window: title or number }) takes one.` : "");
+    win.notice = "";
+    return { id, title: win.title, app: said.app.displayName, text };
+  }
+
+  attachedWindow(id, view = this.screenView()) {
+    const win = view.windows.get(id);
+    if (!win) throw new SkyError("window_detached", "This window is not attached any more. Attach it again with cua.screen.attach(name) if you still need it.");
+    return win;
+  }
+
+  async windowDetach(id, view = this.screenView()) {
+    const win = view.windows.get(id);
+    view.windows.delete(id);
+    if (win) await this.#leaving(win.end("The window was detached."));
+  }
+
+  /** An act in an attached window, for its place now. `room`: it may be moved from under what covers it first. */
+  async windowAct(win, method, payload, room = false) {
+    const act = { kind: method, points: [] };
+    const point = (target) => { act.points.push(win.point(target)); };
+    if (["click", "move", "scroll"].includes(method)) point(payload.target);
+    if (method === "drag") { point(payload.from); point(payload.to); }
+    this.#screenOptions(act, method, payload);
+    let now = await win.now();
+    if (room) now = await win.makeRoom(now, { wait: true });
+    act.app = win.app;
+    act.places = win.aim(act, now);
+    const { displays } = await this.backend.screenInfo();
+    const frames = act.points.map((one) => one.frame);
+    delete act.points;
+    for (const [name, value] of Object.entries({
+      places: act.places, landsIn: [win.app], shownOn: displayOf(displays, now)?.id,
+      checkView: () => { if (win.over) throw win.over; if (frames.some((frame) => win.frames.get(frame.id) !== frame)) throw new SkyError("screen_changed", "That picture is too old. Look again."); },
+    })) Object.defineProperty(act, name, { value, enumerable: false });
+    return act;
   }
 
   async screenFront() {
@@ -807,17 +888,25 @@ export class Sky {
     const plan = view.plan(info.displays, fallback, options);
     const display = plan.source;
     this.screenDisplay = display.id;
+    const image = await this.takeScreen({ display, leaveOut: options.leaveOut ?? [] });
+    if (image.error) return image;
+    return { ...image, publish: () => { this.refuseStopped(); return plan.publish(image); } };
+  }
+
+  /** A picture of a display, a part of it, or some windows of it, written where this session's pictures go. */
+  async takeScreen(request) {
     const shotDir = this.#captureDir();
     await mkdir(shotDir, { recursive: true });
     const ext = this.target === "mac" ? "jpeg" : "png";
     const file = path.join(shotDir, `Screen ${screenshotStamp(this.now())} ${this.now()}.${ext}`);
-    const image = await this.backend.screenPicture({ display, path: file, leaveOut: options.leaveOut ?? [] });
+    const image = await this.backend.screenPicture({ ...request, path: file });
+    this.refuseStopped();
+    if (image?.changed) return { changed: true };
     if (image?.error) return { url: null, error: image.error };
     if (image?.bytes) await writeFile(file, image.bytes);
     return {
-      url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height,
+      url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height, area: image.area,
       ...(Array.isArray(image.sign) ? { sign: image.sign } : {}),
-      publish: () => { this.refuseStopped(); return plan.publish(image); },
     };
   }
 
@@ -838,6 +927,34 @@ export class Sky {
       throw new SkyError("invalid_argument", "A target on the screen is an element number or a point [x, y]");
     }
     return view.point(target);
+  }
+
+  // How an act is done, whatever it is aimed at.
+  #screenOptions(act, method, payload) {
+    if (method === "click") {
+      act.button = payload.mouseButton ?? "left";
+      act.count = payload.clickCount ?? 1;
+      if (!BUTTONS.has(act.button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${act.button}`);
+      if (!Number.isInteger(act.count) || act.count < 1 || act.count > 10) throw new SkyError("invalid_argument", "clickCount must be an integer from 1 to 10");
+      act.duration = durationSeconds(secondsOf(payload.durationMs));
+      if (payload.key) act.modifiers = payload.key;
+    } else if (method === "scroll") {
+      act.direction = DIRECTIONS.get(payload.direction);
+      act.pages = payload.pages == null ? 1 : Number(payload.pages);
+      if (!act.direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
+      if (!Number.isFinite(act.pages) || act.pages <= 0) throw new SkyError("invalid_argument", "pages must be a positive number");
+    } else if (method === "typeText" || method === "paste") {
+      if (typeof payload.text !== "string" || !payload.text) throw new SkyError("missing_argument", "text is required");
+      act.text = payload.text;
+      if (method === "paste") {
+        act.format = payload.format;
+        if (!["text", "md", "html"].includes(act.format)) throw new SkyError("invalid_argument", "format must be text, md, or html");
+      }
+    } else if (method === "pressKey") {
+      act.key = this.target === "mac" ? required(payload.key, "key") : normalizeKeySpec(required(payload.key, "key"));
+      toMacCombo(act.key);
+      act.duration = durationSeconds(secondsOf(payload.durationMs));
+    }
   }
 
   // Works out an act and the app it lands in, before anything is asked or sent.
@@ -866,36 +983,14 @@ export class Sky {
       act.y = at.y;
       if (at.appId) act.elementApp = at.appId;
     }
-    if (method === "click") {
-      act.button = payload.mouseButton ?? "left";
-      act.count = payload.clickCount ?? 1;
-      if (!BUTTONS.has(act.button)) throw new SkyError("invalid_argument", `Unsupported mouse button ${act.button}`);
-      if (!Number.isInteger(act.count) || act.count < 1 || act.count > 10) throw new SkyError("invalid_argument", "clickCount must be an integer from 1 to 10");
-      act.duration = durationSeconds(secondsOf(payload.durationMs));
-      if (payload.key) act.modifiers = payload.key;
-    } else if (method === "drag") {
+    if (method === "drag") {
       const from = point(payload.from);
       const to = point(payload.to);
       if (from.appId) act.elementApp = from.appId;
       endElementApp = to.appId;
       Object.assign(act, { x: from.x, y: from.y, toX: to.x, toY: to.y });
-    } else if (method === "scroll") {
-      act.direction = DIRECTIONS.get(payload.direction);
-      act.pages = payload.pages == null ? 1 : Number(payload.pages);
-      if (!act.direction) throw new SkyError("invalid_argument", "direction must be up, down, left, right, or u/d/l/r");
-      if (!Number.isFinite(act.pages) || act.pages <= 0) throw new SkyError("invalid_argument", "pages must be a positive number");
-    } else if (method === "typeText" || method === "paste") {
-      if (typeof payload.text !== "string" || !payload.text) throw new SkyError("missing_argument", "text is required");
-      act.text = payload.text;
-      if (method === "paste") {
-        act.format = payload.format;
-        if (!["text", "md", "html"].includes(act.format)) throw new SkyError("invalid_argument", "format must be text, md, or html");
-      }
-    } else if (method === "pressKey") {
-      act.key = this.target === "mac" ? required(payload.key, "key") : normalizeKeySpec(required(payload.key, "key"));
-      toMacCombo(act.key);
-      act.duration = durationSeconds(secondsOf(payload.durationMs));
     }
+    this.#screenOptions(act, method, payload);
     const onKeys = method === "typeText" || method === "paste" || method === "pressKey";
     const places = onKeys ? [] : [[act.x, act.y], ...(method === "drag" ? [[act.toX, act.toY]] : [])];
     if (frames.length) {
@@ -961,7 +1056,7 @@ export class Sky {
         how: "foreground",
       }));
     };
-    const done = await this.#unlessPerson(send);
+    const done = await this.unlessPerson(send);
     this.screenTree = null;
     return madeOf(done);
   }
@@ -972,12 +1067,12 @@ export class Sky {
   async #typing(send) {
     const take = this.takeKeyboard?.();
     try {
-      return await this.#unlessPerson(() => send(take ? "ask" : undefined));
+      return await this.unlessPerson(() => send(take ? "ask" : undefined));
     } catch (error) {
       if (!take || error?.code !== "needs_screen") throw error;
       const { owner, release } = await take(error.details?.display);
       try {
-        return await this.#unlessPerson(() => send(owner));
+        return await this.unlessPerson(() => send(owner));
       } finally {
         release();
       }
@@ -985,12 +1080,12 @@ export class Sky {
   }
 
   #onElement(node, send) {
-    return numbered(node, this.#unlessPerson(send));
+    return numbered(node, this.unlessPerson(send));
   }
 
   // The person at the keyboard comes first: a driver refuses an act (`person_active`, with nothing sent) while they are
   // using the app it is for. The act waits a little for them to stop and then gives up.
-  async #unlessPerson(send) {
+  async unlessPerson(send) {
     let deadline, turn = 0;
     for (;;) {
       this.refuseStopped();

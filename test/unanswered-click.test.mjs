@@ -51,7 +51,7 @@ test("nothing changed: the click is no error, and the agent reads that nothing c
 });
 
 test("where the whole screen can be asked for, it is named as the other way, with whose mouse it is", () => {
-  assert.match(unansweredAct("click", true), /`cua\.screen` works on the whole screen with the person's own mouse/);
+  assert.match(unansweredAct("click", true), /`cua\.screen\.attach\(name\)` works in its window with the person's own mouse/);
 });
 
 test("no visible response does not prove that the app missed the input", () => {
@@ -100,7 +100,7 @@ test("an act an attached app takes in no way without the person's mouse: one lin
   assert.equal(await refused({}), line);
   const host = { need: async () => {} };
   const said = await refused({ access: () => host });
-  assert.ok(said.startsWith(`${line} \`cua.screen\` is the other way`), said);
+  assert.ok(said.startsWith(`${line} \`cua.screen.attach(name)\` is the other way`), said);
   assert.match(said, /the person's own mouse/);
 });
 

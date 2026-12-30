@@ -353,11 +353,28 @@ function makeComputer() {
 
 // Foreground mode: the person's own mouse and keyboard, in what is on the screen. No app is attached.
 function makeScreen() {
-  const act = (method, payload) => callHost("screen", { method, payload });
+  const calls = screenCalls({});
   return publish({
     getState(opts) { return callHost("screen", { method: "getState", payload: opts ?? {} }); },
+    ...calls,
+    // The same on one window of an app: its pictures and points are that window's.
+    async attach(app, opts) {
+      const info = await callHost("screen", { method: "attach", payload: { app, window: opts?.window } });
+      return publish({
+        app: info.app,
+        title: info.title,
+        ...screenCalls({ attached: info.id }),
+        detach() { return callHost("screen", { method: "detach", payload: { attached: info.id } }); },
+      });
+    },
+  });
+}
+
+function screenCalls(where) {
+  const act = (method, payload) => callHost("screen", { method, payload: { ...payload, ...where } });
+  return {
     getScreenshot(opts) {
-      return callHost("screen", { method: "getScreenshot", payload: opts ?? {} }).then((image) => {
+      return act("getScreenshot", opts ?? {}).then((image) => {
         const bytes = bufferFrom(image?.bytes ?? []);
         if (image?.caption) {
           screenCaptions.set(bytes, image.caption);
@@ -377,7 +394,7 @@ function makeScreen() {
       if (modifierOnly(key)) throw hostError(`pressKey needs a key that is not only modifiers: ${JSON.stringify(key)}`);
       return act("pressKey", { key, durationMs: opts?.durationMs });
     },
-  });
+  };
 }
 
 function makeBrowser(row) {

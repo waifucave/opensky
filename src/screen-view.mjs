@@ -4,6 +4,8 @@ import { SkyError } from "./errors.mjs";
 // picture. Only geometry is kept, for at most 50 pictures per session.
 const HISTORY = 50;
 let serial = 0;
+/** The number of the next picture, of a display or of one window. */
+export const nextPicture = () => ++serial;
 const stale = () => new SkyError("screen_changed", "Unknown or changed view. Use [x,y,view] from a picture of the current display or take a new one.");
 
 export function sameDisplay(a, b) {
@@ -39,6 +41,8 @@ export class ScreenView {
   revision = 0;
   /** How often its use of the screen was ended. */
   ends = 0;
+  /** The windows it works on (screen-window.mjs), by their number. A runtime reset leaves them: attaching again takes one up as it is. */
+  windows = new Map();
 
   clear(reason) {
     if (this.lock) this.notice = "Area unlocked (" + reason + "). ";
@@ -115,7 +119,7 @@ export class ScreenView {
         // Even when a crop falls out of the history, we cannot tell whether an
         // unlabelled pair was copied from it. Only a new use of the screen starts clean.
         this.numbered = !legacy && (this.numbered || Boolean(crop) || this.changedDisplay(display));
-        const id = legacy ? undefined : ++serial;
+        const id = legacy ? undefined : nextPicture();
         this.frame = { id, display: { ...display }, index, crop, ...size };
         const notice = this.notice;
         this.notice = "";

@@ -5651,6 +5651,17 @@ func runSelfTest() -> Bool {
           number(translated?["x"]) == -350 && number(translated?["y"]) == 172 &&
           number(translated?["fromX"]) == -350 && number(translated?["fromY"]) == 172 &&
           number(translated?["toX"]) == -310 && number(translated?["toY"]) == 182)
+    func shown(_ id: Int, _ pid: Int, _ layer: Int, _ x: Int, _ y: Int, _ width: Int, _ height: Int, alpha: Double = 1) -> [String: Any] {
+        [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha,
+         kCGWindowBounds as String: ["X": x, "Y": y, "Width": width, "Height": height]]
+    }
+    let stack = [shown(1, 9, 25, 0, 0, 1000, 700), shown(2, 88, 101, 90, 100, 60, 90), shown(3, 88, 25, 500, 0, 30, 24), shown(4, 9, 3, 300, 200, 90, 90),
+                 shown(5, 88, 0, 120, 90, 300, 200), shown(6, 88, 0, 130, 120, 100, 50, alpha: 0), shown(7, 88, 0, 100, 80, 320, 200), shown(8, 9, 0, 0, 0, 500, 500)]
+    let around = WindowSurroundings(stack, 7, 88, others: [5], displays: [CGRect(x: 0, y: 0, width: 1000, height: 700)])
+    check("a window's menu belongs to it; its status item, a clear cover, and what can't be seen or lies under it do not",
+          around?.parts.map(\.id) == [2] && around?.above.map(cgWindowID) == [4, 5] && around?.at == CGRect(x: 100, y: 80, width: 320, height: 200))
+    check("a window that is not on the screen has no surroundings", WindowSurroundings(stack, 12, 88, others: [], displays: []) == nil
+        && WindowSurroundings(stack, 7, 9, others: [], displays: []) == nil)
     for field in ["pid", "id", "width", "height", "sheet"] {
         var changed = moved
         changed[field] = field == "sheet" ? "another" as Any : 42 as Any
@@ -8139,6 +8150,11 @@ func screenInfo() -> [String: Any] {
         entry["id"] = Int(id)
         entry["scale"] = screenScale(id)
         entry["main"] = CGDisplayIsMain(id) != 0
+        // Without the menu bar and the Dock.
+        let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
+        if let free = screen?.visibleFrame, let top = NSScreen.screens.first?.frame.maxY {
+            entry["work"] = rectDictionary(CGRect(x: free.minX, y: top - free.maxY, width: free.width, height: free.height))
+        }
         return entry
     }
     var info: [String: Any] = ["displays": displays, "front": NSNull()]
@@ -8196,6 +8212,9 @@ func screenPicture(_ message: [String: Any]) async -> [String: Any] {
     let width = Int(number(place["width"]) ?? 0)
     let height = Int(number(place["height"]) ?? 0)
     do {
+        if let windows = message["windows"] as? [NSNumber], !windows.isEmpty {
+            return try await screenWindowPicture(message, windows.map(\.uint32Value), place, path)
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let id = CGDirectDisplayID(number(place["id"]) ?? 0)
         guard let display = content.displays.first(where: { $0.displayID == id }), width > 0, height > 0 else {
@@ -8295,19 +8314,330 @@ let helperName: String = {
     return given.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty && $0.count <= 60 } ?? "OpenSky Helper"
 }()
 
-func screenInput(_ message: [String: Any]) throws {
+// MARK: - Foreground mode on one window
+
+/// The windows on the screen, the front one first.
+func windowStack() -> [[String: Any]] {
+    CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+}
+
+func cgOwnerPid(_ record: [String: Any]) -> pid_t {
+    (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+}
+
+func cgSeen(_ record: [String: Any]) -> Bool {
+    let alpha = (record[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+    guard alpha > 0.01, let box = cgBounds(record[kCGWindowBounds as String]) else { return false }
+    return box.width >= 4 && box.height >= 4
+}
+
+/// What stands over a window: what belongs to it (its app's menus, sheets, dialogs, popups) and everything else. `others` are the numbers of the app's
+/// further ordinary windows, `displays` the frames of the displays.
+struct WindowSurroundings {
+    var at: CGRect
+    var layer: Int
+    var parts: [(id: CGWindowID, box: CGRect)] = []
+    var above: [[String: Any]] = []
+
+    init?(_ stack: [[String: Any]], _ id: CGWindowID, _ pid: pid_t, others: Set<CGWindowID>, displays: [CGRect]) {
+        guard let place = stack.firstIndex(where: { cgWindowID($0) == id && cgOwnerPid($0) == pid }),
+              let box = cgBounds(stack[place][kCGWindowBounds as String]) else { return nil }
+        at = box
+        layer = cgLayer(stack[place]) ?? 0
+        for record in stack[..<place] where cgSeen(record) {
+            guard let own = cgBounds(record[kCGWindowBounds as String]) else { continue }
+            let height = cgLayer(record) ?? 0
+            // Something clear over the whole display, as some helpers keep it, is neither. (A press asks what takes it at its place.)
+            if height > layer, displays.contains(where: { own.contains($0) }) { continue }
+            if cgOwnerPid(record) != pid { above.append(record); continue }
+            // 25: the app's own item in the menu bar.
+            if height == 25 { continue }
+            if others.contains(cgWindowID(record)) { above.append(record) } else { parts.append((cgWindowID(record), own)) }
+        }
+    }
+}
+
+func displayFrames() -> [CGRect] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
+    return ids.prefix(Int(count)).map(CGDisplayBounds)
+}
+
+struct AppWindow {
+    var id: CGWindowID
+    var title: String
+    var state: String
+    var element: AXUIElement?
+    var ordinary: Bool
+}
+
+/// The windows of an app somebody would name: what accessibility lists, and what a program shows without telling accessibility.
+func appWindows(_ app: NSRunningApplication, _ stack: [[String: Any]]) -> [AppWindow] {
+    let pid = app.processIdentifier
+    let shown = Set(stack.map(cgWindowID))
+    var found: [AppWindow] = []
+    let hidden = appIsHidden(app)
+    for element in cfChildren(axCopy(elementApp(app), AX.windows)) where !isDesktopWindow(element) {
+        guard let id = axWindowID(element), !found.contains(where: { $0.id == id }) else { continue }
+        let state = minimizedFlag(element) ? "minimized" : hidden ? "hidden" : !shown.contains(id) || windowIsParked(element) ? "elsewhere" : "open"
+        let subrole = axString(element, "AXSubrole")
+        found.append(AppWindow(id: id, title: axString(element, AX.title), state: state, element: element,
+            ordinary: subrole == "AXStandardWindow" && boolAttr(element, "AXModal") != true))
+    }
+    let known = found
+    func add(_ record: [String: Any], _ state: String) {
+        guard cgOwnerPid(record) == pid, cgSeen(record), let box = cgBounds(record[kCGWindowBounds as String]), box.width >= 100, box.height >= 60,
+              !found.contains(where: { $0.id == cgWindowID(record) }) else { return }
+        found.append(AppWindow(id: cgWindowID(record), title: cgWindowTitle(record), state: state, element: nil, ordinary: false))
+    }
+    // One accessibility doesn't know, beside those it does, is a popup of theirs.
+    if known.isEmpty { for record in stack { add(record, "open") } }
+    if found.isEmpty { for record in cgWindowList() where cgLayer(record) == 0 && !cgWindowTitle(record).isEmpty { add(record, hidden ? "hidden" : "elsewhere") } }
+    let order = Dictionary(stack.enumerated().map { (cgWindowID($1), $0) }, uniquingKeysWith: { first, _ in first })
+    let named = found.filter { $0.ordinary || known.isEmpty || known.allSatisfy { !$0.ordinary } }
+    return (named.isEmpty ? found : named).sorted { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }
+}
+
+func appOfPid(_ message: [String: Any]) -> NSRunningApplication? {
+    guard let pid = whole(message["pid"]), let app = NSRunningApplication(processIdentifier: pid_t(pid)), !app.isTerminated else { return nil }
+    return app
+}
+
+/// Where a window is, what of its app belongs to it, and what lies over it. With `front` it is brought there first.
+func screenWindow(_ message: [String: Any]) throws -> [String: Any] {
+    guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
+    let query = text(message["query"]) ?? ""
+    guard let app = appOfPid(message) ?? (message["pid"] == nil ? firstRunning(where: { match($0, query) }) : nil) else {
+        return ["app": NSNull(), "windows": [], "now": NSNull()]
+    }
+    let id = CGWindowID(whole(message["window"]) ?? 0)
+    if message["front"] as? Bool == true { try bringWindowForward(app, id) }
+    let stack = windowStack()
+    let windows = appWindows(app, stack)
+    let main = focusedWindow(elementApp(app)).flatMap(axWindowID)
+    var said: [String: Any] = ["app": publicApp(app), "now": NSNull(), "windows": windows.map { one -> [String: Any] in
+        ["id": Int(one.id), "title": one.title, "state": one.state, "main": one.id == main]
+    }]
+    let own = windows.first { $0.id == id }
+    guard id != 0, own == nil || own?.state == "open" else { return said }
+    let others = Set(windows.filter { $0.ordinary && $0.id != id }.map(\.id))
+    guard let around = WindowSurroundings(stack, id, app.processIdentifier, others: others, displays: displayFrames()) else { return said }
+    let signs = pill.numbers, arrows = pointers.numbers
+    var above = around.above.compactMap { record -> [String: Any]? in
+        let number = Int(cgWindowID(record))
+        if arrows.contains(number) { return nil }
+        let sign = signs.contains(number)
+        let owner = NSRunningApplication(processIdentifier: cgOwnerPid(record))
+        let prompt = systemPromptBundles.contains(owner?.bundleIdentifier ?? "")
+        if !sign && !prompt && (isIgnoredCover(record, around.at) || cgOwnerName(record) == "Window Server") { return nil }
+        var one = rectDictionary(cgBounds(record[kCGWindowBounds as String]) ?? .zero)
+        one["id"] = number
+        one["app"] = owner.map(publicApp) ?? ["id": cgOwnerName(record), "displayName": cgOwnerName(record)]
+        one["stays"] = (cgLayer(record) ?? 0) > around.layer
+        one["sign"] = sign
+        one["prompt"] = prompt
+        return one
+    }
+    if systemPromptShows() && !above.contains(where: { $0["prompt"] as? Bool == true }) {
+        above.append(["id": 0, "x": 0, "y": 0, "width": 0, "height": 0, "stays": false, "sign": false, "prompt": true])
+    }
+    func settable(_ attribute: String) -> Bool {
+        var can = DarwinBoolean(false)
+        guard let element = own?.element else { return false }
+        return AXUIElementIsAttributeSettable(element, attribute as CFString, &can) == .success && can.boolValue
+    }
+    var now = rectDictionary(around.at)
+    now["id"] = Int(id)
+    now["title"] = own?.title ?? ""
+    now["front"] = appIsFrontmost(app)
+    now["fullScreen"] = own?.element.map { boolAttr($0, "AXFullScreen") == true } ?? false
+    now["movable"] = settable(AX.position)
+    now["resizable"] = settable(AX.size)
+    now["parts"] = around.parts.map { part -> [String: Any] in
+        var one = rectDictionary(part.box)
+        one["id"] = Int(part.id)
+        return one
+    }
+    now["above"] = above
+    said["now"] = now
+    return said
+}
+
+func bringWindowForward(_ app: NSRunningApplication, _ id: CGWindowID) throws {
+    if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    // An attached act a moment ago may still hold another app in front.
+    actBehind = nil
+    if appIsHidden(app) { _ = app.unhide() }
+    let windows = appWindows(app, windowStack())
+    let element = windows.first { $0.id == id }?.element
+    let named = Set(windows.filter { $0.ordinary || $0.id == id }.map(\.id))
+    func raise() {
+        guard let element else { return }
+        raiseMinimized(element)
+        _ = AXUIElementSetAttributeValue(element, "AXMain" as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(element, "AXRaise" as CFString)
+    }
+    raise()
+    reactivatePrevious(app)
+    let deadline = Date().addingTimeInterval(2.5)
+    var again = Date().addingTimeInterval(0.4)
+    while Date() < deadline {
+        pump(0.03)
+        if stoppedActs.now { try fail("stopped", "The call was stopped.") }
+        let stack = windowStack()
+        // The app's windows come forward together; this one has to be the first of them, below a dialog of its own.
+        if appIsFrontmost(app) && stack.first(where: { named.contains(cgWindowID($0)) }).map(cgWindowID) == id { break }
+        if Date() > again { raise(); reactivatePrevious(app); again = Date().addingTimeInterval(0.6) }
+    }
+    if !appIsFrontmost(app) { try fail("not_in_front", "\(app.localizedName ?? "The app") did not come to the front. Nothing was done.") }
+}
+
+/// Puts a window at a place, and says where it is once it stays there: an app or macOS may have a word in it.
+func placeScreenWindow(_ message: [String: Any]) throws -> [String: Any] {
+    let back = message["back"] as? Bool == true
+    if !back && personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
+    let id = CGWindowID(whole(message["window"]) ?? 0)
+    guard let app = appOfPid(message), let element = appWindows(app, windowStack()).first(where: { $0.id == id })?.element,
+          let x = number(message["x"]), let y = number(message["y"]), let width = number(message["width"]), let height = number(message["height"]),
+          let before = axFrame(element) else { try fail("window_changed", changedWindowMessage) }
+    let to = CGRect(x: x, y: y, width: width, height: height)
+    // macOS keeps a window on its display at each step: smaller before it moves, larger after.
+    if abs(before.width - width) > 0.5 || abs(before.height - height) > 0.5 { setWindowFrame(element, CGRect(origin: before.origin, size: to.size)) }
+    setWindowFrame(element, to)
+    let deadline = Date().addingTimeInterval(1)
+    var last = CGRect.null
+    var still = 0
+    while Date() < deadline && still < 3 {
+        pump(0.03)
+        guard let now = cgWindowRecord(id).flatMap({ cgBounds($0[kCGWindowBounds as String]) }) else { break }
+        still = now == last ? still + 1 : 0
+        last = now
+    }
+    if last.isNull { try fail("window_changed", changedWindowMessage) }
+    return rectDictionary(last)
+}
+
+/// Whose window takes a press at this point, and whether it is this window or something of it.
+func windowHit(_ point: CGPoint, _ id: CGWindowID, _ pid: pid_t) -> (app: NSRunningApplication?, part: Bool) {
+    let stack = windowStack()
+    let app = NSRunningApplication(processIdentifier: pid)
+    let others = Set((app.map { appWindows($0, stack) } ?? []).filter { $0.ordinary && $0.id != id }.map(\.id))
+    guard let around = WindowSurroundings(stack, id, pid, others: others, displays: []) else { return (nil, false) }
+    let ours = Set((pill.numbers + pointers.numbers).map { CGWindowID($0) })
+    let here = stack.filter { record in
+        !ours.contains(cgWindowID(record)) && cgSeen(record) && cgOwnerName(record) != "Window Server"
+            && cgBounds(record[kCGWindowBounds as String])?.contains(point) == true
+    }
+    let mine = Set(around.parts.map(\.id) + [id])
+    let own = here.first { cgOwnerPid($0) == pid }
+    let isPart = own.map { mine.contains(cgWindowID($0)) } ?? false
+    // Accessibility knows what lets a press through. It is believed over the order of the windows where it names one that has a window here.
+    var hit: AXUIElement?
+    if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success, let hit {
+        let taker = elementPid(hit)
+        if taker == pid { return (app, isPart) }
+        if taker != getpid(), let over = here.first(where: { cgOwnerPid($0) == taker }) {
+            let depth = { (one: [String: Any]) in stack.firstIndex { cgWindowID($0) == cgWindowID(one) } ?? .max }
+            if own == nil || depth(over) < depth(own!) { return (NSRunningApplication(processIdentifier: taker), false) }
+        }
+    }
+    guard let top = here.first(where: { cgOwnerPid($0) == pid || !isIgnoredCover($0, around.at) }) else { return (nil, false) }
+    if cgOwnerPid(top) != pid { return (NSRunningApplication(processIdentifier: cgOwnerPid(top)), false) }
+    return (app, isPart)
+}
+
+/// The message with its places where the window is now, once nothing else takes a press there and the window has the keys for typing.
+func aimedAtWindow(_ message: [String: Any], onKeys: Bool) throws -> [String: Any] {
+    guard let window = message["inWindow"] as? [String: Any] else { return message }
+    let id = CGWindowID(whole(window["id"]) ?? 0), pid = pid_t(whole(window["pid"]) ?? 0)
+    guard let record = windowStack().first(where: { cgWindowID($0) == id && cgOwnerPid($0) == pid }), let box = cgBounds(record[kCGWindowBounds as String]),
+          let x = number(window["x"]), let y = number(window["y"]), number(window["width"]) == Double(Int(box.width)), number(window["height"]) == Double(Int(box.height)) else {
+        try fail("window_changed", changedWindowMessage)
+    }
+    var aimed = message
+    if onKeys {
+        guard let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier == pid else {
+            try fail("front_changed", "Another app is in front now. Nothing was done. Attach the window again to bring it to the front.")
+        }
+        // A program that tells accessibility nothing has its front window for it.
+        let stack = windowStack()
+        let others = Set(appWindows(front, stack).filter { $0.ordinary && $0.id != id }.map(\.id))
+        let focused = attachedWindow(elementApp(front)).flatMap(axWindowID)
+        if let focused, focused != id, others.contains(focused) {
+            try fail("front_changed", "Another window of this app has the keyboard now. Nothing was done. Attach the window again to bring it to the front.")
+        }
+        return aimed
+    }
+    let moved = CGPoint(x: Double(Int(box.minX)) - x, y: Double(Int(box.minY)) - y)
+    var places: [CGPoint] = []
+    for (across, down) in [("x", "y"), ("toX", "toY")] {
+        guard let left = number(message[across]), let top = number(message[down]) else { continue }
+        aimed[across] = left + moved.x
+        aimed[down] = top + moved.y
+        places.append(CGPoint(x: left + moved.x, y: top + moved.y))
+    }
+    pill.standClear(of: places)
+    for place in places {
+        let there = windowHit(place, id, pid)
+        if !there.part {
+            try fail("front_changed", "\(there.app?.localizedName ?? "Something else") covers that place now. Nothing was done. Look again.")
+        }
+    }
+    return aimed
+}
+
+/// The window alone, wherever it is and whatever covers it; with menus and dialogs of its app, the part of the display they take up together.
+@MainActor
+func screenWindowPicture(_ message: [String: Any], _ numbers: [CGWindowID], _ place: [String: Any], _ path: String) async throws -> [String: Any] {
+    let expected = message["window"] as? [String: Any] ?? [:]
+    let together = numbers.count > 1
+    func unchanged() -> Bool {
+        guard let box = windowStack().first(where: { cgWindowID($0) == numbers[0] }).flatMap({ cgBounds($0[kCGWindowBounds as String]) }).map(rectDictionary) else { return false }
+        return (together ? ["x", "y", "width", "height"] : ["width", "height"]).allSatisfy { number(box[$0]) == number(expected[$0]) }
+    }
+    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    let windows = numbers.compactMap { number in content.windows.first { $0.windowID == number } }
+    guard windows.count == numbers.count, unchanged() else { return ["changed": true] }
+    let config = SCStreamConfiguration()
+    configureScreenPicture(config, place)
+    config.ignoreShadowsSingleWindow = true
+    config.ignoreShadowsDisplay = true
+    config.captureResolution = .best
+    if #available(macOS 14.2, *) { config.includeChildWindows = false }
+    let filter: SCContentFilter
+    if together {
+        let id = CGDirectDisplayID(number(place["id"]) ?? 0)
+        guard let display = content.displays.first(where: { $0.displayID == id }), screenStillThere(place) else { return ["changed": true] }
+        filter = SCContentFilter(display: display, including: windows)
+    } else {
+        config.sourceRect = .zero
+        filter = SCContentFilter(desktopIndependentWindow: windows[0])
+    }
+    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    guard unchanged() else { return ["changed": true] }
+    guard let data = jpegEncoded(image) else { return ["error": "Could not encode the picture of the window."] }
+    try data.write(to: URL(fileURLWithPath: path))
+    return ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg", "area": true]
+}
+
+func screenInput(_ request: [String: Any]) throws {
+    var message = request
     if let display = message["display"] as? [String: Any], !screenStillThere(display) {
         try fail("display_changed", "Display changed. Look at the screen again.")
     }
     guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
     let kind = text(message["kind"]) ?? ""
-    let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
     let onKeys = kind == "typeText" || kind == "pressKey"
     if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
     if onKeys && systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; nothing was typed.") }
-    if !onKeys { pill.standClear(of: kind == "drag" ? [point, CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)] : [point]) }
+    if !onKeys && message["inWindow"] == nil { pill.standClear(of: kind == "drag" ? [CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0), CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)] : [CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)]) }
+    // In an attached window the places are the window's, wherever it is by now.
+    message = try aimedAtWindow(message, onKeys: onKeys)
+    let inWindow = (message["inWindow"] as? [String: Any]).flatMap { whole($0["pid"]) }.flatMap { NSRunningApplication(processIdentifier: pid_t($0)) }
+    let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
     // The answer was given for the app that was there a moment ago.
-    let there = onKeys ? NSWorkspace.shared.frontmostApplication : appAt(point)
+    let there = onKeys ? NSWorkspace.shared.frontmostApplication : inWindow ?? appAt(point)
     if let expected = text(message["expect"]), there.map(appIdentifier) != expected {
         try fail("front_changed", "Another app is there now. Nothing was done; look at the screen again.")
     }
@@ -8654,7 +8984,15 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "screen_app_at":
         let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
         pill.standClear(of: [point])
+        if let window = message["inWindow"] as? [String: Any] {
+            let there = windowHit(point, CGWindowID(whole(window["id"]) ?? 0), pid_t(whole(window["pid"]) ?? 0))
+            return ["app": there.app.map(publicApp) ?? NSNull(), "part": there.part]
+        }
         return ["app": appAt(point).map(publicApp) ?? NSNull()]
+    case "screen_window":
+        return try screenWindow(message)
+    case "screen_window_place":
+        return try placeScreenWindow(message)
     case "screen_picture":
         return await screenPicture(message)
     case "screen_input":

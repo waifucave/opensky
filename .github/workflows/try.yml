@@ -1,14 +1,14 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/cx-opensky"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/cx-opensky", "lane/screen-one-window"]
 
 permissions:
   contents: read
 
 jobs:
   locked:
-    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/cx-opensky'
+    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/cx-opensky' || github.ref_name == 'lane/screen-one-window'
     name: Locked apps on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
@@ -33,6 +33,8 @@ jobs:
     uses: ./.github/workflows/macos-driver.yml
   desktop:
     uses: ./.github/workflows/desktop.yml
+  window:
+    uses: ./.github/workflows/window.yml
   bun:
     uses: ./.github/workflows/bun.yml
   playwright:
@@ -71,7 +73,7 @@ jobs:
           baseline=e216933351b199988f468012f679ac162cea6ef5
           case "$GITHUB_REF_NAME" in
             lane/cx-opensky) baseline=7bf57265813b33028ed7a3392c01974d615aed5a ;;
-            lane/step-one-mends|lane/step-one-whole|lane/while-locked|lane/pill-and-locked|lane/windows-first-start|lane/plain-answers|lane/cx-sky|lane/cx-sky-fast) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
+            lane/step-one-mends|lane/step-one-whole|lane/while-locked|lane/pill-and-locked|lane/windows-first-start|lane/plain-answers|lane/cx-sky|lane/cx-sky-fast|lane/screen-one-window) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
           esac
           echo "Baseline $baseline"
           git archive "$baseline" src package.json | tar -x -C "$before"

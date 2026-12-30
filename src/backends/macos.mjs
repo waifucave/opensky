@@ -220,11 +220,20 @@ export function createMacosBackend(options = {}) {
     async screenInfo() {
       return client.request("screen_info");
     },
-    async screenAppAt({ x, y }) {
-      return (await client.request("screen_app_at", { x, y })).app || null;
+    async screenAppAt({ x, y, inWindow }) {
+      const said = await client.request("screen_app_at", { x, y, inWindow });
+      return inWindow ? (said.app || said.part ? { ...said.app, part: said.part === true } : null) : said.app || null;
     },
-    async screenPicture({ display, path: file, leaveOut = [] }) {
-      return unlocked("screen_picture", { display, path: file, ...(leaveOut.length ? { leaveOut } : {}) }, 20000);
+    /** Where an app's window is and what lies over it; `front`: it is brought there first. Without an `id`, the app's windows (../screen-window.mjs). */
+    async screenWindow({ app, id, front }) {
+      return (front ? unlocked : client.request.bind(client))("screen_window", { query: app.id, pid: app.pid, window: id, front });
+    },
+    // (Back to its place it goes at the end of the use, also where the Mac was locked meanwhile.)
+    async screenWindowPlace({ app, id, back, ...to }) {
+      return (back ? client.request.bind(client) : unlocked)("screen_window_place", { ...to, pid: app.pid, window: id, back });
+    },
+    async screenPicture({ display, path: file, leaveOut = [], windows, window }) {
+      return unlocked("screen_picture", { display, path: file, windows, window, ...(leaveOut.length ? { leaveOut } : {}) }, 20000);
     },
     async screenInput({ app, key, modifiers, ...act }) {
       const chord = key ?? modifiers;

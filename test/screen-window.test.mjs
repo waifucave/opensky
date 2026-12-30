@@ -308,10 +308,13 @@ test("one session has the screen, and a window is its own", () => using(async ({
 }));
 
 test("a host that hears of looks is told the app, the window's title and the place in its picture", () => using(async ({ ok, notices }) => {
-  await ok(`${ATTACH} await win.getScreenshot(); await win.click([160, 50])`);
   const told = () => notices.filter((one) => one.method === "notifications/opensky/look").map((one) => one.params._meta[ACCESS_META]);
+  const heard = async (count) => { for (let turn = 0; turn < 100 && told().length < count; turn += 1) await new Promise((resolve) => setTimeout(resolve, 50)); };
+  await ok(`${ATTACH} await win.getScreenshot()`);
+  await heard(1);
   // (One a second at most: the click is told in the next one.)
-  for (let turn = 0; turn < 40 && told().length < 2; turn += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  await ok("await win.click([160, 50])");
+  await heard(2);
   const [first, second] = told();
   assert.deepEqual([first.app, first.title, first.display, typeof first.image], ["Notes", "Level 3", undefined, "string"]);
   assert.deepEqual([second.app, second.pointer], ["Notes", { x: 0.5, y: 0.25 }]);

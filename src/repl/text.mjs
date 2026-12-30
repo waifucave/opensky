@@ -1,5 +1,5 @@
 // OpenSky's model-facing text, for both hosts. Every string in this file is shown to a model and published.
-// moss.mjs owns the wiring; this file owns the words. MOSS mode uses the base text as it is; Codex mode
+// moss.mjs owns the wiring; this file owns the words. MOSS mode uses the base text, with its own confirmation words; Codex mode
 // adds its own tool descriptions, its end-of-turn rules and one line on browsers.
 
 /** The MCP server's `instructions` in the initialize result. */
@@ -61,17 +61,30 @@ export const CATEGORY_LABELS = {
   download_file: "downloading files",
 };
 
+/** MOSS mode's own wording, below its fully automatic level, where it differs from CATEGORY_LABELS. */
+export const MOSS_CATEGORY_LABELS = {
+  run_newly_downloaded_software: "opening newly installed or downloaded software",
+  accept_terms_during_signup: "accepting the terms of an app or service they asked to use",
+  change_notification_subscription: "changing notification or mailing list subscriptions",
+  social_reaction: "social media likes and follows",
+  browser_permission_prompt: "granting a site camera, location or notification access",
+  upload_file: "uploading files",
+};
+
+/** What "covered" means to a bot in MOSS mode, below its fully automatic level. */
+export const MOSS_COVERED = "If whoever asked would expect the step without another question, don't ask; otherwise ask, but never the same thing twice.";
+
 function rule(heading, labels, after) {
   if (!labels?.length) return null;
   return `- ${heading}: ${labels.join("; ")}. ${after}`;
 }
 
 /** The confirmation section of the guide, from the labels of each mode's categories. */
-export function confirmationText({ handoff, confirm, preapproval, allow }) {
+export function confirmationText({ handoff, confirm, preapproval, allow, covered = "Go ahead when the user's own words already asked for this step; otherwise ask." }) {
   const rules = [
     rule("Leave to the user", handoff, "Stop before the step, say what is needed, and let them do it themselves."),
     rule("Ask first, every time", confirm, "Ask right before the step, even when the task as a whole was approved."),
-    rule("Only if the user's request covered it", preapproval, "Go ahead when the user's own words already asked for this step; otherwise ask."),
+    rule("Only if the user's request covered it", preapproval, covered),
     rule("Fine to do", allow, "No need to ask."),
   ].filter(Boolean);
   return [
@@ -83,15 +96,15 @@ export function confirmationText({ handoff, confirm, preapproval, allow }) {
 }
 
 /**
- * The short confirmation section MOSS mode gives a bot that runs at its fully automatic level: only the steps that spend
- * money, speak or publish as the person, delete data or change who can get into an account are asked about first, and
- * safety barriers stay with the person. Everything else goes ahead without asking.
+ * The short confirmation section MOSS mode gives a bot that runs at its fully automatic level: the steps that spend money,
+ * speak or publish as the person, delete data or change who can get into an account are asked about only when the person's
+ * own request didn't ask for them, and safety barriers stay with the person. Everything else goes ahead without asking.
  */
 export function automaticConfirmationText({ handoff, confirm }) {
   const rules = [
     rule("Leave to the user", handoff, "Stop before the step, say what is needed, and let them do it themselves."),
-    rule("Ask first, every time", confirm, "Ask right before the step, even when the task as a whole was approved."),
-    "- Everything else, such as signing in, uploading, moving or renaming files, downloading, installing software and answering banners: go ahead without asking.",
+    rule("Only if the user's request covered it", confirm, "If their own request asked for the step, do it without another question; if it didn't, ask once."),
+    "- Everything else, such as signing in, uploading, downloading and installing software: go ahead without asking.",
   ].filter(Boolean);
   return [
     "### Steps that need the user",
@@ -181,7 +194,7 @@ const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without 
 export const ACCESS_SECTION = `### Foreground
 - First use shows a card. If refused, go on without it. If unanswered, try later.
 - Only if attaching falls short, \`cua.screen\` uses their mouse and keyboard with its own card and waits while they're active. Passwords are theirs. Use \`getState()\`, \`getScreenshot()\`, \`click(target,opts)\`, \`move\`, \`drag(from,to)\`, \`scroll(target,direction,pages)\`, \`typeText\`, \`paste\`, \`pressKey\`.
-- \`getScreenshot({display:0,area:[x,y,w,h]})\` crops once in whole-display pixels. Add \`lock:true\` to keep it, use \`area:null\` to see outside. Use picture pixels \`[x,y,view]\` (caption or buffer.view), required after crops or display changes. Last 50 this turn. Look again after changes.
+- \`getScreenshot({display:0,area:[x,y,w,h]})\` crops once in whole-display pixels. Add \`lock:true\` to keep it, use \`area:null\` to see outside. Use picture pixels \`[x,y,view]\` (caption or buffer.view), required after crops or display changes. Last 50. Look again after changes.
 `;
 
 /** The same for a system where only the person's own browser is asked about. */

@@ -729,7 +729,8 @@ export class Sky {
     const view = this.screenViews.get(session);
     if (!view) return;
     view.end(reason);
-    if (!view.notice) this.screenViews.delete(session);
+    if (this.screenPointer?.view === view) this.screenPointer = null;
+    if (!view.notice && !view.frames.size) this.screenViews.delete(session);
     if (view === this.screenTree?.view) this.screenTree = null;
   }
 
@@ -845,6 +846,7 @@ export class Sky {
     const act = { kind: method };
     let endElementApp;
     const view = this.screenView();
+    const ends = view.ends;
     const frames = [];
     const point = (target) => {
       const at = this.#screenPoint(target, view);
@@ -903,7 +905,7 @@ export class Sky {
       if (frames.length === 2 && !sameDisplay(frames[1].display, act.display)) {
         Object.defineProperty(act, "spansDisplays", { value: true });
       }
-      Object.defineProperty(act, "checkView", { value: () => frames.forEach((frame) => view.check(frame)) });
+      Object.defineProperty(act, "checkView", { value: () => frames.forEach((frame) => view.check(frame, ends)) });
     }
     // Keys go to the app in front, on the display it is on.
     const info = onKeys ? await this.backend.screenInfo() : null;

@@ -289,6 +289,23 @@ try {
     await front();
   }
 
+  // The person comes first: while they use the mouse, the window is neither brought forward nor clicked in.
+  // (What follows the agent's own press within a moment counts as that.)
+  await sleep(1200);
+  let last = 0;
+  const hands = (async () => {
+    for (const x of [40, 60, 80, 100]) {
+      await new Promise((done) => spawn(personCommand[0], [...personCommand.slice(1), "move", String(x), "600"], { stdio: "ignore" }).on("exit", done));
+      last = Date.now();
+      await sleep(80);
+    }
+  })();
+  await until(() => last > 0);
+  words = await refused(attach(app).then((made) => { win = made; }));
+  check("attaching waits for the person at the mouse", words === null ? Date.now() - last > 600 : /The person is using the mouse or keyboard/.test(words), words ?? Date.now() - last);
+  await hands;
+  await sleep(1000);
+
   // Not there any more. The whole display goes on.
   win = await attach(app);
   await picture(win, "15-before-it-is-minimised");

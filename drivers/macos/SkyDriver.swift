@@ -8129,7 +8129,11 @@ func rectDictionary(_ rect: CGRect) -> [String: Any] {
 }
 
 func screenScale(_ id: CGDirectDisplayID) -> Double {
-    guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return 1 }
+    guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else {
+        // Some displays that a program makes name no mode. AppKit still knows what is drawn for them.
+        let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
+        return Double(screen?.backingScaleFactor ?? 1)
+    }
     return Double(mode.pixelWidth) / Double(mode.width)
 }
 

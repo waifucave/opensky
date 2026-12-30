@@ -20,6 +20,7 @@ let settings = type("CGVirtualDisplaySettings").init()
 settings.setValue(1, forKey: "hiDPI")
 settings.setValue([mode(2560, 1600), mode(1280, 800)], forKey: "modes")
 _ = display.perform(NSSelectorFromString("applySettings:"), with: settings)
+_ = NSApplication.shared // It keeps the list of screens up to date.
 let id = (display.value(forKey: "displayID") as! NSNumber).uint32Value
 var last = ""
 var tries = 0
@@ -33,8 +34,10 @@ func sharpen() {
 }
 Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
     let frame = CGDisplayBounds(id), mode = CGDisplayCopyDisplayMode(id)
-    if let mode, mode.pixelWidth != 2 * mode.width, tries < 30 { sharpen() }
-    let now = "{\"id\":\(id),\"x\":\(Int(frame.minX)),\"y\":\(Int(frame.minY)),\"width\":\(Int(frame.width)),\"height\":\(Int(frame.height)),\"scale\":\(Double(mode?.pixelWidth ?? 0) / Double(max(mode?.width ?? 1, 1)))}"
+    let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
+    let scale = mode.map { Double($0.pixelWidth) / Double(max($0.width, 1)) } ?? Double(screen?.backingScaleFactor ?? 0)
+    if scale != 2, tries < 30 { sharpen() }
+    let now = "{\"id\":\(id),\"x\":\(Int(frame.minX)),\"y\":\(Int(frame.minY)),\"width\":\(Int(frame.width)),\"height\":\(Int(frame.height)),\"scale\":\(scale),\"mode\":\(mode != nil)}"
     if now != last { last = now; print(now) }
 }
 DispatchQueue.global().async { while readLine() != nil {}; exit(0) }

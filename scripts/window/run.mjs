@@ -263,6 +263,7 @@ try {
     sharp = start(file("display"), []);
     const there = await until(() => sharp.said("id")?.scale === 2 && sharp.said("id"), 10000) || sharp.said("id");
     await sleep(2000);
+    console.log(`window: the display's own words ${JSON.stringify(sharp.rows)}`);
     const at = (await sky.backend.screenInfo()).displays.find((one) => one.id === there?.id);
     if (at) {
       console.log(`window: the second display ${JSON.stringify(at)}`);

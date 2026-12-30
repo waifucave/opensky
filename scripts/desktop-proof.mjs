@@ -402,14 +402,14 @@ function windowChange(before, after) {
 }
 
 /** An act an attached app takes in no way without the person's mouse: refused before anything is done, and the other way is named. */
-const refusal = (what, code) => [`${what}: refused, and cua.screen is named`, "read", async (label) => {
+const refusal = (what, code) => [`${what}: refused, and cua.screen.attach is named`, "read", async (label) => {
   // A page can still be settling from the row before.
   let had = "";
   for (let n = 0; n < 10; n += 1) { const now = (await js("nodeRepl.write(await list());")).text; if (now === had) break; had = now; await pause(500); }
   const document = !windows && !mac && label === "Chrome" && what === "a drag in a page" ? chromePage(latestTree) : null;
   let said = "";
   try { await js(code); } catch (error) { said = error.message; }
-  must(/doesn't take .* in the background\. Nothing was done\. `cua\.screen` is the other way/.test(said), `it said: ${said || "nothing"}`);
+  must(/doesn't take .* in the background\. Nothing was done\. `cua\.screen\.attach\(name\)` is the other way/.test(said), `it said: ${said || "nothing"}`);
   const now = (await js("nodeRepl.write(await list());")).text;
   if (document) {
     const after = chromePage(latestTree);

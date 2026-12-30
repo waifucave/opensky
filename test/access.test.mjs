@@ -1257,6 +1257,19 @@ test("an earlier whole picture still reaches the menu bar through two crops and 
   assert.equal(mcp.events("screen").length, 5);
 }));
 
+test("a numbered picture counts on after an end of screen use, until its display changes", () => using({ person: () => "always" }, async (mcp) => {
+  const area = await screenPicture(mcp, "{area:[200,150,300,180]}");
+  const click = () => mcp.js("await cua.screen.click([40,8," + area.id + "])");
+  mcp.send({ jsonrpc: "2.0", method: "notifications/opensky/screen-ended", params: { _meta: { "moss/session": "s1" } } });
+  const bare = await mcp.js("await cua.screen.click([40,8])");
+  assert.match(bare.text, /Look at the screen first/);
+  assert.equal((await click()).error, false);
+  assert.deepEqual(mcp.events("screen").map((e) => [e.x, e.y]), [[240,158]]);
+  mcp.backend.screen.displays[0].width += 1;
+  assert.match((await click()).text, /Unknown or changed view|Display changed/);
+  assert.equal(mcp.events("screen").length, 1);
+}));
+
 test("the last fifty picture maps are session-local and a changed old display leaves the current one alone", () => using({ person: () => "always" }, async (mcp) => {
   mcp.backend.screen.displays = [{id:1, x:0, y:0, width:64, height:48, main:true}, {id:2, x:-80, y:0, width:80, height:60}];
   const oldest = await screenPicture(mcp);

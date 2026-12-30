@@ -39,6 +39,8 @@ export class ScreenView {
   revision = 0;
   /** How often its use of the screen was ended. */
   ends = 0;
+  /** Pictures up to this number are from an earlier use of the screen. */
+  since = 0;
 
   clear(reason) {
     if (this.lock) this.notice = "Area unlocked (" + reason + "). ";
@@ -48,10 +50,13 @@ export class ScreenView {
     this.revision++;
   }
 
+  // An end of use (MOSS sends one with every turn's end) drops the lock and the current picture. The pictures
+  // keep their numbers: a display that stayed as it was still maps them. Any other end forgets them.
   end(reason) {
     this.ends++;
     this.clear(reason);
-    this.frames.clear();
+    if (reason === "screen use ended") this.since = serial;
+    else this.frames.clear();
     this.numbered = false;
   }
 
@@ -75,7 +80,7 @@ export class ScreenView {
 
   // A runtime reset clears the current frame but keeps the pictures still in use.
   changedDisplay(display) {
-    return [...this.frames.values()].some((frame) => !sameDisplay(frame.display, display));
+    return [...this.frames.values()].some((frame) => frame.id > this.since && !sameDisplay(frame.display, display));
   }
 
   checkLayout(displays) {
@@ -83,7 +88,7 @@ export class ScreenView {
     for (const [id, frame] of this.frames) {
       if (!present(frame)) {
         this.frames.delete(id);
-        this.numbered = true;
+        if (id > this.since) this.numbered = true;
       }
     }
     if (this.frame && !sameDisplay(this.frame.display, displays[this.frame.index])) this.clear("display changed");
@@ -157,7 +162,8 @@ export class ScreenView {
     };
   }
 
-  check(frame) {
+  check(frame, ends = this.ends) {
+    if (ends !== this.ends) throw stale();
     if (frame.id ? this.frames.get(frame.id) !== frame : this.frame !== frame) throw stale();
   }
 }

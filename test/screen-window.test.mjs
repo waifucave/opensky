@@ -177,6 +177,16 @@ test("full screen, a fixed window, and one with a least size stay, the reply say
   }, { windows: [{ ...SMALL, x: 580, y: 420 }, { ...GAME, x: 0, y: 0, width: 800, height: 600, ...more }] });
 });
 
+test("one that leaves full screen is moved then", () => using(async ({ ok, at, place, acts }) => {
+  await ok(`${ATTACH} await win.getScreenshot()`);
+  Object.assign(at(7), { ...GAME, fullScreen: false });
+  await ok("const shot = await win.getScreenshot(); await win.click([300, 190, shot.view])");
+  assert.equal(overlap({ x: place()[0], y: place()[1], width: 320, height: 200 }, SMALL), null);
+  assert.equal(acts().length, 1);
+  await ok("await win.detach()");
+  assert.deepEqual(place(), [100, 80, 320, 200]);
+}, { windows: [SMALL, { ...GAME, x: 0, y: 0, width: 800, height: 600, fullScreen: true }] }));
+
 test("the host's small window steps aside for a click where the window itself can't", () => using(async ({ ok, acts, asked }) => {
   await ok(`${ATTACH} await win.getScreenshot(); await win.click([600, 450])`);
   assert.deepEqual(last(asked.filter((one) => one.kind === "aside")).points, [[600, 450]]);

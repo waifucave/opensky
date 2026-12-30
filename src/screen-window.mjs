@@ -86,8 +86,9 @@ export class AttachedWindow {
   /** Where it was before it was moved out of the way, and where that put it. */
   home = null;
   placed = null;
-  /** The person moved it, or the app won't have it moved: it stays where it is. */
+  /** The person moved it: it stays where it is. */
   stays = false;
+  refused = null;
   signSeen = false;
   attaching = false;
   notice = "";
@@ -128,14 +129,13 @@ export class AttachedWindow {
     const off = !inside(now, display);
     if ((now.above ?? []).some((one) => one.sign)) this.signSeen = true;
     if (!covered.length && !signs.length && !off) return now;
-    if (now.fullScreen || !now.movable) {
-      this.stays = covered.length > 0 || off;
-      return now;
-    }
+    if (now.fullScreen || !now.movable) return now;
     const signsNow = (now.above ?? []).filter((one) => one.sign);
     const to = freePlace(now, work, [...over, ...signsNow])
       ?? (covered.length || off ? freePlace(now, work, over, smaller && now.resizable) : null);
-    if (!to) return now;
+    // What the app didn't take once isn't tried again.
+    const wanted = to && JSON.stringify(to);
+    if (!to || wanted === this.refused) return now;
     const from = boxOf(now);
     const place = (box) => this.sky.backend.screenWindowPlace({ app: this.app, id: this.id, ...box });
     let put;
@@ -150,7 +150,7 @@ export class AttachedWindow {
     // An app that keeps its size or its place may end up no better than before.
     if (sameBox(put, from) || over.some((one) => overlap(one, put))) {
       if (!sameBox(put, from)) await place({ ...from, back: true });
-      this.stays = true;
+      this.refused = wanted;
       return this.now();
     }
     this.home ??= from;

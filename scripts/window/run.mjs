@@ -265,6 +265,11 @@ try {
     await sleep(2000);
     console.log(`window: the display's own words ${JSON.stringify(sharp.rows)}`);
     const at = (await sky.backend.screenInfo()).displays.find((one) => one.id === there?.id);
+    if (at?.scale !== 2) {
+      const fresh = createMacosBackend({ binary: process.env.OPENSKY_DRIVER });
+      console.log(`window: a helper started now says ${JSON.stringify((await fresh.screenInfo()).displays)}`);
+      await fresh.close();
+    }
     if (at) {
       console.log(`window: the second display ${JSON.stringify(at)}`);
       await stage.tell(`place ${at.x + 200} ${at.y + 160} 320 240`);

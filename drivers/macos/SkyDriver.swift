@@ -8145,7 +8145,29 @@ func screenStillThere(_ place: [String: Any]) -> Bool {
         && (number(place["scale"]) ?? 1) == screenScale(id)
 }
 
+/// A display that came after this helper started is known to AppKit, its scale to Quartz too, only once the window server's word about it was taken from the
+/// queue. This program's own loop doesn't do that (macOS 26 shows it), so what waits there is taken here, for a moment at most.
+func hearOfDisplays() {
+    guard Thread.isMainThread else { return }
+    let deadline = Date().addingTimeInterval(0.5)
+    func known() -> Bool {
+        let shown = Set(NSScreen.screens.compactMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value })
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
+        // (Of mirrored displays AppKit has one.)
+        return ids.prefix(Int(count)).allSatisfy { shown.contains($0) || CGDisplayMirrorsDisplay($0) != kCGNullDirectDisplay }
+    }
+    while !known() && Date() < deadline {
+        while let event = NSApplication.shared.nextEvent(matching: .any, until: Date().addingTimeInterval(0.02), inMode: .default, dequeue: true) {
+            NSApplication.shared.sendEvent(event)
+            if Date() > deadline { break }
+        }
+    }
+}
+
 func screenInfo() -> [String: Any] {
+    hearOfDisplays()
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var count: UInt32 = 0
     CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
@@ -9430,6 +9452,8 @@ func processCommandLine(_ line: String, _ generation: Int, _ receivedUptime: Dou
 }
 
 connectWindowServer()
+// Without somebody who asks for it, a program isn't told that the displays changed.
+CGDisplayRegisterReconfigurationCallback({ _, _, _ in }, nil)
 for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
     NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
         invalidateSpotlightCache()

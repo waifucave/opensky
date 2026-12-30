@@ -77,7 +77,8 @@ static class Stage {
           full = !full;
           if (full) { home = form.Bounds; form.FormBorderStyle = FormBorderStyle.None; form.Bounds = Screen.PrimaryScreen.Bounds; } else { form.FormBorderStyle = FormBorderStyle.Sizable; form.Bounds = home; }
           break;
-        case "front": form.Activate(); SetForegroundWindow(form.Handle); break;
+        case "front": // (Windows lets a program behind go over the others only this way.)
+          form.TopMost = true; form.TopMost = false; form.Activate(); SetForegroundWindow(form.Handle); break;
         case "level": form.TopMost = n[0] > 0; break;
         case "quit": Environment.Exit(0); break;
       }

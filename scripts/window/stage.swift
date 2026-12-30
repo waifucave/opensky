@@ -6,7 +6,7 @@ setvbuf(stdout, nil, _IOLBF, 0)
 let cover = CommandLine.arguments.contains("cover")
 func say(_ row: [String: Any]) { print(String(data: try! JSONSerialization.data(withJSONObject: row), encoding: .utf8)!) }
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(cover ? .accessory : .regular)
 
 final class Ground: NSView {
     override var isFlipped: Bool { true }
@@ -32,7 +32,7 @@ let marks: [(NSPoint, NSColor)] = cover ? [] : [
     (NSPoint(x: 40, y: 40), NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)), (NSPoint(x: 280, y: 40), NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)),
     (NSPoint(x: 40, y: 150), NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)),
 ]
-final class Listener: NSObject { @objc func chose(_ sender: NSPopUpButton) { say(["choice": sender.titleOfSelectedItem ?? ""]) } }
+final class Listener: NSObject { @objc func chose(_ sender: NSPopUpButton) { say(["choice": sender.titleOfSelectedItem ?? ""]); sender.selectItem(at: 0) } }
 let listener = Listener()
 func make(_ title: String, _ frame: NSRect) -> NSWindow {
     let window = NSWindow(contentRect: frame, styleMask: cover ? [.borderless] : [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)

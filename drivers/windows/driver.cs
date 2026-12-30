@@ -1979,6 +1979,8 @@ namespace OpenSky {
         ToFront(target);
         if (Native.GetForegroundWindow() != target && Native.GetWindow(Native.GetForegroundWindow(), 4) != target) throw new DriverError("not_in_front", "Windows did not let " + app.Name + " come to the front. Nothing was done.");
         personWindow = IntPtr.Zero;
+        // One that has the keys may still lie under a window that took none. Being on top for a moment is the way over it that Windows lets another program take.
+        if (!OnTop(target)) foreach (int after in new[] { -1, -2 }) Native.SetWindowPos(target, new IntPtr(after), 0, 0, 0, 0, 0x1u | 0x2u | 0x10u);
       }
       var front = Native.GetForegroundWindow();
       // Those on another desktop are cloaked, and no app windows to the rest of this driver.

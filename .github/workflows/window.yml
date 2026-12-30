@@ -25,6 +25,11 @@ jobs:
           node-version: 22
       - run: node scripts/build-helper.mjs --out "$RUNNER_TEMP/app"
       - run: OPENSKY_DRIVER="$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" node scripts/window/run.mjs "$RUNNER_TEMP/window"
+      # As look.yml has it: whoever reads the log can put them together again.
+      - name: The pictures, in the log
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: for f in "$RUNNER_TEMP"/window/[1-6]-*.* "$RUNNER_TEMP"/window/8-*.* "$RUNNER_TEMP"/window/1[1-4]-*.*; do [ -f "$f" ] || continue; echo "@@BEGIN $(basename "$f")"; base64 < "$f" | fold -w 76 | sed 's/^/@@D /'; echo "@@END"; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -43,6 +48,11 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/window/run.mjs window
+      # As look.yml has it: whoever reads the log can put them together again.
+      - name: The pictures, in the log
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: for f in window/[1-6]-*.* window/8-*.* window/1[1-4]-*.*; do [ -f "$f" ] || continue; echo "@@BEGIN $(basename "$f")"; base64 < "$f" | fold -w 76 | sed 's/^/@@D /'; echo "@@END"; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

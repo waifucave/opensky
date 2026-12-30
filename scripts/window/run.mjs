@@ -73,8 +73,8 @@ async function picture(win, name) {
 }
 const near = (rgb, wanted) => rgb.every((value, index) => Math.abs(value - wanted[index]) < 60);
 const COLORS = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
-/** The marks are where the window has them, at `scale` pixels a point. */
-const marked = (shot, stage, left = 0, top = 0, scale = 1) => stage.marks.every(([x, y], index) => near(shot.at((x + left) * scale, (y + top) * scale), COLORS[index]));
+/** The marks are where the window has them, at `scale` pixels a point. (Up and left of their middle, where the pointer's arrow never is after a click.) */
+const marked = (shot, stage, left = 0, top = 0, scale = 1) => stage.marks.every(([x, y], index) => [-8, -5].every((by) => near(shot.at((x + left + by) * scale, (y + top + by) * scale), COLORS[index])));
 const same = (a, b, by = 2) => a.every((value, index) => Math.abs(value - b[index]) <= by);
 
 let stage, cover, sharp;
@@ -291,6 +291,7 @@ try {
 
   // Not there any more. The whole display goes on.
   win = await attach(app);
+  await picture(win, "15-before-it-is-minimised");
   await stage.tell("minimize");
   await sleep(1500);
   for (const [name, work] of [["a picture", () => win.on("getScreenshot")], ["a click", () => win.click([5, 5, view])]]) {
@@ -298,10 +299,10 @@ try {
     check(`minimised: ${name} is answered plainly`, /is minimised\. Nothing was done/.test(words), words);
   }
   const whole = await screen("getScreenshot");
-  writeFileSync(file(`15-whole-display.${ext}`), whole.value.bytes);
+  writeFileSync(file(`16-whole-display.${ext}`), whole.value.bytes);
   check("the whole display goes on as before", /Whole display 0/.test(whole.text), whole.text);
   win = await attach(app);
-  shot = await picture(win, "16-back-from-minimised");
+  shot = await picture(win, "17-back-from-minimised");
   check("attaching again brings it back", shot.width > 100);
   stage.child.stdin.write("quit\n");
   await until(() => stage.child.gone);

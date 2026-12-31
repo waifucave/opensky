@@ -1,4 +1,4 @@
-// What the program of macOS's alerts and permission questions shows now, read without the helper: one JSON line with, for each window, its texts and its buttons' middles.
+// What the program of macOS's alerts and permission questions shows now, read without the helper: one JSON line with, for each window, its texts, its buttons' middles, its frame, and the frames the window list has for that program.
 // `seen aside` first moves the crash alerts to the left, off a question under them.
 import AppKit
 func of(_ element: AXUIElement, _ name: String) -> AnyObject? { var value: CFTypeRef?; AXUIElementCopyAttributeValue(element, name as CFString, &value); return value }

@@ -45,7 +45,9 @@ quiet("launchctl", "kill", "KILL", `gui/${process.getuid()}/com.apple.ReportCras
 const seen = () => JSON.parse(run(file("seen")));
 const crashes = () => seen().filter((one) => "Ignore" in one.buttons), questions = () => seen().filter((one) => Object.keys(one.buttons).some((name) => /Allow/.test(name)));
 const start = (what) => run("open", "-n", crasher, "--args", what);
-const crash = async () => { start("crash"); return until(() => crashes()[0], 90000); };
+// It grows to its size for a moment as it opens (macOS 15), and what is read then says that the window changed.
+const settled = (one) => one?.shown.some((box) => box.every((value, index) => value === one.frame[index])) && one;
+const crash = async () => { start("crash"); return until(() => settled(crashes()[0]), 90000); };
 
 const stage = spawn(file("Stage"), [], { stdio: ["pipe", "pipe", "inherit"] }), rows = [];
 createInterface({ input: stage.stdout }).on("line", (line) => rows.push(JSON.parse(line)));
@@ -53,10 +55,6 @@ const typed = (from) => rows.slice(from).map((row) => row.text ?? "").join("");
 const front = async () => { stage.stdin.write("front\n"); await sleep(800); };
 
 const sky = new Sky(createMacosBackend({ binary: process.env.OPENSKY_DRIVER }), { captureRoot: file("shots") });
-for (const name of ["tree", "screenshot"]) {
-  const real = sky.backend[name].bind(sky.backend);
-  sky.backend[name] = async (...args) => { const got = await real(...args); console.log(`crash alert: ${name} ${JSON.stringify(got?.windowRef)}`); return got; };
-}
 const asked = [];
 const cua = createDispatch(sky, { host: "moss", access: () => ({ need: async (request) => { asked.push(request); }, say: async () => "allow" }) });
 const call = (name, args) => calls.run({ meta: { "moss/session": "proof" } }, () => cua.dispatch(name, args));
@@ -104,12 +102,7 @@ try {
   // One alert, attached.
   alert = await crash();
   check("a second crash has its alert", Boolean(alert), alert);
-  const sizes = async (when) => { for (let i = 0; i < 8; i += 1) { console.log(`crash alert: ${when} ${Date.now() % 100000}: ${JSON.stringify(seen().map((one) => [one.frame, one.shown]))}`); await sleep(60); } };
-  await sizes("sizes before");
-  let read = await state().catch((error) => { console.log(`crash alert: first read: ${error.message}`); return null; });
-  await sizes("sizes after");
-  check("the first read of a fresh alert works", read !== null);
-  read ??= await state();
+  const read = await state();
   const list = words(read) || String(read.value?.text ?? read.value ?? "");
   console.log(`crash alert: attached, it reads:\n${list}`);
   check("attached, its sentence and buttons are read", /quit unexpectedly/.test(list) && /Ignore/.test(list));

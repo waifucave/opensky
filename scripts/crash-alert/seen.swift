@@ -1,4 +1,5 @@
 // What the program of macOS's alerts and permission questions shows now, read without the helper: one JSON line with, for each window, its texts and its buttons' middles.
+// `seen aside` first moves the crash alerts to the left, off a question under them.
 import AppKit
 func of(_ element: AXUIElement, _ name: String) -> AnyObject? { var value: CFTypeRef?; AXUIElementCopyAttributeValue(element, name as CFString, &value); return value }
 var windows: [[String: Any]] = []
@@ -12,6 +13,10 @@ for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.a
             AXValueGetValue(at as! AXValue, .cgPoint, &point)
             AXValueGetValue(size as! AXValue, .cgSize, &box)
             buttons[of(part, "AXTitle") as? String ?? ""] = [point.x + box.width / 2, point.y + box.height / 2]
+        }
+        if CommandLine.arguments.contains("aside"), buttons["Ignore"] != nil {
+            var to = CGPoint(x: 30, y: 330)
+            AXUIElementSetAttributeValue(window, "AXPosition" as CFString, AXValueCreate(.cgPoint, &to)!)
         }
         windows.append(["texts": texts, "buttons": buttons])
     }

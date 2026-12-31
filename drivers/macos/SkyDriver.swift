@@ -8488,11 +8488,17 @@ func describedApp(_ app: NSRunningApplication, _ says: String?) -> [String: Any]
     return about
 }
 
-/// The crash alert that would get a press at this point.
+/// The crash alert that would get a press at this point: accessibility and the window list have to name the same window there.
 func crashAlertAt(_ point: CGPoint) -> String? {
     var hit: AXUIElement?
     guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success, let hit,
-          let window = owningWindow(hit) else { return nil }
+          let window = owningWindow(hit), let id = axWindowID(window) else { return nil }
+    let own = pill.numbers.union(pointers.numbers)
+    let top = windowStack().first { record in
+        guard !own.contains(Int(cgWindowID(record))), cgSeen(record), let owner = NSRunningApplication(processIdentifier: cgOwnerPid(record)), systemPromptBundles.contains(owner.bundleIdentifier ?? "") else { return false }
+        return cgBounds(record[kCGWindowBounds as String])?.contains(point) == true
+    }
+    guard let top, cgWindowID(top) == id else { return nil }
     return crashAlert(window)
 }
 

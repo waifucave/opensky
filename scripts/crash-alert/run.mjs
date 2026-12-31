@@ -53,6 +53,10 @@ const typed = (from) => rows.slice(from).map((row) => row.text ?? "").join("");
 const front = async () => { stage.stdin.write("front\n"); await sleep(800); };
 
 const sky = new Sky(createMacosBackend({ binary: process.env.OPENSKY_DRIVER }), { captureRoot: file("shots") });
+for (const name of ["tree", "screenshot"]) {
+  const real = sky.backend[name].bind(sky.backend);
+  sky.backend[name] = async (...args) => { const got = await real(...args); console.log(`crash alert: ${name} ${JSON.stringify(got?.windowRef)}`); return got; };
+}
 const asked = [];
 const cua = createDispatch(sky, { host: "moss", access: () => ({ need: async (request) => { asked.push(request); }, say: async () => "allow" }) });
 const call = (name, args) => calls.run({ meta: { "moss/session": "proof" } }, () => cua.dispatch(name, args));
@@ -132,13 +136,17 @@ try {
   check("no caption calls it an alert", !/There is/.test((await screen("getScreenshot")).text));
   alert = await crash();
   check("an alert comes beside it", Boolean(alert) && questions().length === 1, seen());
+  const before = crashes()[0].buttons.Ignore;
+  run(file("seen"), "aside");
+  await sleep(500);
+  check("the alert stands off the question", crashes()[0].buttons.Ignore[0] < before[0] - 200, seen());
   await personOnly("a question and an alert");
   shot = await picture("5-both");
   check("the caption names the alert", SAYS.test(shot.text));
-  // The question can lie over the alert's button: then the click has to be refused.
-  const said = await refused(() => screen("click", { target: shot.at(crashes()[0].buttons.Ignore) }));
-  const gone = await until(() => crashes().length === 0, 5000);
-  check("a click on Ignore closes the alert, or is refused where the question covers it", said === null ? gone : OFF.test(said) && !gone, said);
+  const button = shot.at(crashes()[0].buttons.Ignore), across = await refused(() => screen("drag", { from: button, to: shot.at(questions()[0].buttons.Allow) }));
+  check("a drag from the alert into the question is refused", OFF.test(across ?? ""), across);
+  const said = await refused(() => screen("click", { target: button }));
+  check("a click on Ignore closes the alert beside the question", said === null && await until(() => crashes().length === 0, 5000), said);
   check("the question still stands after it", questions().length === 1);
 } catch (error) {
   console.error(error);

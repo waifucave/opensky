@@ -165,7 +165,7 @@ export class AttachedWindow {
     }
     this.home ??= from;
     this.placed = boxOf(put);
-    const why = covered.length ? ` out from under ${[...new Set(covered.map((one) => one.app?.displayName ?? "another window"))].join(" and ")}` : off ? " onto the display" : "";
+    const why = covered.length ? ` out from under ${[...new Set(covered.map((one) => one.app?.alert ?? one.app?.displayName ?? "another window"))].join(" and ")}` : off ? " onto the display" : "";
     this.notice = `The window was moved${why}${put.width < from.width - 2 || put.height < from.height - 2 ? ` and made smaller, ${Math.round(put.width)}x${Math.round(put.height)}` : ""}; it goes back when you detach. `;
     return this.now(live);
   }
@@ -211,7 +211,7 @@ export class AttachedWindow {
     };
     const covers = this.covers(now, box);
     const prompt = (now.above ?? []).some((one) => one.prompt);
-    const over = covers.filter((one) => !one.prompt).slice(0, 6).map((one) => `${one.app?.displayName ?? "another window"} at ${pixels(one.part)}`);
+    const over = covers.filter((one) => !one.prompt).slice(0, 6).map((one) => `${one.app?.alert ?? one.app?.displayName ?? "another window"} at ${pixels(one.part)}`);
     const caption = `${notice}Window ${named(this)}, picture ${size.width}x${size.height}. Points [x,y,${frame.id}].`
       + (parts.some((one) => !inside(one, now)) ? " It also shows what the app opened outside the window." : "")
       + (over.length ? ` Over it, not shown here: ${over.join(", ")}.` : "")
@@ -265,7 +265,7 @@ export class AttachedWindow {
   refuseCovered({ app }) {
     if (app && isOffLimits(app)) throw new SkyError("off_limits", `${JSON.stringify(app.displayName || app.id)} covers that place, and it is off limits: only the person works there. Nothing was done.`);
     const what = !app ? "Nothing of the window is at that place now"
-      : app.id === this.app.id ? `Another window of ${app.displayName} covers that place` : `${app.displayName || app.id} covers that place`;
+      : app.id === this.app.id ? `Another window of ${app.displayName} covers that place` : app.alert ? `There is ${app.alert} over that place; cua.screen can click its buttons` : `${app.displayName || app.id} covers that place`;
     throw new SkyError("front_changed", `${what}. Nothing was done. Look again; attaching again brings the window to the front.`);
   }
 

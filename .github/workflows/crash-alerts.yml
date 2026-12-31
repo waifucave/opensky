@@ -1,0 +1,31 @@
+name: Crash alerts
+
+# macOS's alert that an app quit unexpectedly can be seen and clicked; a permission question of the same program stays the person's. Real ones of both.
+on:
+  workflow_call:
+  pull_request:
+    paths: ["drivers/macos/**", "scripts/crash-alert/**", "src/app-rules.mjs", ".github/workflows/crash-alerts.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/build-helper.mjs --out "$RUNNER_TEMP/app"
+      - run: OPENSKY_DRIVER="$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper" node scripts/crash-alert/run.mjs "$RUNNER_TEMP/crash"
+      # As look.yml has it: whoever reads the log can put them together again.
+      - name: The pictures, in the log
+        if: ${{ !cancelled() }}
+        run: for f in "$RUNNER_TEMP"/crash/[1-5]-*.jpeg; do [ -f "$f" ] || continue; echo "@@BEGIN $(basename "$f")"; base64 < "$f" | fold -w 76 | sed 's/^/@@D /'; echo "@@END"; done

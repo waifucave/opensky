@@ -133,6 +133,16 @@ test("another app's window and a system prompt are said, not shown", () => using
   await no("await win.typeText('secret')", /Another app is in front now\. Nothing was done/);
 }));
 
+test("a crash alert over it is named, and is no permission question", () => using(async ({ ok, no, backend }) => {
+  await ok(ATTACH);
+  backend.screen.windows.unshift({ id: 32, app: "com.apple.UserNotificationCenter", title: "", x: 200, y: 180, width: 300, height: 300, alert: "an alert that BlueStacks quit unexpectedly" });
+  const shot = await ok("await win.getScreenshot()");
+  assert.match(shot.text, /Over it, not shown here: an alert that BlueStacks quit unexpectedly at \[100,100,220,100\]\./);
+  assert.doesNotMatch(shot.text, /permission or password/);
+  await no("await win.click([150, 150])", /There is an alert that BlueStacks quit unexpectedly over that place; cua\.screen can click its buttons\. Nothing was done/);
+  await ok("await win.typeText('on')");
+}));
+
 test("it is moved from under what stays on top before the first click, and goes back at detach", () => using(async ({ ok, no, acts, place, events }) => {
   const said = await ok(ATTACH);
   assert.match(said.text, /moved out from under com\.waifucave\.moss\.code; it goes back when you detach/);

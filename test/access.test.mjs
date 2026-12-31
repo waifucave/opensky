@@ -675,6 +675,31 @@ test("MOSS's own windows and the system's prompts are refused without a question
   });
 });
 
+test("a Mac's crash alert is seen and clicked, attached or in the foreground; the same program without the driver's word for it is the person's", async () => {
+  const id = "com.apple.UserNotificationCenter", alert = "an alert that BlueStacks quit unexpectedly";
+  await using({ person: () => "always" }, async (mcp) => {
+    mcp.backend.configure("Notes", { id, isRunning: true, alert });
+    mcp.backend.screen.front = "Notes";
+    mcp.backend.screen.alerts = [alert];
+    assert.match((await mcp.js("await cua.screen.getScreenshot()")).text, /There is an alert that BlueStacks quit unexpectedly\. Its buttons can be clicked here/);
+    assert.match((await mcp.js("nodeRepl.write(await cua.screen.getState())")).text, /There is an alert that BlueStacks quit unexpectedly/);
+    assert.equal((await mcp.js("await cua.screen.click([150, 100])")).error, false);
+    assert.equal(mcp.events("screen").length, 1);
+    const read = await mcp.js("const app = await cua.getApp('Notes'); await app.click(2)");
+    assert.equal(read.error, false, read.text);
+    assert.equal(mcp.store.cards.find((card) => card.kind === "app" || card.id === id)?.note, "It shows an alert that BlueStacks quit unexpectedly.");
+    // A permission question takes its place: allowed or not, it is the person's.
+    mcp.backend.configure("Notes", { alert: undefined });
+    mcp.backend.screen.alerts = [];
+    const before = mcp.events("screen").length;
+    assert.doesNotMatch((await mcp.js("await cua.screen.getScreenshot()")).text, /There is/);
+    for (const code of ["await cua.screen.click([150, 100])", "await cua.screen.typeText('yes')", "await cua.getApp('Notes')", "await cua.screen.getState()"]) assert.match((await mcp.js(code)).text, /off limits/, code);
+    assert.equal(mcp.events("screen").length, before);
+  });
+  assert.equal(isOffLimits({ id, alert }), false);
+  for (const app of [{ id }, { id, alert: "" }, { id, alert: true }, { id: "com.apple.SecurityAgent", alert }, { id: "com.waifucave.moss", alert }]) assert.equal(isOffLimits(app), true, JSON.stringify(app));
+});
+
 test("an act on an app that quit since it was read says so and does not open it again", async () => {
   await using({ person: () => "session" }, async (mcp) => {
     await mcp.js("const app = await cua.getApp('Notes');");

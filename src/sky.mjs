@@ -878,7 +878,7 @@ export class Sky {
     this.screenDisplay = display.id;
     view.state(info.displays, display);
     this.screenTree = null;
-    const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.`];
+    const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.${this.#alerts(info)}`];
     if (!info.front) return { text: `${lines[0]} No app is in front.` };
     lines.push(`In front: ${info.front.displayName} (${info.front.id}).`);
     let raw = null;
@@ -913,6 +913,11 @@ export class Sky {
     this.trees.set(appId, assignStableIds(raw, table));
   }
 
+  // An app's crash alert lies over everything, and its program is in no list of apps.
+  #alerts(info) {
+    return info.alerts?.length ? ` There is ${info.alerts.join(", and ")}. Its buttons can be clicked here, or with cua.getApp("UserNotificationCenter").` : "";
+  }
+
   async screen_picture(options = {}, view = this.screenView()) {
     const revision = view.revision;
     const info = await this.backend.screenInfo();
@@ -926,7 +931,7 @@ export class Sky {
     this.screenDisplay = display.id;
     const image = await this.takeScreen({ display, leaveOut: options.leaveOut ?? [] });
     if (image.error) return image;
-    return { ...image, publish: () => { this.refuseStopped(); return plan.publish(image); } };
+    return { ...image, publish: () => { this.refuseStopped(); return plan.publish(image, this.#alerts(info)); } };
   }
 
   /** A picture of a display, a part of it, or some windows of it, written where this session's pictures go. */

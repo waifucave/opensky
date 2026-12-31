@@ -499,6 +499,7 @@ func applicationByShownName(_ query: String) -> URL? {
 /// Which app a name, path or identifier means, without opening it. nil when it means none.
 func identifyApp(_ query: String) -> [String: Any]? {
     let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    if let app = alertApp(query) { return describedApp(app, onlyCrashAlerts(app)) }
     if let app = firstRunning(where: { match($0, query, folded) }) { return publicApp(app) }
     guard let url = applicationURL(query)?.standardizedFileURL.resolvingSymlinksInPath(),
           url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url) else { return nil }
@@ -526,9 +527,16 @@ func appIcon(_ query: String) -> String? {
 
 func resolve(_ query: String, launch: Bool, lockedStamp: String? = nil) throws -> NSRunningApplication {
     let folded = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    // Looked at for every act: what it shows can be another window by now.
+    if let app = alertApp(query) {
+        guard windowStack().contains(where: { cgOwnerPid($0) == app.processIdentifier && cgSeen($0) }) else { try fail("app_not_running", "There is no alert on the screen any more. Nothing was done.") }
+        guard onlyCrashAlerts(app) != nil else { try fail("off_limits", "\"\(app.localizedName ?? query)\" is off limits: only the person works there. Nothing was done.") }
+        return app
+    }
     if let app = firstRunning(where: { match($0, query, folded) }) { return app }
     guard launch else { try fail("app_not_found", "No running app matches \(query)") }
     guard let url = applicationURL(query) else { try fail("app_not_found", "No app matches \(query)") }
+    if systemPromptBundles.contains(Bundle(url: url)?.bundleIdentifier ?? "") { try fail("off_limits", "That program of macOS is off limits. Nothing was done.") }
     let config = NSWorkspace.OpenConfiguration()
     config.activates = false
     config.addsToRecentItems = false
@@ -5651,6 +5659,26 @@ func runSelfTest() -> Bool {
           number(translated?["x"]) == -350 && number(translated?["y"]) == 172 &&
           number(translated?["fromX"]) == -350 && number(translated?["fromY"]) == 172 &&
           number(translated?["toX"]) == -310 && number(translated?["toY"]) == 182)
+    let english = ["unexpectedly_quit_header": "%@ quit unexpectedly.", "unexpectedly_quit_message": "Click Report.", "unexpectedly_quit_ignore_button": "Ignore",
+                   "unexpectedly_quit_report_button": "Report\u{2026}", "unexpectedly_quit_reopen_button": "Reopen", "unexpectedly_quit_3rd_party_header": "%@ quit unexpectedly while using the %@ plug-in."]
+    let japanese = ["unexpectedly_quit_header": "%[tt]@\u{304C}\u{7D42}\u{4E86}\u{3057}\u{307E}\u{3057}\u{305F}\u{3002}", "unexpectedly_quit_message": "B", "unexpectedly_quit_ignore_button": "I", "unexpectedly_quit_report_button": "R",
+                    "unexpectedly_quit_3rd_party_header": "%2$@\u{306E}\u{4F7F}\u{7528}\u{4E2D}\u{306B}%1$@\u{7D42}\u{4E86}"]
+    let both = crashWords(english) + crashWords(japanese)
+    let full = ["Ignore", "Report\u{2026}", "Reopen"]
+    check("a crash alert is known by its sentence, the words below and its buttons", crashAlertSays(["Notes quit unexpectedly.", "Click Report."], full + [""], both) == "an alert that Notes quit unexpectedly"
+        && crashAlertSays(["\u{2068}Notes\u{2069} quit unexpectedly.", "Click Report."], ["Report\u{2026}", "Ignore"], both) == "an alert that Notes quit unexpectedly"
+        && crashAlertSays(["Notes\u{304C}\u{7D42}\u{4E86}\u{3057}\u{307E}\u{3057}\u{305F}\u{3002}", "B"], ["R", "I"], both) == "an alert that Notes quit unexpectedly"
+        && crashAlertSays(["P\u{306E}\u{4F7F}\u{7528}\u{4E2D}\u{306B}Notes\u{7D42}\u{4E86}", "B"], ["R", "I"], both) == "an alert that Notes quit unexpectedly")
+    let notAlerts: [([String], [String])] = [
+        (["\u{201C}Notes\u{201D} would like to access your contacts.", "Click Report."], ["Don\u{2019}t Allow", "Allow", ""]),
+        (["\u{201C}Notes quit unexpectedly.\u{201D} would like to access your contacts.", "Click Report."], full), (["Notes quit unexpectedly.", "Click Report."], ["Allow", "Ignore"]),
+        (["Notes quit unexpectedly.", "Click Report."], full + ["Allow"]), (["Notes quit unexpectedly.", "Click Report."], ["Ignore"]), (["Notes quit unexpectedly.", "Click Report."], full + ["", ""]),
+        (["Notes quit unexpectedly.", "Something else."], full), (["Notes quit unexpectedly."], full), (["Notes quit unexpectedly.", "Click Report.", "More."], full), ([" quit unexpectedly.", "Click Report."], full),
+        (["Notes quit unexpectedly.\nAllow it?", "Click Report."], full), (["Notes quit unexpectedly.", "B"], ["R", "I"]), ([], []),
+    ]
+    check("nothing else is one", notAlerts.allSatisfy { crashAlertSays($0.0, $0.1, both) == nil } && crashAlertSays(["Notes quit unexpectedly.", "Click Report."], full, []) == nil)
+    check("without macOS's words there is no crash alert", crashWords([:]).isEmpty && crashWords(["unexpectedly_quit_header": "%@"]).isEmpty)
+    check("this macOS has them in many languages (\(allCrashWords.count))", allCrashWords.count >= 40)
     func shown(_ id: Int, _ pid: Int, _ layer: Int, _ x: Int, _ y: Int, _ width: Int, _ height: Int, alpha: Double = 1) -> [String: Any] {
         [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha,
          kCGWindowBounds as String: ["X": x, "Y": y, "Width": width, "Height": height]]
@@ -8184,8 +8212,10 @@ func screenInfo() -> [String: Any] {
         return entry
     }
     var info: [String: Any] = ["displays": displays, "front": NSNull()]
+    let alerts = crashAlerts()
+    if !alerts.isEmpty { info["alerts"] = alerts.sorted { $0.key < $1.key }.map(\.value) }
     if let app = NSWorkspace.shared.frontmostApplication {
-        var front = publicApp(app)
+        var front = describedApp(app, onlyCrashAlerts(app))
         if let window = focusedWindow(elementApp(app)), let frame = axFrame(window) { front["window"] = rectDictionary(frame) }
         info["front"] = front
     }
@@ -8325,12 +8355,166 @@ func writesText(_ flags: CGEventFlags, _ keys: [(String, Int?)]) -> Bool {
 /// The programs that show macOS's own permission and password windows (src/app-rules.mjs holds the rule).
 let systemPromptBundles: Set<String> = ["com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "com.apple.LocalAuthentication.UIAgent", "com.apple.accessibility.universalAccessAuthWarn", "com.apple.coreservices.uiagent"]
 
+/// The program that shows macOS's permission questions shows its crash alerts as well.
+let alertProgram = "com.apple.UserNotificationCenter"
+
+/// macOS's words for one language: what a crash alert says first, and below, and on its buttons.
+struct CrashWords {
+    var headers: [(shape: NSRegularExpression, says: String)]
+    var below: Set<String>
+    var ignore: String, report: String, reopen: String?
+}
+
+/// Without the marks nobody sees that direction and spelling put in, and with one kind of space.
+func plainWords(_ value: String) -> String {
+    var out = String.UnicodeScalarView()
+    for one in value.unicodeScalars where one.properties.generalCategory != .format { out.append(one.properties.generalCategory == .spaceSeparator ? " " : one) }
+    return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// A sentence of macOS with the app's name open in it: the whole of it has to be there, from its first letter to its last.
+func sentenceShape(_ format: String) -> NSRegularExpression? {
+    let holes = try! NSRegularExpression(pattern: "%([0-9]+\\$)?(\\[[^\\]]*\\])?@")
+    let whole = format as NSString
+    var pattern = "^", from = 0, count = 0, fixed = 0
+    for hole in holes.matches(in: format, range: NSRange(location: 0, length: whole.length)) {
+        let words = whole.substring(with: NSRange(location: from, length: hole.range.location - from))
+        fixed += words.trimmingCharacters(in: .whitespacesAndNewlines).count
+        count += 1
+        let number = hole.range(at: 1).location == NSNotFound ? count : Int(whole.substring(with: hole.range(at: 1)).dropLast()) ?? count
+        pattern += NSRegularExpression.escapedPattern(for: words) + "(?<a\(number)>[^\\n\\r]{1,200})"
+        from = hole.range.location + hole.range.length
+    }
+    let rest = whole.substring(from: from)
+    fixed += rest.trimmingCharacters(in: .whitespacesAndNewlines).count
+    // One without a name in it, or with nothing but the name, tells nothing.
+    guard count > 0, fixed >= 4 else { return nil }
+    return try? NSRegularExpression(pattern: pattern + NSRegularExpression.escapedPattern(for: rest) + "$")
+}
+
+func crashWords(_ strings: [String: String]) -> [CrashWords] {
+    func said(_ key: String) -> String? { strings[key].map(plainWords).flatMap { $0.isEmpty ? nil : $0 } }
+    func family(_ headers: [(String, String)], _ below: [String], _ ignore: String, _ report: String, _ reopen: String?) -> CrashWords? {
+        let shapes = headers.compactMap { key, says in said(key).flatMap(sentenceShape).map { (shape: $0, says: says) } }
+        let texts = Set(below.compactMap(said))
+        guard !shapes.isEmpty, !texts.isEmpty, let ignore = said(ignore), let report = said(report) else { return nil }
+        return CrashWords(headers: shapes, below: texts, ignore: ignore, report: report, reopen: reopen.flatMap(said))
+    }
+    return [
+        family([("unexpectedly_quit_header", "quit unexpectedly"), ("unexpectedly_quit_3rd_party_header", "quit unexpectedly")],
+               ["unexpectedly_quit_message", "unexpectedly_quit_message_can_reopen", "unexpectedly_quit_beta_message", "unexpectedly_quit_beta_message_can_reopen"],
+               "unexpectedly_quit_ignore_button", "unexpectedly_quit_report_button", "unexpectedly_quit_reopen_button"),
+        family([("hung_app_header", "was forced to quit")], ["hung_app_message"], "hung_ignore_button", "hung_report_button", nil),
+    ].compactMap { $0 }
+}
+
+/// In every language this macOS has. Where the file isn't there or reads otherwise, there are none, and every window of that program is the person's.
+let allCrashWords: [CrashWords] = {
+    let folder = "/System/Library/PrivateFrameworks/CrashReporterSupport.framework/Resources"
+    return (try? FileManager.default.contentsOfDirectory(atPath: folder))?.filter { $0.hasSuffix(".lproj") }.sorted().flatMap { language -> [CrashWords] in
+        guard let strings = NSDictionary(contentsOfFile: "\(folder)/\(language)/Localizable.strings") as? [String: String] else { return [] }
+        return crashWords(strings)
+    } ?? []
+}()
+
+/// "an alert that Notes quit unexpectedly", where everything in the window says so in one language: its sentence, the words below, and exactly its buttons.
+/// Nil for anything else. `buttons` has the title of each; the one without a title is macOS's round help button.
+func crashAlertSays(_ texts: [String], _ buttons: [String], _ known: [CrashWords]) -> String? {
+    let texts = texts.map(plainWords), buttons = buttons.map(plainWords)
+    guard texts.count == 2, buttons.filter(\.isEmpty).count <= 1 else { return nil }
+    let named = buttons.filter { !$0.isEmpty }.sorted()
+    for words in known where words.below.contains(texts[1]) {
+        guard named == [words.ignore, words.report].sorted() || (words.reopen.map { named == [words.ignore, words.report, $0].sorted() } ?? false) else { continue }
+        for header in words.headers {
+            guard let match = header.shape.firstMatch(in: texts[0], range: NSRange(location: 0, length: (texts[0] as NSString).length)) else { continue }
+            let name = (texts[0] as NSString).substring(with: match.range(withName: "a1"))
+            return "an alert that \(name.prefix(80)) \(header.says)"
+        }
+    }
+    return nil
+}
+
+func isAlertProgram(_ app: NSRunningApplication?) -> Bool {
+    app?.bundleIdentifier == alertProgram && app?.executableURL?.path.hasPrefix("/System/") == true
+}
+
+/// What a window of that program is, if it is a crash alert. Anything in it that can't be read, or that such an alert doesn't have, makes it none.
+func crashAlert(_ window: AXUIElement) -> String? {
+    guard roleName(window) == "AXWindow", isAlertProgram(NSRunningApplication(processIdentifier: elementPid(window))) else { return nil }
+    var texts: [String] = [], buttons: [String] = []
+    let parts = children(window)
+    guard (4...12).contains(parts.count) else { return nil }
+    for part in parts {
+        switch roleName(part) {
+        case "AXImage": continue
+        case "AXStaticText":
+            guard let value = axCopy(part, AX.value) as? String else { return nil }
+            texts.append(value)
+        case "AXButton": buttons.append(axString(part, AX.title))
+        default: return nil
+        }
+    }
+    return crashAlertSays(texts, buttons, allCrashWords)
+}
+
+/// The crash alerts on the screen, by the numbers of their windows.
+func crashAlerts() -> [CGWindowID: String] {
+    var found: [CGWindowID: String] = [:]
+    for app in NSRunningApplication.runningApplications(withBundleIdentifier: alertProgram) where isAlertProgram(app) {
+        for window in cfChildren(axCopy(elementApp(app), AX.windows)) {
+            if let id = axWindowID(window), let says = crashAlert(window) { found[id] = says }
+        }
+    }
+    return found
+}
+
+/// The program itself as an app to attach to: only while all it shows are crash alerts.
+func onlyCrashAlerts(_ app: NSRunningApplication?) -> String? {
+    guard let app, isAlertProgram(app) else { return nil }
+    let shown = windowStack().filter { cgOwnerPid($0) == app.processIdentifier && cgSeen($0) }.map(cgWindowID)
+    let alerts = crashAlerts()
+    guard !shown.isEmpty, shown.allSatisfy({ alerts[$0] != nil }) else { return nil }
+    return shown.compactMap { alerts[$0] }.first
+}
+
+func alertApp(_ query: String) -> NSRunningApplication? {
+    NSRunningApplication.runningApplications(withBundleIdentifier: alertProgram).first { isAlertProgram($0) && !$0.isTerminated && match($0, query) }
+}
+
+/// An app for the client, with what it shows where that is a crash alert (src/app-rules.mjs).
+func describedApp(_ app: NSRunningApplication, _ says: String?) -> [String: Any] {
+    var about = publicApp(app)
+    if let says { about["alert"] = says }
+    return about
+}
+
+/// The crash alert that would get a press at this point.
+func crashAlertAt(_ point: CGPoint) -> String? {
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success, let hit,
+          let window = owningWindow(hit) else { return nil }
+    return crashAlert(window)
+}
+
+/// The last look before a press: a permission question can have come to the place of a crash alert, and both are the same program's.
+func refusePrompt(at points: [CGPoint]) throws {
+    for point in points {
+        guard let app = appAt(point), systemPromptBundles.contains(app.bundleIdentifier ?? "") else { continue }
+        if crashAlertAt(point) == nil { try fail("off_limits", "A permission or password window of macOS is there. Only the person answers it; nothing was done.") }
+    }
+}
+
 /// Whether such a window is on the screen. It can take the keys without its program being the one in front.
 func systemPromptShows() -> Bool {
-    cgWindowList().contains { record in
+    var alerts: [CGWindowID: String]?
+    return cgWindowList().contains { record in
         guard cgOnScreen(record), let pid = record[kCGWindowOwnerPID as String] as? pid_t,
               let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.width > 60, bounds.height > 60 else { return false }
-        return systemPromptBundles.contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
+        guard let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, systemPromptBundles.contains(bundle) else { return false }
+        if bundle != alertProgram { return true }
+        // A crash alert asks for nothing, and keeps no keys from other apps.
+        if alerts == nil { alerts = crashAlerts() }
+        return alerts?[cgWindowID(record)] == nil
     }
 }
 
@@ -8449,17 +8633,18 @@ func screenWindow(_ message: [String: Any]) throws -> [String: Any] {
     guard id != 0, own == nil || own?.state == "open" else { return said }
     let others = Set(windows.filter { $0.ordinary && $0.id != id }.map(\.id))
     guard let around = WindowSurroundings(stack, id, app.processIdentifier, others: others, displays: displayFrames()) else { return said }
-    let signs = pill.numbers, arrows = pointers.numbers
+    let signs = pill.numbers, arrows = pointers.numbers, alerts = crashAlerts()
     var above = around.above.compactMap { record -> [String: Any]? in
         let number = Int(cgWindowID(record))
         if arrows.contains(number) { return nil }
         let sign = signs.contains(number)
         let owner = NSRunningApplication(processIdentifier: cgOwnerPid(record))
-        let prompt = systemPromptBundles.contains(owner?.bundleIdentifier ?? "")
+        let says = isAlertProgram(owner) ? alerts[cgWindowID(record)] : nil
+        let prompt = says == nil && systemPromptBundles.contains(owner?.bundleIdentifier ?? "")
         if !sign && !prompt && (isIgnoredCover(record, around.at) || cgOwnerName(record) == "Window Server") { return nil }
         var one = rectDictionary(cgBounds(record[kCGWindowBounds as String]) ?? .zero)
         one["id"] = number
-        one["app"] = owner.map(publicApp) ?? ["id": cgOwnerName(record), "displayName": cgOwnerName(record)]
+        one["app"] = owner.map { describedApp($0, says) } ?? ["id": cgOwnerName(record), "displayName": cgOwnerName(record)]
         one["stays"] = (cgLayer(record) ?? 0) > around.layer
         one["sign"] = sign
         one["prompt"] = prompt
@@ -8662,6 +8847,8 @@ func screenInput(_ request: [String: Any]) throws {
     message = try aimedAtWindow(message, onKeys: onKeys)
     let inWindow = (message["inWindow"] as? [String: Any]).flatMap { whole($0["pid"]) }.flatMap { NSRunningApplication(processIdentifier: pid_t($0)) }
     let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)
+    let ends = onKeys ? [] : kind == "drag" ? [point, CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)] : [point]
+    try refusePrompt(at: ends)
     // The answer was given for the app that was there a moment ago.
     let there = onKeys ? NSWorkspace.shared.frontmostApplication : inWindow ?? appAt(point)
     if let expected = text(message["expect"]), there.map(appIdentifier) != expected {
@@ -8690,6 +8877,7 @@ func screenInput(_ request: [String: Any]) throws {
         let held = min(number(message["duration"]) ?? 0, 10)
         foregroundMouse(.mouseMoved, point, .left)
         pump(0.03)
+        try refusePrompt(at: ends)
         holdingKeys(flags, codes) {
             for click in 1...count where !stoppedActs.now {
                 foregroundMouse(mapped.1, point, mapped.0, flags, clicks: click)
@@ -8702,6 +8890,7 @@ func screenInput(_ request: [String: Any]) throws {
         let end = CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)
         foregroundMouse(.mouseMoved, point, .left)
         hold(0.05)
+        try refusePrompt(at: ends)
         dragSteps(point, end, steps: 16, edge: 0.1, interval: 0.012) { kind, at in
             foregroundMouse(kind, at, .left)
         }
@@ -8714,6 +8903,7 @@ func screenInput(_ request: [String: Any]) throws {
         let signed = direction == "up" || direction == "left" ? pixels : -pixels
         foregroundMouse(.mouseMoved, point, .left)
         pump(0.03)
+        try refusePrompt(at: ends)
         if stoppedActs.now { return }
         let event = CGEvent(scrollWheelEvent2Source: source(), units: .pixel, wheelCount: 2, wheel1: vertical ? signed : 0, wheel2: vertical ? 0 : signed, wheel3: 0)
         event?.location = point
@@ -8992,12 +9182,12 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
     case "ensure_app":
         let query = text(message["query"]) ?? ""
         // An act on an app that was read and has quit since says so; it does not open it again.
-        if message["launch"] as? Bool == false, firstRunning(where: { match($0, query) }) == nil {
+        if message["launch"] as? Bool == false, alertApp(query) == nil, firstRunning(where: { match($0, query) }) == nil {
             try fail("app_not_running", "\(applicationURL(query)?.deletingPathExtension().lastPathComponent ?? query) is not running, so nothing was done. Reading it again opens it.")
         }
         let app = try resolve(query, launch: true)
         pointers.signal(message)
-        return ["app": publicApp(app)]
+        return ["app": describedApp(app, onlyCrashAlerts(app))]
     case "identify_app":
         return ["app": identifyApp(text(message["query"]) ?? "") ?? NSNull()]
     case "app_icon":
@@ -9012,9 +9202,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         pill.standClear(of: [point])
         if let window = message["inWindow"] as? [String: Any] {
             let there = windowHit(point, CGWindowID(whole(window["id"]) ?? 0), pid_t(whole(window["pid"]) ?? 0))
-            return ["app": there.app.map(publicApp) ?? NSNull(), "part": there.part]
+            return ["app": there.app.map { describedApp($0, isAlertProgram($0) ? crashAlertAt(point) : nil) } ?? NSNull(), "part": there.part]
         }
-        return ["app": appAt(point).map(publicApp) ?? NSNull()]
+        let there = appAt(point)
+        return ["app": there.map { describedApp($0, isAlertProgram($0) ? crashAlertAt(point) : nil) } ?? NSNull()]
     case "screen_window":
         return try screenWindow(message)
     case "screen_window_place":
@@ -9026,6 +9217,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["ok": true]
     case "lookup_running":
         let query = text(message["query"]) ?? ""
+        if let app = alertApp(query) { return ["app": describedApp(app, onlyCrashAlerts(app))] }
         if let app = firstRunning(where: { match($0, query) }) {
             return ["app": publicApp(app)]
         }

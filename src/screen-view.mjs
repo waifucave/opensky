@@ -113,7 +113,7 @@ export class ScreenView {
     const revision = ++this.revision;
     return {
       source,
-      publish: (image) => {
+      publish: (image, more = "") => {
         if (revision !== this.revision) throw stale();
         if (image.width !== size.width || image.height !== size.height || (crop && !image.area)) {
           throw new SkyError("screenshot_failed", "The display did not return the requested picture. Look at the whole display again.");
@@ -135,7 +135,7 @@ export class ScreenView {
           (this.lock?.area === crop ? "locked" : "once") + " on " : "Whole ";
         const outside = crop ? " For dialogs outside, getScreenshot({area:null})." : "";
         const caption = notice + region + "display " + index + " (" + display.width + "x" + display.height +
-          "), picture " + size.width + "x" + size.height + ". Points [x,y," + id + "]." + outside + "\n";
+          "), picture " + size.width + "x" + size.height + ". Points [x,y," + id + "]." + outside + more + "\n";
         return { id, caption };
       },
     };

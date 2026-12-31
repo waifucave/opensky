@@ -39,11 +39,17 @@ function names(app) {
   return [id, program];
 }
 
+/** The program on a Mac that shows permission questions shows crash alerts too. The driver says which it is, in `alert`, only where the window is
+ *  positively one (SkyDriver.swift, crashAlert), and looks again before each act; without that word all of it is the person's. */
+const ALERT_PROGRAM = "com.apple.usernotificationcenter";
+
 export function isOffLimits(app) {
+  if (typeof app?.alert === "string" && app.alert && String(app.id).toLowerCase() === ALERT_PROGRAM) return false;
   return names(app).some((name) => MOSS_IDS.test(name) || MOSS_PROGRAM.test(name) || SYSTEM_PROMPTS.has(name));
 }
 
 export function noteFor(app) {
+  if (app?.alert && !isOffLimits(app)) return `It shows ${app.alert}.`;
   return names(app).some((name) => TERMINALS.has(name)) ? TERMINAL_NOTE : null;
 }
 

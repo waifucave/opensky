@@ -1,4 +1,4 @@
-// The app of scripts/crash-alert/run.mjs: a window, and what it is told to do. crash | contacts | documents | alert
+// The app of scripts/crash-alert/run.mjs: a window, and after three seconds what it is told: crash, or contacts (a real permission question of macOS).
 import AppKit
 import Contacts
 let app = NSApplication.shared
@@ -11,7 +11,6 @@ let what = CommandLine.arguments.last ?? ""
 DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
     switch what {
     case "crash": abort()
-    case "documents": DispatchQueue.global().async { _ = try? FileManager.default.contentsOfDirectory(atPath: NSHomeDirectory() + "/Documents") }
     case "contacts": CNContactStore().requestAccess(for: .contacts) { _, _ in }
     default: break
     }

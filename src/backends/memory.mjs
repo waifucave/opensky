@@ -76,12 +76,12 @@ export function createMemoryBackend() {
   seed();
   // The screen for foreground mode: one display, the app in front, and a person who may be at the keyboard.
   // `windows`: what stands on it, the front one first, for an attached window (screen-window.mjs):
-  // { id, app, title, x, y, width, height, layer?, part?, state?, fullScreen?, fixed?, least?, sign?, prompt? }.
+  // { id, app, title, x, y, width, height, layer?, part?, state?, fullScreen?, fixed?, least?, sign?, prompt?, alert? }. `alerts`: the crash alerts a Mac shows.
   const screen = { displays: [{ x: 0, y: 0, width: 800, height: 600, main: true }], front: null, personActive: 0, windows: [] };
   const box = ({ x, y, width, height }) => ({ x, y, width, height });
   const open = (one) => (one.state ?? "open") === "open";
   const holds = (one, x, y) => open(one) && x >= one.x && y >= one.y && x < one.x + one.width && y < one.y + one.height;
-  const whose = (one) => { const app = resolve(one.app); return app ? publicApp(app) : { id: one.app, displayName: one.app }; };
+  const whose = (one) => { const app = resolve(one.app); return { ...(app ? publicApp(app) : { id: one.app, displayName: one.app }), ...(one.alert ? { alert: one.alert } : {}) }; };
   const partOf = (one, id, pid) => one.id === id || (one.part === true && whose(one).pid === pid);
   const windowAt = (x, y) => screen.windows.find((one) => !one.sign && holds(one, x, y));
   function leaveScreenToPerson() {
@@ -91,7 +91,7 @@ export function createMemoryBackend() {
   }
 
   function publicApp(app) {
-    return { id: app.id, displayName: app.displayName, path: app.path, pid: app.pid, isRunning: app.isRunning };
+    return { id: app.id, displayName: app.displayName, path: app.path, pid: app.pid, isRunning: app.isRunning, ...(app.alert ? { alert: app.alert } : {}) };
   }
 
   function record(type, detail) {
@@ -166,6 +166,7 @@ export function createMemoryBackend() {
       const front = screen.front ? resolve(screen.front) : null;
       return {
         displays: screen.displays.map((display) => ({ ...display })),
+        ...(screen.alerts?.length ? { alerts: [...screen.alerts] } : {}),
         front: front ? { ...publicApp(front), window: { x: front.window.screenX, y: front.window.screenY, width: front.window.width, height: front.window.height } } : null,
       };
     },

@@ -1,0 +1,152 @@
+// Real alerts of macOS that an app quit unexpectedly, and beside them a real permission question of the same program: the alert is seen and its button
+// clicked, in the foreground and attached, and keys go to another app while it stands; the question stays the person's in every way.
+// It crashes an app of its own and moves the pointer, so a GitHub-hosted runner only, never someone's Mac.
+//   OPENSKY_DRIVER=<helper> node scripts/crash-alert/run.mjs <folder>
+import { execFileSync, spawn } from "node:child_process";
+import { cpSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { createDispatch } from "../../src/cua.mjs";
+import { calls } from "../../src/call-context.mjs";
+import { createMacosBackend } from "../../src/backends/macos.mjs";
+import { Sky } from "../../src/sky.mjs";
+
+if (process.platform !== "darwin" || process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
+  console.error("crash alert: it crashes an app and clicks: a GitHub-hosted Mac only");
+  process.exit(2);
+}
+const out = path.resolve(process.argv[2]), here = import.meta.dirname, file = (...name) => path.join(out, ...name);
+mkdirSync(out, { recursive: true });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const problems = [];
+const check = (what, ok, more = "") => { console.log(`crash alert: ${ok ? "ok" : "NOT"} ${what}${more === "" ? "" : ` ${JSON.stringify(more)}`}`); if (!ok) problems.push(what); };
+const until = async (test, ms = 5000) => { const end = Date.now() + ms; for (;;) { const got = await test(); if (got || Date.now() > end) return got; await sleep(200); } };
+const run = (command, ...args) => execFileSync(command, args, { encoding: "utf8" }).trim();
+const quiet = (command, ...args) => { try { return run(command, ...args); } catch { return ""; } };
+
+run("swiftc", path.join(here, "seen.swift"), "-o", file("seen"));
+run("swiftc", path.join(here, "../window/stage.swift"), "-o", file("Stage"));
+const crasher = path.join(homedir(), "Applications/Crasher.app"), plist = file("Crasher.app/Contents/Info.plist");
+mkdirSync(file("Crasher.app/Contents/MacOS"), { recursive: true });
+run("swiftc", path.join(here, "crasher.swift"), "-o", file("Crasher.app/Contents/MacOS/Crasher"));
+writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>${Object.entries({
+  CFBundleIdentifier: "com.example.crasher", CFBundleName: "Crasher", CFBundleExecutable: "Crasher", CFBundlePackageType: "APPL",
+  // An app writes this text itself: here it says what a crash alert says.
+  NSContactsUsageDescription: "Crasher quit unexpectedly.",
+}).map(([key, value]) => `<key>${key}</key><string>${value}</string>`).join("")}</dict></plist>`);
+run("codesign", "-s", "-", "-f", file("Crasher.app"));
+mkdirSync(path.dirname(crasher), { recursive: true });
+cpSync(file("Crasher.app"), crasher, { recursive: true });
+// A runner shows no alerts otherwise.
+run("defaults", "write", "com.apple.CrashReporter", "DialogType", "developer");
+quiet("launchctl", "kill", "KILL", `gui/${process.getuid()}/com.apple.ReportCrash`);
+
+const seen = () => JSON.parse(run(file("seen")));
+const crashes = () => seen().filter((one) => "Ignore" in one.buttons), questions = () => seen().filter((one) => Object.keys(one.buttons).some((name) => /Allow/.test(name)));
+const start = (what) => run("open", "-n", crasher, "--args", what);
+const crash = async () => { start("crash"); return until(() => crashes()[0], 90000); };
+
+const stage = spawn(file("Stage"), [], { stdio: ["pipe", "pipe", "inherit"] }), rows = [];
+createInterface({ input: stage.stdout }).on("line", (line) => rows.push(JSON.parse(line)));
+const typed = (from) => rows.slice(from).map((row) => row.text ?? "").join("");
+const front = async () => { stage.stdin.write("front\n"); await sleep(800); };
+
+const sky = new Sky(createMacosBackend({ binary: process.env.OPENSKY_DRIVER }), { captureRoot: file("shots") });
+const asked = [];
+const cua = createDispatch(sky, { host: "moss", access: () => ({ need: async (request) => { asked.push(request); }, say: async () => "allow" }) });
+const call = (name, args) => calls.run({ meta: { "moss/session": "proof" } }, () => cua.dispatch(name, args));
+const words = (result) => (result.emits ?? []).filter((one) => one.type === "text").map((one) => one.text).join("");
+const screen = async (method, payload = {}) => { const result = await call("screen", { method, payload }); return { ...result, text: words(result) }; };
+const state = async () => (await call("computer", { method: "get_app_state", payload: { app: "UserNotificationCenter" } }));
+const refused = async (work) => { try { await work(); return null; } catch (error) { return error.message; } };
+const OFF = /off limits|Only the person answers it/;
+async function picture(name) {
+  const shot = await screen("getScreenshot");
+  writeFileSync(file(`${name}.jpeg`), shot.value.bytes);
+  const [, width, , view] = /picture (\d+)x(\d+)\. Points \[x,y,(\d+)\]/.exec(shot.text).map(Number);
+  const wide = Number(/\((\d+)x\d+\)/.exec(shot.text)[1]);
+  console.log(`crash alert: ${name}: ${shot.text.trim()}`);
+  return { text: shot.text, at: ([x, y]) => [x * width / wide, y * width / wide, view] };
+}
+const SAYS = /There is an alert that Crasher quit unexpectedly\./;
+
+try {
+  await until(() => rows.length, 15000);
+  check("nothing is there before", seen().length === 0, seen());
+
+  // One alert, in the foreground.
+  let alert = await crash();
+  check("macOS says that the app quit", Boolean(alert), alert);
+  let shot = await picture("1-alert");
+  check("the picture's caption says it", SAYS.test(shot.text));
+  check("so does the screen's list", SAYS.test((await screen("getState")).text ?? ""));
+  await front();
+  await screen("getScreenshot");
+  let from = rows.length;
+  await screen("typeText", { text: "abc" });
+  check("typing goes to another app while it stands", await until(() => typed(from) === "abc"), typed(from));
+  const beside = await screen("attach", { app: file("Stage") });
+  from = rows.length;
+  await screen("typeText", { text: "de", attached: beside.value.id });
+  check("and to an attached window", await until(() => typed(from) === "de"), typed(from));
+  await screen("detach", { attached: beside.value.id });
+  shot = await picture("2-alert-still-there");
+  await screen("click", { target: shot.at(alert.buttons.Ignore) });
+  check("a click on Ignore closes it", await until(() => crashes().length === 0, 8000), seen());
+  check("the picture then says nothing of it", !/There is/.test((await picture("3-after-ignore")).text));
+  check("with no alert its program is off limits", OFF.test(await refused(state) ?? ""));
+
+  // One alert, attached.
+  alert = await crash();
+  check("a second crash has its alert", Boolean(alert), alert);
+  const read = await state(), list = words(read) || String(read.value?.text ?? read.value ?? "");
+  console.log(`crash alert: attached, it reads:\n${list}`);
+  check("attached, its sentence and buttons are read", /quit unexpectedly/.test(list) && /Ignore/.test(list));
+  check("the person's card says what it shows", asked.some((one) => one.id === "com.apple.UserNotificationCenter" && one.note === "It shows an alert that Crasher quit unexpectedly."), asked.filter((one) => one.id === "com.apple.UserNotificationCenter"));
+  const ignore = Number(/^\W*(\d+)\b.*Ignore/m.exec(list)?.[1]);
+  const pressed = await refused(() => call("computer", { method: "click", payload: { app: "UserNotificationCenter", element_index: ignore } }));
+  check("a click on its element closes it", Number.isInteger(ignore) && await until(() => crashes().length === 0, 8000), [ignore, pressed]);
+  check("and the click says no failure", pressed === null, pressed);
+
+  // A permission question alone, then with an alert beside it.
+  const personOnly = async (when) => {
+    const question = questions()[0], names = Object.keys(question?.buttons ?? {}).filter((name) => /Allow/.test(name));
+    if (!question) return check(`${when}: the question is there`, false, seen());
+    const view = await picture(`4-${when.replaceAll(" ", "-")}`);
+    for (const name of names) { const said = await refused(() => screen("click", { target: view.at(question.buttons[name]) })); check(`${when}: a click on ${name} is refused`, OFF.test(said ?? ""), said); }
+    await front();
+    await screen("getScreenshot");
+    const from = rows.length;
+    for (const [method, payload] of [["typeText", { text: "x" }], ["pressKey", { key: "Return" }]]) { const said = await refused(() => screen(method, payload)); check(`${when}: ${method} is refused`, OFF.test(said ?? ""), said); }
+    check(`${when}: no key went anywhere`, typed(from) === "", typed(from));
+    for (const [what, work] of [["attaching its program", state], ["attaching its window", () => screen("attach", { app: "UserNotificationCenter" })], ["a press in it", () => call("computer", { method: "click", payload: { app: "UserNotificationCenter", element_index: 1 } })]]) {
+      const said = await refused(work);
+      check(`${when}: ${what} is refused`, OFF.test(said ?? ""), said);
+    }
+    check(`${when}: the question still stands`, questions().length === 1);
+  };
+  start("contacts");
+  check("macOS asks for the contacts", Boolean(await until(() => questions()[0], 30000)), seen());
+  await personOnly("a question alone");
+  check("no caption calls it an alert", !/There is/.test((await screen("getScreenshot")).text));
+  alert = await crash();
+  check("an alert comes beside it", Boolean(alert) && questions().length === 1, seen());
+  await personOnly("a question and an alert");
+  shot = await picture("5-both");
+  check("the caption names the alert", SAYS.test(shot.text));
+  // The question can lie over the alert's button: then the click has to be refused.
+  const said = await refused(() => screen("click", { target: shot.at(crashes()[0].buttons.Ignore) }));
+  const gone = await until(() => crashes().length === 0, 5000);
+  check("a click on Ignore closes the alert, or is refused where the question covers it", said === null ? gone : OFF.test(said) && !gone, said);
+  check("the question still stands after it", questions().length === 1);
+} catch (error) {
+  console.error(error);
+  problems.push(error.message);
+} finally {
+  quiet("pkill", "Crasher");
+  stage.kill();
+  await sky.backend.close?.();
+}
+console.log(problems.length ? `crash alert: ${problems.length} NOT ok: ${problems.join("; ")}` : "crash alert: all ok");
+process.exit(problems.length ? 1 : 0);

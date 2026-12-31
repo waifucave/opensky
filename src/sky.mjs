@@ -770,10 +770,10 @@ export class Sky {
     const { id } = chooseWindow(said.app, said.windows, wanted);
     const win = view.windows.get(id) ?? new AttachedWindow(this, said.app, id);
     win.title = said.windows.find((one) => one.id === id)?.title ?? "";
-    await this.unlessPerson(() => this.backend.screenWindow({ app: said.app, id, front: true }));
-    this.refuseStopped();
+    await this.#windowForward(win);
     view.checkUse(ends);
     win.open = true;
+    win.resting = false;
     view.windows.delete(id);
     view.windows.set(id, win);
     for (const [other, one] of view.windows) if (view.windows.size > WINDOWS && !one.open) view.windows.delete(other);
@@ -790,6 +790,21 @@ export class Sky {
       + (others.length ? ` Its other windows: ${others.join(", ")}; attach(${JSON.stringify(said.app.displayName)}, { window: title or number }) takes one.` : "");
     win.notice = "";
     return { id, title: win.title, app: said.app.displayName, text };
+  }
+
+  async #windowForward(win) {
+    await this.unlessPerson(() => this.backend.screenWindow({ app: win.app, id: win.id, front: true }));
+    this.refuseStopped();
+  }
+
+  /** The first call of a new use: the window comes forward again, as by attaching it. */
+  async windowResume(win, live) {
+    await win.now(live).catch((error) => { if (error?.code !== "window_gone" || !win.returns) throw error; });
+    await this.#windowForward(win);
+    live();
+    win.attaching = true;
+    try { await win.now(live); } finally { win.attaching = false; }
+    win.resting = false;
   }
 
   attachedWindow(id, view = this.screenView()) {

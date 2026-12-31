@@ -211,7 +211,7 @@ test("the end of the use puts it back too, and so do Stop and a closing server",
     if (how === "close") { await request("ping"); return; }
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.deepEqual(place(), [100, 80, 320, 200], how);
-    if (how === "ended") await no("await win.click([5, 5])", /Look at the window first/);
+    if (how === "ended") await ok("await win.click([5, 5])");
   }, { windows: [SMALL, GAME], stopped: true });
   let screen;
   await using(async ({ ok, place, backend }) => { await ok(ATTACH); screen = backend.screen; assert.notDeepEqual(place(), [100, 80, 320, 200]); }, { windows: [SMALL, GAME] });
@@ -227,7 +227,7 @@ const turnEnds = async (send) => {
 test("a numbered point of an earlier turn's picture is the window's, wherever it went since", () => using(async ({ ok, no, send, at, acts }) => {
   const shot = await ok(`${ATTACH} await win.getScreenshot()`);
   await turnEnds(send);
-  await no("await win.click([10, 20])", /Look at the window first/);
+  await ok("await win.click([10, 20])");
   await ok(`await win.click([10, 20, ${shot.view}])`);
   assert.deepEqual([last(acts()).x, last(acts()).y], [110, 100]);
   await turnEnds(send);
@@ -244,8 +244,9 @@ test("a numbered point of an earlier turn's picture is the window's, wherever it
   await turnEnds(send);
   at(7).height = 260;
   await no(`await win.click([10, 20, ${shot.view}])`, /changed its size since that picture/);
-  const fresh = await ok("await win.getScreenshot(); await win.click([10, 255])");
+  const fresh = await ok("await win.getScreenshot()");
   assert.deepEqual(fresh.sizes, [[320, 260]]);
+  await ok(`await win.click([10, 255, ${fresh.view}])`);
 }));
 
 test("a window that was moved, or made smaller, and put back at the turn's end", async () => {
@@ -270,10 +271,71 @@ test("a window that was moved, or made smaller, and put back at the turn's end",
   }, { windows: [{ ...SMALL, x: 580, y: 420 }, { ...GAME, x: 10, y: 10, width: 780, height: 580 }] });
 });
 
+test("in the next turn every call works at once and brings the window back into use", async () => {
+  const other = { id: 30, app: "Finder", title: "Files", x: 200, y: 180, width: 300, height: 300 };
+  for (const call of ["getScreenshot()", "click([150, 150])", "typeText('on')", "pressKey('Return')", "paste('x', { format: 'text' })", "scroll([150, 150], 'down')"]) {
+    for (const how of ["behind another app", "minimised", "moved and resized"]) await using(async ({ ok, no, send, at, backend, acts, events }) => {
+      await ok(`${ATTACH} await win.getScreenshot()`);
+      await turnEnds(send);
+      if (how === "behind another app") { backend.screen.windows.unshift({ ...other }); backend.screen.front = null; }
+      if (how === "minimised") at(7).state = "minimized";
+      if (how === "moved and resized") Object.assign(at(7), { x: 300, y: 250, width: 400 });
+      const place = `${call}, ${how}`;
+      if (how === "moved and resized" && /\[150/.test(call)) {
+        // A point of a picture of another size is no place; one look is all it takes.
+        await no(`await win.${call}`, /changed its size since that picture/);
+        const shot = await ok("await win.getScreenshot()");
+        await ok(`await win.${call.replace("150, 150", `150, 150, ${shot.view}`)}`);
+      } else {
+        const did = await ok(`await win.${call}`);
+        if (call.startsWith("get")) assert.equal(did.sizes.length, 1, place);
+      }
+      assert.equal(backend.screen.windows[0].id, 7, place);
+      assert.equal(acts().length, call.startsWith("get") ? 0 : 1, place);
+      assert.equal(events("window_front").length, 2, "once for attaching and once for the new turn");
+    });
+  }
+});
+
+test("a new turn asks for the screen again only where the answer has run out, and attaching the same window again is harmless", async () => {
+  await using(async ({ ok, send, store }) => {
+    await ok(`${ATTACH} await win.getScreenshot()`);
+    for (const code of ["await win.click([10, 20])", "await cua.screen.attach('Notes'); await win.click([10, 20])"]) { await turnEnds(send); await ok(code); }
+    assert.equal(store.cards.length, 1);
+  }, { person: () => "session" });
+  let answer = "once";
+  await using(async ({ ok, no, send, store, events }) => {
+    await ok(`${ATTACH} await win.getScreenshot()`);
+    // An app allowed for itself is no yes for bringing its window back.
+    store.set(NOTES, "always");
+    store.endTurn("s1");
+    await turnEnds(send);
+    answer = "later";
+    await no("await win.click([10, 20])", /has not answered/);
+    await no("await win.getScreenshot()", /has not answered/);
+    assert.equal(events("window_front").length, 1);
+    answer = "once";
+    await ok("await win.click([10, 20])");
+    assert.equal(events("window_front").length, 2);
+  }, { person: () => answer });
+});
+
+test("a window gone since the last turn is answered in one line", async () => {
+  for (const gone of ["closed", "quit"]) await using(async ({ ok, no, send, drop, backend, events }) => {
+    await ok(`${ATTACH} await win.getScreenshot()`);
+    await turnEnds(send);
+    if (gone === "closed") drop(7); else backend.configure("Notes", { isRunning: false });
+    await no("await win.click([10, 20])", gone === "closed" ? /was closed\. Nothing was done/ : /has quit\. Nothing was done/);
+    assert.equal(events("window_front").length, 1);
+  });
+});
+
 test("a point of an earlier turn is refused where something covers it or the window is gone, and the display's own count on beside it", () => using(async ({ ok, no, send, backend, drop, acts }) => {
   const own = await ok(`${ATTACH} await win.getScreenshot()`), whole = await ok("await cua.screen.getScreenshot({ area: [200, 150, 300, 180] })");
   await turnEnds(send);
   backend.screen.windows.unshift({ id: 30, app: "Finder", title: "Files", x: 200, y: 180, width: 300, height: 300 });
+  await ok(`await win.click([150, 150, ${own.view}])`);
+  backend.screen.windows.unshift(...backend.screen.windows.splice(1, 1));
   await no(`await win.click([150, 150, ${own.view}])`, /Finder covers that place/);
   await ok(`await cua.screen.click([40, 8, ${whole.view}])`);
   assert.deepEqual([last(acts()).x, last(acts()).y], [240, 158]);
@@ -441,7 +503,7 @@ test("a system without it names the whole display", () => using(async ({ no, bac
 test("the guide teaches the window first, the whole display for several apps, and fits on every system", async () => {
   const { ACCESS_SECTION } = await import("../src/repl/text.mjs");
   assert.match(ACCESS_SECTION, /For one app attach its window: `const win = await cua\.screen\.attach\("App"\)`/);
-  assert.match(ACCESS_SECTION, /the whole display, only if more than one app matters/);
+  assert.match(ACCESS_SECTION, /It outlasts a turn like `app`; end: `win\.detach\(\)`\. `cua\.screen`, the whole display, only if several apps matter/);
   assert.match(ACCESS_SECTION, /last 50\. Look again after changes/);
   assert.match(ACCESS_SECTION, /area:\[x,y,w,h\],lock:true/);
   const { listedTools } = await import("../src/repl/server.mjs");

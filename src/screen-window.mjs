@@ -93,6 +93,10 @@ export class AttachedWindow {
   attaching = false;
   /** Attached, and not detached since. */
   open = false;
+  /** Its last use is over; the next one brings it forward first. */
+  resting = false;
+  /** One that isn't shown can be brought back. */
+  returns = true;
   notice = "";
 
   constructor(sky, app, id) {
@@ -104,7 +108,9 @@ export class AttachedWindow {
     const said = await this.sky.backend.screenWindow({ app: this.app, id: this.id });
     live();
     if (said.now?.title !== undefined) this.title = said.now.title;
-    if (!said.now) throw notThere(this, said.app ? said.windows?.find((one) => one.id === this.id)?.state ?? "closed" : "quit");
+    const state = said.now ? "open" : said.app ? said.windows?.find((one) => one.id === this.id)?.state ?? "closed" : "quit";
+    this.returns = !["closed", "quit"].includes(state);
+    if (!said.now) throw notThere(this, state);
     // One that isn't where it was put was moved since, and not by us: it is left there.
     if (this.placed && !sameBox(said.now, this.placed)) { this.placed = this.home = null; this.stays = true; }
     return said.now;
@@ -272,10 +278,10 @@ export class AttachedWindow {
     if (said.now && sameBox(said.now, placed)) await this.sky.backend.screenWindowPlace({ app: this.app, id: this.id, ...home, back: true });
   }
 
-  /** The use is over. The window goes back; its numbered pictures count on, and a plain pair waits for a new one. */
+  /** The use is over, as at a turn's end. The window goes back; it and its pictures count on, and the next call brings it into use again. */
   rest() {
-    this.frame = null;
-    this.numbered = this.signSeen = this.stays = false;
+    this.resting = true;
+    this.signSeen = this.stays = false;
     this.refused = this.pointer = null;
     this.notice = "";
     return this.putBack().catch(() => {});

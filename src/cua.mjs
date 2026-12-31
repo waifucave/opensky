@@ -19,6 +19,8 @@ const SCREEN_ACTS = new Map([
   ["typeText", "type_text"], ["pressKey", "press_key"], ["paste", "paste"],
 ]);
 
+const SCREEN_AIMED = new Set(["click", "move", "drag", "scroll"]);
+
 // Why a browser of the person's can't be used now, for the host's card.
 const BLOCKED_WHY = new Map([
   ["access_refused", "refused"], ["permission_missing", "permissions"], ["driver_unavailable", "permissions"],
@@ -714,7 +716,8 @@ export function createDispatch(sky, hooks = {}) {
     const view = sky.screenView(session);
     if (method === "attach" || method === "detach" || payload.attached != null) {
       try { return await windowCall(method, payload, view); } catch (error) {
-        if (method === "getScreenshot" && (error?.code === "access_refused" || error?.code === "access_pending")) sky.endScreen(session, "access ended");
+        // (No answer yet is none against the window: it is there for the next try.)
+        if (method === "getScreenshot" && error?.code === "access_refused") sky.endScreen(session, "access ended");
         throw plainError(error);
       }
     }
@@ -825,12 +828,16 @@ export function createDispatch(sky, hooks = {}) {
     }
     const win = sky.attachedWindow(payload.attached, view);
     const live = sky.windowUse(win, view, ends);
+    const resume = async () => {
+      if (win.resting) await sky.windowResume(win, live);
+    };
     if (method === "getScreenshot") {
       if (payload.area !== undefined || payload.lock !== undefined || payload.display !== undefined) throw new Error("A picture of an attached window is always the whole window. For an area of the display, use cua.screen.getScreenshot({ area }).");
       await askBoth("get_screenshot", win.app);
       if (desktopOperation()) await beforeClaim();
       view.checkUse(ends);
       await claimScreen(sky.screenDisplay);
+      await resume();
       const shot = await win.picture(live);
       const image = await readShot(shot);
       const { id, caption } = shot.publish();
@@ -840,15 +847,17 @@ export function createDispatch(sky, hooks = {}) {
     }
     if (!SCREEN_ACTS.has(method)) throw new Error(`Unknown method ${method} of an attached window`);
     const { attached, ...options } = payload;
-    // Its arguments and its picture first, with nothing asked and nothing moved.
-    let act = await sky.windowAct(win, live, method, options);
-    await askForeground(SCREEN_ACTS.get(method), win.app);
+    // Its arguments and its picture first, with nothing asked and nothing moved. In a new use the window may still have to come back for that.
+    let act = win.resting ? null : await sky.windowAct(win, live, method, options);
+    // Coming back is what attaching is, and asks for as much.
+    if (win.resting) await askBoth(SCREEN_ACTS.get(method), win.app); else await askForeground(SCREEN_ACTS.get(method), win.app);
     sky.refuseStopped();
     await hooks.useApps?.([win.app.id], "act");
     if (desktopOperation()) await beforeClaim();
     view.checkUse(ends);
-    const owner = await claimScreen(act.shownOn ?? sky.screenDisplay);
-    act = await sky.windowAct(win, live, method, options, act.places.length > 0);
+    const owner = await claimScreen(act?.shownOn ?? sky.screenDisplay);
+    await resume();
+    act = await sky.windowAct(win, live, method, options, SCREEN_AIMED.has(method));
     let cover = await win.cover(act.places);
     // The host's own small window steps aside where it can, as for any other act.
     if (cover?.app && isOffLimits(cover.app) && (await hostWindow(SCREEN_ACTS.get(method), act.places)).there) {

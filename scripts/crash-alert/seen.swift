@@ -18,7 +18,10 @@ for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.a
             var to = CGPoint(x: 30, y: 330)
             AXUIElementSetAttributeValue(window, "AXPosition" as CFString, AXValueCreate(.cgPoint, &to)!)
         }
-        windows.append(["texts": texts, "buttons": buttons])
+        var point = CGPoint.zero, box = CGSize.zero
+        if let at = of(window, "AXPosition"), let size = of(window, "AXSize") { AXValueGetValue(at as! AXValue, .cgPoint, &point); AXValueGetValue(size as! AXValue, .cgSize, &box) }
+        let shown = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []).filter { $0["kCGWindowOwnerPID"] as? pid_t == app.processIdentifier }.compactMap { $0["kCGWindowBounds"] as? [String: Double] }
+        windows.append(["texts": texts, "buttons": buttons, "frame": [point.x, point.y, box.width, box.height], "shown": shown.map { [$0["X"]!, $0["Y"]!, $0["Width"]!, $0["Height"]!] }])
     }
 }
 print(String(data: try! JSONSerialization.data(withJSONObject: windows), encoding: .utf8)!)

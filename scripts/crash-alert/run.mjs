@@ -104,7 +104,13 @@ try {
   // One alert, attached.
   alert = await crash();
   check("a second crash has its alert", Boolean(alert), alert);
-  const read = await state(), list = words(read) || String(read.value?.text ?? read.value ?? "");
+  const sizes = async (when) => { for (let i = 0; i < 8; i += 1) { console.log(`crash alert: ${when} ${Date.now() % 100000}: ${JSON.stringify(seen().map((one) => [one.frame, one.shown]))}`); await sleep(60); } };
+  await sizes("sizes before");
+  let read = await state().catch((error) => { console.log(`crash alert: first read: ${error.message}`); return null; });
+  await sizes("sizes after");
+  check("the first read of a fresh alert works", read !== null);
+  read ??= await state();
+  const list = words(read) || String(read.value?.text ?? read.value ?? "");
   console.log(`crash alert: attached, it reads:\n${list}`);
   check("attached, its sentence and buttons are read", /quit unexpectedly/.test(list) && /Ignore/.test(list));
   check("the person's card says what it shows", asked.some((one) => one.id === "com.apple.UserNotificationCenter" && one.note === "It shows an alert that Crasher quit unexpectedly."), asked.filter((one) => one.id === "com.apple.UserNotificationCenter"));

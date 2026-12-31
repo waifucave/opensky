@@ -1,10 +1,8 @@
 #!/bin/bash
-# Temporary: where macOS keeps the crash alert's words, and what the alert is made of.
-sw_vers
-defaults read com.apple.CrashReporter DialogType; defaults read com.apple.CrashReporter
-for d in /System/Library/CoreServices /System/Library/PrivateFrameworks /System/Library/Frameworks/ApplicationServices.framework; do
-  grep -rlaE "quit unexpectedly" $d --include='*.strings' --include='*.loctable' --include='*.stringsdict' 2>/dev/null
-done
-for f in $(for d in /System/Library/CoreServices /System/Library/PrivateFrameworks; do find $d \( -name '*.loctable' -o -name '*.strings' \) 2>/dev/null; done | grep -v " " ); do
-  plutil -convert xml1 -o - "$f" 2>/dev/null | grep -qE "quit unexpectedly|is not responding" && echo "HAS $f"
-done
+F=/System/Library/PrivateFrameworks/CrashReporterSupport.framework/Versions/A/Resources
+ls $F | tr '\n' ' '; echo; echo EN; plutil -convert json -r -o - $F/en.lproj/Localizable.strings; echo DE; plutil -convert json -r -o - $F/de.lproj/Localizable.strings
+echo JA; plutil -convert json -r -o - $F/ja.lproj/Localizable.strings | grep -iE "quit|reopen|report|ignore|respond"
+launchctl print-disabled gui/$UID | grep -i crash; launchctl print gui/$UID/com.apple.ReportCrash | head -8
+launchctl enable gui/$UID/com.apple.ReportCrash; launchctl bootstrap gui/$UID /System/Library/LaunchAgents/com.apple.ReportCrash.plist; echo "bootstrap $?"
+sudo launchctl enable system/com.apple.ReportCrash.Root; sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.ReportCrash.Root.plist; echo "root $?"
+ls /System/Library/LaunchAgents | grep -iE "crash|usernotificationcenter"

@@ -1,0 +1,36 @@
+name: Crash probe
+on: { push: { branches: ["lane/crash-alerts"] } }
+permissions: { contents: read }
+jobs:
+  mac:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-26] } }
+    steps:
+      - uses: actions/checkout@v5
+      - run: bash scripts/crash-alert/probe.sh
+      - if: always()
+        run: |
+          cat > a.swift <<'S'
+          import AppKit
+          let app = NSApplication.shared; app.setActivationPolicy(.regular)
+          let w = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 200, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+          w.title = "Crasher"; w.makeKeyAndOrderFront(nil)
+          DispatchQueue.main.asyncAfter(deadline: .now() + 2) { fatalError("on purpose") }
+          app.run()
+          S
+          mkdir -p Crasher.app/Contents/MacOS; swiftc a.swift -o Crasher.app/Contents/MacOS/Crasher
+          plutil -create xml1 Crasher.app/Contents/Info.plist
+          for k in "CFBundleIdentifier com.example.crasher" "CFBundleName Crasher" "CFBundleExecutable Crasher" "CFBundlePackageType APPL"; do set -- $k; plutil -insert $1 -string $2 Crasher.app/Contents/Info.plist; done
+          defaults write com.apple.CrashReporter DialogType crashreport
+          open -n Crasher.app; sleep 14
+          cat > b.swift <<'S'
+          import AppKit
+          func a(_ e: AXUIElement, _ n: String) -> AnyObject? { var v: CFTypeRef?; AXUIElementCopyAttributeValue(e, n as CFString, &v); return v }
+          func walk(_ e: AXUIElement, _ d: Int) { if d > 8 { return }
+            print(String(repeating: " ", count: d), a(e, "AXRole") ?? "-", a(e, "AXSubrole") ?? "-", "title", a(e, "AXTitle") ?? "-", "value", a(e, "AXValue") ?? "-", "desc", a(e, "AXDescription") ?? "-", "id", a(e, "AXIdentifier") ?? "-")
+            for c in a(e, "AXChildren") as? [AXUIElement] ?? [] { walk(c, d + 1) } }
+          for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]] { print(w["kCGWindowOwnerName"] ?? "", w["kCGWindowOwnerPID"] ?? "", w["kCGWindowLayer"] ?? "", w["kCGWindowName"] ?? "", w["kCGWindowBounds"] ?? "") }
+          for r in NSWorkspace.shared.runningApplications where ["com.apple.UserNotificationCenter", "com.apple.coreservices.uiagent", "com.apple.CrashReporter", "com.apple.ProblemReporter"].contains(r.bundleIdentifier ?? "") || (r.localizedName ?? "").contains("rash") || (r.localizedName ?? "").contains("roblem") { print("APP", r.bundleIdentifier ?? "", r.processIdentifier, r.executableURL ?? "", r.activationPolicy.rawValue); walk(AXUIElementCreateApplication(r.processIdentifier), 0) }
+          S
+          swiftc b.swift -o b && ./b; ls -la ~/Library/Logs/DiagnosticReports | head; ps ax | grep -iE "crash|problem|notificationcenter" | grep -v grep

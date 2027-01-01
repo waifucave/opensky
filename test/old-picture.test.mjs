@@ -14,7 +14,8 @@ function notes(answer) {
 const words = ({ emits }) => emits.filter((one) => one.type === "text").map((one) => one.text).join("");
 
 test("a picture of a window that isn't shown says that it may be old, before the picture and to the script", async () => {
-  for (const [old, why] of [["minimized", "the window is minimised"], ["hidden", "the app is hidden"], ["elsewhere", "the window is not on the screen"]]) {
+  for (const [old, why] of [["minimized", "the window is minimised"], ["hidden", "the app is hidden"], ["elsewhere", "the window is not on the screen"],
+    ["covered", "other windows cover all of it, and the app doesn't draw then"]]) {
     const app = notes({ old });
     await app("getAXState");
     for (const method of ["getScreenshot", "getAXStateAndScreenshot"]) {

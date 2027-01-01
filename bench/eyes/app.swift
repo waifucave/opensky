@@ -148,6 +148,7 @@ func command(_ text: String) {
         plain.string = ""; line.stringValue = ""; drawn.words = ""
         window.makeFirstResponder(view)
     case "wide": window.setFrame(NSScreen.screens[0].visibleFrame, display: true)
+    case "half": window.setFrame(NSRect(x: 60, y: 60, width: 360, height: 640), display: true)
     case "small": window.setFrame(NSRect(x: 100, y: 100, width: 760, height: 588), display: true)
     case "full": window.toggleFullScreen(nil)
     case "menuDelay": menus.delay = Double(rest) ?? 0

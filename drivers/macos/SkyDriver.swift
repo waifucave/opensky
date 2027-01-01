@@ -6686,10 +6686,17 @@ func leftToSee(_ places: [CGRect], under covers: [CGRect]) -> [CGRect] {
     }
 }
 
-/// Browsers, and apps made of one, stop to draw a window as soon as others cover all of it: its picture stays what it was then, which macOS gives without a word
-/// (Chrome on macOS 15 and 26). An app of AppKit's own goes on drawing.
+/// Whether Chromium draws this app's windows: Chrome and its like, and apps built on Electron.
+func drawnByChromium(_ app: NSRunningApplication) -> Bool {
+    guard let inside = app.bundleURL?.appendingPathComponent("Contents/Frameworks") else { return false }
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: inside.path)) ?? []
+    return names.contains { $0.hasSuffix("Framework.framework") && FileManager.default.fileExists(atPath: inside.appendingPathComponent($0 + "/Resources/resources.pak").path) }
+}
+
+/// Chromium stops to draw a window as soon as others cover all of it: its picture stays what it was then, which macOS gives without a word (bench/eyes.mjs, on
+/// macOS 15 and 26). Safari and apps of AppKit's own go on drawing.
 func stoppedUnseen(_ app: NSRunningApplication, _ wid: CGWindowID) -> Bool {
-    guard looksLikeBrowser(app), let frame = cgWindowRecord(wid).flatMap({ cgBounds($0[kCGWindowBounds as String]) }),
+    guard drawnByChromium(app), let frame = cgWindowRecord(wid).flatMap({ cgBounds($0[kCGWindowBounds as String]) }),
           let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], wid) as? [[String: Any]] else { return false }
     let covers = above.filter { !isIgnoredCover($0, frame) && !pill.numbers.contains(Int(cgWindowID($0))) && (($0[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) >= 1 }
         .compactMap { cgBounds($0[kCGWindowBounds as String]) }

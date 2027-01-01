@@ -607,6 +607,6 @@ test("a window's picture that may be old says so", () => using(async ({ ok, back
   assert.doesNotMatch((await ok(`${ATTACH} await win.getScreenshot()`)).text, /may be old/);
   backend.screenPicture = async (args) => ({ ...await take(args), old: "covered" });
   const shot = await ok("await win.getScreenshot()");
-  assert.match(shot.text, /Points \[x,y,\d+\]\. This picture may be old: other windows cover all of it, and a browser doesn't draw then\./);
+  assert.match(shot.text, /Points \[x,y,\d+\]\. This picture may be old: other windows cover all of it, and the app doesn't draw then\./);
   assert.deepEqual(shot.sizes, [[320, 200]]);
 }));

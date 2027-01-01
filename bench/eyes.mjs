@@ -167,6 +167,32 @@ for (const browser of wanted("browser") ? ["Google Chrome", "Safari"] : []) {
   for (const pid of pids(browser)) { try { process.kill(pid); } catch {} }
   await pause(1500);
 }
+// How long after a picture is there its waiter goes on: the look every 4 ms of before, and the driver's own waiter of now, cut out of its source.
+if (wanted("picture")) {
+  const driver = readFileSync(path.join(import.meta.dirname, "..", "drivers", "macos", "SkyDriver.swift"), "utf8");
+  const awaited = driver.slice(driver.indexOf("class Awaited:"), driver.indexOf("final class CapturedShot:"));
+  writeFileSync(file("joined.swift"), `import Foundation
+${awaited}
+func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
+final class Made: Awaited, @unchecked Sendable { var at = 0.0 }
+@MainActor func late(_ looks: Bool, _ turn: Int) async -> Double {
+    let made = Made()
+    Thread.detachNewThread { usleep(useconds_t(20_000 + turn * 370 % 9_000)); made.at = now(); made.finish() }
+    if looks { while !made.done { await Task.yield(); if made.done { break }; try? await Task.sleep(nanoseconds: 4_000_000) } } else { await made.wait(3) }
+    return now() - made.at
+}
+Task { @MainActor in
+    for turn in 0..<100 { print("{\\"before\\": \\(await late(true, turn)), \\"after\\": \\(await late(false, turn))}") }
+    exit(0)
+}
+RunLoop.main.run()
+`);
+  execFileSync("swiftc", ["-O", file("joined.swift"), "-o", file("joined")], { stdio: "inherit" });
+  for (const line of execFileSync(file("joined"), { encoding: "utf8" }).split("\n").filter(Boolean)) {
+    const one = JSON.parse(line);
+    sides.forEach((side) => keep(side, "a picture is there: its waiter goes on after", one[side.name === "base" ? "before" : "after"]));
+  }
+}
 if (wanted("picture")) for (const state of ["covered", "minimized", "hidden", "elsewhere"]) {
   await target.tell("unhide"); await target.tell("restore"); await pause(1000);
   if (state === "minimized") await target.tell("minimize");

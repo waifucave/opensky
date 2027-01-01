@@ -1,0 +1,57 @@
+name: Eyes
+
+# How soon the Mac's helper sees that something is there, its pictures of a window that is covered, and text that goes in beside the clipboard: this source and the
+# one before it in turn, on the same windows.
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "launch, loading, page, menu, strip, picture, probe, paste; empty for all"
+  push:
+    branches: ["lane/quicker-eyes"]
+    paths: ["drivers/macos/**", "src/**", "bench/eyes/**", "bench/eyes.mjs", ".github/workflows/eyes.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eyes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    env:
+      BEFORE: 7662a2b78e60674373bfd6949b66f2cdd733c872
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Both helpers
+        run: |
+          mkdir -p "$RUNNER_TEMP/before"
+          git archive "$BEFORE" | tar -x -C "$RUNNER_TEMP/before"
+          (cd "$RUNNER_TEMP/before" && node scripts/build-helper.mjs --out "$RUNNER_TEMP/app-before")
+          node scripts/build-helper.mjs --out "$RUNNER_TEMP/app"
+      - name: This helper's own checks
+        run: OPENSKY_SELF_TEST=1 "$RUNNER_TEMP/app/OpenSky Helper.app/Contents/MacOS/opensky-helper"
+      - name: Before and after
+        env:
+          OPENSKY_TIMING: "1"
+          OPENSKY_TRACE_FILE: ${{ runner.temp }}/trace.txt
+          ONLY: ${{ inputs.only }}
+        run: |
+          B="OpenSky Helper.app/Contents/MacOS/opensky-helper"
+          node bench/eyes.mjs --base "$RUNNER_TEMP/before=$RUNNER_TEMP/app-before/$B" --head "$GITHUB_WORKSPACE=$RUNNER_TEMP/app/$B" --out "$RUNNER_TEMP/eyes" ${ONLY:+--only "$ONLY"}
+      - name: What the waits ended on
+        if: always()
+        run: grep -E "Wait |menuWait|readyWait|pageWait|stageWait|pictureAge" "$RUNNER_TEMP/trace.txt" | sed -E 's/.*wall=[0-9.]+ //' | sort | uniq -c | sort -rn | head -60

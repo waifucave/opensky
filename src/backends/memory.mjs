@@ -76,12 +76,16 @@ export function createMemoryBackend() {
   seed();
   // The screen for foreground mode: one display, the app in front, and a person who may be at the keyboard.
   // `windows`: what stands on it, the front one first, for an attached window (screen-window.mjs):
-  // { id, app, title, x, y, width, height, layer?, part?, state?, fullScreen?, fixed?, least?, sign?, prompt?, alert? }. `alerts`: the crash alerts a Mac shows.
+  // { id, app, title, x, y, width, height, layer?, part?, state?, fullScreen?, fixed?, least?, sign?, prompt?, asks?, buttons?, alert? }. `alerts`: the crash alerts a Mac shows.
   const screen = { displays: [{ x: 0, y: 0, width: 800, height: 600, main: true }], front: null, personActive: 0, windows: [] };
   const box = ({ x, y, width, height }) => ({ x, y, width, height });
   const open = (one) => (one.state ?? "open") === "open";
   const holds = (one, x, y) => open(one) && x >= one.x && y >= one.y && x < one.x + one.width && y < one.y + one.height;
-  const whose = (one) => { const app = resolve(one.app); return { ...(app ? publicApp(app) : { id: one.app, displayName: one.app }), ...(one.alert ? { alert: one.alert } : {}) }; };
+  const whose = (one) => { const app = resolve(one.app); return { ...(app ? publicApp(app) : { id: one.app, displayName: one.app }), ...(one.alert ? { alert: one.alert } : {}), ...(one.prompt ? { question: question(one) } : {}) }; };
+  // What a question of the system asks, as a Mac's driver reads it: `prompt` with `asks` and `buttons`.
+  const question = (one) => ({ id: one.id, ...box(one), asks: one.asks ?? "", buttons: one.buttons ?? [], keys: true });
+  const questions = () => screen.windows.filter((one) => one.prompt && open(one)).map(question);
+  const asking = (app) => { const one = screen.windows.find((item) => item.prompt && open(item) && item.app === app.id); return one ? { question: question(one) } : {}; };
   const partOf = (one, id, pid) => one.id === id || (one.part === true && whose(one).pid === pid);
   const windowAt = (x, y) => screen.windows.find((one) => !one.sign && holds(one, x, y));
   function leaveScreenToPerson() {
@@ -167,7 +171,8 @@ export function createMemoryBackend() {
       return {
         displays: screen.displays.map((display) => ({ ...display })),
         ...(screen.alerts?.length ? { alerts: [...screen.alerts] } : {}),
-        front: front ? { ...publicApp(front), window: { x: front.window.screenX, y: front.window.screenY, width: front.window.width, height: front.window.height } } : null,
+        ...(questions().length ? { questions: questions() } : {}),
+        front: front ? { ...publicApp(front), ...asking(front), window: { x: front.window.screenX, y: front.window.screenY, width: front.window.width, height: front.window.height } } : null,
       };
     },
     async screenWindow({ app, id, front = false }) {
@@ -192,6 +197,7 @@ export function createMemoryBackend() {
           id: at.id, title: at.title, ...box(at), front: screen.front != null && resolve(screen.front) === found, fullScreen: at.fullScreen === true, movable: at.fixed !== true, resizable: at.fixed !== true,
           parts: over.filter((one) => partOf(one, at.id, found.pid)).map((one) => ({ id: one.id, ...box(one) })),
           above: over.filter((one) => !partOf(one, at.id, found.pid)).map((one) => ({ id: one.id, app: whose(one), ...box(one), stays: (one.layer ?? 0) > (at.layer ?? 0), sign: one.sign === true, prompt: one.prompt === true })),
+          questions: questions(),
         } : null,
       };
     },
@@ -211,6 +217,8 @@ export function createMemoryBackend() {
       const front = screen.front ? resolve(screen.front) : null;
       const inside = (app) => app?.isRunning && x >= app.window.screenX && y >= app.window.screenY
         && x < app.window.screenX + app.window.width && y < app.window.screenY + app.window.height;
+      const over = windowAt(x, y);
+      if (over?.prompt) return whose(over);
       const found = inside(front) ? front : [...apps.values()].find(inside);
       return found ? publicApp(found) : null;
     },
@@ -228,6 +236,7 @@ export function createMemoryBackend() {
         throw new SkyError("display_changed", "Display changed. Look at the screen again.");
       }
       leaveScreenToPerson();
+      if (act.x === undefined && questions().length) throw new SkyError("off_limits", `A question of macOS is open: ${JSON.stringify(questions()[0].asks)}. Only the person answers it. Keys could go to it, so none was sent.`);
       if (act.inWindow) {
         const { id, pid, ...was } = act.inWindow;
         const at = screen.windows.find((one) => one.id === id && open(one));

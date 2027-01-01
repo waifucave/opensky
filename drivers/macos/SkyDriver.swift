@@ -3225,7 +3225,7 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
             try fail("no_focused_element", "Refusing to send keys to a background app")
         }
     }
-    return try lookingFor(message, window, point, page: tree.observedPage()) {
+    let seen = try lookingFor(message, window, point, page: tree.observedPage()) {
         try beforeMouseDown(address)
         if stoppedActs.now { return }
         for code in codes {
@@ -3246,6 +3246,10 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
             postKeyEvent(event, pid)
         }
     }
+    // `bare`: nothing the app lists at this place takes a press, so it went out as a mouse event alone. (Only for a plain click: a control that is listed
+    // can be one that takes no other through accessibility.)
+    guard eventFlags.isEmpty && codes.isEmpty && count == 1 && (name == "left" || name == "l") else { return seen }
+    return (seen ?? ["ok": true]).merging(["bare": true]) { old, _ in old }
 }
 
 func valueIsSettable(_ element: AXUIElement) -> Bool {
@@ -4307,10 +4311,11 @@ func deliverPaste(_ app: NSRunningApplication) throws {
 var broughtForward = false
 
 /// Keys reach an app through macOS only while it is in front. For one that is not, it comes forward for this moment and the
-/// person's window is put back; not while the person is using the mouse or keyboard, or a question of macOS is open.
+/// person's window is put back; not while the person is using the mouse or keyboard, or a question of macOS is open: keys posted to one
+/// app were seen to go to another that had the keyboard, and a question can have it without being in front.
 func briefly(_ app: NSRunningApplication, _ act: () throws -> Void) throws {
     if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
-    if systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; no key was sent.") }
+    if let question = systemQuestion() { try fail("off_limits", keysHeld(question)) }
     let previous = NSWorkspace.shared.frontmostApplication
     actBehind = nil
     lastActHow = "brief"
@@ -5677,6 +5682,12 @@ func runSelfTest() -> Bool {
         (["Notes quit unexpectedly.\nAllow it?", "Click Report."], full), (["Notes quit unexpectedly.", "B"], ["R", "I"]), ([], []),
     ]
     check("nothing else is one", notAlerts.allSatisfy { crashAlertSays($0.0, $0.1, both) == nil } && crashAlertSays(["Notes quit unexpectedly.", "Click Report."], full, []) == nil)
+    let asked = questionText(["", "\u{201C}claude\u{201D} is an app downloaded from the Internet.\nAre you sure you want to open it?", "Chrome downloaded this file today.", "Chrome downloaded this file today."], ["Cancel", "", "Open"])
+    check("a question is told in its own words and buttons", asked.asks == "\u{201C}claude\u{201D} is an app downloaded from the Internet. Are you sure you want to open it? Chrome downloaded this file today." && asked.buttons == ["Cancel", "Open"])
+    let question = SystemQuestion(id: 7, box: CGRect(x: 10, y: 20, width: 300, height: 200), asks: asked.asks, buttons: asked.buttons)
+    check("the words say where and whose it is", questionWords(question, "is there") == "A question of macOS is there: \"\(asked.asks)\" (buttons: \"Cancel\", \"Open\")." && keysHeld(question).contains("Only the person answers it. Keys could go to it, so none was sent. Presses beside it go on"))
+    check("one that can't be read says so", questionWords(nil, "is open") == "A question of macOS is open; its text can't be read." && questionText([" "], [""]).asks.isEmpty && questionText([String(repeating: "a", count: 900)], []).asks.count == 400)
+    check("the client hears where it lies", number(question.row["x"]) == 10 && number(question.row["height"]) == 200 && question.row["keys"] as? Bool == true)
     check("without macOS's words there is no crash alert", crashWords([:]).isEmpty && crashWords(["unexpectedly_quit_header": "%@"]).isEmpty)
     check("this macOS has them in many languages (\(allCrashWords.count))", allCrashWords.count >= 40)
     func shown(_ id: Int, _ pid: Int, _ layer: Int, _ x: Int, _ y: Int, _ width: Int, _ height: Int, alpha: Double = 1) -> [String: Any] {
@@ -8214,6 +8225,8 @@ func screenInfo() -> [String: Any] {
     var info: [String: Any] = ["displays": displays, "front": NSNull()]
     let alerts = crashAlerts()
     if !alerts.isEmpty { info["alerts"] = alerts.sorted { $0.key < $1.key }.map(\.value) }
+    let questions = systemQuestions()
+    if !questions.isEmpty { info["questions"] = questions.map(\.row) }
     if let app = NSWorkspace.shared.frontmostApplication {
         var front = describedApp(app, onlyCrashAlerts(app))
         if let window = focusedWindow(elementApp(app)), let frame = axFrame(window) { front["window"] = rectDictionary(frame) }
@@ -8481,10 +8494,11 @@ func alertApp(_ query: String) -> NSRunningApplication? {
     NSRunningApplication.runningApplications(withBundleIdentifier: alertProgram).first { isAlertProgram($0) && !$0.isTerminated && match($0, query) }
 }
 
-/// An app for the client, with what it shows where that is a crash alert (src/app-rules.mjs).
-func describedApp(_ app: NSRunningApplication, _ says: String?) -> [String: Any] {
+/// An app for the client, with what it shows where that is a crash alert (src/app-rules.mjs), or a question for the person.
+func describedApp(_ app: NSRunningApplication, _ says: String?, at point: CGPoint? = nil) -> [String: Any] {
     var about = publicApp(app)
     if let says { about["alert"] = says }
+    else if systemPromptBundles.contains(app.bundleIdentifier ?? ""), let question = systemQuestions(at: point).first { about["question"] = question.row }
     return about
 }
 
@@ -8506,22 +8520,95 @@ func crashAlertAt(_ point: CGPoint) -> String? {
 func refusePrompt(at points: [CGPoint]) throws {
     for point in points {
         guard let app = appAt(point), systemPromptBundles.contains(app.bundleIdentifier ?? "") else { continue }
-        if crashAlertAt(point) == nil { try fail("off_limits", "A permission or password window of macOS is there. Only the person answers it; nothing was done.") }
+        if crashAlertAt(point) == nil {
+            let question = systemQuestions(at: point).first
+            try fail("off_limits", "\(questionWords(question, "is there")) Only the person answers it; nothing was done. \(besideQuestion)")
+        }
     }
 }
 
-/// Whether such a window is on the screen. It can take the keys without its program being the one in front.
-func systemPromptShows() -> Bool {
+/// Such a window on the screen, and what it asks. It can take the keys without its program being the one in front.
+struct SystemQuestion {
+    var id: CGWindowID
+    var box: CGRect
+    /// Its title and its text, and the titles of its buttons, as accessibility tells them; empty where it tells nothing.
+    var asks: String
+    var buttons: [String]
+
+    /// For the client. `keys`: none are sent while it is open.
+    var row: [String: Any] {
+        var row = rectDictionary(box)
+        row["id"] = Int(id)
+        row["asks"] = asks
+        row["buttons"] = buttons
+        row["keys"] = true
+        return row
+    }
+}
+
+/// The windows of those programs that are a question; with `at`, those that are there.
+func systemQuestionRecords(at point: CGPoint? = nil) -> [[String: Any]] {
     var alerts: [CGWindowID: String]?
-    return cgWindowList().contains { record in
+    return cgWindowList().filter { record in
         guard cgOnScreen(record), let pid = record[kCGWindowOwnerPID as String] as? pid_t,
-              let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.width > 60, bounds.height > 60 else { return false }
+              let bounds = cgBounds(record[kCGWindowBounds as String]), bounds.width > 60, bounds.height > 60, point.map(bounds.contains) ?? true else { return false }
         guard let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, systemPromptBundles.contains(bundle) else { return false }
         if bundle != alertProgram { return true }
         // A crash alert asks for nothing, and keeps no keys from other apps.
         if alerts == nil { alerts = crashAlerts() }
         return alerts?[cgWindowID(record)] == nil
     }
+}
+
+func systemQuestions(at point: CGPoint? = nil) -> [SystemQuestion] { systemQuestionRecords(at: point).map(readQuestion) }
+
+func systemQuestion() -> SystemQuestion? { systemQuestionRecords().first.map(readQuestion) }
+
+/// Reads a question's words and the names of its buttons. What a field in it holds is never read.
+func readQuestion(_ record: [String: Any]) -> SystemQuestion {
+    let id = cgWindowID(record), program = AXUIElementCreateApplication(cgOwnerPid(record))
+    var question = SystemQuestion(id: id, box: cgBounds(record[kCGWindowBounds as String]) ?? .zero, asks: "", buttons: [])
+    // One that doesn't answer isn't waited for.
+    _ = AXUIElementSetMessagingTimeout(program, 0.5)
+    guard let window = cfChildren(axCopy(program, AX.windows)).first(where: { axWindowID($0) == id }) else { return question }
+    _ = AXUIElementSetMessagingTimeout(window, 0.5)
+    var texts = [axString(window, AX.title)], left = 60
+    func read(_ element: AXUIElement, _ depth: Int) {
+        for part in children(element) where left > 0 {
+            left -= 1
+            switch roleName(part) {
+            case "AXStaticText": texts.append(axCopy(part, AX.value) as? String ?? axString(part, AX.title))
+            case "AXButton": question.buttons.append(axString(part, AX.title))
+            case "AXTextField", "AXTextArea", "AXComboBox": continue
+            default: if depth < 5 { read(part, depth + 1) }
+            }
+        }
+    }
+    read(window, 0)
+    (question.asks, question.buttons) = questionText(texts, question.buttons)
+    return question
+}
+
+/// A question's words on one line, each said once and none too long: an app may have written a part of them.
+func questionText(_ texts: [String], _ buttons: [String]) -> (asks: String, buttons: [String]) {
+    func line(_ text: String) -> String { plainWords(text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")) }
+    var said: [String] = []
+    for text in texts.map(line) where !text.isEmpty && !said.contains(text) { said.append(text) }
+    return (String(said.joined(separator: " ").prefix(400)), buttons.map(line).filter { !$0.isEmpty }.prefix(6).map { String($0.prefix(60)) })
+}
+
+/// As: A question of macOS is there: "Open it?" (buttons: "Cancel", "Open").
+func questionWords(_ question: SystemQuestion?, _ what: String) -> String {
+    func quoted(_ text: String) -> String { "\"\(text.replacingOccurrences(of: "\"", with: "'"))\"" }
+    guard let question, !question.asks.isEmpty || !question.buttons.isEmpty else { return "A question of macOS \(what); its text can't be read." }
+    let asks = question.asks.isEmpty ? "" : ": \(quoted(question.asks))"
+    return "A question of macOS \(what)\(asks)\(question.buttons.isEmpty ? "" : " (buttons: \(question.buttons.map(quoted).joined(separator: ", ")))")."
+}
+
+let besideQuestion = "Go on with your own work beside it. Tell the person only if it stands in the way of the task: what it asks, and which answer you need."
+
+func keysHeld(_ question: SystemQuestion) -> String {
+    "\(questionWords(question, "is open")) Only the person answers it. Keys could go to it, so none was sent. Presses beside it go on, and a text field of an app from cua.getApp(name) takes typeText without keys. Tell the person only if it stands in the way of the task: what it asks, and which answer you need."
 }
 
 /// What this program is called where the person sees it: the name the host gave it, its app's own, or OpenSky Helper.
@@ -8640,7 +8727,7 @@ func screenWindow(_ message: [String: Any]) throws -> [String: Any] {
     let others = Set(windows.filter { $0.ordinary && $0.id != id }.map(\.id))
     guard let around = WindowSurroundings(stack, id, app.processIdentifier, others: others, displays: displayFrames()) else { return said }
     let signs = pill.numbers, arrows = pointers.numbers, alerts = crashAlerts()
-    var above = around.above.compactMap { record -> [String: Any]? in
+    let above = around.above.compactMap { record -> [String: Any]? in
         let number = Int(cgWindowID(record))
         if arrows.contains(number) { return nil }
         let sign = signs.contains(number)
@@ -8655,9 +8742,6 @@ func screenWindow(_ message: [String: Any]) throws -> [String: Any] {
         one["sign"] = sign
         one["prompt"] = prompt
         return one
-    }
-    if systemPromptShows() && !above.contains(where: { $0["prompt"] as? Bool == true }) {
-        above.append(["id": 0, "x": 0, "y": 0, "width": 0, "height": 0, "stays": false, "sign": false, "prompt": true])
     }
     func settable(_ attribute: String) -> Bool {
         var can = DarwinBoolean(false)
@@ -8677,6 +8761,8 @@ func screenWindow(_ message: [String: Any]) throws -> [String: Any] {
         return one
     }
     now["above"] = above
+    // Wherever they are: over this window, beside it or behind it.
+    now["questions"] = systemQuestions().map(\.row)
     said["now"] = now
     return said
 }
@@ -8847,7 +8933,7 @@ func screenInput(_ request: [String: Any]) throws {
     let kind = text(message["kind"]) ?? ""
     let onKeys = kind == "typeText" || kind == "pressKey"
     if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
-    if onKeys && systemPromptShows() { try fail("off_limits", "A permission or password window of macOS is open. Only the person answers it; nothing was typed.") }
+    if onKeys, let question = systemQuestion() { try fail("off_limits", keysHeld(question)) }
     if !onKeys && message["inWindow"] == nil { pill.standClear(of: kind == "drag" ? [CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0), CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)] : [CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)]) }
     // In an attached window the places are the window's, wherever it is by now.
     message = try aimedAtWindow(message, onKeys: onKeys)
@@ -9208,10 +9294,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         pill.standClear(of: [point])
         if let window = message["inWindow"] as? [String: Any] {
             let there = windowHit(point, CGWindowID(whole(window["id"]) ?? 0), pid_t(whole(window["pid"]) ?? 0))
-            return ["app": there.app.map { describedApp($0, isAlertProgram($0) ? crashAlertAt(point) : nil) } ?? NSNull(), "part": there.part]
+            return ["app": there.app.map { describedApp($0, isAlertProgram($0) ? crashAlertAt(point) : nil, at: point) } ?? NSNull(), "part": there.part]
         }
         let there = appAt(point)
-        return ["app": there.map { describedApp($0, isAlertProgram($0) ? crashAlertAt(point) : nil) } ?? NSNull()]
+        return ["app": there.map { describedApp($0, isAlertProgram($0) ? crashAlertAt(point) : nil, at: point) } ?? NSNull()]
     case "screen_window":
         return try screenWindow(message)
     case "screen_window_place":

@@ -119,26 +119,98 @@ test("a second window of the app is chosen by title or number, and it is no menu
   await no("await cua.screen.attach('Notes', { window: 'Nope' })", /has no window "Nope"\. It has: "Level 3" \(7\), "Scores" \(9\)/);
 }, { windows: [GAME, { id: 9, app: "Notes", title: "Scores", x: 150, y: 120, width: 200, height: 150 }] }));
 
-test("another app's window and a system prompt are said, not shown", () => using(async ({ ok, no, backend, events }) => {
+test("another app's window and a system prompt are said, not shown", () => using(async ({ ok, no, backend, events, drop }) => {
   await ok(ATTACH);
   backend.screen.windows.unshift({ id: 30, app: "Finder", title: "Files", x: 200, y: 180, width: 300, height: 300 }, { id: 31, app: "com.apple.SecurityAgent", title: "", x: 600, y: 20, width: 100, height: 100, layer: 8, prompt: true });
   backend.screen.front = null;
   const shot = await ok("await win.getScreenshot()");
   assert.match(shot.text, /Over it, not shown here: Finder at \[100,100,220,100\]\./);
-  assert.match(shot.text, /permission or password window of the system is open: only the person answers it/);
+  assert.match(shot.text, /A question of the system is open beside this window; its text can't be read\. Only the person answers it\. Go on with your own work beside it/);
   assert.match(shot.text, /Another window is in front: attach again before typing/);
   assert.deepEqual(last(events("window_picture")).windows, [7]);
   await no("await win.click([150, 150])", /Finder covers that place\. Nothing was done/);
   await no("await win.drag([5, 5], [150, 150])", /Finder covers that place/);
+  await no("await win.typeText('secret')", /Keys could go to it, so none was sent/);
+  drop(31);
   await no("await win.typeText('secret')", /Another app is in front now\. Nothing was done/);
 }));
+
+const ASKS = "\u201cclaude\u201d is an app downloaded from the Internet. Are you sure you want to open it?";
+/** macOS's own question, over the right part of the window. */
+const QUESTION = { id: 33, app: "com.apple.coreservices.uiagent", title: "", x: 300, y: 100, width: 300, height: 150, layer: 8, prompt: true, asks: ASKS, buttons: ["Cancel", "Open"] };
+const SAYS = /"\u201cclaude\u201d is an app downloaded from the Internet\. Are you sure you want to open it\?" \(buttons: "Cancel", "Open"\)/;
+
+test("a question of the system over a part of the window: what it asks and where it lies is said, beside it all goes on, and it is the person's", () => using(async ({ ok, no, acts, place, at }) => {
+  const said = await ok(ATTACH);
+  assert.match(said.text, SAYS);
+  assert.match(said.text, /lies over this window at \[200,20,120,150\]/);
+  assert.match(said.text, /Go on with your own work beside it: only presses on it, and keys while it is open, are refused\. Tell the person only if it stands in the way of the task: what it asks, and which answer you need\./);
+  const shot = await ok("await win.getScreenshot()");
+  assert.match(shot.text, /A question of the system lies over this window at \[200,20,120,150\]: /);
+  assert.match(shot.text, SAYS);
+  await ok("await win.click([50, 100]); await win.drag([10, 10], [60, 60]); await win.scroll([50, 100], 'down'); await win.move([20, 20])");
+  assert.equal(acts().length, 4);
+  for (const code of ["await win.click([250, 100])", "await win.drag([5, 5], [250, 100])", "await win.scroll([250, 100], 'down')"]) {
+    const refused = await no(code, /A question of the system is there, at \[200,20,120,150\]: .*Only the person answers it\. Nothing was done\. Go on with your own work beside it\./);
+    assert.match(refused.text, SAYS);
+  }
+  for (const code of ["await win.typeText('hi')", "await win.pressKey('Return')", "await win.paste('hi', { format: 'text' })"]) await no(code, /Only the person answers it\. Keys could go to it, so none was sent/);
+  const { x, y, width, height } = at(33);
+  assert.deepEqual([x, y, width, height, ...place()], [300, 100, 300, 150, 100, 80, 320, 200], "neither was moved");
+}, { windows: [QUESTION, { ...GAME, fixed: true }] }));
+
+test("a window that can move goes out from under the question, which stays where it is", () => using(async ({ ok, acts, place, at }) => {
+  const said = await ok(`${ATTACH} await win.getScreenshot(); await win.click([250, 100])`);
+  assert.match(said.text, /moved out from under a question of the system; it goes back when you detach/);
+  assert.match(said.text, /A question of the system is open beside this window: /);
+  assert.equal(overlap({ x: place()[0], y: place()[1], width: 320, height: 200 }, at(33)), null);
+  assert.deepEqual([at(33).x, at(33).y], [300, 100]);
+  assert.equal(acts().length, 1);
+}, { windows: [QUESTION, GAME] }));
+
+test("a question that comes up in the middle of a task: the next press beside it goes on, one on it is refused, and keys wait until it is answered", () => using(async ({ ok, no, acts, backend, drop }) => {
+  await ok(`${ATTACH} await win.getScreenshot(); await win.typeText('a')`);
+  backend.screen.windows.unshift({ ...QUESTION });
+  await ok("await win.click([50, 100])");
+  await no("await win.click([250, 100])", /A question of the system is there/);
+  await no("await win.typeText('b')", /Keys could go to it/);
+  assert.match((await ok("await win.getScreenshot()")).text, SAYS);
+  drop(33);
+  await ok("await win.click([250, 100]); await win.typeText('b')");
+  assert.equal(acts().length, 4);
+  assert.doesNotMatch((await ok("await win.getScreenshot()")).text, /question of the system/);
+}, { windows: [{ ...GAME, fixed: true }] }));
+
+test("the whole screen with a question on it, also in front: pictures, the list and presses beside it go on", () => using(async ({ ok, no, acts, backend }) => {
+  const shot = await ok("await cua.screen.getScreenshot()");
+  assert.match(shot.text, /A question of the system lies at \[300,100,300,150\]: /);
+  assert.match(shot.text, SAYS);
+  const part = await ok("await cua.screen.getScreenshot({ area: [250, 50, 100, 100] })");
+  assert.match(part.text, /A question of the system lies at \[50,50,50,50\]: /);
+  assert.match((await ok("await cua.screen.getScreenshot({ area: [0, 300, 100, 100] })")).text, /A question of the system is open outside this area: /);
+  const whole = Number(/Points \[x,y,(\d+)\]/.exec(shot.text)[1]);
+  await ok(`await cua.screen.click([150, 200, ${whole}])`);
+  await no(`await cua.screen.click([350, 200, ${whole}])`, /A question of the system is there.*Only the person answers it/);
+  await no("await cua.screen.typeText('yes')", /Keys could go to it, so none was sent/);
+  assert.equal(acts().length, 1);
+  // Its program is the one in front.
+  backend.configure("Notes", { id: QUESTION.app, displayName: "CoreServicesUIAgent" });
+  backend.screen.front = QUESTION.app;
+  const state = await ok("await cua.screen.getState()");
+  assert.match(state.text, /A question of the system lies at \[300,100,300,150\]: .*That question is in front, so no elements are listed\./s);
+  assert.match(state.text, SAYS);
+  assert.doesNotMatch(state.text, /Save/);
+  await ok(`await cua.screen.click([700, 500, ${whole}])`);
+  for (const code of ["await cua.screen.pressKey('Return')", "await cua.screen.typeText('yes')"]) await no(code, /A question of the system is there.*Only the person answers it/);
+  await no("await cua.getApp('CoreServicesUIAgent')", /off limits/);
+}, { windows: [QUESTION, GAME] }));
 
 test("a crash alert over it is named, and is no permission question", () => using(async ({ ok, no, backend }) => {
   await ok(ATTACH);
   backend.screen.windows.unshift({ id: 32, app: "com.apple.UserNotificationCenter", title: "", x: 200, y: 180, width: 300, height: 300, alert: "an alert that BlueStacks quit unexpectedly" });
   const shot = await ok("await win.getScreenshot()");
   assert.match(shot.text, /Over it, not shown here: an alert that BlueStacks quit unexpectedly at \[100,100,220,100\]\./);
-  assert.doesNotMatch(shot.text, /permission or password/);
+  assert.doesNotMatch(shot.text, /question of the system/);
   await no("await win.click([150, 150])", /There is an alert that BlueStacks quit unexpectedly over that place; cua\.screen can click its buttons\. Nothing was done/);
   await ok("await win.typeText('on')");
 }));

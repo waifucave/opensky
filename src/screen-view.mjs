@@ -135,10 +135,21 @@ export class ScreenView {
           (this.lock?.area === crop ? "locked" : "once") + " on " : "Whole ";
         const outside = crop ? " For dialogs outside, getScreenshot({area:null})." : "";
         const caption = notice + region + "display " + index + " (" + display.width + "x" + display.height +
-          "), picture " + size.width + "x" + size.height + ". Points [x,y," + id + "]." + outside + more + "\n";
+          "), picture " + size.width + "x" + size.height + ". Points [x,y," + id + "]." + outside + (typeof more === "function" ? more() : more) + "\n";
         return { id, caption };
       },
     };
+  }
+
+  /** Where a part of the screen is in the newest picture, as [x,y,width,height]; null where that doesn't show it. */
+  place(box) {
+    if (!this.frame) return null;
+    const { display, crop, width, height } = this.frame;
+    const area = crop ?? { x: 0, y: 0, width: display.width, height: display.height };
+    const across = width / area.width, down = height / area.height;
+    const left = Math.max(0, Math.round((box.x - display.x - area.x) * across)), top = Math.max(0, Math.round((box.y - display.y - area.y) * down));
+    const right = Math.min(width, Math.round((box.x + box.width - display.x - area.x) * across)), bottom = Math.min(height, Math.round((box.y + box.height - display.y - area.y) * down));
+    return right > left && bottom > top ? `[${[left, top, right - left, bottom - top]}]` : null;
   }
 
   point(target) {

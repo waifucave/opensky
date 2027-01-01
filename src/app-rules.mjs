@@ -1,4 +1,5 @@
 import { EXTENSION_BROWSER_ID } from "./access.mjs";
+import { questionRefusal } from "./system-question.mjs";
 
 // Three rules about particular apps, the same on every host.
 //
@@ -53,11 +54,20 @@ export function noteFor(app) {
   return names(app).some((name) => TERMINALS.has(name)) ? TERMINAL_NOTE : null;
 }
 
-export function refuseOffLimits(app) {
+/** `at`: where a question of the system lies in the agent's picture, when that is known. */
+export function refuseOffLimits(app, at) {
   if (!isOffLimits(app)) return;
-  const error = new Error(`"${app.displayName || app.id}" is off limits: only the person works there. Nothing was done.`);
+  const error = new Error(app.question ? questionRefusal(app.question, at) : `"${app.displayName || app.id}" is off limits: only the person works there. Nothing was done.`);
   error.code = "off_limits";
   throw error;
+}
+
+// Apps known to take a press from the real mouse only: one sent to them in the background changes nothing. They draw all they show, and so do others that take
+// such a press well, so neither their element list nor their window tells it, only their name. By bundle id.
+const REAL_MOUSE = new Set(["com.now.gg.bluestacks"]);
+
+export function needsRealMouse(app) {
+  return REAL_MOUSE.has(String(app?.id ?? "").toLowerCase());
 }
 
 // The browsers that can carry the extension, and the others. By identifier: a bundle id on a Mac, the program's file name on

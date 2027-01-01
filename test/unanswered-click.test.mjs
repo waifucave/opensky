@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
+import { calls } from "../src/call-context.mjs";
 import { createDispatch, unansweredAct } from "../src/cua.mjs";
 import { SkyError } from "../src/errors.mjs";
 import { Sky } from "../src/sky.mjs";
@@ -140,4 +141,60 @@ test("a moved window keeps a quiet target, a replacement starts fresh, and a rep
   await read();
   await click();
   assert.deepEqual(requests, [[true,undefined], [false,"frame-one"], [true,undefined], [true,undefined]]);
+});
+
+// An app that draws its own picture, as the Mac's driver tells of a click there: `bare`, nothing it lists took it. `answers` is what the window showed, in turn.
+async function drawn(answers, run, { id = "com.example.canvas", displayName = "Canvas", access = true } = {}) {
+  const backend = createMemoryBackend(), pressed = [];
+  backend.configure("Notes", { id, displayName, isRunning: true });
+  backend.click = async () => { pressed.push("background"); return { ok: true, bare: true, ...answers.shift() }; };
+  backend.screenInput = async () => { pressed.push("mouse"); };
+  const cua = createDispatch(new Sky(backend), { host: "moss", ...(access ? { access: () => ({ need: async () => {}, say: async () => "allow" }) } : {}) });
+  const as = (session, work) => calls.run({ meta: { "moss/session": session } }, work);
+  const open = async (session = "one") => said(await as(session, () => cua.dispatch("getApp", { target: displayName }))).slice(0, -1).join("");
+  const click = async (x = 200, session = "one") => said(await as(session, () => cua.dispatch("app", { appId: displayName, method: "click", payload: { x, y: 20 } }))).join("");
+  await run({ open, click, pressed });
+}
+const STILL = { changed: false }, SEEN = { changed: true }, UNKNOWN = { repainted: true };
+
+test("BlueStacks is said to take presses only from the real mouse as it is opened, and again after a press that was sent to it, whatever its picture did", async () => {
+  await drawn([STILL, UNKNOWN, SEEN], async ({ open, click, pressed }) => {
+    const note = await open();
+    assert.match(note, /^BlueStacks takes presses only from the real mouse: one sent in the background does nothing\. Begin in the foreground on its window: `const win = await cua\.screen\.attach\("BlueStacks"\)`/);
+    for (const x of [15, 15, 30]) assert.match(await click(x), /^The click was sent in the background, where BlueStacks is known to take none\. Work in the foreground on its window: `const win = await cua\.screen\.attach\("BlueStacks"\)`/);
+    assert.deepEqual(pressed, ["background", "background", "background"], "one press for each call, none by itself with the mouse");
+  }, { id: "com.now.gg.BlueStacks", displayName: "BlueStacks" });
+  await drawn([STILL], async ({ open }) => assert.match(await open(), /Working with the real mouse is not available here, so tell the person/), { id: "com.now.gg.BlueStacks", displayName: "BlueStacks", access: false });
+});
+
+test("a press that nothing in the list took and that changed nothing names the window's foreground, claims no failure, and is remembered for that app in that session", async () => {
+  await drawn([STILL, {}], async ({ open, click, pressed }) => {
+    assert.equal(await open(), "");
+    const text = await click();
+    assert.match(text, /nothing in its window changed at that place, and the app lists nothing to press there\. It may take presses only from the real mouse\. Check first whether it arrived; before repeating it, attach the window in the foreground: `const win = await cua\.screen\.attach\("Canvas"\)`/);
+    assert.doesNotMatch(text, /failed|did not arrive|does not take/);
+    assert.match(await open(), /^An earlier press in the background changed nothing in Canvas, .*If it didn't arrive, begin in the foreground on its window/);
+    assert.equal(await open("two"), "", "another session hears nothing of it");
+    assert.deepEqual(pressed, ["background"]);
+  });
+});
+
+test("an app that was seen to take a press in the background stays there", async () => {
+  await drawn([SEEN, STILL], async ({ open, click }) => {
+    assert.equal(await click(), "");
+    assert.equal(await click(40), unansweredAct("click", true));
+    assert.equal(await open(), "");
+  });
+  await drawn([STILL, SEEN], async ({ open, click }) => {
+    assert.match(await click(), /It may take presses only from the real mouse/);
+    assert.equal(await click(40), "");
+    assert.equal(await open(), "");
+  });
+});
+
+test("a picture that moves by itself tells nothing: no word of a press, and nothing is remembered", async () => {
+  await drawn([UNKNOWN], async ({ open, click }) => {
+    assert.equal(await click(), "");
+    assert.equal(await open(), "");
+  });
 });

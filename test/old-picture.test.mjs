@@ -19,7 +19,7 @@ test("a picture of a window that isn't shown says that it may be old, before the
     await app("getAXState");
     for (const method of ["getScreenshot", "getAXStateAndScreenshot"]) {
       const shot = await app(method), image = shot.value.screenshot ?? shot.value;
-      assert.match(words(shot), new RegExp(`This picture may be old: ${why}, and it shows what the window drew last\\.\n$`));
+      assert.match(words(shot), new RegExp(`This picture may be old: ${why}\\. It shows what the window drew last; its list of elements is up to date\\.\n$`));
       assert.equal(shot.emits.at(-1).type, "image");
       assert.equal("note" in shot.emits.at(-1), false);
       assert.match(image.note, /may be old/);

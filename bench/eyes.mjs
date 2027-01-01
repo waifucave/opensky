@@ -1,6 +1,6 @@
 // How long the Mac's helper takes to see that something is there, to picture a window it can't see all of, and to put text in: two builds of it in turn, on the same
 // windows, each on its own copy of the source. It opens windows, so a GitHub runner only.
-//   node bench/eyes.mjs --base <source>=<helper binary> --head <source>=<helper binary> --out <folder> [--n 30] [--only launch,loading,page,forward,paste,picture,strip] (and, by name alone, browser and probe)
+//   node bench/eyes.mjs --base <source>=<helper binary> --head <source>=<helper binary> --out <folder> [--n 30] [--only launch,loading,page,forward,paste,picture,browser,strip] (and, by name alone, probe)
 import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -68,7 +68,7 @@ async function opened(side, what, app, name, plan, ready) {
   await ended(name);
 }
 if (wanted("launch")) await pairs(N, (side, i) => opened(side, "an app opens", eyes, "EyesApp", { window: (i * 37) % 300 }, "window"));
-if (wanted("loading")) await pairs(N, (side, i) => opened(side, "an app opens and loads", eyes, "EyesApp", { window: 30, loading: 200 + ((i * 53) % 400), word: i % 4 > 1 }, "content"));
+if (wanted("loading")) await pairs(N, (side, i) => opened(side, "an app opens and loads", eyes, "EyesApp", { window: 30, loading: 200 + ((i * 53) % 400) }, "content"));
 if (wanted("page")) await pairs(Math.ceil(N * 0.7), (side, i) => opened(side, "an app opens with a page", web, "EyesWeb", { window: 30, web: true, loading: 150 + ((i * 53) % 400) }, "page"));
 
 function start(...args) {
@@ -76,7 +76,7 @@ function start(...args) {
   createInterface({ input: child.stdout }).on("line", (line) => rows.push(JSON.parse(line)));
   return { child, rows, async tell(line) { const from = rows.length; child.stdin.write(`${line}\n`); return until(() => rows.slice(from).find((one) => one.did === line.split(" ")[0])); } };
 }
-const target = start("target");
+let target = start("target");
 await until(() => target.rows.some((one) => one.ready));
 await pause(1200);
 const appOf = async (side) => { for (const key of ["resolvedApp"]) side.sky[key] = null; return side.backend.ensureApp("com.waifucave.opensky.eyes"); };
@@ -156,7 +156,7 @@ if (wanted("picture")) for (const state of ["covered", "minimized", "hidden", "e
     if (i === 0) note(`${what}, ${side.name}`, { ...got, windowRef: undefined });
     const shows = got.fileWritten ? colorOf(shot) : null, now = shows ? near(shows, color) : null;
     keep(side, `${what}: shows what is there now`, now ? 1 : 0, "share");
-    keep(side, `${what}: said to be old, or why there is none`, got.old || (got.error && !/Timed out/.test(got.error)) ? 1 : 0, "share");
+    keep(side, `${what}: said that it may be old, or why there is none`, got.old || (got.error && !/Timed out/.test(got.error)) ? 1 : 0, "share");
   });
   if (state === "elsewhere") { await over.tell("full"); await pause(3000); }
 }
@@ -168,26 +168,35 @@ if (wanted("picture")) await pairs(4, async (side, i) => {
   const got = await side.backend.screenshot({ app, path: shot }).catch((error) => ({ error: error.message }));
   keep(side, `${what}: whole`, wall() - from);
   keep(side, `${what}: shows what is there now`, got.fileWritten && near(colorOf(shot), color) ? 1 : 0, "share");
-  keep(side, `${what}: said to be old, or why there is none`, got.old || got.error ? 1 : 0, "share");
+  keep(side, `${what}: said that it may be old, or why there is none`, got.old || got.error ? 1 : 0, "share");
   if (i === 0) note(`${what}, ${side.name}`, { ...got, windowRef: undefined });
   await target.tell("restore"); await pause(1000);
 });
-// A browser may stop to draw a page nobody can see: what a picture of one shows whose colour goes by the clock.
-if (only?.split(",").includes("browser") && existsSync("/Applications/Google Chrome.app")) {
-  writeFileSync(file("clock.html"), `<!doctype html><title>Clock</title><body><script>const colors = ${JSON.stringify(colors)}; const tick = () => { document.body.style.background = "rgb(" + colors[Math.floor(Date.now() / 1000) % 5] + ")"; requestAnimationFrame(tick); }; tick();</script>`);
-  const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [`--user-data-dir=${file("chrome")}`, "--no-first-run", "--no-default-browser-check", "--window-position=170,150", "--window-size=600,420", `file://${file("clock.html")}`], { stdio: "ignore" });
+// A browser stops to draw a page nobody can see: what a picture of one shows whose colour goes by the clock.
+for (const browser of wanted("browser") ? ["Google Chrome", "Safari"] : []) {
+  if (!existsSync(`/Applications/${browser}.app`) && !existsSync(`/System/Applications/${browser}.app`) && browser !== "Safari") continue;
+  writeFileSync(file("clock.html"), `<!doctype html><title>Clock</title><body><script>const colors = ${JSON.stringify(colors)}; setInterval(() => { document.body.style.background = "rgb(" + colors[Math.floor(Date.now() / 1000) % 5] + ")"; }, 50);</script>`);
+  const args = browser === "Safari" ? ["-a", browser, file("clock.html")] : ["-n", "-a", browser, "--args", `--user-data-dir=${file("chrome")}`, "--no-first-run", "--no-default-browser-check", "--window-size=600,420", `file://${file("clock.html")}`];
+  execFileSync("open", args);
   await pause(9000);
-  for (const where of ["in front", "covered"]) {
-    if (where === "covered") { await over.tell("front"); await pause(6000); }
-    for (let i = 0; i < 8; i += 1) {
-      const shot = file(`chrome-${where}-${i}.jpeg`), app = await sides[1].backend.ensureApp("com.google.Chrome");
-      const second = Math.floor(Date.now() / 1000) % 5, got = await sides[1].backend.screenshot({ app, path: shot, restore: false }).catch((error) => ({ error: error.message }));
-      const shows = got.fileWritten ? colors.findIndex((one) => near(colorOf(shot), one)) : got.error;
-      console.log(`eyes: Chrome ${where}: the clock is at ${second} to ${Math.floor(Date.now() / 1000) % 5}, the picture shows ${shows}`);
-      await pause(1300);
-    }
+  for (const where of ["in front", "partly covered", "covered"]) {
+    const what = `a picture of a page in ${browser}, ${where}`;
+    if (where !== "in front") { await over.tell(where === "covered" ? "wide" : "small"); await over.tell("front"); await pause(3500); }
+    await pairs(6, async (side, i) => {
+      await until(() => Date.now() % 1000 > 150 && Date.now() % 1000 < 400, 1500);
+      const shot = file(`${browser.replace(" ", "")}-${where}-${side.name}-${i}.jpeg`), app = await side.backend.ensureApp(browser), from = wall();
+      const clock = Math.floor(Date.now() / 1000) % 5, got = await side.backend.screenshot({ app, path: shot, restore: false }).catch((error) => ({ error: error.message }));
+      keep(side, `${what}: whole`, wall() - from);
+      const now = got.fileWritten && near(colorOf(shot), colors[clock]);
+      keep(side, `${what}: shows what is there now`, now ? 1 : 0, "share");
+      keep(side, `${what}: old and not said`, got.fileWritten && !now && !got.old ? 1 : 0, "share");
+      keep(side, `${what}: said that it may be old`, got.old ? 1 : 0, "share");
+      await pause(700);
+    });
   }
-  chrome.kill();
+  await over.tell("small");
+  for (const pid of pids(browser)) { try { process.kill(pid); } catch {} }
+  await pause(1500);
 }
 if (only?.split(",").includes("probe")) for (const state of ["covered", "minimized", "hidden"]) {
   await target.tell("unhide"); await target.tell("restore"); await pause(1000);
@@ -209,23 +218,33 @@ if (only?.split(",").includes("probe")) for (const state of ["covered", "minimiz
 await target.tell("unhide"); await target.tell("restore"); await pause(800);
 
 if (wanted("strip")) {
-  // Once read, both windows share a stage; Stage Manager turned off and on puts each on its own again.
-  const set = (on) => execFileSync("defaults", ["write", "com.apple.WindowManager", "GloballyEnabled", "-bool", String(on)]);
-  await pairs(Math.ceil(N / 2), async (side) => {
-    set(false); await pause(700);
-    set(true); await pause(1500);
+  // A window that was read shares a stage from then on, so each time it is a new one.
+  execFileSync("defaults", ["write", "com.apple.WindowManager", "GloballyEnabled", "-bool", "true"]);
+  await pause(3000);
+  await pairs(Math.ceil(N / 3), async (side, i) => {
+    target.child.kill(); await pause(700);
+    target = start("target");
+    await until(() => target.rows.some((one) => one.ready));
+    await pause(900);
     await target.tell("front"); await pause(900);
-    await over.tell("front"); await pause(1300);
-    await appOf(side);
+    await over.tell("front"); await pause(1500);
+    const color = colors[(i * 2 + sides.indexOf(side)) % colors.length];
+    await target.tell(`paint ${color}`);
+    const app = await appOf(side);
     side.replies.length = 0;
     const from = wall();
-    await side.sky.get_app_state({ app: "com.waifucave.opensky.eyes", capture: false });
+    await side.sky.get_app_state({ app: app.id, capture: false });
     const whole = wall() - from, back = side.replies.some((one) => one.cmd === "unminimize" && one.ms > 15);
     keep(side, "a window on the strip is read: came back from there", back ? 1 : 0, "share");
-    if (back) { keep(side, "a window on the strip is read: whole", whole); keep(side, "a window on the strip is read: of it for pictures", side.replies.reduce((sum, one) => sum + (one.timing?.captureMs ?? 0), 0)); }
-    await pause(300);
+    if (!back) return;
+    keep(side, "a window on the strip is read: whole", whole);
+    keep(side, "a window on the strip is read: of it for pictures", side.replies.reduce((sum, one) => sum + (one.timing?.captureMs ?? 0), 0));
+    const shot = file(`strip-${side.name}-${i}.jpeg`), then = wall(), got = await side.backend.screenshot({ app, path: shot }).catch((error) => ({ error: error.message }));
+    keep(side, "its picture right after: whole", wall() - then);
+    keep(side, "its picture right after: shows what is there now", got.fileWritten && near(colorOf(shot), color) ? 1 : 0, "share");
+    keep(side, "its picture right after: said that it may be old", got.old ? 1 : 0, "share");
   });
-  set(false);
+  execFileSync("defaults", ["write", "com.apple.WindowManager", "GloballyEnabled", "-bool", "false"]);
   await pause(2000);
 }
 

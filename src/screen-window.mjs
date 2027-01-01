@@ -1,6 +1,6 @@
 import { SkyError } from "./errors.mjs";
 import { isOffLimits, refuseOffLimits } from "./app-rules.mjs";
-import { nextPicture, pictureSize } from "./screen-view.mjs";
+import { nextPicture, oldPicture, pictureSize } from "./screen-view.mjs";
 import { questionsOpen } from "./system-question.mjs";
 
 // Foreground mode on one window (`cua.screen.attach`). The mouse and keyboard are the person's, as in the rest of foreground mode; only what the pictures
@@ -239,6 +239,7 @@ export class AttachedWindow {
       + (parts.some((one) => !inside(one, now)) ? " It also shows what the app opened outside the window." : "")
       + (over.length ? ` Over it, not shown here: ${over.join(", ")}.` : "")
       + this.questions(now, box, pixels)
+      + (image.old ? ` ${oldPicture(image.old)}` : "")
       + (now.front ? "" : " Another window is in front: attach again before typing.") + "\n";
     return { id: frame.id, caption };
   }

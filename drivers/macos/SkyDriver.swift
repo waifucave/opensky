@@ -4360,6 +4360,8 @@ func pasteDirectly(_ value: String, _ app: NSRunningApplication, sure: Bool = fa
     try refuseSecureField(focusedBelongsToApp(app))
     guard !value.isEmpty, let focused = ownedFocusedText(app), !sure || isNativeTextView(focused) else { return false }
     let before = axCopy(focused, AX.value) as? String
+    // Where the text goes in has to be known, as the real paste knows it.
+    if sure, let before, !before.isEmpty, !selectedRange(focused, (before as NSString).length).read { return false }
     do { return try insertText(focused, value) } catch let error as DriverError where sure && error.code == "type_failed" {
         if let before, axCopy(focused, AX.value) as? String == before { return false }
         throw error
@@ -5984,6 +5986,11 @@ func runSelfTest() -> Bool {
     let stuck = stillSettle([(0, 0)], cap: 0.08)
     check("a scroll that never moves waits the cap", abs(stuck.at - 0.08) < 0.000_001)
 
+    let pane = CGRect(x: 100, y: 100, width: 400, height: 300)
+    check("two windows that cover a third between them leave nothing of it to see", leftToSee([pane], under: [CGRect(x: 0, y: 0, width: 300, height: 500), CGRect(x: 290, y: 90, width: 300, height: 400)]).isEmpty)
+    check("a gap between them is seen", leftToSee([pane], under: [CGRect(x: 0, y: 0, width: 300, height: 500), CGRect(x: 310, y: 90, width: 300, height: 400)]) == [CGRect(x: 300, y: 100, width: 10, height: 300)])
+    check("a hole is left around a small window", leftToSee([pane], under: [CGRect(x: 200, y: 200, width: 50, height: 50)]).reduce(0) { $0 + $1.width * $1.height } == 400 * 300 - 50 * 50)
+
     // Waiting for what another task makes. (Off the main thread, which this row holds.)
     func waited(_ bound: Double, finish: Double?, waiters: Int = 1) -> [Double] {
         let made = Awaited(), lock = NSLock(), all = DispatchGroup()
@@ -6655,6 +6662,33 @@ func captureLiveWindowBody(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
         }
         return nil
     }
+}
+
+/// What is left to see of these places under windows that lie over them.
+func leftToSee(_ places: [CGRect], under covers: [CGRect]) -> [CGRect] {
+    covers.reduce(places.filter { !$0.isEmpty }) { left, cover in
+        left.flatMap { place -> [CGRect] in
+            let over = place.intersection(cover)
+            if over.isNull || over.isEmpty { return [place] }
+            return [
+                CGRect(x: place.minX, y: place.minY, width: place.width, height: over.minY - place.minY),
+                CGRect(x: place.minX, y: over.maxY, width: place.width, height: place.maxY - over.maxY),
+                CGRect(x: place.minX, y: over.minY, width: over.minX - place.minX, height: over.height),
+                CGRect(x: over.maxX, y: over.minY, width: place.maxX - over.maxX, height: over.height),
+            ].filter { $0.width > 0 && $0.height > 0 }
+        }
+    }
+}
+
+/// Browsers, and apps made of one, stop to draw a window as soon as others cover all of it: its picture stays what it was then, which macOS gives without a word
+/// (Chrome on macOS 15 and 26). An app of AppKit's own goes on drawing.
+func stoppedUnseen(_ app: NSRunningApplication, _ wid: CGWindowID) -> Bool {
+    guard looksLikeBrowser(app), let frame = cgWindowRecord(wid).flatMap({ cgBounds($0[kCGWindowBounds as String]) }),
+          let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], wid) as? [[String: Any]] else { return false }
+    let covers = above.filter { !isIgnoredCover($0, frame) && !pill.numbers.contains(Int(cgWindowID($0))) && (($0[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) >= 1 }
+        .compactMap { cgBounds($0[kCGWindowBounds as String]) }
+    let places = displayFrames().map { $0.intersection(frame) }.filter { !$0.isEmpty }
+    return !places.isEmpty && leftToSee(places, under: covers).isEmpty
 }
 
 /// A window that isn't shown: its app may have stopped to draw it, and macOS makes no new picture of it by itself.
@@ -8925,6 +8959,7 @@ func bringWindowForward(_ app: NSRunningApplication, _ id: CGWindowID) throws {
         pump(0.03)
         if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         let stack = windowStack()
+        trace("forwardWait", "front=\(appIsFrontmost(app)) first=\(stack.first(where: { named.contains(cgWindowID($0)) }).map(cgWindowID) == id)")
         // The app's windows come forward together; this one has to be the first of them, below a dialog of its own.
         if appIsFrontmost(app) && stack.first(where: { named.contains(cgWindowID($0)) }).map(cgWindowID) == id { break }
         if Date() > again { raise(); reactivatePrevious(app); again = Date().addingTimeInterval(0.6) }
@@ -9057,7 +9092,9 @@ func screenWindowPicture(_ message: [String: Any], _ numbers: [CGWindowID], _ pl
     guard unchanged() else { return ["changed": true] }
     guard let data = jpegEncoded(image) else { return ["error": "Could not encode the picture of the window."] }
     try data.write(to: URL(fileURLWithPath: path))
-    return ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg", "area": true]
+    var reply: [String: Any] = ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg", "area": true]
+    if let pid = windows[0].owningApplication?.processID, let app = NSRunningApplication(processIdentifier: pid), stoppedUnseen(app, numbers[0]) { reply["old"] = "covered" }
+    return reply
 }
 
 func screenInput(_ request: [String: Any]) throws {
@@ -9673,7 +9710,9 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
                let shot = await captureLiveWindow(scWindow, window, wid, fixed) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
-                    return pictureReply(path, shot.1, shot.2, reference)
+                    var reply = pictureReply(path, shot.1, shot.2, reference)
+                    if stoppedUnseen(app, wid) { reply["old"] = "covered" }
+                    return reply
                 } catch {
                     return screenshotError("Could not write the screenshot.", shot.1, shot.2)
                 }

@@ -601,3 +601,12 @@ test("the nearest free place", () => {
   assert.equal(freePlace(window, work, [work], true), null);
   assert.deepEqual(freePlace({ x: 0, y: 25, width: 1000, height: 700 }, work, [{ x: 800, y: 600, width: 200, height: 125 }], true), { x: 0, y: 25, width: 1000, height: 567 });
 });
+
+test("a window's picture that may be old says so", () => using(async ({ ok, backend }) => {
+  const take = backend.screenPicture;
+  assert.doesNotMatch((await ok(`${ATTACH} await win.getScreenshot()`)).text, /may be old/);
+  backend.screenPicture = async (args) => ({ ...await take(args), old: "covered" });
+  const shot = await ok("await win.getScreenshot()");
+  assert.match(shot.text, /Points \[x,y,\d+\]\. This picture may be old: other windows cover all of it, and a browser doesn't draw then\./);
+  assert.deepEqual(shot.sizes, [[320, 200]]);
+}));

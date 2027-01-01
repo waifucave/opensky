@@ -157,14 +157,12 @@ async function drawn(answers, run, { id = "com.example.canvas", displayName = "C
 }
 const STILL = { changed: false }, SEEN = { changed: true }, UNKNOWN = { repainted: true };
 
-test("BlueStacks is said to take presses only from the real mouse as it is opened, and again after a press that was sent to it, whatever its picture did", async () => {
-  await drawn([STILL, UNKNOWN, SEEN], async ({ open, click, pressed }) => {
-    const note = await open();
-    assert.match(note, /^BlueStacks takes presses only from the real mouse: one sent in the background does nothing\. Begin in the foreground on its window: `const win = await cua\.screen\.attach\("BlueStacks"\)`/);
-    for (const x of [15, 15, 30]) assert.match(await click(x), /^The click was sent in the background, where BlueStacks is known to take none\. Work in the foreground on its window: `const win = await cua\.screen\.attach\("BlueStacks"\)`/);
-    assert.deepEqual(pressed, ["background", "background", "background"], "one press for each call, none by itself with the mouse");
+test("no app is said to need the real mouse by its name: BlueStacks is opened and pressed like any other", async () => {
+  await drawn([SEEN, UNKNOWN], async ({ open, click, pressed }) => {
+    assert.equal(await open(), "");
+    for (const x of [15, 30]) assert.doesNotMatch(await click(x), /real mouse|foreground/);
+    assert.deepEqual(pressed, ["background", "background"]);
   }, { id: "com.now.gg.BlueStacks", displayName: "BlueStacks" });
-  await drawn([STILL], async ({ open }) => assert.match(await open(), /Working with the real mouse is not available here, so tell the person/), { id: "com.now.gg.BlueStacks", displayName: "BlueStacks", access: false });
 });
 
 test("a press that nothing in the list took and that changed nothing names the window's foreground, claims no failure, and is remembered for that app in that session", async () => {

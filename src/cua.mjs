@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_ASIDE, KIND_BLOCKED, KIND_BUSY, KIND_FOREGROUND, accessRequest, blockedText, busyText } from "./access.mjs";
-import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, needsRealMouse, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
+import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
 import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { lookOf } from "./look.mjs";
@@ -40,12 +40,6 @@ export function unansweredAct(what, screen, bare = null) {
   }
   return `The ${what} was sent. Within a second, nothing in its window changed enough to confirm the result. Check before repeating it.`
     + (screen ? " If the app needs foreground input, `cua.screen.attach(name)` works in its window with the person's own mouse and its own card." : "");
-}
-
-/** For an app that is known to take presses only from the real mouse: as it is opened, and after a press that was sent to it all the same. */
-export function realMouseNote(name, screen, sent = "") {
-  return `${sent ? `The ${sent} was sent in the background, where ${name} is known to take none` : `${name} takes presses only from the real mouse: one sent in the background does nothing`}. `
-    + (screen ? `${sent ? "Work" : "Begin"} in the foreground on its window: \`const win = await cua.screen.attach(${JSON.stringify(name)})\`. It uses the person's own mouse and has its own card.` : "Working with the real mouse is not available here, so tell the person.");
 }
 
 /** When an app is opened again in which a press in the background changed nothing. */
@@ -600,7 +594,7 @@ export function createDispatch(sky, hooks = {}) {
   function openingNote(query) {
     const app = met.get(String(query));
     if (!app || hooks.host === HOST_CODEX || desktopOperation()?.locked) return [];
-    const text = needsRealMouse(app) ? realMouseNote(app.displayName, byHand()) : pressed.get(pressKey(app)) === false && byHand() ? missedBefore(app.displayName) : null;
+    const text = pressed.get(pressKey(app)) === false && byHand() ? missedBefore(app.displayName) : null;
     return text ? [{ type: "text", text: `${text}\n` }] : [];
   }
 
@@ -608,8 +602,6 @@ export function createDispatch(sky, hooks = {}) {
     if (hooks.host === HOST_CODEX) return { value: null };
     const app = met.get(String(query));
     const says = (text) => ({ value: null, emits: [{ type: "text", text }] });
-    // (A drag is mouse events alone in any case.)
-    if (app && needsRealMouse(app) && (what === "drag" || seen?.bare || seen?.changed === false)) return says(realMouseNote(app.displayName, byHand(), what));
     if (app && seen?.bare) {
       // One that was seen to take such a press is never said to take none.
       const key = pressKey(app), took = pressed.get(key) === true || seen.changed === true;

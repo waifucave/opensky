@@ -62,14 +62,6 @@ export function refuseOffLimits(app, at) {
   throw error;
 }
 
-// Apps known to take a press from the real mouse only: one sent to them in the background changes nothing. They draw all they show, and so do others that take
-// such a press well, so neither their element list nor their window tells it, only their name. By bundle id.
-const REAL_MOUSE = new Set(["com.now.gg.bluestacks"]);
-
-export function needsRealMouse(app) {
-  return REAL_MOUSE.has(String(app?.id ?? "").toLowerCase());
-}
-
 // The browsers that can carry the extension, and the others. By identifier: a bundle id on a Mac, the program's file name on
 // Windows, the desktop entry's name on Linux.
 const CHROMIUM = [

@@ -25,6 +25,7 @@ jobs:
         working-directory: scripts/background-click
         run: |
           sw_vers
+          node --check ../../docs/research/one-press.mjs
           clang -dynamiclib -fobjc-arc -framework Cocoa -framework Carbon -framework GameController probe.m -o "$RUNNER_TEMP/probe.dylib"
           python -m pip install --quiet PySide6-Essentials==6.7.2 pyobjc-framework-Cocoa pyobjc-framework-Quartz
       - name: Measure only on an isolated hosted runner

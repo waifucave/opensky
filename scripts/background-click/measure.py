@@ -68,6 +68,19 @@ def stack():
     return [int(w[Q.kCGWindowNumber]) for w in windows]
 
 
+def reset_order(wid, cover):
+    # AppKit can order the drawing above a still-key text field. The next
+    # press needs a fresh baseline even when the front PID never changed.
+    order = stack()
+    if cover in order and wid in order and order.index(cover) < order.index(wid):
+        return
+    win.orderFrontRegardless()
+    pump(.01)
+    order = stack()
+    if cover not in order or wid not in order or order.index(cover) > order.index(wid):
+        raise RuntimeError("Could not establish the typing window above the target")
+
+
 def ready(root):
     return json.loads((root / "state").read_text())
 
@@ -84,6 +97,7 @@ def check(qt, raw, expected, state):
     d, u = hits(downs), hits(ups)
     raw_down = [l.split() for l in raw if l.startswith("1 ")]
     expected_screen = [(state["x"]+x, state["y"]+y) for x, y in expected]
+    stamps = [float(l[7]) for l in raw_down]
     return dict(down=len(downs), up=len(ups), once=sum(d[p] == u[p] == 1 for p in expected),
                 extra=sum(max(0, n-1) for n in d.values()), wrong=sum(n for p, n in d.items() if p not in expected),
                 double=sum(e["kind"] == "double" for e in downs),
@@ -97,6 +111,9 @@ def check(qt, raw, expected, state):
                 active=sum(e["active"] for e in downs), key=sum(e["key"] for e in downs),
                 qtActive=sum(e["qtActive"] for e in downs),
                 localWid=sum(int(l[1]) == state["window"] for l in raw_down),
+                rawFields=Counter(",".join(l[4:7]) for l in raw_down).most_common(3),
+                increasing=all(b > a for a, b in zip(stamps, stamps[1:])),
+                rawActive=sum(int(l[8]) for l in raw_down), rawKey=sum(int(l[9]) for l in raw_down),
                 first=raw_down[:1], last=raw_down[-1:], sample=downs[:1])
 
 
@@ -109,13 +126,16 @@ def trial(root, proc, where, sky, move, focus):
     pump(.25)
     state = ready(root)
     wid = state["window"]
-    z = stack()
     cover = win.windowNumber()
+    same_space = where in ("visible", "covered")
+    if same_space:
+        reset_order(wid, cover)
+    z = stack()
     if not front() or not app.isActive() or not win.isKeyWindow() or cover not in z or not box.currentEditor():
         return dict(row, skip="typing fixture not ready")
     if state["active"] or state["key"] or state["mini"] != (where == "mini"):
         return dict(row, skip="target state", state=state)
-    if where in ("visible", "covered"):
+    if same_space:
         if wid not in z or z.index(wid) < z.index(cover) or not state["space"]:
             return dict(row, skip="stack", state=state)
         f = win.frame()
@@ -142,15 +162,19 @@ def trial(root, proc, where, sky, move, focus):
 
     def observe():
         order = stack()
-        changed["raise"] += wid in order and (cover not in order or order.index(wid) < order.index(cover))
+        above = wid in order and (cover not in order or order.index(wid) < order.index(cover))
+        changed["raise"] += above
         changed["appeared"] += where in ("space", "mini") and wid in order
         changed["front"] += not front()
         changed["keyLost"] += not win.isKeyWindow() or not app.isActive()
         changed["pointer"] += pointer != tuple(A.NSEvent.mouseLocation())
+        return above
 
     # Widely separated successive points, no extra identifying event fields.
     points = [(12 + (i*73 % 20)*13, 16 + (i*73 % 200 // 20)*16) for i in range(200)]
     for x, y in points:
+        if same_space:
+            reset_order(wid, cover)
         if proc.poll() is not None or not win.isKeyWindow() or not front():
             raise RuntimeError(f"Fixture lost before press {where} {label} {x} {y}")
         args = (state["x"]+x, state["y"]+y, state["left"], state["top"])
@@ -160,14 +184,17 @@ def trial(root, proc, where, sky, move, focus):
         if move:
             probe.sendMouse(sky, True, *args)
             pump(.012)
-        observe()
+        before = observe()
+        changed["aboveBeforeDown"] += before
         sent += probe.typeLetter()
         probe.sendMouse(sky, False, *args)
         pump(.013)
-        observe()
+        after_pair = observe()
         if focus:
             changed["focusErrors"] += probe.notice(0) != 0
             pump(.015)
+        at_end = observe() if focus else after_pair
+        changed["raisedTrials"] += before or after_pair or at_end
     pump(.4)
     observe()
     after = ready(root)

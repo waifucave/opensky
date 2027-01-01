@@ -1,0 +1,38 @@
+name: Private macOS research
+on:
+  push:
+    branches: [lane/astra-private-functions]
+    paths: ['bench/private-macos/**', '.github/workflows/private-macos.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Own windows on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Shared cache export tables
+        run: |
+          sw_vers
+          uname -m
+          python3 bench/private-macos/exports.py
+      - name: Ten comparisons with disposable fixtures
+        env:
+          HOSTED: ${{ runner.environment }}
+        working-directory: bench/private-macos
+        run: |
+          test "$HOSTED" = github-hosted
+          failed=0
+          for probe in bounds level alpha ordered display spaces current children movement virtual; do
+            echo "Building $probe"
+            clang -O2 -fobjc-arc -framework Cocoa -framework CoreGraphics -DCASE_$probe=1 probe.m -o "$RUNNER_TEMP/$probe"
+            "$RUNNER_TEMP/$probe" "$probe" || failed=1
+          done
+          exit "$failed"

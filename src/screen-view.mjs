@@ -6,6 +6,9 @@ const HISTORY = 50;
 let serial = 0;
 /** The number of the next picture, of a display or of one window. */
 export const nextPicture = () => ++serial;
+/** A driver's picture of a window that isn't shown: what it drew last, which nobody may take for what is there now. */
+const OLD_PICTURE = { minimized: "the window is minimised", hidden: "the app is hidden", elsewhere: "the window is not on the screen", covered: "other windows cover all of it, and the app doesn't draw then" };
+export const oldPicture = (why) => `This picture may be old: ${OLD_PICTURE[why] ?? "the window isn't shown"}. It shows what the window drew last; its list of elements is up to date.`;
 const stale = () => new SkyError("screen_changed", "Unknown or changed view. Use [x,y,view] from a picture of the current display or take a new one.");
 
 export function sameDisplay(a, b) {

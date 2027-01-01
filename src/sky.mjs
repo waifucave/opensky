@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { SkyError } from "./errors.mjs";
 import { AttachedPointer } from "./pointer.mjs";
 import { calls, refuseStopped } from "./call-context.mjs";
-import { ScreenView, sameDisplay } from "./screen-view.mjs";
+import { ScreenView, oldPicture, sameDisplay } from "./screen-view.mjs";
 import { AttachedWindow, chooseWindow, displayOf, overlap } from "./screen-window.mjs";
 import { isOffLimits, refuseOffLimits } from "./app-rules.mjs";
 import { questionsOpen } from "./system-question.mjs";
@@ -567,7 +567,8 @@ export class Sky {
       throw new SkyError("invalid_argument", "format must be text, md, or html");
     }
     required(args.text, "text");
-    const done = await this.#track(this.#withClipboard(args.text, format, async () => {
+    const direct = format === "text" && this.backend.pasteText ? await this.#typing(() => this.backend.pasteText({ app, text: args.text })) : null;
+    const done = direct ?? await this.#track(this.#withClipboard(args.text, format, async () => {
       const combo = this.target === "mac" ? "super+v" : "ctrl+v";
       return this.#typing((keys) => this.backend.pressKey({ app, key: combo, duration: 0, keys, paste: true }));
     }));
@@ -965,7 +966,7 @@ export class Sky {
     if (image?.bytes) await writeFile(file, image.bytes);
     return {
       url: pathToFileURL(image?.path ?? file).href, width: image.width, height: image.height, area: image.area,
-      ...(Array.isArray(image.sign) ? { sign: image.sign } : {}),
+      ...(Array.isArray(image.sign) ? { sign: image.sign } : {}), ...(image.old ? { old: image.old } : {}),
     };
   }
 
@@ -1111,6 +1112,12 @@ export class Sky {
       act.checkView?.();
       act.checkList?.();
       if (act.kind !== "paste") return this.backend.screenInput(act);
+      if (act.format === "text" && this.backend.screenPasteText) {
+        const { format, ...plain } = act;
+        const direct = await this.backend.screenPasteText(plain);
+        if (direct) return direct;
+        this.refuseStopped();
+      }
       return this.#withClipboard(act.text, act.format, async () => ({
         ...await this.backend.screenInput(keyOf(act, { key: this.target === "mac" ? "super+v" : "ctrl+v", duration: 0, paste: true })),
         how: "foreground",
@@ -1452,6 +1459,7 @@ export class Sky {
       width: image.width,
       height: image.height,
     };
+    if (image.old) picture.note = oldPicture(image.old);
     if (image.windowRef) this.readWindows.set(picture, image.windowRef);
     return picture;
   }

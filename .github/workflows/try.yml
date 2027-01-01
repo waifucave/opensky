@@ -1,14 +1,14 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/cx-opensky", "lane/request-is-yes", "lane/screen-one-window", "lane/crash-alerts", "lane/prompt-beside"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/cx-opensky", "lane/request-is-yes", "lane/screen-one-window", "lane/crash-alerts", "lane/prompt-beside", "lane/quicker-eyes"]
 
 permissions:
   contents: read
 
 jobs:
   locked:
-    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/cx-opensky' || github.ref_name == 'lane/screen-one-window' || github.ref_name == 'lane/crash-alerts'
+    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/cx-opensky' || github.ref_name == 'lane/screen-one-window' || github.ref_name == 'lane/crash-alerts' || github.ref_name == 'lane/quicker-eyes'
     name: Locked apps on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
@@ -76,7 +76,7 @@ jobs:
           case "$GITHUB_REF_NAME" in
             lane/cx-opensky) baseline=7bf57265813b33028ed7a3392c01974d615aed5a ;;
             lane/request-is-yes) baseline=8e655f11d3bc3e5fc023d7990295c9c8637ee53d ;;
-            lane/step-one-mends|lane/step-one-whole|lane/while-locked|lane/pill-and-locked|lane/windows-first-start|lane/plain-answers|lane/cx-sky|lane/cx-sky-fast|lane/screen-one-window|lane/crash-alerts|lane/prompt-beside) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
+            lane/step-one-mends|lane/step-one-whole|lane/while-locked|lane/pill-and-locked|lane/windows-first-start|lane/plain-answers|lane/cx-sky|lane/cx-sky-fast|lane/screen-one-window|lane/crash-alerts|lane/prompt-beside|lane/quicker-eyes) baseline=370cbfa6ce72e8fb68a2a05b22d8811dd4a2b676 ;;
           esac
           echo "Baseline $baseline"
           git archive "$baseline" src package.json | tar -x -C "$before"

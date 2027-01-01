@@ -175,7 +175,7 @@ function signSaid(client, message) {
 }
 function noSign(client) { client.signed = null; client.sign = null; }
 
-const ACTS = new Set(["click", "drag", "scroll", "type_text", "press_key", "set_value", "select_text", "secondary", "screen_input", "locked_menu", "locked_app_state"]);
+const ACTS = new Set(["click", "drag", "scroll", "type_text", "paste_text", "press_key", "set_value", "select_text", "secondary", "screen_input", "locked_menu", "locked_app_state"]);
 
 // The app may have taken all of an act without an answer, or a part of a long text.
 const unfinished = (why) => `${why} The action may have happened, or a part of it. Look again before retrying.`;

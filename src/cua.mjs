@@ -85,8 +85,11 @@ async function readShot(screenshot) {
   }
   const bytes = await readFile(fileURLToPath(screenshot.url));
   const mimeType = screenshot.url.endsWith(".png") ? "image/png" : "image/jpeg";
-  return { bytes: new Uint8Array(bytes), mimeType, url: screenshot.url };
+  return { bytes: new Uint8Array(bytes), mimeType, url: screenshot.url, ...(screenshot.note ? { note: screenshot.note } : {}) };
 }
+
+/** A picture as it goes out, what has to be known of it first. That is said also where the script keeps the picture to itself. */
+const sent = ({ note, ...image }, emit) => [...(note ? [{ type: "text", text: `${note}\n` }] : []), ...(emit === false ? [] : [{ type: "image", ...image }])];
 
 export function createDispatch(sky, hooks = {}) {
   const extensionInstanceId = randomUUID();
@@ -651,14 +654,14 @@ export function createDispatch(sky, hooks = {}) {
       if (shot?.skip) return { value: null, emits: [] };
       noteApp(sky.lastResolvedAppId || app);
       const image = await readShot(shot);
-      const emits = payload.emit === false ? [] : [{ type: "image", ...image }];
+      const emits = sent(image, payload.emit);
       return { value: image, emits };
     }
     if (method === "getAXStateAndScreenshot") {
       if (desktopOperation()?.locked) {
         const state = await appState(app, { capture: true });
         const image = await readShot(state.screenshot);
-        const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
+        const emits = [...(payload.emit === false ? [] : [{ type: "text", text: state.text }]), ...sent(image, payload.emit)];
         return { value: { state: state.text, screenshot: image }, emits };
       }
       const found = await approve(app, "get_app_state");
@@ -675,7 +678,7 @@ export function createDispatch(sky, hooks = {}) {
       const state = await appState(app, { capture: false, disableDiffing: payload.disableDiffing, approve: false, action: "get_app_state" });
       sky.checkPicture(state, shot);
       noteApp(sky.lastResolvedAppId || app);
-      const emits = payload.emit === false ? [] : [{ type: "text", text: state.text }, { type: "image", ...image }];
+      const emits = [...(payload.emit === false ? [] : [{ type: "text", text: state.text }]), ...sent(image, payload.emit)];
       return { value: { state: state.text, screenshot: image }, emits };
     }
     if (method === "click" || method === "drag") {
@@ -934,6 +937,7 @@ export function createDispatch(sky, hooks = {}) {
           app: state.app,
           screenshot: {
             url: image?.url ?? state.screenshot?.url ?? null,
+            ...(image?.note ? { note: image.note } : {}),
           },
           text: state.text,
         },

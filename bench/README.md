@@ -14,6 +14,8 @@ For session concurrency run `bun bench/sessions.mjs`. It uses separate MOSS call
 serial driver and no real apps. See [RESULTS-sessions.md](RESULTS-sessions.md) for timings and memory.
 
 For the December 26 task comparison see [RESULTS-tasks.md](RESULTS-tasks.md).
+
+How soon the Mac's helper sees things, its pictures of covered windows, and pastes beside the clipboard: `eyes.mjs`, on GitHub's Macs only, with [RESULTS-eyes.md](RESULTS-eyes.md).
 `node bench/flows.mjs` or `bun bench/flows.mjs` runs the access host, screen, app, tab and queue
 replays entirely in memory with synthetic data. Use a throwaway HOME and TMPDIR. No browser is started.
 

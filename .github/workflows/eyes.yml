@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "launch, loading, page, menu, strip, picture, probe, paste; empty for all"
+        description: "launch, loading, page, forward, paste, picture, strip, browser, probe; empty for the first seven"
   push:
     branches: ["lane/quicker-eyes"]
     paths: ["drivers/macos/**", "src/**", "bench/eyes/**", "bench/eyes.mjs", ".github/workflows/eyes.yml"]
@@ -54,4 +54,12 @@ jobs:
           node bench/eyes.mjs --base "$RUNNER_TEMP/before=$RUNNER_TEMP/app-before/$B" --head "$GITHUB_WORKSPACE=$RUNNER_TEMP/app/$B" --out "$RUNNER_TEMP/eyes" ${ONLY:+--only "$ONLY"}
       - name: What the waits ended on
         if: always()
-        run: grep -E "Wait |menuWait|readyWait|pageWait|stageWait|pictureAge" "$RUNNER_TEMP/trace.txt" | sed -E 's/.*wall=[0-9.]+ //' | sort | uniq -c | sort -rn | head -60
+        run: |
+          grep -E "keyWindowWait|readyWait|pageWait|pictureAge" "$RUNNER_TEMP/trace.txt" | sed -E 's/.*wall=[0-9.]+ //' | sort | uniq -c | sort -rn | head -60
+          head -70 "$RUNNER_TEMP/trace.txt" | cut -c1-260
+      - name: A browser behind
+        if: always()
+        continue-on-error: true
+        run: |
+          B="OpenSky Helper.app/Contents/MacOS/opensky-helper"
+          node bench/eyes.mjs --base "$RUNNER_TEMP/before=$RUNNER_TEMP/app-before/$B" --head "$GITHUB_WORKSPACE=$RUNNER_TEMP/app/$B" --out "$RUNNER_TEMP/browser" --only browser

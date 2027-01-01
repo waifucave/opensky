@@ -47,6 +47,13 @@ final class Drawn: NSView {
     @objc func paste(_ sender: Any?) { words += NSPasteboard.general.string(forType: .string) ?? ""; needsDisplay = true }
 }
 
+final class Named: NSView {
+    override func draw(_ dirtyRect: NSRect) { NSColor.darkGray.setFill(); bounds.fill() }
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .image }
+    override func accessibilityLabel() -> String? { "Loading the document" }
+}
+
 final class Menus: NSObject, NSMenuDelegate {
     var delay = 0.0
     func menuNeedsUpdate(_ menu: NSMenu) { if delay > 0 { usleep(useconds_t(delay * 1000)) } }
@@ -104,10 +111,11 @@ func open() {
         if ms("loading") > 0 {
             // A bar, or a word, in turn: the two signs the whole list knows.
             let spinner: NSView
-            if plan["word"] as? Bool == true { spinner = NSTextField(labelWithString: "Loading\u{2026}"); spinner.frame = NSRect(x: 300, y: 200, width: 160, height: 20) } else {
+            if plan["word"] as? Bool == true { spinner = Named(frame: NSRect(x: 300, y: 200, width: 160, height: 20)) } else {
                 let bar = NSProgressIndicator(frame: NSRect(x: 300, y: 200, width: 160, height: 20))
                 bar.style = .bar
-                bar.startAnimation(nil)
+                bar.isIndeterminate = false
+                bar.doubleValue = 40
                 spinner = bar
             }
             ground.addSubview(spinner)
@@ -139,6 +147,7 @@ func command(_ text: String) {
         let view: NSView = rest == "line" ? line : rest == "drawn" ? drawn : plain
         plain.string = ""; line.stringValue = ""; drawn.words = ""
         window.makeFirstResponder(view)
+    case "full": window.toggleFullScreen(nil)
     case "menuDelay": menus.delay = Double(rest) ?? 0
     case "copy": // What a person copied: formatted text.
         let board = NSPasteboard.general, words = NSAttributedString(string: rest, attributes: [.font: NSFont.boldSystemFont(ofSize: 20)])
@@ -156,6 +165,7 @@ func command(_ text: String) {
     more["did"] = part.first ?? ""
     say(more)
 }
+NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in say(["front": true]) }
 after(ms("window")) { open() }
 if piped {
     DispatchQueue.global().async {

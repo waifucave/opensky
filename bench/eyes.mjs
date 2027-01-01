@@ -1,6 +1,6 @@
 // How long the Mac's helper takes to see that something is there, to picture a window it can't see all of, and to put text in: two builds of it in turn, on the same
 // windows, each on its own copy of the source. It opens windows, so a GitHub runner only.
-//   node bench/eyes.mjs --base <source>=<helper binary> --head <source>=<helper binary> --out <folder> [--n 30] [--only launch,loading,page,menu,strip,picture,probe,paste]
+//   node bench/eyes.mjs --base <source>=<helper binary> --head <source>=<helper binary> --out <folder> [--n 30] [--only launch,loading,page,forward,paste,picture,strip] (and, by name alone, browser and probe)
 import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -60,6 +60,11 @@ async function opened(side, what, app, name, plan, ready) {
   if (!there) wrong(`${what}, ${side.name}: the driver answered before the app was ready`);
   else keep(side, `${what}: answered after it was ready`, at - there.at);
   keep(side, `${what}: whole`, at - from);
+  keep(side, `${what}: of it waiting`, waits(side, "ensure_app"));
+  if (plan.web) {
+    const { nodes } = await side.backend.tree({ id: app });
+    keep(side, `${what}: all its lines are in the list then`, nodes.filter((one) => /^Line \d+ of the page$/.test(String(one.value ?? one.name ?? ""))).length === 40 ? 1 : 0, "share");
+  }
   await ended(name);
 }
 if (wanted("launch")) await pairs(N, (side, i) => opened(side, "an app opens", eyes, "EyesApp", { window: (i * 37) % 300 }, "window"));
@@ -76,103 +81,16 @@ await until(() => target.rows.some((one) => one.ready));
 await pause(1200);
 const appOf = async (side) => { for (const key of ["resolvedApp"]) side.sky[key] = null; return side.backend.ensureApp("com.waifucave.opensky.eyes"); };
 
-if (wanted("menu")) for (const delay of [0, 60, 150]) {
-  await target.tell(`menuDelay ${delay}`);
-  await target.tell("front");
-  await pause(1200);
-  await pairs(Math.ceil(N * 0.7), async (side) => {
-    const app = await appOf(side), what = `a menu that takes ${delay} ms opens`;
-    const tree = await side.backend.tree(app), item = tree.nodes.find((one) => /MenuBarItem|menu bar item/i.test(one.role) && one.name === "File");
-    if (!item) return wrong(`${what}: no File menu in the list: ${JSON.stringify(tree.nodes.filter((one) => /menu/i.test(one.role)).slice(0, 6))}`);
-    side.replies.length = 0;
-    const from = wall(), before = target.rows.length;
-    await side.backend.click({ app, windowRef: tree.windowRef, elementIndex: item.driverIndex ?? item.index, button: "left", count: 1 });
-    const at = wall(), opens = target.rows.slice(before).find((one) => one.menu === "opens");
-    keep(side, `${what}: whole`, at - from);
-    keep(side, `${what}: of it waiting`, waits(side, "click"));
-    if (opens) keep(side, `${what}: answered after it opened`, at - opens.at);
-    await side.backend.pressKey({ app, key: "Escape", duration: 0 }).catch((error) => wrong(`${what}: closing it: ${error.message}`));
-    await until(() => target.rows.slice(before).some((one) => one.menu === "closed"), 1500);
-    await pause(150);
-  });
-}
-await target.tell("menuDelay 0");
-
 const over = start("cover", "stdin");
 await until(() => over.rows.some((one) => one.ready));
 await pause(1200);
 const number = target.rows.find((one) => one.window).window;
-const colors = [[250, 20, 20], [20, 200, 20], [20, 20, 250], [240, 200, 10], [10, 200, 220]];
-/** The colour low in the middle of a picture file, where the window shows nothing but its ground. */
-const colorOf = (from) => JSON.parse(execFileSync(file("color"), [from], { encoding: "utf8" }));
-writeFileSync(file("color.swift"), `import AppKit
-let image = NSBitmapImageRep(data: try! Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))!
-let c = image.colorAt(x: image.pixelsWide / 2, y: image.pixelsHigh * 3 / 4)!.usingColorSpace(.sRGB)!
-print([c.redComponent, c.greenComponent, c.blueComponent].map { Int($0 * 255) })
-`);
-execFileSync("swiftc", [file("color.swift"), "-o", file("color")]);
-const near = (a, b) => a.every((value, i) => Math.abs(value - b[i]) < 70);
-if (wanted("picture")) for (const state of ["covered", "minimized", "hidden"]) {
-  if (state === "minimized") await target.tell("minimize");
-  if (state === "hidden") { await target.tell("restore"); await pause(1200); await target.tell("hide"); }
-  await over.tell("front");
-  await pause(1500);
-  await pairs(state === "covered" ? N : 2, async (side, i) => {
-    const app = await appOf(side), color = colors[(i * 2 + sides.indexOf(side)) % colors.length], what = `a picture of a ${state} window`;
-    await target.tell(`paint ${color}`);
-    await pause(120);
-    side.replies.length = 0;
-    const shot = file(`${state}-${side.name}-${i}.jpeg`), from = wall();
-    const got = await side.backend.screenshot({ app, path: shot, restore: false }).catch((error) => ({ error: error.message }));
-    keep(side, `${what}: whole`, wall() - from);
-    if (i === 0) note(`${what}, ${side.name}`, { ...got, windowRef: undefined });
-    const shows = got.fileWritten ? colorOf(shot) : null, now = shows ? near(shows, color) : null;
-    keep(side, `${what}: shows what is there now`, now ? 1 : 0, "share");
-    keep(side, `${what}: old and not said`, shows && !now && !got.old ? 1 : 0, "share");
-  });
-}
-if (wanted("probe")) for (const state of ["covered", "minimized", "hidden"]) {
-  await target.tell("unhide"); await target.tell("restore"); await pause(1000);
-  await over.tell("front"); await pause(400);
-  if (state === "minimized") await target.tell("minimize");
-  if (state === "hidden") await target.tell("hide");
-  await pause(1200);
-  const color = state === "covered" ? [20, 200, 20] : state === "minimized" ? [20, 20, 250] : [250, 20, 20];
-  await target.tell(`paint ${color}`);
-  await pause(300);
-  const now = await target.tell("state");
-  const rows = execFileSync(file("picture"), [number, 640, 452, state === "covered" ? 12 : 3].map(String), { encoding: "utf8", timeout: 60_000 }).split("\n").filter(Boolean).map((one) => JSON.parse(one));
-  console.log(`eyes: probe of a ${state} window, painted ${color}, its app says visible ${now.visible}, minimized ${now.minimized}`);
-  for (const way of ["list", "shot", "stream"]) {
-    const of = rows.filter((one) => one.way === way);
-    console.log(`eyes:   ${way}`, JSON.stringify({ ms: stats(of.map((one) => one.ms).filter(Number.isFinite)), next: way === "stream" ? stats(of.map((one) => one.next).filter(Number.isFinite)) : undefined, last: of.at(-1) }));
-  }
-}
-await target.tell("unhide"); await target.tell("restore"); await pause(800);
-
-if (wanted("strip")) {
-  const set = (on) => { execFileSync("defaults", ["write", "com.apple.WindowManager", "GloballyEnabled", "-bool", String(on)]); try { execFileSync("killall", ["WindowManager"], { stdio: "ignore" }); } catch {} };
-  set(true);
-  await pause(3000);
-  await pairs(Math.ceil(N / 2), async (side, i) => {
-    await target.tell("front"); await pause(900);
-    await over.tell("front"); await pause(1300);
-    const app = await appOf(side);
-    if (i === 0) note(`strip, ${side.name}`, await side.backend.tree(app).then((one) => ({ parked: one.parked, minimized: one.minimized })));
-    const from = wall();
-    await side.sky.get_app_state({ app: "com.waifucave.opensky.eyes", capture: false });
-    keep(side, "a read of a window on the strip: whole", wall() - from);
-    await pause(400);
-  });
-  set(false);
-  await pause(2000);
-}
-
 if (wanted("forward")) await pairs(Math.ceil(N / 2), async (side) => {
   await over.tell("front"); await pause(1100);
   const app = await appOf(side), what = "a covered window is brought forward", from = wall();
-  const said = await side.backend.screenWindow({ app, id: number, front: true });
-  keep(side, `${what}: whole`, wall() - from);
+  const before = target.rows.length, said = await side.backend.screenWindow({ app, id: number, front: true }), at = wall(), front = target.rows.slice(before).find((one) => one.front);
+  keep(side, `${what}: whole`, at - from);
+  if (front) keep(side, `${what}: answered after it was active`, at - front.at);
   keep(side, `${what}: of it waiting`, waits(side, "screen_window"));
   keep(side, `${what}: in front then`, said.now?.front && !said.now.above.some((one) => one.app?.id.includes("eyes.webkit")) ? 1 : 0, "share");
 });
@@ -208,6 +126,107 @@ if (wanted("paste")) for (const field of ["plain", "line", "drawn"]) {
     keep(side, `${what}: there`, after.fields[field] === words ? 1 : 0, "share");
     if (i === 0) note(`${what}, ${side.name}`, { said, fields: after.fields });
   });
+}
+
+const colors = [[250, 20, 20], [20, 200, 20], [20, 20, 250], [240, 200, 10], [10, 200, 220]];
+/** The colour low in the middle of a picture file, where the window shows nothing but its ground. */
+const colorOf = (from) => JSON.parse(execFileSync(file("color"), [from], { encoding: "utf8" }));
+writeFileSync(file("color.swift"), `import AppKit
+let image = NSBitmapImageRep(data: try! Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))!
+let c = image.colorAt(x: image.pixelsWide / 2, y: image.pixelsHigh * 3 / 4)!.usingColorSpace(.sRGB)!
+print([c.redComponent, c.greenComponent, c.blueComponent].map { Int($0 * 255) })
+`);
+execFileSync("swiftc", [file("color.swift"), "-o", file("color")]);
+const near = (a, b) => a.every((value, i) => Math.abs(value - b[i]) < 70);
+if (wanted("picture")) for (const state of ["covered", "minimized", "hidden", "elsewhere"]) {
+  await target.tell("unhide"); await target.tell("restore"); await pause(1000);
+  if (state === "minimized") await target.tell("minimize");
+  if (state === "hidden") await target.tell("hide");
+  await over.tell("front");
+  if (state === "elsewhere") await over.tell("full");
+  await pause(state === "elsewhere" ? 3000 : 1500);
+  await pairs(state === "covered" ? N : 2, async (side, i) => {
+    const app = await appOf(side), color = colors[(i * 2 + sides.indexOf(side)) % colors.length], what = `a picture of a ${state} window`;
+    await target.tell(`paint ${color}`);
+    await pause(120);
+    side.replies.length = 0;
+    const shot = file(`${state}-${side.name}-${i}.jpeg`), from = wall();
+    const got = await side.backend.screenshot({ app, path: shot, restore: false }).catch((error) => ({ error: error.message }));
+    keep(side, `${what}: whole`, wall() - from);
+    if (i === 0) note(`${what}, ${side.name}`, { ...got, windowRef: undefined });
+    const shows = got.fileWritten ? colorOf(shot) : null, now = shows ? near(shows, color) : null;
+    keep(side, `${what}: shows what is there now`, now ? 1 : 0, "share");
+    keep(side, `${what}: said to be old, or why there is none`, got.old || (got.error && !/Timed out/.test(got.error)) ? 1 : 0, "share");
+  });
+  if (state === "elsewhere") { await over.tell("full"); await pause(3000); }
+}
+if (wanted("picture")) await pairs(4, async (side, i) => {
+  const color = colors[(i * 2 + sides.indexOf(side)) % colors.length], what = "a picture that brings a minimized window back";
+  await target.tell("minimize"); await over.tell("front"); await pause(1500);
+  await target.tell(`paint ${color}`);
+  const app = await appOf(side), shot = file(`back-${side.name}-${i}.jpeg`), from = wall();
+  const got = await side.backend.screenshot({ app, path: shot }).catch((error) => ({ error: error.message }));
+  keep(side, `${what}: whole`, wall() - from);
+  keep(side, `${what}: shows what is there now`, got.fileWritten && near(colorOf(shot), color) ? 1 : 0, "share");
+  keep(side, `${what}: said to be old, or why there is none`, got.old || got.error ? 1 : 0, "share");
+  if (i === 0) note(`${what}, ${side.name}`, { ...got, windowRef: undefined });
+  await target.tell("restore"); await pause(1000);
+});
+// A browser may stop to draw a page nobody can see: what a picture of one shows whose colour goes by the clock.
+if (only?.split(",").includes("browser") && existsSync("/Applications/Google Chrome.app")) {
+  writeFileSync(file("clock.html"), `<!doctype html><title>Clock</title><body><script>const colors = ${JSON.stringify(colors)}; const tick = () => { document.body.style.background = "rgb(" + colors[Math.floor(Date.now() / 1000) % 5] + ")"; requestAnimationFrame(tick); }; tick();</script>`);
+  const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [`--user-data-dir=${file("chrome")}`, "--no-first-run", "--no-default-browser-check", "--window-position=170,150", "--window-size=600,420", `file://${file("clock.html")}`], { stdio: "ignore" });
+  await pause(9000);
+  for (const where of ["in front", "covered"]) {
+    if (where === "covered") { await over.tell("front"); await pause(6000); }
+    for (let i = 0; i < 8; i += 1) {
+      const shot = file(`chrome-${where}-${i}.jpeg`), app = await sides[1].backend.ensureApp("com.google.Chrome");
+      const second = Math.floor(Date.now() / 1000) % 5, got = await sides[1].backend.screenshot({ app, path: shot, restore: false }).catch((error) => ({ error: error.message }));
+      const shows = got.fileWritten ? colors.findIndex((one) => near(colorOf(shot), one)) : got.error;
+      console.log(`eyes: Chrome ${where}: the clock is at ${second} to ${Math.floor(Date.now() / 1000) % 5}, the picture shows ${shows}`);
+      await pause(1300);
+    }
+  }
+  chrome.kill();
+}
+if (only?.split(",").includes("probe")) for (const state of ["covered", "minimized", "hidden"]) {
+  await target.tell("unhide"); await target.tell("restore"); await pause(1000);
+  await over.tell("front"); await pause(400);
+  if (state === "minimized") await target.tell("minimize");
+  if (state === "hidden") await target.tell("hide");
+  await pause(1200);
+  const color = state === "covered" ? [20, 200, 20] : state === "minimized" ? [20, 20, 250] : [250, 20, 20];
+  await target.tell(`paint ${color}`);
+  await pause(300);
+  const now = await target.tell("state");
+  const rows = execFileSync(file("picture"), [number, 640, 452, state === "covered" ? 12 : 3].map(String), { encoding: "utf8", timeout: 60_000 }).split("\n").filter(Boolean).map((one) => JSON.parse(one));
+  console.log(`eyes: probe of a ${state} window, painted ${color}, its app says visible ${now.visible}, minimized ${now.minimized}`);
+  for (const way of ["list", "shot", "stream"]) {
+    const of = rows.filter((one) => one.way === way);
+    console.log(`eyes:   ${way}`, JSON.stringify({ ms: stats(of.map((one) => one.ms).filter(Number.isFinite)), next: way === "stream" ? stats(of.map((one) => one.next).filter(Number.isFinite)) : undefined, last: of.at(-1) }));
+  }
+}
+await target.tell("unhide"); await target.tell("restore"); await pause(800);
+
+if (wanted("strip")) {
+  // Once read, both windows share a stage; Stage Manager turned off and on puts each on its own again.
+  const set = (on) => execFileSync("defaults", ["write", "com.apple.WindowManager", "GloballyEnabled", "-bool", String(on)]);
+  await pairs(Math.ceil(N / 2), async (side) => {
+    set(false); await pause(700);
+    set(true); await pause(1500);
+    await target.tell("front"); await pause(900);
+    await over.tell("front"); await pause(1300);
+    await appOf(side);
+    side.replies.length = 0;
+    const from = wall();
+    await side.sky.get_app_state({ app: "com.waifucave.opensky.eyes", capture: false });
+    const whole = wall() - from, back = side.replies.some((one) => one.cmd === "unminimize" && one.ms > 15);
+    keep(side, "a window on the strip is read: came back from there", back ? 1 : 0, "share");
+    if (back) { keep(side, "a window on the strip is read: whole", whole); keep(side, "a window on the strip is read: of it for pictures", side.replies.reduce((sum, one) => sum + (one.timing?.captureMs ?? 0), 0)); }
+    await pause(300);
+  });
+  set(false);
+  await pause(2000);
 }
 
 const p95 = (values) => [...values].sort((a, b) => a - b)[Math.max(0, Math.ceil(0.95 * values.length) - 1)];

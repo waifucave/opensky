@@ -114,6 +114,9 @@ const keyOf = (act, key) => ({ kind: "pressKey", ...key, app: act.app, ...(act.o
 
 /** The app took the text and made something else of it: what the field holds now, for the caller to read. */
 const madeOf = (done) => (typeof done?.holds === "string" || done?.notes?.length ? { ...(typeof done.holds === "string" ? { holds: done.holds } : {}), ...(done.notes?.length ? { notes: done.notes } : {}) } : undefined);
+/** A driver's picture of a window that isn't shown: what it drew last, which nobody may take for what is there now. */
+const OLD_PICTURE = { minimized: "the window is minimised", hidden: "the app is hidden", elsewhere: "the window is not on the screen" };
+const oldPicture = (why) => `This picture may be old: ${OLD_PICTURE[why] ?? "the window isn't shown"}, and it shows what the window drew last.`;
 const NOT_SEEN_PASTED = "The app gave no sign that it took the paste, so it may not have been pasted. Look before going on.";
 const COPY_CUT = "Of what the person had copied before, only a part could be put back on their clipboard. Tell them.";
 const COPY_LEFT = "What the person had copied before was not put back on their clipboard: the same words were copied there again meanwhile. Tell them if they may still need it.";
@@ -1459,6 +1462,7 @@ export class Sky {
       width: image.width,
       height: image.height,
     };
+    if (image.old) picture.note = oldPicture(image.old);
     if (image.windowRef) this.readWindows.set(picture, image.windowRef);
     return picture;
   }

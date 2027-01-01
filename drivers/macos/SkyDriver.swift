@@ -552,6 +552,7 @@ func resolve(_ query: String, launch: Bool, lockedStamp: String? = nil) throws -
     waitForCallback(box, deadline)
     if let openError = box.error { try fail("launch_failed", openError.localizedDescription) }
     guard let opened = box.app else { try fail("launch_failed", "\(query) did not launch") }
+    trace("launched", "pid=\(opened.processIdentifier)")
     return lockedStamp == nil ? waitUntilReady(opened, query, deadline) : opened
 }
 
@@ -6656,6 +6657,34 @@ func captureLiveWindowBody(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
     }
 }
 
+/// A window that isn't shown: its app may have stopped to draw it, and macOS makes no new picture of it by itself.
+func restingState(_ app: NSRunningApplication, _ window: AXUIElement, _ wid: CGWindowID) -> String? {
+    if appIsHidden(app) { return "hidden" }
+    if minimizedFlag(window) { return "minimized" }
+    if let record = cgWindowRecord(wid), !cgOnScreen(record) { return "elsewhere" }
+    return nil
+}
+
+let restingWords = ["hidden": "The app is hidden", "minimized": "The window is minimised", "elsewhere": "The window is not on the screen now"]
+/// How long macOS has for the picture of a window that isn't shown. macOS 15 never answers such a request; macOS 26 does, within 0.1 s, with what the window drew last.
+let restingBound = 1.0
+
+@MainActor
+func restingPicture(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async -> CapturedShot {
+    await spannedMain(.capture) {
+        let box = CapturedShot()
+        Task { @MainActor in
+            defer { box.finish() }
+            guard let frame = try? await captureLiveConfigured(window, element, wid, fixed), !imageIsBlank(frame.image) else { return }
+            box.data = jpegData(frame.image, frame.pointW, frame.pointH)
+            box.width = frame.pointW
+            box.height = frame.pointH
+        }
+        await box.wait(restingBound)
+        return box
+    }
+}
+
 // A successful picture owns its own geometry. A restored or animating window can
 // have a different size from the AX list. Such a picture cannot target a larger frame.
 func pictureReply(_ path: String, _ width: Int, _ height: Int, _ reference: [String: Any]) -> [String: Any] {
@@ -9611,7 +9640,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
         }
         if let window = attachedWindow(elementApp(app)), let wid = axWindowID(window) {
-            if restoreShot && windowIsParked(window) {
+            let broughtBack = restoreShot && windowIsParked(window)
+            if broughtBack {
                 _ = restoreMinimizedWindow(window, false)
             }
             let axBox = axFrame(window)
@@ -9620,6 +9650,25 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
             trace("handoff", "fresh=1" + msSinceAddToStage())
             let listed = await takeStageWindows()
+            // (One that was brought back a moment ago is on its way to the screen.)
+            if let rests = restingState(app, window, wid), !broughtBack || rests != "elsewhere" {
+                guard CGPreflightScreenCaptureAccess() else { return screenshotError("Screen Recording is not granted to this helper.", fixed.0, fixed.1) }
+                var shot: CapturedShot?
+                if let scWindow = listed.flatMap({ shareableWindow($0, wid) }) { shot = await restingPicture(scWindow, window, wid, fixed) }
+                trace("pictureAge", "rests=\(rests) there=\(shot?.data != nil)")
+                // Shown again meanwhile: what was taken can be from before.
+                if restingState(app, window, wid) == nil, let listed, let scWindow = shareableWindow(listed, wid), let now = await captureLiveWindow(scWindow, window, wid, fixed) {
+                    do { try now.0.write(to: URL(fileURLWithPath: path)) } catch { return screenshotError("Could not write the screenshot.", now.1, now.2) }
+                    return pictureReply(path, now.1, now.2, reference)
+                }
+                guard let shot, let data = shot.data else {
+                    return screenshotError("\(restingWords[rests] ?? ""), and macOS gives no picture of it until it is shown again. Its elements can still be read.", fixed.0, fixed.1)
+                }
+                do { try data.write(to: URL(fileURLWithPath: path)) } catch { return screenshotError("Could not write the screenshot.", shot.width, shot.height) }
+                var reply = pictureReply(path, shot.width, shot.height, reference)
+                reply["old"] = rests
+                return reply
+            }
             if let listed, let scWindow = shareableWindow(listed, wid),
                let shot = await captureLiveWindow(scWindow, window, wid, fixed) {
                 do {

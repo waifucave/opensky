@@ -39,6 +39,14 @@
 //                    then ([x, y] on the desktop, two for a drag). The host moves the small window off those points and answers `accept`, with its window
 //                    number as `content.window` where a picture leaves it out by that (a Mac); `decline` when it has none. What is off limits stays so:
 //                    an act that would still land in a window of the host's is refused.
+//     question: true `kind: "question"`: a session wants an open question of the system answered (system-question.mjs; a Mac). `question` is what the driver read:
+//                    { id, pid, program, words, buttons }, `wants` the button the session needs and `why` its reason, in its own words. Asked only for a
+//                    call the host marks with `_meta["moss/questions"]: true`. The host answers `accept` with `content.say`, what the session is told (it
+//                    asked the person, or won't), or with `content.press: true` where the person lets this session answer such questions: the button is then
+//                    pressed once, if the question still is the one that was read. `decline`: it stays the person's, in the usual words.
+//                    For the person's answer the host sends the request `opensky/question` { question, button }: { end } is "pressed", "stands" (pressed
+//                    once, and the system took no press from a program), "gone", "changed", "covered" or "locked". Without `button` nothing is pressed and
+//                    { there } says whether that very question still is open. OpenSky says `question: true` beside `modules` where it can.
 //     look: true     the host hears what a session just looked at or did, in the notification `notifications/opensky/look` with
 //                    { version, kind: "look", session, app, title, display, pointer, image } under the same name in `_meta` (look.mjs):
 //                    the app and its window's title, or the number of the display when it is the whole screen; where the session's
@@ -65,6 +73,11 @@ export const KIND_FOREGROUND = "foreground";
 export const KIND_BLOCKED = "blocked";
 export const KIND_BUSY = "busy";
 export const KIND_ASIDE = "aside";
+export const KIND_QUESTION = "question";
+/** The host's request about a question of the system it was asked about: a press of one button, or only whether it still is there. */
+export const QUESTION_REQUEST = "opensky/question";
+/** On a call of a session that may ask for the answer to such a question. */
+export const QUESTIONS_META = "moss/questions";
 export const FREE_NOTICE = "notifications/opensky/free";
 export const FOREGROUND_ID = "foreground";
 export const FOREGROUND_NAME = "your mouse and keyboard";
@@ -97,10 +110,10 @@ export const CONNECT_REQUEST = "opensky/browser";
 /** Which of the further kinds this host takes, and whether it hears of the connection to the person's browser. */
 export function hostTakes(capabilities) {
   const declared = hostAsksForAccess(capabilities) ? capabilities.experimental[ACCESS_META] : {};
-  return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true, [KIND_ASIDE]: declared.aside === true, connect: declared.connect === true, stopped: declared.stopped === true, look: declared.look === true };
+  return { [KIND_BLOCKED]: declared.blocked === true, [KIND_BUSY]: declared.busy === true, [KIND_ASIDE]: declared.aside === true, [KIND_QUESTION]: declared.question === true, connect: declared.connect === true, stopped: declared.stopped === true, look: declared.look === true };
 }
 
-export function accessRequest({ kind, id, name, system, action, session, app, note, also, why, points, locked }) {
+export function accessRequest({ kind, id, name, system, action, session, app, note, also, why, points, locked, question, wants }) {
   const request = {
     version: ACCESS_VERSION,
     kind,
@@ -113,6 +126,7 @@ export function accessRequest({ kind, id, name, system, action, session, app, no
   if (note) request.note = short(note);
   if (also?.length) request.also = also.map(short);
   if (why) request.why = short(why);
+  if (question) Object.assign(request, { question, wants: short(wants) });
   if (points?.length) request.points = points.map(([x, y]) => [Math.round(x), Math.round(y)]);
   if (locked === true && kind === KIND_APP && system === "mac") request.locked = true;
   if (kind === KIND_FOREGROUND) request.app = app?.id ? { id: short(app.id), name: short(app.name || app.id) } : null;
@@ -124,6 +138,7 @@ export function accessElicitation(request) {
     mode: "form",
     message: request.kind === KIND_BLOCKED ? `"${request.name}" can't be used right now.`
       : request.kind === KIND_BUSY ? `You are using "${request.name}".`
+        : request.kind === KIND_QUESTION ? "A question of the system waits for your answer."
         : request.kind === KIND_ASIDE ? "Is a small window of yours on the screen?"
         : request.kind === KIND_FOREGROUND ? "Allow your mouse and keyboard to be used?" : `Allow "${request.name}" to be used?`,
     requestedSchema: { type: "object", properties: {} },
@@ -144,6 +159,12 @@ export function asideAnswer(response) {
   if (response?.result?.action !== "accept") return { there: false, window: null };
   const window = response.result.content?.window;
   return { there: true, window: Number.isSafeInteger(window) && window > 0 ? window : null };
+}
+
+/** The host's reply about a question of the system: pressed by the session itself, what the session is told, or neither: it stays the person's. */
+export function questionAnswer(response) {
+  const content = response?.result?.action === "accept" ? response.result.content : null;
+  return { press: content?.press === true, say: typeof content?.say === "string" && content.say ? content.say : null };
 }
 
 function subject(request) {

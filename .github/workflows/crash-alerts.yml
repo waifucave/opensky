@@ -28,4 +28,4 @@ jobs:
       # As look.yml has it: whoever reads the log can put them together again.
       - name: The pictures, in the log
         if: ${{ !cancelled() }}
-        run: for f in "$RUNNER_TEMP"/crash/[1-5]-*.jpeg; do [ -f "$f" ] || continue; echo "@@BEGIN $(basename "$f")"; base64 < "$f" | fold -w 76 | sed 's/^/@@D /'; echo "@@END"; done
+        run: for f in "$RUNNER_TEMP"/crash/[1-6]-*.jpeg; do [ -f "$f" ] || continue; echo "@@BEGIN $(basename "$f")"; base64 < "$f" | fold -w 76 | sed 's/^/@@D /'; echo "@@END"; done

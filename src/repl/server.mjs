@@ -1,5 +1,5 @@
 import { register } from "node:module";
-import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, CONNECT_REQUEST, FREE_NOTICE, ICON_REQUEST, accessAnswer, accessElicitation, asideAnswer, hostAsksForAccess, hostTakes } from "../access.mjs";
+import { ACCESS_META, ACCESS_VERSION, CONNECTED_NOTICE, CONNECT_REQUEST, FREE_NOTICE, ICON_REQUEST, KIND_QUESTION, QUESTION_REQUEST, accessAnswer, accessElicitation, asideAnswer, hostAsksForAccess, hostTakes, questionAnswer } from "../access.mjs";
 import { createFreeWatch } from "./free-watch.mjs";
 import { createReplSession } from "./session.mjs";
 import { createMossSessions } from "./moss-sessions.mjs";
@@ -10,6 +10,7 @@ import { elicitationOutcome, jsElicitation } from "./elicit.mjs";
 import { InvalidParams, validateToolArgs } from "./validate.mjs";
 import { BROWSER_ONLY_SERVER_INSTRUCTIONS, HOST_MOSS, MOSS_JS_DESCRIPTION, MOSS_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, codexTools, mossTools, packageVersion } from "./moss.mjs";
 import { forSystem } from "./text.mjs";
+import { questionRef, questionShown } from "../system-question.mjs";
 import { CARD_NOTICE, ENDED_NOTICE, KEYS_SECONDS, PRESSED_STOP, STOPPED_NOTICE, cardOf, createPill } from "../pill.mjs";
 
 if (!globalThis.__openskyLoaderRegistered) {
@@ -87,6 +88,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
   const pill = createPill(sky.backend);
   // The sign is there for a host that takes the word of a press on it, and for no other.
   const signs = () => takes.stopped === true;
+  const answersQuestions = () => takes[KIND_QUESTION] === true && browserOnly !== true && typeof sky.backend.answerQuestion === "function";
   // The sessions the person stopped on the screen: nothing they ask for is done until the host says that the session's use is over.
   const stoppedThere = new Set();
   const sessionOf = (message) => message.params?._meta?.["moss/session"] || null;
@@ -108,6 +110,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
     modules: modules !== false,
     askAccess: moss ? async (request) => accessAnswer(await askHost(accessElicitation(request))) : undefined,
     askAside: moss ? async (request) => asideAnswer(await askHost(accessElicitation(request))) : undefined,
+    askQuestion: moss ? async (request) => questionAnswer(await askHost(accessElicitation(request))) : undefined,
     accessOn: () => accessOn,
     get extension() { return way(); },
     extensionLink,
@@ -234,6 +237,7 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
             version: ACCESS_VERSION, modules: modules !== false,
             ...(signs() && !browserOnly && sky.backend.pill ? { stopped: true } : {}),
             ...(sky.target === "mac" && !browserOnly && sky.backend.lockState && sky.backend.lockedState && sky.backend.pressLockedMenu ? { locked: true } : {}),
+            ...(answersQuestions() ? { question: true } : {}),
           } } } : {}) },
           serverInfo: { name: "opensky", version: packageVersion() },
           instructions: forSystem(moss ? (browserOnly === true ? BROWSER_ONLY_SERVER_INSTRUCTIONS : MOSS_SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS, sky.backend?.words),
@@ -261,6 +265,13 @@ export async function attachMcp({ input, output, sky, outputCharLimit, elicit, h
       const id = message.params?.id;
       const png = typeof id === "string" && id !== "" && id.length <= 512 ? await sky.appIcon(id).catch(() => null) : null;
       send({ jsonrpc: "2.0", id: message.id, result: { png } });
+      return;
+    }
+    if (message.method === QUESTION_REQUEST && answersQuestions()) {
+      const { question, button } = message.params ?? {};
+      const result = typeof button === "string" ? { end: await sky.backend.answerQuestion({ ...questionShown(question), button }) }
+        : { there: (await sky.backend.systemQuestions()).some((one) => questionRef(one) === questionRef(question)) };
+      send({ jsonrpc: "2.0", id: message.id, result });
       return;
     }
     if (message.method === "resources/list") {

@@ -460,6 +460,8 @@ function makeCua() {
       return makeApp(info ?? { appId: target });
     },
     async listApps(_opts) { return callHost("listApps", {}); },
+    // A question of the system: what is open, or with its name a wish for its answer. It presses nothing.
+    async systemQuestion(ref, opts) { return callHost("question", { ref, wants: opts?.wants, why: opts?.why }); },
     async getBrowser(opts) {
       const id = typeof opts === "string" ? opts : opts?.id;
       const row = await callHost("getBrowser", { id: state.host === HOST_MOSS && (id == null || id === "") ? "builtin" : id });

@@ -179,11 +179,46 @@ try {
   const said = await refused(() => screen("click", { target: button }));
   check("a click on Ignore closes the alert beside the question", said === null && await until(() => crashes().length === 0, 5000), said);
   check("the question still stands after it", questions().length === 1);
+
+  // The same question answered for the person's own answer: the host's press, which no script of an agent has.
+  const shownOf = ({ id, pid, program, words, buttons }) => ({ id, pid, program, words, buttons }), openNow = (program) => sky.backend.systemQuestions().then((all) => all.find((one) => one.program === program));
+  const answered = async (what, question, button, there) => {
+    const end = await sky.backend.answerQuestion({ ...shownOf(question), button });
+    console.log(`crash alert: macOS ${process.env.ImageOS ?? ""}: ${what}, ${JSON.stringify(button)}: ${end}`);
+    // (Where macOS takes no press from a program the question stays, and that is what is said.)
+    check(`${what}: what became of the press is said as it is`, end === (await there() ? "stands" : "pressed"), end);
+  };
+  const contacts = await openNow("com.apple.UserNotificationCenter");
+  console.log(`crash alert: the contacts question reads ${JSON.stringify(contacts)}`);
+  check("the contacts question can be asked about, whole", contacts?.may === true && /Crasher/.test(contacts.words) && contacts.buttons.length >= 2);
+  check("with other words nothing is pressed", await sky.backend.answerQuestion({ ...shownOf(contacts), words: "Another?", button: contacts.buttons[0] }) === "changed" && questions().length === 1);
+  await answered("the contacts question", contacts, contacts.buttons.find((name) => /Don.t Allow/.test(name)), async () => questions().length > 0);
+
+  // An app that came from the Internet, opened for the first time.
+  const fetched = path.join(homedir(), "Applications/Fetched.app"), agent = "com.apple.coreservices.uiagent";
+  cpSync(file("Crasher.app"), fetched, { recursive: true });
+  run("/usr/libexec/PlistBuddy", "-c", "Set :CFBundleIdentifier com.example.fetched", "-c", "Set :CFBundleName Fetched", path.join(fetched, "Contents/Info.plist"));
+  run("codesign", "-s", "-", "-f", fetched);
+  for (const first of [true, false]) {
+    run("xattr", "-w", "com.apple.quarantine", `0081;${Math.floor(Date.now() / 1000).toString(16)};Chrome;`, fetched);
+    spawn("open", ["-n", fetched, "--args", "stay"], { stdio: "ignore" }).unref();
+    const question = await until(() => openNow(agent), 30000);
+    console.log(`crash alert: the downloaded app's question reads ${JSON.stringify(question ?? null)}`);
+    if (!question) { console.log("crash alert: this macOS asks nothing of a downloaded app here"); break; }
+    check("the downloaded app's question can be asked about, whole", question.may === true && /Fetched/.test(question.words), question);
+    if (first) await picture("6-downloaded");
+    const button = question.buttons.find((name) => (first ? /Cancel|Done/ : /^Open$/).test(name));
+    if (!button) break;
+    await answered("the downloaded app's question", question, button, async () => Boolean(await openNow(agent)));
+    await sleep(1500);
+    check(`the app ${first ? "isn't" : "is"} open after it`, (quiet("pgrep", "-f", "Fetched.app/Contents/MacOS") !== "") === !first);
+  }
 } catch (error) {
   console.error(error);
   problems.push(error.message);
 } finally {
   quiet("pkill", "Crasher");
+  quiet("pkill", "-f", "Fetched.app/Contents/MacOS");
   stage.kill();
   await sky.backend.close?.();
 }

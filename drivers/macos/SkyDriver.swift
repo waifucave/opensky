@@ -5688,6 +5688,19 @@ func runSelfTest() -> Bool {
     check("the words say where and whose it is", questionWords(question, "is there") == "A question of macOS is there: \"\(asked.asks)\" (buttons: \"Cancel\", \"Open\")." && keysHeld(question).contains("Only the person answers it. Keys could go to it, so none was sent. Presses beside it go on"))
     check("one that can't be read says so", questionWords(nil, "is open") == "A question of macOS is open; its text can't be read." && questionText([" "], [""]).asks.isEmpty && questionText([String(repeating: "a", count: 900)], []).asks.count == 400)
     check("the client hears where it lies", number(question.row["x"]) == 10 && number(question.row["height"]) == 200 && question.row["keys"] as? Bool == true)
+    var askable = question
+    (askable.pid, askable.program, askable.words, askable.may) = (41, "com.apple.coreservices.uiagent", asked.asks, true)
+    func asShown(_ change: [String: Any] = [:]) -> [String: Any] { askable.row.merging(change) { $1 } }
+    check("an answer is pressed only on the question that was shown", sameQuestion(askable, asShown()))
+    for (what, change) in [("text", ["words": "Another?"]), ("buttons", ["buttons": ["Open", "Cancel"]]), ("program", ["program": "com.apple.UserNotificationCenter"]), ("process", ["pid": 42])] as [(String, [String: Any])] {
+        check("one with another \(what) is not that question", !sameQuestion(askable, asShown(change)))
+    }
+    let may = { (program: String, words: String, buttons: [String], field: Bool, all: Bool) in canBeAsked(program, words: words, buttons: buttons, field: field, all: all) }
+    check("a question with buttons alone can be answered elsewhere", may("com.apple.UserNotificationCenter", "May it?", ["Don\u{2019}t Allow", "Allow"], false, true))
+    check("one that takes a password or Touch ID is answered at the Mac", !may("com.apple.UserNotificationCenter", "May it?", ["Cancel", "OK"], true, true)
+        && !may("com.apple.SecurityAgent", "May it?", ["Cancel", "OK"], false, true) && !may("com.apple.LocalAuthentication.UIAgent", "May it?", ["Cancel"], false, true))
+    check("so is one that can't be shown whole", !may("com.apple.UserNotificationCenter", "", ["OK"], false, true) && !may("com.apple.UserNotificationCenter", "May it?", ["OK"], false, false)
+        && !may("com.apple.UserNotificationCenter", "May it?", ["OK", "OK"], false, true) && !may("com.apple.UserNotificationCenter", String(repeating: "a", count: 1501), ["OK"], false, true))
     check("without macOS's words there is no crash alert", crashWords([:]).isEmpty && crashWords(["unexpectedly_quit_header": "%@"]).isEmpty)
     check("this macOS has them in many languages (\(allCrashWords.count))", allCrashWords.count >= 40)
     func shown(_ id: Int, _ pid: Int, _ layer: Int, _ x: Int, _ y: Int, _ width: Int, _ height: Int, alpha: Double = 1) -> [String: Any] {
@@ -8534,6 +8547,13 @@ struct SystemQuestion {
     /// Its title and its text, and the titles of its buttons, as accessibility tells them; empty where it tells nothing.
     var asks: String
     var buttons: [String]
+    /// The program that shows it, and all of its text, a line for each part, as `answerQuestion` compares it.
+    var pid: pid_t = 0
+    var program = ""
+    var words = ""
+    /// The person can be asked for its answer somewhere else (`canBeAsked`). Without it, it is answered at the Mac alone.
+    var may = false
+    var presses: [(title: String, element: AXUIElement)] = []
 
     /// For the client. `keys`: none are sent while it is open.
     var row: [String: Any] {
@@ -8542,8 +8562,22 @@ struct SystemQuestion {
         row["asks"] = asks
         row["buttons"] = buttons
         row["keys"] = true
+        row["pid"] = Int(pid)
+        row["program"] = program
+        row["words"] = words
+        row["may"] = may
         return row
     }
+}
+
+/// The programs whose questions have buttons for an answer. The ones that take a password, a passcode or Touch ID are not among them.
+let askedPrograms: Set<String> = ["com.apple.UserNotificationCenter", "com.apple.accessibility.universalAccessAuthWarn", "com.apple.coreservices.uiagent"]
+
+/// Whether the person can be shown the whole of a question elsewhere and press one of its buttons there. `field`: it has something to type in. `all`: every
+/// part of it was read. A question that can't be told whole, or has two buttons of one name, is not one.
+func canBeAsked(_ program: String, words: String, buttons: [String], field: Bool, all: Bool) -> Bool {
+    askedPrograms.contains(program) && !field && all && !words.isEmpty && words.count <= 1500
+        && (1...6).contains(buttons.count) && Set(buttons).count == buttons.count && buttons.allSatisfy { $0.count <= 60 }
 }
 
 /// The windows of those programs that are a question; with `at`, those that are there.
@@ -8568,33 +8602,91 @@ func systemQuestion() -> SystemQuestion? { systemQuestionRecords().first.map(rea
 func readQuestion(_ record: [String: Any]) -> SystemQuestion {
     let id = cgWindowID(record), program = AXUIElementCreateApplication(cgOwnerPid(record))
     var question = SystemQuestion(id: id, box: cgBounds(record[kCGWindowBounds as String]) ?? .zero, asks: "", buttons: [])
+    question.pid = cgOwnerPid(record)
+    let app = NSRunningApplication(processIdentifier: question.pid)
+    question.program = app?.bundleIdentifier ?? ""
     // One that doesn't answer isn't waited for.
     _ = AXUIElementSetMessagingTimeout(program, 0.5)
     guard let window = cfChildren(axCopy(program, AX.windows)).first(where: { axWindowID($0) == id }) else { return question }
     _ = AXUIElementSetMessagingTimeout(window, 0.5)
-    var texts = [axString(window, AX.title)], left = 60
+    var texts = [axString(window, AX.title)], left = 60, field = false, deeper = false
     func read(_ element: AXUIElement, _ depth: Int) {
         for part in children(element) where left > 0 {
             left -= 1
             switch roleName(part) {
             case "AXStaticText": texts.append(axCopy(part, AX.value) as? String ?? axString(part, AX.title))
-            case "AXButton": question.buttons.append(axString(part, AX.title))
-            case "AXTextField", "AXTextArea", "AXComboBox": continue
-            default: if depth < 5 { read(part, depth + 1) }
+            case "AXButton":
+                question.buttons.append(axString(part, AX.title))
+                question.presses.append((questionLine(axString(part, AX.title)), part))
+            case "AXTextField", "AXTextArea", "AXComboBox": field = true
+            default: if depth < 5 { read(part, depth + 1) } else if !children(part).isEmpty { deeper = true }
             }
         }
     }
     read(window, 0)
+    let titles = question.buttons.map(questionLine).filter { !$0.isEmpty }
+    question.words = questionLines(texts).joined(separator: "\n")
     (question.asks, question.buttons) = questionText(texts, question.buttons)
+    question.presses.removeAll { $0.title.isEmpty }
+    // (macOS's own copy of that program, by where it is: its name alone says nothing.)
+    question.may = app?.bundleURL?.path.hasPrefix("/System/Library/") == true && canBeAsked(question.program, words: question.words, buttons: titles, field: field, all: left > 0 && !deeper)
     return question
+}
+
+/// One of its texts on one line.
+func questionLine(_ text: String) -> String { plainWords(text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")) }
+
+/// Its texts, each said once.
+func questionLines(_ texts: [String]) -> [String] {
+    var said: [String] = []
+    for text in texts.map(questionLine) where !text.isEmpty && !said.contains(text) { said.append(text) }
+    return said
 }
 
 /// A question's words on one line, each said once and none too long: an app may have written a part of them.
 func questionText(_ texts: [String], _ buttons: [String]) -> (asks: String, buttons: [String]) {
-    func line(_ text: String) -> String { plainWords(text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")) }
-    var said: [String] = []
-    for text in texts.map(line) where !text.isEmpty && !said.contains(text) { said.append(text) }
-    return (String(said.joined(separator: " ").prefix(400)), buttons.map(line).filter { !$0.isEmpty }.prefix(6).map { String($0.prefix(60)) })
+    (String(questionLines(texts).joined(separator: " ").prefix(400)), buttons.map(questionLine).filter { !$0.isEmpty }.prefix(6).map { String($0.prefix(60)) })
+}
+
+/// What a question has to be still when its answer is pressed: what the person, or whoever they let answer, was shown.
+func sameQuestion(_ question: SystemQuestion, _ shown: [String: Any]) -> Bool {
+    question.may && Int(question.pid) == whole(shown["pid"]) && question.program == text(shown["program"]) && question.words == text(shown["words"])
+        && question.buttons == shown["buttons"] as? [String]
+}
+
+/// Whether that window is what a press at this point would reach, as accessibility says it, and is the first of those programs' windows there.
+func questionOnTop(_ id: CGWindowID, at point: CGPoint) -> Bool {
+    pill.standClear(of: [point])
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success, let hit,
+          let window = owningWindow(hit), axWindowID(window) == id else { return false }
+    let first = windowStack().first { record in
+        guard cgSeen(record), let owner = NSRunningApplication(processIdentifier: cgOwnerPid(record)), systemPromptBundles.contains(owner.bundleIdentifier ?? "") else { return false }
+        return cgBounds(record[kCGWindowBounds as String])?.contains(point) == true
+    }
+    return first.map(cgWindowID) == id
+}
+
+/// Presses one button of one question, once, for an answer that was given: the host asks for it (src/access.mjs), never a script. `end` says how it went.
+/// Where macOS takes no press from a program the question stays, and nothing else is tried.
+@MainActor
+func answerQuestion(_ message: [String: Any]) throws -> [String: Any] {
+    guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
+    guard CGSessionCopyCurrentDictionary().map({ (($0 as? [String: Any])?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false }) == false else { return ["end": "locked"] }
+    let id = CGWindowID(whole(message["id"]) ?? 0), name = text(message["button"]) ?? ""
+    func now() -> SystemQuestion? { systemQuestionRecords().first { cgWindowID($0) == id }.map(readQuestion) }
+    guard let question = now() else { return ["end": "gone"] }
+    guard sameQuestion(question, message), let button = question.presses.first(where: { $0.title == name })?.element, let frame = axFrame(button) else { return ["end": "changed"] }
+    guard questionOnTop(id, at: CGPoint(x: frame.midX, y: frame.midY)) else { return ["end": "covered"] }
+    _ = AXUIElementSetMessagingTimeout(button, 3)
+    _ = AXUIElementPerformAction(button, "AXPress" as CFString)
+    let until = Date().addingTimeInterval(4)
+    while Date() < until {
+        pump(0.15)
+        // (Another question can come in the same window: this one was answered then too.)
+        guard let still = now(), still.words.isEmpty || sameQuestion(still, message) else { return ["end": "pressed"] }
+    }
+    return ["end": "stands"]
 }
 
 /// As: A question of macOS is there: "Open it?" (buttons: "Cancel", "Open").
@@ -9286,6 +9378,10 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         return ["png": appIcon(text(message["query"]) ?? "") ?? NSNull()]
     case "screen_info":
         return screenInfo()
+    case "system_questions":
+        return ["questions": systemQuestions().map(\.row)]
+    case "answer_question":
+        return try answerQuestion(message)
     case "person_idle":
         guard let any = CGEventType(rawValue: ~0) else { return ["seconds": NSNull()] }
         return ["seconds": CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)]

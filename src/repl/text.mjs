@@ -183,6 +183,7 @@ const DESKTOP_WORDS = {
   "with name, bundle id and running state": "with name, identifier and running state",
   "by name, bundle id or path": "by name, identifier or path",
   '"super+c" (super is Command)': '"ctrl+c"',
+  "`cua.systemQuestion()` says how to go on": "say what it asks and the answer you need",
 };
 const DESKTOP_REACH = "Clicks, scrolls and drags reach the app in the background and never use the person's mouse: one the app doesn't take there is refused, with nothing done. Typing and keys it takes in no other way bring its window forward for a moment, and theirs comes back.";
 
@@ -200,7 +201,7 @@ const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without 
 export const ACCESS_SECTION = `### Foreground
 - First use shows a card. Refused: go on without. Unanswered: try later.
 - Only if \`getApp\` falls short: their mouse and keyboard, own card, waits while they're active.
-- Passwords and system questions are theirs. A question stops only presses on it and keys: go on beside it. If it blocks the task, say what it asks and the answer you need.
+- Passwords and system questions are theirs. A question stops only presses on it and keys: go on beside it. If it blocks the task, \`cua.systemQuestion()\` says how to go on.
 - For one app attach its window: \`const win = await cua.screen.attach("App")\`. Pictures and points are the window's. It outlasts a turn like \`app\`; end: \`win.detach()\`. \`cua.screen\`, the whole display, only if several apps matter.
 - Both have \`getScreenshot\`, \`move(target)\` and an app's \`click\`, \`drag\`, \`scroll\`, \`typeText\`, \`paste\`, \`pressKey\`. If pictures differ, \`[x,y,view]\` (.view), last 50. Look again after changes.
 - Display: \`getState()\`, \`getScreenshot({display:0,area:[x,y,w,h],lock:true})\`, \`area:null\` resets.

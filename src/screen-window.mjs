@@ -188,7 +188,7 @@ export class AttachedWindow {
       const part = overlap(one, box);
       if (!part) return "is open beside this window";
       return above.some((other) => other.id === one.id) ? `lies over this window at ${at(part)}` : "is open behind this window";
-    });
+    }, this.sky.asksQuestions?.() === true);
   }
 
   /** What its picture would say of them now. */

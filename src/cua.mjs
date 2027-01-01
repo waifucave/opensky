@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_ASIDE, KIND_BLOCKED, KIND_BUSY, KIND_FOREGROUND, accessRequest, blockedText, busyText } from "./access.mjs";
+import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_ASIDE, KIND_BLOCKED, KIND_BUSY, KIND_FOREGROUND, KIND_QUESTION, QUESTIONS_META, accessRequest, blockedText, busyText } from "./access.mjs";
 import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, needsRealMouse, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
 import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { lookOf } from "./look.mjs";
 import { checkLogin, desktopCall, desktopOperation, lockedMenu, lockedNotAllowed, lockedRefusal } from "./locked-apps.mjs";
 import { SkyError } from "./errors.mjs";
+import { pressedText, questionRef, questionRefusal, questionShown, questionsOpen, withAsking } from "./system-question.mjs";
 import { appElicitation } from "./repl/elicit.mjs";
 import { plainError } from "./repl/model-error.mjs";
 import { handleTrustedRpc } from "./repl/services.mjs";
@@ -120,6 +121,9 @@ export function createDispatch(sky, hooks = {}) {
       throw error;
     }
   } : null);
+
+  // Whether the session of this call may ask for the answer to a question of the system: the host says so with the call.
+  sky.asksQuestions = () => accessNow() != null && hooks.hostTakes?.(KIND_QUESTION) === true && sky.currentCallMeta?.[QUESTIONS_META] === true && typeof sky.backend.answerQuestion === "function";
 
   async function openBrowserSession(name) {
     if (!browserSessions.has(name)) browserSessions.set(name, await hooks.openBrowser(name));
@@ -510,6 +514,7 @@ export function createDispatch(sky, hooks = {}) {
         }
         return result;
       } catch (error) {
+        if (error?.code === "off_limits" && sky.asksQuestions()) error.message = withAsking(error.message, await sky.backend.systemQuestions().catch(() => []));
         const app = { getApp: args.target, app: args.appId, computer: args.payload?.app, screen: FOREGROUND_ID }[name];
         if (app == null) throw error;
         throw await told(error, app);
@@ -518,7 +523,7 @@ export function createDispatch(sky, hooks = {}) {
   };
 
   async function run(name, args) {
-    if (hooks.browserOnly === true && (name === "app" || name === "computer" || name === "getApp" || name === "screen")) {
+    if (hooks.browserOnly === true && (name === "app" || name === "computer" || name === "getApp" || name === "screen" || name === "question")) {
       throw new Error(BROWSER_ONLY_MESSAGE);
     }
     if (name === "listApps" || name === "list_apps") return { value: await listApps() };
@@ -540,6 +545,7 @@ export function createDispatch(sky, hooks = {}) {
     if (name === "app") return appCall(args);
     if (name === "computer") return computerCall(args);
     if (name === "screen") return screenCall(args);
+    if (name === "question") return questionCall(args);
     if (name === "listBrowsers") return { value: await listBrowsers() };
     if (name === "getBrowser") {
       const browser = await ensureBrowser(args.id);
@@ -747,6 +753,30 @@ export function createDispatch(sky, hooks = {}) {
     const owner = await hooks.claimScreen(display);
     if (desktopOperation()) await checkLogin(sky);
     return owner;
+  }
+
+  // A question of the system: which are open, or a wish for the answer to one. The host shows the person a card, or has said that this session answers such
+  // questions itself; then the button it names is pressed, once. A script has no other way to one.
+  async function questionCall({ ref, wants, why }) {
+    if (typeof sky.backend.systemQuestions !== "function") throw new Error("Questions of the system can't be read here. Only the person answers them.");
+    const open = await sky.backend.systemQuestions(), asks = sky.asksQuestions();
+    const say = (text) => ({ value: text, emits: [{ type: "text", text: `${text}\n` }] });
+    if (ref == null) return say(open.length ? questionsOpen(open, () => "is open", asks).trim() : "No question of the system is open.");
+    const question = open.find((one) => questionRef(one) === String(ref));
+    if (!question) throw new Error(`That question is no longer open, or asks something else now. Nothing was done.${questionsOpen(open, () => "is open", asks)}`);
+    if (!asks) throw new Error(questionRefusal(question));
+    if (!question.may) throw new Error(`${questionRefusal(question)} This one is answered at the computer itself.`);
+    if (!question.buttons.includes(wants)) throw new Error(`wants takes one of its buttons: ${question.buttons.map((one) => JSON.stringify(one)).join(", ")}. Nothing was done.`);
+    if (typeof why !== "string" || !why.trim()) throw new Error("why takes one sentence for the person: what you need the answer for. Nothing was done.");
+    sky.refuseStopped();
+    const answer = await hooks.askQuestion(accessRequest({
+      kind: KIND_QUESTION, id: "system-question", name: "a question of the system", system: sky.target, action: "answer_question", session: callerKey(),
+      question: questionShown(question), wants, why: why.trim().replace(/\s+/g, " "),
+    }));
+    sky.refuseStopped();
+    if (answer.press) return say(pressedText(question, wants, await sky.backend.answerQuestion({ ...questionShown(question), button: wants })));
+    if (answer.say) return say(answer.say);
+    throw new Error(questionRefusal(question));
   }
 
   async function screenCall(args) {

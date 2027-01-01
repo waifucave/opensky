@@ -933,7 +933,7 @@ export class Sky {
     return questionsOpen(info.questions, (one) => {
       const place = at(one);
       return place ? `lies at ${place}` : overlap(one, display) ? "is open outside this area" : "is open on another display";
-    });
+    }, this.asksQuestions?.() === true);
   }
 
   async screen_picture(options = {}, view = this.screenView()) {

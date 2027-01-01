@@ -225,6 +225,7 @@ export async function createReplSession(sky, options = {}) {
     ...(options.extensionLink ? { extensionConnected: () => Boolean(options.extensionLink.hello) } : {}),
     hostTakes: (kind) => options.hostTakes?.(kind) === true,
     askAside: (request) => options.askAside?.(request),
+    askQuestion: (request) => options.askQuestion?.(request),
     whenFree: (who) => options.whenFree?.(who),
     acted: (session, id) => options.acted?.(session, id),
     looked: (session, look) => options.looked?.(session, look),

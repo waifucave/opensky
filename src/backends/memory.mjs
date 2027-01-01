@@ -83,7 +83,8 @@ export function createMemoryBackend() {
   const holds = (one, x, y) => open(one) && x >= one.x && y >= one.y && x < one.x + one.width && y < one.y + one.height;
   const whose = (one) => { const app = resolve(one.app); return { ...(app ? publicApp(app) : { id: one.app, displayName: one.app }), ...(one.alert ? { alert: one.alert } : {}), ...(one.prompt ? { question: question(one) } : {}) }; };
   // What a question of the system asks, as a Mac's driver reads it: `prompt` with `asks` and `buttons`.
-  const question = (one) => ({ id: one.id, ...box(one), asks: one.asks ?? "", buttons: one.buttons ?? [], keys: true });
+  const question = (one) => ({ id: one.id, ...box(one), asks: one.asks ?? "", buttons: one.buttons ?? [], keys: true,
+    pid: one.pid ?? 41, program: one.app, words: one.asks ?? "", may: Boolean(one.asks) && one.secret !== true });
   const questions = () => screen.windows.filter((one) => one.prompt && open(one)).map(question);
   const asking = (app) => { const one = screen.windows.find((item) => item.prompt && open(item) && item.app === app.id); return one ? { question: question(one) } : {}; };
   const partOf = (one, id, pid) => one.id === id || (one.part === true && whose(one).pid === pid);
@@ -208,6 +209,18 @@ export function createMemoryBackend() {
       Object.assign(at, { x: to.x, y: to.y, width: Math.max(to.width, at.least?.width ?? 0), height: Math.max(to.height, at.least?.height ?? 0) });
       record("window_place", { id, ...box(at), back });
       return box(at);
+    },
+    async systemQuestions() { return questions(); },
+    async answerQuestion({ button, ...shown }) {
+      const one = screen.windows.find((item) => item.prompt && open(item) && item.id === shown.id);
+      if (!one) return "gone";
+      const { pid, program, words, buttons, may } = question(one);
+      if (!may || JSON.stringify([pid, program, words, buttons]) !== JSON.stringify([shown.pid, shown.program, shown.words, shown.buttons]) || !buttons.includes(button)) return "changed";
+      if (screen.windows.slice(0, screen.windows.indexOf(one)).some((item) => open(item) && !item.sign && item.x < one.x + one.width && one.x < item.x + item.width && item.y < one.y + one.height && one.y < item.y + item.height)) return "covered";
+      record("question_press", { id: one.id, button });
+      if (one.stays) return "stands";
+      one.state = "closed";
+      return "pressed";
     },
     async screenAppAt({ x, y, inWindow }) {
       if (inWindow) {

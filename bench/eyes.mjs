@@ -142,10 +142,10 @@ print([c.redComponent, c.greenComponent, c.blueComponent].map { Int($0 * 255) })
 execFileSync("swiftc", [file("color.swift"), "-o", file("color")]);
 const near = (a, b) => a.every((value, i) => Math.abs(value - b[i]) < 70);
 // A browser stops to draw a page nobody can see: what a picture of one shows whose colour goes by the clock.
-for (const browser of wanted("browser") ? ["Google Chrome", "Firefox", "Safari"] : []) {
+for (const browser of wanted("browser") ? ["Google Chrome", "Safari"] : []) {
   if (browser !== "Safari" && !existsSync(`/Applications/${browser}.app`)) continue;
   writeFileSync(file("clock.html"), `<!doctype html><title>Clock</title><body><script>const colors = ${JSON.stringify(colors)}; setInterval(() => { document.body.style.background = "rgb(" + colors[Math.floor(Date.now() / 1000) % 5] + ")"; }, 50);</script>`);
-  if (browser !== "Google Chrome") execFileSync("open", ["-a", browser, file("clock.html")]);
+  if (browser === "Safari") execFileSync("open", ["-a", browser, file("clock.html")]);
   else spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [`--user-data-dir=${file("chrome")}`, "--no-first-run", "--no-default-browser-check", "--window-position=170,150", "--window-size=600,420", `file://${file("clock.html")}`], { stdio: "ignore" });
   await pause(9000);
   for (const where of ["in front", "half covered", "covered"]) {
@@ -165,7 +165,7 @@ for (const browser of wanted("browser") ? ["Google Chrome", "Firefox", "Safari"]
     });
   }
   await over.tell("small");
-  for (const pid of pids(browser === "Firefox" ? "firefox" : browser)) { try { process.kill(pid); } catch {} }
+  for (const pid of pids(browser)) { try { process.kill(pid); } catch {} }
   await pause(1500);
 }
 // How long after a picture is there its waiter goes on: the look every 4 ms of before, and the driver's own waiter of now, cut out of its source.

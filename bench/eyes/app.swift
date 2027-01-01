@@ -54,14 +54,6 @@ final class Named: NSView {
     override func accessibilityLabel() -> String? { "Loading the document" }
 }
 
-final class Menus: NSObject, NSMenuDelegate {
-    var delay = 0.0
-    func menuNeedsUpdate(_ menu: NSMenu) { if delay > 0 { usleep(useconds_t(delay * 1000)) } }
-    func menuWillOpen(_ menu: NSMenu) { say(["menu": "opens"]) }
-    func menuDidClose(_ menu: NSMenu) { say(["menu": "closed"]) }
-}
-let menus = Menus()
-menus.delay = ms("menuDelay")
 let bar = NSMenu()
 for (title, items) in [("Eyes", ["About Eyes", "Quit Eyes"]), ("File", ["New", "Open", "Close"]), ("Edit", ["Copy", "Paste"])] {
     let holder = NSMenuItem(title: title, action: nil, keyEquivalent: ""), menu = NSMenu(title: title)
@@ -69,7 +61,6 @@ for (title, items) in [("Eyes", ["About Eyes", "Quit Eyes"]), ("File", ["New", "
         let paste = item == "Paste"
         menu.addItem(NSMenuItem(title: item, action: paste ? #selector(NSText.paste(_:)) : #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: paste ? "v" : ""))
     }
-    if title == "File" { menu.delegate = menus }
     holder.submenu = menu
     bar.addItem(holder)
 }
@@ -151,7 +142,6 @@ func command(_ text: String) {
     case "half": window.setFrame(NSRect(x: 60, y: 60, width: 360, height: 640), display: true)
     case "small": window.setFrame(NSRect(x: 100, y: 100, width: 760, height: 588), display: true)
     case "full": window.toggleFullScreen(nil)
-    case "menuDelay": menus.delay = Double(rest) ?? 0
     case "copy": // What a person copied: formatted text.
         let board = NSPasteboard.general, words = NSAttributedString(string: rest, attributes: [.font: NSFont.boldSystemFont(ofSize: 20)])
         board.clearContents()

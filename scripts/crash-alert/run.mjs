@@ -133,7 +133,12 @@ try {
   const besideIt = async (when) => {
     const frame = () => JSON.stringify(questions()[0]?.frame), was = frame(), ASKS = /A question of the system .*Crasher.*\(buttons: .*Allow/;
     check(`${when}: the screen's caption says what it asks and where`, /A question of the system lies at \[\d+,\d+,\d+,\d+\]/.test((await picture("5-what-it-asks")).text) && ASKS.test((await screen("getScreenshot")).text));
+    // The question lies over the window's right part.
+    const [left, top] = questions()[0].frame;
+    stage.stdin.write(`place ${left - 200} ${top + 20} 320 200\n`);
+    await sleep(800);
     const win = await screen("attach", { app: file("Stage") }), attached = win.value.id;
+    check(`${when}: the window goes out from under it`, /moved out from under a question of the system/.test(win.text), win.text);
     console.log(`crash alert: ${win.text.trim()}`);
     check(`${when}: so does the attach answer`, ASKS.test(win.text), win.text);
     const shot = await screen("getScreenshot", { attached });
@@ -148,8 +153,11 @@ try {
     from = rows.length;
     const app = (method, payload = {}) => call("app", { appId: file("Stage"), method, payload });
     await app("getAXState", { emit: false });
-    const inApp = await refused(() => app("click", { x: 60, y: 100 }));
-    check(`${when}: a press in an attached app arrives`, inApp === null && Boolean(await until(pressed)), [inApp, rows.slice(from)]);
+    for (const [where, x] of [["beside it", 60], ["where the question lies over its window", 280]]) {
+      from = rows.length;
+      const inApp = await refused(() => app("click", { x, y: 100 }));
+      check(`${when}: a press in an attached app arrives ${where}`, inApp === null && Boolean(await until(pressed)), [inApp, rows.slice(from)]);
+    }
     check(`${when}: the question stands where it stood`, questions().length === 1 && frame() === was, [was, frame()]);
   };
   start("contacts");

@@ -3246,8 +3246,9 @@ func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: Action
             postKeyEvent(event, pid)
         }
     }
-    // `bare`: nothing the app lists at this place takes a press, so it went out as a mouse event alone.
-    guard eventFlags.isEmpty && codes.isEmpty else { return seen }
+    // `bare`: nothing the app lists at this place takes a press, so it went out as a mouse event alone. (Only for a plain click: a control that is listed
+    // can be one that takes no other through accessibility.)
+    guard eventFlags.isEmpty && codes.isEmpty && count == 1 && (name == "left" || name == "l") else { return seen }
     return (seen ?? ["ok": true]).merging(["bare": true]) { old, _ in old }
 }
 

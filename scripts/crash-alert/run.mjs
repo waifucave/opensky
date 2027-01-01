@@ -1,5 +1,5 @@
 // Real alerts of macOS that an app quit unexpectedly, and beside them a real permission question of the same program: the alert is seen and its button
-// clicked, in the foreground and attached, and keys go to another app while it stands; the question stays the person's in every way.
+// clicked, in the foreground and attached, and keys go to another app while it stands; the question stays the person's in every way, and presses beside it go on.
 // It crashes an app of its own and moves the pointer, so a GitHub-hosted runner only, never someone's Mac.
 //   OPENSKY_DRIVER=<helper> node scripts/crash-alert/run.mjs <folder>
 import { execFileSync, spawn } from "node:child_process";
@@ -129,9 +129,33 @@ try {
     }
     check(`${when}: the question still stands`, questions().length === 1);
   };
+  // Beside it the work goes on: in an attached window and in an attached app.
+  const besideIt = async (when) => {
+    const frame = () => JSON.stringify(questions()[0]?.frame), was = frame(), ASKS = /A question of the system .*Crasher.*\(buttons: .*Allow/;
+    check(`${when}: the screen's caption says what it asks and where`, /A question of the system lies at \[\d+,\d+,\d+,\d+\]/.test((await picture("5-what-it-asks")).text) && ASKS.test((await screen("getScreenshot")).text));
+    const win = await screen("attach", { app: file("Stage") }), attached = win.value.id;
+    console.log(`crash alert: ${win.text.trim()}`);
+    check(`${when}: so does the attach answer`, ASKS.test(win.text), win.text);
+    const shot = await screen("getScreenshot", { attached });
+    check(`${when}: and the window's caption`, ASKS.test(shot.text), shot.text);
+    let from = rows.length;
+    const pressed = () => rows.slice(from).find((row) => row.press);
+    const inWindow = await refused(() => screen("click", { target: [60, 100], attached }));
+    check(`${when}: a press in the window beside it arrives`, inWindow === null && Boolean(await until(pressed)), [inWindow, rows.slice(from)]);
+    const keys = await refused(() => screen("typeText", { text: "x", attached }));
+    check(`${when}: typing there is refused, with how to go on`, /Crasher.*Keys could go to it, so none was sent\. Presses beside it go on/.test(keys ?? ""), keys);
+    await screen("detach", { attached });
+    from = rows.length;
+    const app = (method, payload = {}) => call("app", { appId: file("Stage"), method, payload });
+    await app("getAXState", { emit: false });
+    const inApp = await refused(() => app("click", { x: 60, y: 100 }));
+    check(`${when}: a press in an attached app arrives`, inApp === null && Boolean(await until(pressed)), [inApp, rows.slice(from)]);
+    check(`${when}: the question stands where it stood`, questions().length === 1 && frame() === was, [was, frame()]);
+  };
   start("contacts");
   check("macOS asks for the contacts", Boolean(await until(() => questions()[0], 30000)), seen());
   await personOnly("a question alone");
+  await besideIt("a question alone");
   check("no caption calls it an alert", !/There is/.test((await screen("getScreenshot")).text));
   alert = await crash();
   check("an alert comes beside it", Boolean(alert) && questions().length === 1, seen());

@@ -9,7 +9,9 @@ import { SkyError } from "./errors.mjs";
 import { AttachedPointer } from "./pointer.mjs";
 import { calls, refuseStopped } from "./call-context.mjs";
 import { ScreenView, sameDisplay } from "./screen-view.mjs";
-import { AttachedWindow, chooseWindow, displayOf } from "./screen-window.mjs";
+import { AttachedWindow, chooseWindow, displayOf, overlap } from "./screen-window.mjs";
+import { isOffLimits, refuseOffLimits } from "./app-rules.mjs";
+import { questionsOpen } from "./system-question.mjs";
 import { durationSeconds, secondsOf, normalizeKeySpec, toMacCombo, toXdotoolCombo } from "./keys.mjs";
 import { evaluateConfirmation } from "./policy.mjs";
 import { fitCaptureError } from "./capture-error.mjs";
@@ -545,14 +547,16 @@ export class Sky {
     return { key, look: !known?.has(key), quiet: known?.get(key) };
   }
 
+  /** What came of an act: `changed` where that was seen, and `bare` where nothing the app lists took it, so that it went out as a mouse event alone. */
   #answered(app, key, seen) {
+    const bare = seen?.bare === true ? { bare: true } : {};
     if (seen?.changed === true || seen?.repainted) this.unanswered.delete(app.id);
-    if (seen?.changed !== false) return undefined;
+    if (seen?.changed !== false) return bare.bare ? { ...bare, ...(seen.changed ? { changed: true } : {}) } : undefined;
     const known = this.unanswered.get(app.id) ?? new Map();
     known.set(key, seen.quiet);
     if (known.size > 64) known.delete(known.keys().next().value);
     this.unanswered.set(app.id, known);
-    return { changed: false };
+    return { changed: false, ...bare };
   }
 
   async paste(args) {
@@ -787,7 +791,8 @@ export class Sky {
     }
     const others = said.windows.filter((one) => one.id !== id).slice(0, 12).map((one) => `${JSON.stringify(one.title)} (${one.id})`);
     const text = `${win.notice}Attached to the window ${JSON.stringify(win.title)} of ${said.app.displayName}, ${Math.round(now.width)}x${Math.round(now.height)}.`
-      + (others.length ? ` Its other windows: ${others.join(", ")}; attach(${JSON.stringify(said.app.displayName)}, { window: title or number }) takes one.` : "");
+      + (others.length ? ` Its other windows: ${others.join(", ")}; attach(${JSON.stringify(said.app.displayName)}, { window: title or number }) takes one.` : "")
+      + await win.questionsNow(now);
     win.notice = "";
     return { id, title: win.title, app: said.app.displayName, text };
   }
@@ -878,8 +883,13 @@ export class Sky {
     this.screenDisplay = display.id;
     view.state(info.displays, display);
     this.screenTree = null;
-    const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.${this.#alerts(info)}`];
+    const lines = [`Screen ${display.width}x${display.height}, display ${info.displays.indexOf(display)} of ${info.displays.length}.${this.#alerts(info)}${this.#questions(info, display, (one) => { const part = overlap(one, display); return part && `[${[part.x - display.x, part.y - display.y, part.width, part.height]}]`; })}`];
     if (!info.front) return { text: `${lines[0]} No app is in front.` };
+    if (isOffLimits(info.front)) {
+      // A question of the system in front stops nobody who works beside it; its own elements are nobody's but the person's.
+      if (!info.front.question) refuseOffLimits(info.front);
+      return { text: `${lines[0]} That question is in front, so no elements are listed. cua.screen.getScreenshot() shows what can be pressed beside it, and attaching an app's window or cua.getApp(name) works as before.` };
+    }
     lines.push(`In front: ${info.front.displayName} (${info.front.id}).`);
     let raw = null;
     try {
@@ -918,6 +928,14 @@ export class Sky {
     return info.alerts?.length ? ` There is ${info.alerts.join(", and ")}. Its buttons can be clicked here, or with cua.getApp("UserNotificationCenter").` : "";
   }
 
+  /** What a question of the system asks, and where it lies on this display: `at` names its place. */
+  #questions(info, display, at) {
+    return questionsOpen(info.questions, (one) => {
+      const place = at(one);
+      return place ? `lies at ${place}` : overlap(one, display) ? "is open outside this area" : "is open on another display";
+    });
+  }
+
   async screen_picture(options = {}, view = this.screenView()) {
     const revision = view.revision;
     const info = await this.backend.screenInfo();
@@ -931,7 +949,7 @@ export class Sky {
     this.screenDisplay = display.id;
     const image = await this.takeScreen({ display, leaveOut: options.leaveOut ?? [] });
     if (image.error) return image;
-    return { ...image, publish: () => { this.refuseStopped(); return plan.publish(image, this.#alerts(info)); } };
+    return { ...image, publish: () => { this.refuseStopped(); return plan.publish(image, () => this.#alerts(info) + this.#questions(info, display, (one) => view.place(one))); } };
   }
 
   /** A picture of a display, a part of it, or some windows of it, written where this session's pictures go. */

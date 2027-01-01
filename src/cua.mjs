@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { EXTENSION_BROWSER_ID, EXTENSION_BROWSER_NAME, FOREGROUND_ID, FOREGROUND_NAME, KIND_APP, KIND_ASIDE, KIND_BLOCKED, KIND_BUSY, KIND_FOREGROUND, accessRequest, blockedText, busyText } from "./access.mjs";
-import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
+import { EXTENSION_BROWSER_APPS, isBrowser, isOffLimits, needsRealMouse, noteFor, otherWays, refuseOffLimits } from "./app-rules.mjs";
 import { OWN_BROWSER_AS_APP } from "./repl/text.mjs";
 import { readChromeProfileName } from "./chrome-profile.mjs";
 import { lookOf } from "./look.mjs";
@@ -32,10 +32,25 @@ const ASIDE_WAIT_MS = 3_000;
 
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
-/** What the agent reads after a click or a drag that went to the app as mouse events and changed nothing in its window. */
-export function unansweredAct(what, screen) {
+/** What the agent reads after a click or a drag that went to the app as mouse events and changed nothing in its window. `bare`: the app lists nothing to press
+ *  there either, and no such click of this session was seen to change anything in it. Then the other way is the one to take, once the first is known to have missed. */
+export function unansweredAct(what, screen, bare = null) {
+  if (bare && screen) {
+    return `The ${what} was sent in the background. Within a second, nothing in its window changed at that place, and the app lists nothing to press there. It may take presses only from the real mouse. Check first whether it arrived; before repeating it, attach the window in the foreground: \`const win = await cua.screen.attach(${JSON.stringify(bare)})\`, which uses the person's own mouse and has its own card.`;
+  }
   return `The ${what} was sent. Within a second, nothing in its window changed enough to confirm the result. Check before repeating it.`
     + (screen ? " If the app needs foreground input, `cua.screen.attach(name)` works in its window with the person's own mouse and its own card." : "");
+}
+
+/** For an app that is known to take presses only from the real mouse: as it is opened, and after a press that was sent to it all the same. */
+export function realMouseNote(name, screen, sent = "") {
+  return `${sent ? `The ${sent} was sent in the background, where ${name} is known to take none` : `${name} takes presses only from the real mouse: one sent in the background does nothing`}. `
+    + (screen ? `${sent ? "Work" : "Begin"} in the foreground on its window: \`const win = await cua.screen.attach(${JSON.stringify(name)})\`. It uses the person's own mouse and has its own card.` : "Working with the real mouse is not available here, so tell the person.");
+}
+
+/** When an app is opened again in which a press in the background changed nothing. */
+export function missedBefore(name) {
+  return `An earlier press in the background changed nothing in ${name}, which lists nothing to press there. If it didn't arrive, begin in the foreground on its window: \`const win = await cua.screen.attach(${JSON.stringify(name)})\`, with the person's own mouse and its own card.`;
 }
 
 const SCREEN_INSTEAD = " `cua.screen.attach(name)` is the other way: it works in the app's window with the person's own mouse and has its own card.";
@@ -90,6 +105,8 @@ export function createDispatch(sky, hooks = {}) {
   const browserSessions = new Map();
   /** What an app was called, by the name a caller used for it. */
   const met = new Map();
+  /** For a session and an app: whether a background press that nothing in its list took was ever seen to change something there. */
+  const pressed = new Map();
 
   // An attached app that takes text or a key in no other way comes forward and has the person's keyboard: the screen is this call's own for that long.
   sky.takeKeyboard = () => (hooks.signs?.() ? async (display) => {
@@ -517,7 +534,7 @@ export function createDispatch(sky, hooks = {}) {
       noteApp(sky.lastResolvedAppId || args.target);
       return {
         value: { appId: args.target, path: state.app, text: state.text },
-        emits: [{ type: "text", text: state.text }],
+        emits: [...openingNote(args.target), { type: "text", text: state.text }],
       };
     }
     if (name === "app") return appCall(args);
@@ -572,8 +589,32 @@ export function createDispatch(sky, hooks = {}) {
     return error;
   }
 
-  function answeredAct(what, seen) {
-    return hooks.host !== HOST_CODEX && seen?.changed === false ? { value: null, emits: [{ type: "text", text: unansweredAct(what, accessNow() != null) }] } : { value: null };
+  /** Whether the agent can go to one window with the person's own mouse. */
+  function byHand() { return accessNow() != null && typeof sky.backend.screenWindow === "function"; }
+  function pressKey(app) { return JSON.stringify([callerKey(), app.id]); }
+
+  // Said before the first press, beside the list and not in it.
+  function openingNote(query) {
+    const app = met.get(String(query));
+    if (!app || hooks.host === HOST_CODEX || desktopOperation()?.locked) return [];
+    const text = needsRealMouse(app) ? realMouseNote(app.displayName, byHand()) : pressed.get(pressKey(app)) === false && byHand() ? missedBefore(app.displayName) : null;
+    return text ? [{ type: "text", text: `${text}\n` }] : [];
+  }
+
+  function answeredAct(what, seen, query) {
+    if (hooks.host === HOST_CODEX) return { value: null };
+    const app = met.get(String(query));
+    const says = (text) => ({ value: null, emits: [{ type: "text", text }] });
+    // (A drag is mouse events alone in any case.)
+    if (app && needsRealMouse(app) && (what === "drag" || seen?.bare || seen?.changed === false)) return says(realMouseNote(app.displayName, byHand(), what));
+    if (app && seen?.bare) {
+      // One that was seen to take such a press is never said to take none.
+      const key = pressKey(app), took = pressed.get(key) === true || seen.changed === true;
+      if (took || seen.changed === false) pressed.set(key, took);
+      if (pressed.size > 200) pressed.delete(pressed.keys().next().value);
+    }
+    const bare = app && seen?.bare && pressed.get(pressKey(app)) === false && byHand() ? app.displayName : null;
+    return seen?.changed === false ? says(unansweredAct(what, accessNow() != null, bare)) : { value: null };
   }
 
   // The app made something else of the text: said once, with what the field holds, so that nobody types it again.
@@ -639,7 +680,7 @@ export function createDispatch(sky, hooks = {}) {
     }
     if (method === "click" || method === "drag") {
       // Only a call that reports the observation should wait for it.
-      return answeredAct(method, await callSky(method, { app, ...payload }, app, true, { look: true }));
+      return answeredAct(method, await callSky(method, { app, ...payload }, app, true, { look: true }), app);
     }
     if (method === "scroll") {
       await callSky("scroll", { app, ...payload }, app, true);
@@ -731,9 +772,11 @@ export function createDispatch(sky, hooks = {}) {
     try {
       if (method === "getState") {
         const front = await sky.screenFront();
-        if (front) refuseOffLimits(front);
-        await askForeground("get_screen_state", front);
-        if (front) await hooks.useApps?.([front.id], "read");
+        // With a question of the system in front, the rest of the screen still is the agent's to read.
+        const asks = Boolean(front?.question) && isOffLimits(front);
+        if (front && !asks) refuseOffLimits(front);
+        await askForeground("get_screen_state", asks ? null : front);
+        if (front && !asks) await hooks.useApps?.([front.id], "read");
         sky.refuseStopped();
         const state = await sky.screen_state(front, view, payload.offset);
         await looked();
@@ -770,7 +813,7 @@ export function createDispatch(sky, hooks = {}) {
         if ((await hostWindow(SCREEN_ACTS.get(method), points)).there) act = await sky.screenAct(method, payload);
         else if (hidden) throw hidden;
       }
-      for (const app of act.landsIn) refuseOffLimits(app);
+      for (const app of act.landsIn) refuseOffLimits(app, app.question && view.place(app.question));
       await askForeground(SCREEN_ACTS.get(method), act.app);
       await hooks.useApps?.(act.landsIn.map((app) => app.id), "act");
       if (desktopOperation()) await beforeClaim();

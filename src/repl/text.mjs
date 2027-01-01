@@ -127,7 +127,7 @@ You drive native apps through \`cua\`. Every call returns a promise: \`await\` i
 ### Finding apps
 - \`cua.listApps()\`: apps you can open, with name, bundle id and running state.
 @@STATE@@
-- \`cua.getApp(name)\`: by name, bundle id or path. Opens a closed app without bringing it forward, prints its element list and returns a handle to keep in a top-level const.
+- \`cua.getApp(name)\`: by name, bundle id or path. Opens a closed app in the background, prints its element list and returns a handle to keep in a top-level const.
 
 ### Reading a window
 - \`app.getAXState()\` prints the element list. After the first read it shows only changes: \`~\` changed, \`+\` new, "Removed" gone. \`{ disableDiffing: true }\` shows the whole list.
@@ -136,26 +136,26 @@ You drive native apps through \`cua\`. Every call returns a promise: \`await\` i
 With \`emit: false\` they only return text and picture bytes; show bytes with \`nodeRepl.emitImage({ bytes, mimeType: "image/jpeg" })\`.
 
 ### Acting
-A target is an element number from your latest list, or a point \`[x, y]\` in pixels of the window picture, from its top-left corner.
+A target is an element number from your latest list, or a point \`[x, y]\` in pixels of the window picture.
 - \`app.click(target)\`: a left click. Options: \`mouseButton\` "right" or "middle"; \`clickCount: 2\` double-clicks; \`key\` holds a modifier like "shift"; \`durationMs\` holds the button.
-- \`app.drag(from, to)\` between two points.
+- \`app.drag(from, to)\`.
 - \`app.scroll(target, direction, pages)\`: "up", "down", "left" or "right"; one page by default.
 - \`app.typeText(text)\` types into the focused element; an element number as second argument is clicked first.
-- \`app.paste(text, { format })\` uses the clipboard and puts it back. The format is required: "text", "md" or "html". If it says it may not have pasted, look.
+- \`app.paste(text, { format })\` uses the clipboard and puts it back. Format required: "text", "md" or "html". If it says it may not have pasted, look.
 - \`app.setValue(element, value)\` writes a field directly.
-- \`app.selectText(element, text)\` selects text in a field. \`prefix\` and \`suffix\` pick among several matches; \`selectionType\` "cursor_before" or "cursor_after" places the caret instead.
+- \`app.selectText(element, text)\` selects text in a field. \`prefix\` and \`suffix\` pick among matches; \`selectionType\` "cursor_before" or "cursor_after" places the caret instead.
 - \`app.pressKey("Return")\` or a chord like "super+c" (super is Command). No lone modifier.
 - \`app.performSecondaryAction(element, name)\` runs an extra action the element lists, like "show menu".
 
 ### Working rules
 @@READ@@
-- Prefer element numbers; use a point, from a fresh picture, only for what the list lacks. A number means that one element; once it is gone the act is refused: read again.
-- Slow content may need a second read.
+- Prefer element numbers; use a point, from a fresh picture, only for what the list lacks. Once its element is gone a number is refused: read again.
+- Slow content may need a new read.
 - @@REACH@@
 @@SCREEN@@@@BROWSER@@
 @@CLEANUP@@
-- If an app refuses, a dialog blocks the way, or the result is unclear, tell the user what you saw.
-- A \`const\`, \`let\`, \`function\` or \`class\` starting a line is kept for later calls, one name per line; destructured names are not. Declare a kept name again to change it.
+- If an app refuses or a result is unclear, tell the user what you saw.
+- A \`const\`, \`let\`, \`function\` or \`class\` starting a line is kept for later calls, one name per line, not destructured. Declare it again to change it.
 - \`nodeRepl.cwd\`, \`homeDir\` and \`tmpDir\` are path strings. @@MODULES@@ Building code from strings is blocked.`;
 
 /** What a caller is told that looks for a direct connection to the person's browser where there is none. */
@@ -199,7 +199,8 @@ const MAC_REACH = "Clicks, scrolls, drags and field edits reach the app without 
 /** Shown only to a host that asks the person for access (../access.mjs): what is asked, and foreground mode. */
 export const ACCESS_SECTION = `### Foreground
 - First use shows a card. Refused: go on without. Unanswered: try later.
-- Only if \`getApp\` falls short: their mouse and keyboard, own card, waits while they're active. Passwords are theirs.
+- Only if \`getApp\` falls short: their mouse and keyboard, own card, waits while they're active.
+- Passwords and system questions are theirs. A question stops only presses on it and keys: go on beside it. If it blocks the task, say what it asks and the answer you need.
 - For one app attach its window: \`const win = await cua.screen.attach("App")\`. Pictures and points are the window's. It outlasts a turn like \`app\`; end: \`win.detach()\`. \`cua.screen\`, the whole display, only if several apps matter.
 - Both have \`getScreenshot\`, \`move(target)\` and an app's \`click\`, \`drag\`, \`scroll\`, \`typeText\`, \`paste\`, \`pressKey\`. If pictures differ, \`[x,y,view]\` (.view), last 50. Look again after changes.
 - Display: \`getState()\`, \`getScreenshot({display:0,area:[x,y,w,h],lock:true})\`, \`area:null\` resets.

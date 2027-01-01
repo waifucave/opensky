@@ -1,6 +1,7 @@
 import { SkyError } from "./errors.mjs";
-import { isOffLimits } from "./app-rules.mjs";
+import { isOffLimits, refuseOffLimits } from "./app-rules.mjs";
 import { nextPicture, pictureSize } from "./screen-view.mjs";
+import { questionsOpen } from "./system-question.mjs";
 
 // Foreground mode on one window (`cua.screen.attach`). The mouse and keyboard are the person's, as in the rest of foreground mode; only what the pictures
 // show and what a point means is the window's. A driver says where the window is, what of its app belongs to it and what lies over it (`screenWindow`), and
@@ -69,6 +70,15 @@ export function freePlace(window, work, over, smaller = false) {
     if (!best || box.width * box.height > best.width * best.height) best = box;
   }
   return best;
+}
+
+/** Names a part of `box` in the pixels of its picture. */
+function pixelsIn(box, size) {
+  const across = size.width / box.width, down = size.height / box.height;
+  return (part) => {
+    const x = Math.max(0, Math.round((part.x - box.x) * across)), y = Math.max(0, Math.round((part.y - box.y) * down));
+    return `[${[x, y, Math.min(size.width - x, Math.round(part.width * across)), Math.min(size.height - y, Math.round(part.height * down))]}]`;
+  };
 }
 
 /** The display most of the window is on. */
@@ -165,9 +175,27 @@ export class AttachedWindow {
     }
     this.home ??= from;
     this.placed = boxOf(put);
-    const why = covered.length ? ` out from under ${[...new Set(covered.map((one) => one.app?.alert ?? one.app?.displayName ?? "another window"))].join(" and ")}` : off ? " onto the display" : "";
+    const why = covered.length ? ` out from under ${[...new Set(covered.map((one) => (one.prompt ? "a question of the system" : one.app?.alert ?? one.app?.displayName ?? "another window")))].join(" and ")}` : off ? " onto the display" : "";
     this.notice = `The window was moved${why}${put.width < from.width - 2 || put.height < from.height - 2 ? ` and made smaller, ${Math.round(put.width)}x${Math.round(put.height)}` : ""}; it goes back when you detach. `;
     return this.now(live);
+  }
+
+  /** What a question of the system asks and where it lies, for somebody who works in this window; `at` names a part of its picture. */
+  questions(now, box, at) {
+    const above = (now.above ?? []).filter((one) => one.prompt);
+    // A driver that can't read them names only the ones over the window.
+    return questionsOpen(now.questions ?? above, (one) => {
+      const part = overlap(one, box);
+      if (!part) return "is open beside this window";
+      return above.some((other) => other.id === one.id) ? `lies over this window at ${at(part)}` : "is open behind this window";
+    });
+  }
+
+  /** What its picture would say of them now. */
+  async questionsNow(now) {
+    const { displays } = await this.sky.backend.screenInfo();
+    const box = boxOf(now), display = displayOf(displays, now);
+    return display ? this.questions(now, box, pixelsIn(box, pictureSize(display, box))) : "";
   }
 
   async picture(live) {
@@ -204,18 +232,13 @@ export class AttachedWindow {
     if (this.frames.size > HISTORY) this.frames.delete(this.frames.keys().next().value);
     const notice = this.notice;
     this.notice = "";
-    const pixels = (part) => {
-      const across = size.width / box.width, down = size.height / box.height;
-      const x = Math.max(0, Math.round((part.x - box.x) * across)), y = Math.max(0, Math.round((part.y - box.y) * down));
-      return `[${[x, y, Math.min(size.width - x, Math.round(part.width * across)), Math.min(size.height - y, Math.round(part.height * down))]}]`;
-    };
+    const pixels = pixelsIn(box, size);
     const covers = this.covers(now, box);
-    const prompt = (now.above ?? []).some((one) => one.prompt);
     const over = covers.filter((one) => !one.prompt).slice(0, 6).map((one) => `${one.app?.alert ?? one.app?.displayName ?? "another window"} at ${pixels(one.part)}`);
     const caption = `${notice}Window ${named(this)}, picture ${size.width}x${size.height}. Points [x,y,${frame.id}].`
       + (parts.some((one) => !inside(one, now)) ? " It also shows what the app opened outside the window." : "")
       + (over.length ? ` Over it, not shown here: ${over.join(", ")}.` : "")
-      + (prompt ? " A permission or password window of the system is open: only the person answers it." : "")
+      + this.questions(now, box, pixels)
       + (now.front ? "" : " Another window is in front: attach again before typing.") + "\n";
     return { id: frame.id, caption };
   }
@@ -250,6 +273,7 @@ export class AttachedWindow {
     if (from) Object.assign(act, { x: now.x + from.x, y: now.y + from.y });
     if (to) Object.assign(act, { toX: now.x + to.x, toY: now.y + to.y });
     act.inWindow = { id: this.id, pid: this.app.pid, ...boxOf(now) };
+    this.at = boxOf(now);
     return act.points.map((one) => [now.x + one.x, now.y + one.y]);
   }
 
@@ -262,7 +286,16 @@ export class AttachedWindow {
     return null;
   }
 
+  /** Where a part of the screen is in the window's newest picture, by the last place the window was seen at. */
+  #inPicture(box) {
+    const { frame, at } = this;
+    if (!frame || !at) return null;
+    const area = { x: at.x + frame.left, y: at.y + frame.top, width: frame.wide, height: frame.high }, part = overlap(box, area);
+    return part && pixelsIn(area, frame)(part);
+  }
+
   refuseCovered({ app }) {
+    if (app?.question) refuseOffLimits(app, this.#inPicture(app.question));
     if (app && isOffLimits(app)) throw new SkyError("off_limits", `${JSON.stringify(app.displayName || app.id)} covers that place, and it is off limits: only the person works there. Nothing was done.`);
     const what = !app ? "Nothing of the window is at that place now"
       : app.id === this.app.id ? `Another window of ${app.displayName} covers that place` : app.alert ? `There is ${app.alert} over that place; cua.screen can click its buttons` : `${app.displayName || app.id} covers that place`;

@@ -4359,6 +4359,19 @@ func deliverPaste(_ app: NSRunningApplication) throws {
     try fail("type_failed", "Paste did not appear in the focused element")
 }
 
+/// The text of a plain paste, put into the field with the focus as a paste puts it there, with the clipboard left alone. False where the field takes no text
+/// that way: nothing was done then, and the paste goes on over the clipboard. `sure`: only into a text of the app's own, never a page's, and a field that took
+/// nothing is left to the real paste; text that was seen to change in another way is never sent twice.
+func pasteDirectly(_ value: String, _ app: NSRunningApplication, sure: Bool = false) throws -> Bool {
+    try refuseSecureField(focusedBelongsToApp(app))
+    guard !value.isEmpty, let focused = ownedFocusedText(app), !sure || isNativeTextView(focused) else { return false }
+    let before = axCopy(focused, AX.value) as? String
+    do { return try insertText(focused, value) } catch let error as DriverError where sure && error.code == "type_failed" {
+        if let before, axCopy(focused, AX.value) as? String == before { return false }
+        throw error
+    }
+}
+
 /// Whether the app in front is there only for the act under way.
 var broughtForward = false
 
@@ -8987,7 +9000,7 @@ func screenInput(_ request: [String: Any]) throws {
     }
     guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
     let kind = text(message["kind"]) ?? ""
-    let onKeys = kind == "typeText" || kind == "pressKey"
+    let onKeys = kind == "typeText" || kind == "pressKey" || kind == "pasteText"
     if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
     if onKeys, let question = systemQuestion() { try fail("off_limits", keysHeld(question)) }
     if !onKeys && message["inWindow"] == nil { pill.standClear(of: kind == "drag" ? [CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0), CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)] : [CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)]) }
@@ -9010,7 +9023,7 @@ func screenInput(_ request: [String: Any]) throws {
         _ = try aimedInput(message, windowReference(window, frame, wid))
     }
     let (eventFlags, keys) = combo(from: message)
-    if kind == "typeText" || (kind == "pressKey" && writesText(eventFlags, keys)) {
+    if kind == "typeText" || kind == "pasteText" || (kind == "pressKey" && writesText(eventFlags, keys)) {
         let focused = there.flatMap(focusedBelongsToApp)
         try refuseSecureField(focused)
         if focused == nil && IsSecureEventInputEnabled() { try fail("secure_field", "A password field may have the focus") }
@@ -9058,6 +9071,8 @@ func screenInput(_ request: [String: Any]) throws {
         postForeground(event)
     case "typeText":
         foregroundType(text(message["text"]) ?? "")
+    case "pasteText":
+        pasteTaken = try there.map { try pasteDirectly(text(message["text"]) ?? "", $0, sure: true) } ?? false
     case "pressKey":
         let (flags, codes) = try resolvedKeys(message)
         if codes.isEmpty {
@@ -9653,6 +9668,11 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         if message["pointer"] != nil { _ = try? editingTree(message, app) }
         try pressKey(message, app)
         return ["ok": true, "targeted": true]
+    case "paste_text":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
+        if message["pointer"] != nil { _ = try? editingTree(message, app) }
+        return ["ok": true, "put": try pasteDirectly(text(message["text"]) ?? "", app)]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)

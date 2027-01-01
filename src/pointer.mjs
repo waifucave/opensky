@@ -13,7 +13,7 @@ export function pointerKind(cmd, input) {
     case "tree": case "screenshot": return "think";
     case "click": return input.count > 1 ? "double" : "click";
     case "secondary": return "click";
-    case "type_text": case "set_value": case "select_text": case "press_key": case "scroll": return "rest";
+    case "type_text": case "paste_text": case "set_value": case "select_text": case "press_key": case "scroll": return "rest";
     case "drag": return "drag";
   }
 }

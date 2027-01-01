@@ -169,6 +169,30 @@ if (wanted("strip")) {
   await pause(2000);
 }
 
+if (wanted("forward")) await pairs(Math.ceil(N / 2), async (side) => {
+  await over.tell("front"); await pause(1100);
+  const app = await appOf(side), what = "a covered window is brought forward", from = wall();
+  const said = await side.backend.screenWindow({ app, id: number, front: true });
+  keep(side, `${what}: whole`, wall() - from);
+  keep(side, `${what}: of it waiting`, waits(side, "screen_window"));
+  keep(side, `${what}: in front then`, said.now?.front && !said.now.above.some((one) => one.app?.id.includes("eyes.webkit")) ? 1 : 0, "share");
+});
+
+if (wanted("paste")) for (const field of ["plain", "line", "drawn"]) await pairs(Math.ceil(N / 3), async (side, i) => {
+  const words = `words ${i} of ${side.name}`, what = `in foreground mode, a paste of plain text into ${{ plain: "a text area", line: "a field", drawn: "an editor that takes only a paste" }[field]}`;
+  await target.tell("front");
+  await target.tell(`focus ${field}`);
+  await target.tell("copy what the person copied");
+  await pause(1100);
+  const before = (await target.tell("state")).board, from = wall();
+  let said = null;
+  try { said = await side.sky.screen_input(await side.sky.screenAct("paste", { text: words, format: "text" })); } catch (error) { said = error.message; }
+  keep(side, `${what}: whole`, wall() - from);
+  const after = await target.tell("state");
+  keep(side, `${what}: times the clipboard was changed`, after.board - before, "times");
+  keep(side, `${what}: there`, after.fields[field] === words ? 1 : 0, "share");
+  if (i === 0) note(`${what}, ${side.name}`, { said, fields: after.fields });
+});
 if (wanted("paste")) for (const field of ["plain", "line", "drawn"]) {
   await pairs(Math.ceil(N * 0.7), async (side, i) => {
     const words = `words ${i} of ${side.name}`, what = `a paste of plain text into ${{ plain: "a text area", line: "a field", drawn: "an editor that takes only a paste" }[field]}`;

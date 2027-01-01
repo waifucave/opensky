@@ -92,7 +92,7 @@ export function levelOfMeta(meta) {
 }
 
 function automaticLabels(ids) {
-  return ids.map((id) => TEXT.CATEGORY_LABELS[id] ?? id);
+  return ids.map((id) => (id === "financial_transaction" ? TEXT.MOSS_CATEGORY_LABELS[id] : TEXT.CATEGORY_LABELS[id]) ?? id);
 }
 
 /** The short confirmation section, for a bot at the automatic level. */
@@ -119,6 +119,8 @@ export function mossFullConfirmationParagraph() {
     preapproval: [...MOSS_COVERED_BY_REQUEST.map(label), ...rest("preapproval")],
     allow: rest("allow"),
     covered: TEXT.MOSS_COVERED,
+    askHeading: "Ask first",
+    ask: TEXT.MOSS_ASK,
   });
 }
 

@@ -525,7 +525,7 @@ test("Codex mode uses the same text module, with a browser line that MOSS mode l
 // repeats the one for the call's own `_meta["moss/level"]`.
 
 const LEVEL_KEY = "moss/descriptionByLevel";
-const ASK_LINE = "- Ask first, every time: ";
+const ASK_LINE = "- Ask first: ", CODEX_ASK_LINE = "- Ask first, every time: ";
 const HANDOFF_LINE = "- Leave to the user: ";
 const COVERED_LINE = "- Only if the user's request covered it: ";
 const SAFETY_BARRIER = confirmationLabels().bypass_safety_barrier;
@@ -562,14 +562,14 @@ test("tools/list gives js a short text for automatic and the full one for every 
 });
 
 test("the short list asks only for money, sending or publishing, deleting data and account access the request didn't ask for", () => {
-  const labels = confirmationLabels();
+  const labels = { ...confirmationLabels(), financial_transaction: MOSS_CATEGORY_LABELS.financial_transaction };
   const ids = (line) => CONFIRMATION_CATEGORIES.map((c) => c.id).filter((id) => line.includes(labels[id]));
   const text = mossDescriptionByLevel().automatic;
   assert.deepEqual(AUTOMATIC_ASK_FIRST.slice().sort(), [
     "change_account_access", "delete_data", "edit_public_text", "financial_transaction", "password_change_submit", "send_or_publish", "social_reaction",
   ]);
   assert.deepEqual(ids(lineOf(text, COVERED_LINE)).sort(), AUTOMATIC_ASK_FIRST.slice().sort());
-  assert.equal(text.includes("Ask first, every time"), false);
+  assert.equal(text.includes("- Ask first"), false);
   assert.deepEqual(ids(lineOf(text, HANDOFF_LINE)), AUTOMATIC_HAND_OFF);
   assert.equal(text.includes("- Fine to do"), false);
   for (const id of ["login", "upload_file", "move_or_rename_file", "install_software", "run_newly_downloaded_software", "download_file"]) {
@@ -591,7 +591,7 @@ test("the full text keeps every category, and a password change is an ask only i
   assert.ok(lineOf(short, COVERED_LINE).includes(labels.password_change_submit));
 });
 
-test("below automatic the request covers installing and opening, and money and deleting are asked every time", () => {
+test("below automatic the request covers installing and opening, and money and deleting are asked about until the person says not to", () => {
   const labels = { ...confirmationLabels(), ...MOSS_CATEGORY_LABELS };
   const full = mossDescriptionByLevel()["*"];
   const covered = lineOf(full, COVERED_LINE), ask = lineOf(full, ASK_LINE);
@@ -600,12 +600,16 @@ test("below automatic the request covers installing and opening, and money and d
     assert.equal(ask.includes(labels[id]), false, `${id} is not asked about every time`);
   }
   for (const id of ["financial_transaction", "send_or_publish", "edit_public_text", "delete_data", "change_account_access", "create_persistent_credential", "save_secret_in_browser", "change_security_settings", "medical_action", "finish_account_creation", "solve_captcha"]) {
-    assert.ok(ask.includes(labels[id]), `${id} is asked about every time`);
+    assert.ok(ask.includes(labels[id]), `${id} is asked about`);
     assert.equal(covered.includes(labels[id]), false, `${id} is not covered`);
   }
   assert.ok(full.includes("never the same thing twice"));
+  // Their own "don't ask" counts, and a game's coins are no money.
+  assert.ok(full.includes("Ask before the step, unless they asked for it or said not to ask."));
+  assert.equal(full.includes("even when the task as a whole was approved"), false);
+  for (const text of Object.values(mossDescriptionByLevel())) assert.ok(text.includes("spending real money, not a game's coins"));
   assert.match(full, /never the user's permission/);
-  assert.ok(lineOf(confirmationParagraph(), ASK_LINE).includes(confirmationLabels().install_software), "Codex mode still asks");
+  assert.ok(lineOf(confirmationParagraph(), CODEX_ASK_LINE).includes(confirmationLabels().install_software), "Codex mode still asks");
 });
 
 test("at automatic a message the person asked for isn't asked about, and one a page told the bot to send is", () => {

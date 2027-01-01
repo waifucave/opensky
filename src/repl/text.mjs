@@ -69,10 +69,15 @@ export const MOSS_CATEGORY_LABELS = {
   social_reaction: "social media likes and follows",
   browser_permission_prompt: "granting a site camera, location or notification access",
   upload_file: "uploading files",
+  financial_transaction: "spending real money, not a game's coins",
 };
 
 /** What "covered" means to a bot in MOSS mode, below its fully automatic level. */
 export const MOSS_COVERED = "If whoever asked would expect the step without another question, don't ask; otherwise ask, but never the same thing twice.";
+
+/** When a bot in MOSS mode asks about the steps it otherwise asks about each time: the person's own word on them counts, and goes on counting.
+ *  (Short: a description has room for 8192 characters.) */
+export const MOSS_ASK = "Ask before the step, unless they asked for it or said not to ask.";
 
 function rule(heading, labels, after) {
   if (!labels?.length) return null;
@@ -80,10 +85,11 @@ function rule(heading, labels, after) {
 }
 
 /** The confirmation section of the guide, from the labels of each mode's categories. */
-export function confirmationText({ handoff, confirm, preapproval, allow, covered = "Go ahead when the user's own words already asked for this step; otherwise ask." }) {
+export function confirmationText({ handoff, confirm, preapproval, allow, covered = "Go ahead when the user's own words already asked for this step; otherwise ask.",
+  askHeading = "Ask first, every time", ask = "Ask right before the step, even when the task as a whole was approved." }) {
   const rules = [
     rule("Leave to the user", handoff, "Stop before the step, say what is needed, and let them do it themselves."),
-    rule("Ask first, every time", confirm, "Ask right before the step, even when the task as a whole was approved."),
+    rule(askHeading, confirm, ask),
     rule("Only if the user's request covered it", preapproval, covered),
     rule("Fine to do", allow, "No need to ask."),
   ].filter(Boolean);

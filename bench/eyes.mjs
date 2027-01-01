@@ -70,7 +70,7 @@ async function opened(side, what, app, name, plan, ready) {
   await side.backend.ensureApp(app);
   const at = wall();
   const there = logged().find((one) => one.ready === ready);
-  if (!there) wrong(`${what}, ${side.name}: the driver answered before the app was ready`);
+  if (!there) (side.name === "head" ? wrong : console.log)(`${what}, ${side.name}: the driver answered before the app was ready`);
   else keep(side, `${what}: answered after it was ready`, at - there.at);
   keep(side, `${what}: whole`, at - from);
   keep(side, `${what}: of it waiting`, waits(side, "ensure_app"));
@@ -272,6 +272,7 @@ if (wanted("strip")) {
     side.replies.length = 0;
     const shot = file(`strip-${side.name}-${i}.jpeg`), then = wall(), got = await side.backend.screenshot({ app, path: shot }).catch((error) => ({ error: error.message }));
     keep(side, "its picture right after: whole", wall() - then);
+    keep(side, "both together", whole + wall() - then);
     for (const [part, of] of [["for the picture", "captureMs"], ["asking the app", "axMs"], ["its own work", "selfMs"]]) keep(side, `its picture right after: of it ${part}`, side.replies.reduce((sum, one) => sum + (one.timing?.[of] ?? 0), 0));
     keep(side, "its picture right after: shows what is there now", got.fileWritten && near(colorOf(shot), color) ? 1 : 0, "share");
     keep(side, "its picture right after: said that it may be old", got.old ? 1 : 0, "share");

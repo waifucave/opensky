@@ -6566,7 +6566,18 @@ func warmAfterUnpark(_ window: AXUIElement) async {
 }
 
 func waitForStageContent() async {
-    await spannedAsync(.capture) { await stageFetch?.wait(0.5) }
+    await spannedAsync(.capture) { await waitForStageContentBody() }
+}
+
+// (The list of windows is looked for, not waited for as a picture is: its answer left a little sooner then, in the middle of the person's window coming back, and
+// the next request paid for that with more than was won; bench/RESULTS-eyes.md.)
+func waitForStageContentBody() async {
+    let deadline = Date().addingTimeInterval(0.5)
+    while stageFetch != nil && stageFetch?.content == nil && stageFetch?.done != true && Date() < deadline {
+        await Task.yield()
+        if stageFetch?.content != nil || stageFetch?.done == true { break }
+        try? await Task.sleep(nanoseconds: 2_000_000)
+    }
 }
 
 @MainActor
@@ -6577,7 +6588,12 @@ func takeStageWindows() async -> SCShareableContent? {
 @MainActor
 func takeStageWindowsBody() async -> SCShareableContent? {
     if let box = stageFetch {
-        await box.wait(1.5)
+        let deadline = Date().addingTimeInterval(1.5)
+        while !box.done && Date() < deadline {
+            await Task.yield()
+            if box.done { break }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
         stageFetch = nil
         if let content = box.content { return content }
     }

@@ -5986,10 +5986,13 @@ func runSelfTest() -> Bool {
     let stuck = stillSettle([(0, 0)], cap: 0.08)
     check("a scroll that never moves waits the cap", abs(stuck.at - 0.08) < 0.000_001)
 
-    let pane = CGRect(x: 100, y: 100, width: 400, height: 300)
-    check("two windows that cover a third between them leave nothing of it to see", leftToSee([pane], under: [CGRect(x: 0, y: 0, width: 300, height: 500), CGRect(x: 290, y: 90, width: 300, height: 400)]).isEmpty)
-    check("a gap between them is seen", leftToSee([pane], under: [CGRect(x: 0, y: 0, width: 300, height: 500), CGRect(x: 310, y: 90, width: 300, height: 400)]) == [CGRect(x: 300, y: 100, width: 10, height: 300)])
-    check("a hole is left around a small window", leftToSee([pane], under: [CGRect(x: 200, y: 200, width: 50, height: 50)]).reduce(0) { $0 + $1.width * $1.height } == 400 * 300 - 50 * 50)
+    let pane = CGRect(x: 100, y: 100, width: 400, height: 300), left = CGRect(x: 0, y: 0, width: 300, height: 500)
+    let right = CGRect(x: 290, y: 90, width: 300, height: 400), apart = CGRect(x: 310, y: 90, width: 300, height: 400)
+    check("two windows that cover a part each leave nothing of it to see", leftToSee([pane], under: [left, right]).isEmpty)
+    check("a gap between them is seen", leftToSee([pane], under: [left, apart]) == [CGRect(x: 300, y: 100, width: 10, height: 300)])
+    var seen: CGFloat = 0
+    for part in leftToSee([pane], under: [CGRect(x: 200, y: 200, width: 50, height: 50)]) { seen += part.width * part.height }
+    check("all around a small window is seen", seen == 117_500)
 
     // Waiting for what another task makes. (Off the main thread, which this row holds.)
     func waited(_ bound: Double, finish: Double?, waiters: Int = 1) -> [Double] {
@@ -8959,7 +8962,6 @@ func bringWindowForward(_ app: NSRunningApplication, _ id: CGWindowID) throws {
         pump(0.03)
         if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         let stack = windowStack()
-        trace("forwardWait", "front=\(appIsFrontmost(app)) first=\(stack.first(where: { named.contains(cgWindowID($0)) }).map(cgWindowID) == id)")
         // The app's windows come forward together; this one has to be the first of them, below a dialog of its own.
         if appIsFrontmost(app) && stack.first(where: { named.contains(cgWindowID($0)) }).map(cgWindowID) == id { break }
         if Date() > again { raise(); reactivatePrevious(app); again = Date().addingTimeInterval(0.6) }

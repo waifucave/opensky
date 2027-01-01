@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "launch, loading, page, forward, paste, picture, browser, strip, probe; empty for all but the last"
+        description: "launch, loading, page, paste, picture, browser, strip, probe; empty for all but the last, in three parts"
   push:
     branches: ["lane/quicker-eyes"]
     paths: ["drivers/macos/**", "src/**", "bench/eyes/**", "bench/eyes.mjs", ".github/workflows/eyes.yml"]
@@ -20,13 +20,14 @@ concurrency:
 
 jobs:
   mac:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.os }}, ${{ matrix.part }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26]
+        part: ["launch,loading,page", "paste,picture", "browser,strip"]
     env:
       BEFORE: 7662a2b78e60674373bfd6949b66f2cdd733c872
     steps:
@@ -48,11 +49,11 @@ jobs:
         env:
           OPENSKY_TIMING: "1"
           OPENSKY_TRACE_FILE: ${{ runner.temp }}/trace.txt
-          ONLY: ${{ inputs.only }}
+          ONLY: ${{ inputs.only || matrix.part }}
         run: |
           B="OpenSky Helper.app/Contents/MacOS/opensky-helper"
-          node bench/eyes.mjs --base "$RUNNER_TEMP/before=$RUNNER_TEMP/app-before/$B" --head "$GITHUB_WORKSPACE=$RUNNER_TEMP/app/$B" --out "$RUNNER_TEMP/eyes" ${ONLY:+--only "$ONLY"}
+          node bench/eyes.mjs --base "$RUNNER_TEMP/before=$RUNNER_TEMP/app-before/$B" --head "$GITHUB_WORKSPACE=$RUNNER_TEMP/app/$B" --out "$RUNNER_TEMP/eyes" --only "$ONLY"
       - name: What the waits ended on
         if: always()
         run: |
-          grep -E "keyWindowWait|readyWait|pageWait|pictureAge|forwardWait" "$RUNNER_TEMP/trace.txt" | sed -E 's/.*wall=[0-9.]+ //' | sort | uniq -c | sort -rn | head -60
+          grep -E "keyWindowWait|readyWait|pageWait|pictureAge" "$RUNNER_TEMP/trace.txt" | sed -E 's/.*wall=[0-9.]+ //' | sort | uniq -c | sort -rn | head -60

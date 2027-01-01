@@ -1,6 +1,6 @@
 // How long the Mac's helper takes to see that something is there, to picture a window it can't see all of, and to put text in: two builds of it in turn, on the same
 // windows, each on its own copy of the source. It opens windows, so a GitHub runner only.
-//   node bench/eyes.mjs --base <source>=<helper binary> --head <source>=<helper binary> --out <folder> [--n 30] [--only launch,loading,page,forward,paste,picture,browser,strip] (and, by name alone, probe)
+//   node bench/eyes.mjs --base <source>=<helper binary> --head <source>=<helper binary> --out <folder> [--n 30] [--only launch,loading,page,paste,picture,browser,strip] (and, by name alone, probe)
 import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -40,7 +40,19 @@ for (const name of ["base", "head"]) {
   sides.push({ name, backend, replies, sky: new Sky(backend, { captureRoot: file("shots") }), rows: new Map() });
 }
 console.log("eyes: permissions", JSON.stringify(await sides[0].backend.doctor()), "macOS", execFileSync("sw_vers", ["-productVersion"], { encoding: "utf8" }).trim());
+const p95 = (values) => [...values].sort((a, b) => a - b)[Math.max(0, Math.ceil(0.95 * values.length) - 1)];
+const shown = (values, unit) => (!values?.length ? "-" : unit === "ms" ? `${stats(values).median.toFixed(1)} / ${p95(values).toFixed(1)}` : (values.reduce((a, b) => a + b, 0) / values.length).toFixed(2));
+function finish() {
+  const table = ["| What | N | before | after |", "|---|---:|---:|---:|"];
+  for (const [what, { unit, values }] of sides[0].rows) table.push(`| ${what} (${unit === "ms" ? "ms, median / 95th" : `${unit}, mean`}) | ${values.length} | ${shown(values, unit)} | ${shown(sides[1].rows.get(what)?.values, unit)} |`);
+  console.log(table.join("\n"));
+  if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `${table.join("\n")}\n`, { flag: "a" });
+  writeFileSync(file("eyes-results.json"), JSON.stringify({ apart, problems, rows: Object.fromEntries(sides.map((side) => [side.name, Object.fromEntries(side.rows)])) }, null, 1));
+}
 const apart = {}, problems = [];
+// Whatever ends it, what was measured is printed.
+process.on("SIGINT", () => process.exit(1));
+process.on("exit", finish);
 const keep = (side, what, value, unit = "ms") => { if (!side.rows.has(what)) side.rows.set(what, { unit, values: [] }); side.rows.get(what).values.push(value); };
 const note = (what, value) => { apart[what] = value; console.log(`eyes: ${what} ${JSON.stringify(value)}`); };
 const wrong = (what) => { problems.push(what); console.log(`eyes: NOT ${what}`); };
@@ -85,16 +97,6 @@ const over = start("cover", "stdin");
 await until(() => over.rows.some((one) => one.ready));
 await pause(1200);
 const number = target.rows.find((one) => one.window).window;
-if (wanted("forward")) await pairs(Math.ceil(N / 2), async (side) => {
-  await over.tell("front"); await pause(1100);
-  const app = await appOf(side), what = "a covered window is brought forward", from = wall();
-  const before = target.rows.length, said = await side.backend.screenWindow({ app, id: number, front: true }), at = wall(), front = target.rows.slice(before).find((one) => one.front);
-  keep(side, `${what}: whole`, at - from);
-  if (front) keep(side, `${what}: answered after it was active`, at - front.at);
-  keep(side, `${what}: of it waiting`, waits(side, "screen_window"));
-  keep(side, `${what}: in front then`, said.now?.front && !said.now.above.some((one) => one.app?.id.includes("eyes.webkit")) ? 1 : 0, "share");
-});
-
 if (wanted("paste")) for (const field of ["plain", "line", "drawn"]) await pairs(Math.ceil(N / 3), async (side, i) => {
   const words = `words ${i} of ${side.name}`, what = `in foreground mode, a paste of plain text into ${{ plain: "a text area", line: "a field", drawn: "an editor that takes only a paste" }[field]}`;
   await target.tell("front");
@@ -138,6 +140,33 @@ print([c.redComponent, c.greenComponent, c.blueComponent].map { Int($0 * 255) })
 `);
 execFileSync("swiftc", [file("color.swift"), "-o", file("color")]);
 const near = (a, b) => a.every((value, i) => Math.abs(value - b[i]) < 70);
+// A browser stops to draw a page nobody can see: what a picture of one shows whose colour goes by the clock.
+for (const browser of wanted("browser") ? ["Google Chrome", "Safari"] : []) {
+  if (browser !== "Safari" && !existsSync(`/Applications/${browser}.app`)) continue;
+  writeFileSync(file("clock.html"), `<!doctype html><title>Clock</title><body><script>const colors = ${JSON.stringify(colors)}; setInterval(() => { document.body.style.background = "rgb(" + colors[Math.floor(Date.now() / 1000) % 5] + ")"; }, 50);</script>`);
+  if (browser === "Safari") execFileSync("open", ["-a", browser, file("clock.html")]);
+  else spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [`--user-data-dir=${file("chrome")}`, "--no-first-run", "--no-default-browser-check", "--window-position=170,150", "--window-size=600,420", `file://${file("clock.html")}`], { stdio: "ignore" });
+  await pause(9000);
+  for (const where of ["in front", "partly covered", "covered"]) {
+    const what = `a picture of a page in ${browser}, ${where}`;
+    if (where !== "in front") { await over.tell(where === "covered" ? "wide" : "small"); await over.tell("front"); await pause(3500); }
+    await pairs(6, async (side, i) => {
+      await until(() => Date.now() % 1000 > 150 && Date.now() % 1000 < 400, 1500);
+      const shot = file(`${browser.replace(" ", "")}-${where}-${side.name}-${i}.jpeg`), app = await side.backend.ensureApp(browser), from = wall();
+      const clock = Math.floor(Date.now() / 1000) % 5, got = await side.backend.screenshot({ app, path: shot, restore: false }).catch((error) => ({ error: error.message }));
+      keep(side, `${what}: whole`, wall() - from);
+      const now = got.fileWritten && near(colorOf(shot), colors[clock]);
+      if (i < 2) note(`${what}, ${side.name}`, { old: got.old, error: got.error, clock, shows: got.fileWritten ? colorOf(shot) : null });
+      keep(side, `${what}: shows what is there now`, now ? 1 : 0, "share");
+      keep(side, `${what}: old and not said`, got.fileWritten && !now && !got.old ? 1 : 0, "share");
+      keep(side, `${what}: said that it may be old`, got.old ? 1 : 0, "share");
+      await pause(700);
+    });
+  }
+  await over.tell("small");
+  for (const pid of pids(browser)) { try { process.kill(pid); } catch {} }
+  await pause(1500);
+}
 if (wanted("picture")) for (const state of ["covered", "minimized", "hidden", "elsewhere"]) {
   await target.tell("unhide"); await target.tell("restore"); await pause(1000);
   if (state === "minimized") await target.tell("minimize");
@@ -172,32 +201,6 @@ if (wanted("picture")) await pairs(4, async (side, i) => {
   if (i === 0) note(`${what}, ${side.name}`, { ...got, windowRef: undefined });
   await target.tell("restore"); await pause(1000);
 });
-// A browser stops to draw a page nobody can see: what a picture of one shows whose colour goes by the clock.
-for (const browser of wanted("browser") ? ["Google Chrome", "Safari"] : []) {
-  if (!existsSync(`/Applications/${browser}.app`) && !existsSync(`/System/Applications/${browser}.app`) && browser !== "Safari") continue;
-  writeFileSync(file("clock.html"), `<!doctype html><title>Clock</title><body><script>const colors = ${JSON.stringify(colors)}; setInterval(() => { document.body.style.background = "rgb(" + colors[Math.floor(Date.now() / 1000) % 5] + ")"; }, 50);</script>`);
-  const args = browser === "Safari" ? ["-a", browser, file("clock.html")] : ["-n", "-a", browser, "--args", `--user-data-dir=${file("chrome")}`, "--no-first-run", "--no-default-browser-check", "--window-size=600,420", `file://${file("clock.html")}`];
-  execFileSync("open", args);
-  await pause(9000);
-  for (const where of ["in front", "partly covered", "covered"]) {
-    const what = `a picture of a page in ${browser}, ${where}`;
-    if (where !== "in front") { await over.tell(where === "covered" ? "wide" : "small"); await over.tell("front"); await pause(3500); }
-    await pairs(6, async (side, i) => {
-      await until(() => Date.now() % 1000 > 150 && Date.now() % 1000 < 400, 1500);
-      const shot = file(`${browser.replace(" ", "")}-${where}-${side.name}-${i}.jpeg`), app = await side.backend.ensureApp(browser), from = wall();
-      const clock = Math.floor(Date.now() / 1000) % 5, got = await side.backend.screenshot({ app, path: shot, restore: false }).catch((error) => ({ error: error.message }));
-      keep(side, `${what}: whole`, wall() - from);
-      const now = got.fileWritten && near(colorOf(shot), colors[clock]);
-      keep(side, `${what}: shows what is there now`, now ? 1 : 0, "share");
-      keep(side, `${what}: old and not said`, got.fileWritten && !now && !got.old ? 1 : 0, "share");
-      keep(side, `${what}: said that it may be old`, got.old ? 1 : 0, "share");
-      await pause(700);
-    });
-  }
-  await over.tell("small");
-  for (const pid of pids(browser)) { try { process.kill(pid); } catch {} }
-  await pause(1500);
-}
 if (only?.split(",").includes("probe")) for (const state of ["covered", "minimized", "hidden"]) {
   await target.tell("unhide"); await target.tell("restore"); await pause(1000);
   await over.tell("front"); await pause(400);
@@ -248,13 +251,6 @@ if (wanted("strip")) {
   await pause(2000);
 }
 
-const p95 = (values) => [...values].sort((a, b) => a - b)[Math.max(0, Math.ceil(0.95 * values.length) - 1)];
-const shown = (values, unit) => (!values?.length ? "-" : unit === "ms" ? `${stats(values).median.toFixed(1)} / ${p95(values).toFixed(1)}` : (values.reduce((a, b) => a + b, 0) / values.length).toFixed(2));
-const table = ["| What | N | before | after |", "|---|---:|---:|---:|"];
-for (const [what, { unit, values }] of sides[0].rows) table.push(`| ${what} (${unit === "ms" ? "ms, median / 95th" : `${unit}, mean`}) | ${values.length} | ${shown(values, unit)} | ${shown(sides[1].rows.get(what)?.values, unit)} |`);
-console.log(table.join("\n"));
-if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `${table.join("\n")}\n`, { flag: "a" });
-writeFileSync(file("eyes-results.json"), JSON.stringify({ apart, problems, rows: Object.fromEntries(sides.map((side) => [side.name, Object.fromEntries(side.rows)])) }, null, 1));
 for (const one of [target, over]) one.child.kill();
 for (const side of sides) await side.backend.close();
 process.exit(problems.length ? 1 : 0);

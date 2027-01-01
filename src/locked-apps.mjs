@@ -43,13 +43,17 @@ export async function checkLogin(sky) {
   if (now.stamp !== op.stamp || now.locked !== op.locked || sky.loginStamp !== op.stamp) throw changed();
 }
 
+// Only a host that says `locked` gets here, and it asks the person to unlock the Mac when an act needs that. Without this line a model that had only looked
+// asked the person in words, and the host's own card never came.
+const TO_UNLOCK = "If the task needs that, don't ask the person in words: try it (a click on the picture, or cua.screen), and they get a card that unlocks the Mac.";
+
 export function menuText(sky, result, picture, table) {
   const { app, menus, title } = result;
   const entries = new Map();
   const lines = [
     picture
-      ? "The Mac is locked. Here are the window picture and the app's menus. Until it is unlocked, you cannot read elements, click or type inside the window."
-      : "The Mac is locked. Only the app's menus are listed. You can ask for a window picture, but cannot read elements, click or type inside the window until it is unlocked.",
+      ? "The Mac is locked. Here are the window picture and the app's menus. Until it is unlocked, you cannot read elements, click or type inside the window. " + TO_UNLOCK
+      : "The Mac is locked. Only the app's menus are listed. You can ask for a window picture, but cannot read elements, click or type inside the window until it is unlocked. " + TO_UNLOCK,
     "Window: " + JSON.stringify(title || "") + ", App: " + app.displayName + ".",
   ];
   let length = 0;

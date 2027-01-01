@@ -252,6 +252,7 @@ test("a locked Mac lists only menus, takes pictures on request and presses a fre
     const current = menuNumber(both);
     assert.notEqual(current, old);
     assert.match(both.text, /Mac is locked.*window picture.*menus.*cannot read.*click or type/);
+    for (const said of [opened, both]) assert.match(said.text, /don't ask the person in words: try it \(a click on the picture, or cua\.screen\), and they get a card that unlocks the Mac/);
     assert.equal(both.images, 1);
     assert.equal((await mcp.js("await a.getScreenshot()")).images, 1);
     assert.match((await mcp.js("await a.click(" + old + ")")).text, /Mac is locked/);

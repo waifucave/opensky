@@ -1101,17 +1101,12 @@ func menuRemembered(_ element: AXUIElement, _ pid: pid_t) -> Bool {
     return recentMenus.contains { $0.until >= now && $0.pid == pid && $0.name == name }
 }
 
-/// Listens for an app's word that a menu opened. Made before the item is pressed, or the word is over by then. An app that says nothing is looked at every 30 ms.
-func menuWatch(_ pid: pid_t) -> AxWatch {
-    let watch = AxWatch(pid)
-    watch.watch(AXUIElementCreateApplication(pid), ["AXMenuOpened"])
-    return watch
-}
-
-func waitForMenu(_ element: AXUIElement, _ watch: AxWatch) {
-    var looks = 0
-    let open = waitUntil(bound: 0.45, poll: 0.03, now: { ProcessInfo.processInfo.systemUptime }, done: { looks += 1; return menuOpen(element) }, idle: { pump($0) })
-    trace("menuWait", "open=\(open) looks=\(looks) notes=\(watch.signal.fired)")
+func waitForMenu(_ element: AXUIElement) {
+    let deadline = Date().addingTimeInterval(0.45)
+    while Date() < deadline {
+        if menuOpen(element) { return }
+        pump(0.03)
+    }
 }
 
 struct AxSnapshot {
@@ -2292,16 +2287,14 @@ func clickElement(_ element: AXUIElement, _ pid: pid_t, _ button: String, _ coun
         let behind = NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
         return behind && left && count == 1 && selectRowAround(element)
     }
-    let opening = roleName(element) == "AXMenuBarItem" ? menuWatch(pid) : nil
-    defer { opening?.stop() }
     for _ in 0..<(action == "AXOpen" ? 1 : count) {
         if stoppedActs.now { try fail("stopped", "The call was stopped.") }
         let error = AXUIElementPerformAction(element, action as CFString)
         if error != .success { try fail("action_failed", "\(action) failed (\(error.rawValue))") }
     }
-    if let opening {
+    if roleName(element) == "AXMenuBarItem" {
         rememberMenu(element, pid)
-        waitForMenu(element, opening)
+        waitForMenu(element)
     }
     return true
 }
@@ -4586,9 +4579,6 @@ func secondary(_ message: [String: Any], _ tree: ActionTree) throws {
     }
     let hostWindow = owningWindow(element)
     let beforeFrame = hostWindow.flatMap(axFrame)
-    let opens = roleName(element) == "AXMenuBarItem" && (wanted == "press" || actual == "AXPress" || actual == "AXShowMenu")
-    let opening = opens ? menuWatch(tree.pid) : nil
-    defer { opening?.stop() }
     let error = AXUIElementPerformAction(element, actual as CFString)
     if error != .success {
         var happened = false
@@ -4604,9 +4594,9 @@ func secondary(_ message: [String: Any], _ tree: ActionTree) throws {
         }
         if !happened { try fail("action_failed", "Action \(wanted) failed (\(error.rawValue))") }
     }
-    if let opening {
+    if roleName(element) == "AXMenuBarItem" && (wanted == "press" || actual == "AXPress" || actual == "AXShowMenu") {
         rememberMenu(element, tree.pid)
-        waitForMenu(element, opening)
+        waitForMenu(element)
     }
 }
 

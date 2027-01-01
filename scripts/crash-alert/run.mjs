@@ -193,6 +193,15 @@ try {
   check("the contacts question can be asked about, whole", contacts?.may === true && /Crasher/.test(contacts.words) && contacts.buttons.length >= 2);
   check("with other words nothing is pressed", await sky.backend.answerQuestion({ ...shownOf(contacts), words: "Another?", button: contacts.buttons[0] }) === "changed" && questions().length === 1);
   await answered("the contacts question", contacts, contacts.buttons.find((name) => /Don.t Allow/.test(name)), async () => questions().length > 0);
+  // The same question of another app, answered with yes.
+  const asker = file("Asker.app");
+  cpSync(file("Crasher.app"), asker, { recursive: true });
+  run("/usr/libexec/PlistBuddy", "-c", "Set :CFBundleIdentifier com.example.asker", "-c", "Set :CFBundleName Asker", path.join(asker, "Contents/Info.plist"));
+  run("codesign", "-s", "-", "-f", asker);
+  run("open", "-n", asker, "--args", "contacts");
+  const second = await until(() => openNow("com.apple.UserNotificationCenter"), 30000);
+  check("another app's contacts question can be asked about", second?.may === true && /Asker/.test(second.words), second);
+  await answered("the contacts question", second, second.buttons.find((name) => /^(Allow|OK)$/.test(name)), async () => questions().length > 0);
 
   // An app that came from the Internet, opened for the first time.
   const fetched = path.join(homedir(), "Applications/Fetched.app"), agent = "com.apple.coreservices.uiagent";
@@ -218,7 +227,7 @@ try {
   problems.push(error.message);
 } finally {
   quiet("pkill", "Crasher");
-  quiet("pkill", "-f", "Fetched.app/Contents/MacOS");
+  quiet("pkill", "-f", "(Fetched|Asker).app/Contents/MacOS");
   stage.kill();
   await sky.backend.close?.();
 }

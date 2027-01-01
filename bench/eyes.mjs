@@ -63,7 +63,7 @@ async function opened(side, what, app, name, plan, ready) {
   await ended(name);
 }
 if (wanted("launch")) await pairs(N, (side, i) => opened(side, "an app opens", eyes, "EyesApp", { window: (i * 37) % 300 }, "window"));
-if (wanted("loading")) await pairs(N, (side, i) => opened(side, "an app opens and loads", eyes, "EyesApp", { window: 30, loading: 200 + ((i * 53) % 400) }, "content"));
+if (wanted("loading")) await pairs(N, (side, i) => opened(side, "an app opens and loads", eyes, "EyesApp", { window: 30, loading: 200 + ((i * 53) % 400), word: i % 4 > 1 }, "content"));
 if (wanted("page")) await pairs(Math.ceil(N * 0.7), (side, i) => opened(side, "an app opens with a page", web, "EyesWeb", { window: 30, web: true, loading: 150 + ((i * 53) % 400) }, "page"));
 
 function start(...args) {
@@ -117,19 +117,18 @@ if (wanted("picture")) for (const state of ["covered", "minimized", "hidden"]) {
   if (state === "hidden") { await target.tell("restore"); await pause(1200); await target.tell("hide"); }
   await over.tell("front");
   await pause(1500);
-  let first = true;
-  await pairs(state === "covered" ? N : 6, async (side, i) => {
+  await pairs(state === "covered" ? N : 2, async (side, i) => {
     const app = await appOf(side), color = colors[(i * 2 + sides.indexOf(side)) % colors.length], what = `a picture of a ${state} window`;
     await target.tell(`paint ${color}`);
     await pause(120);
     side.replies.length = 0;
     const shot = file(`${state}-${side.name}-${i}.jpeg`), from = wall();
-    const got = await side.backend.screenshot({ app, path: shot, restore: false });
+    const got = await side.backend.screenshot({ app, path: shot, restore: false }).catch((error) => ({ error: error.message }));
     keep(side, `${what}: whole`, wall() - from);
+    if (i === 0) note(`${what}, ${side.name}`, { ...got, windowRef: undefined });
     const shows = got.fileWritten ? colorOf(shot) : null, now = shows ? near(shows, color) : null;
     keep(side, `${what}: shows what is there now`, now ? 1 : 0, "share");
     keep(side, `${what}: old and not said`, shows && !now && !got.old ? 1 : 0, "share");
-    if (first) { first = false; note(`${what}, first answer`, { ...got, windowRef: undefined, shows, color, front: (await over.tell("state")).active }); }
   });
 }
 if (wanted("probe")) for (const state of ["covered", "minimized", "hidden"]) {

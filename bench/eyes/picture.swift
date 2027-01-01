@@ -44,6 +44,15 @@ final class Output: NSObject, SCStreamOutput {
     }
     func read<T>(_ body: (Output) -> T) -> T { lock.lock(); defer { lock.unlock() }; return body(self) }
 }
+final class Shot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var made: (image: CGImage?, error: String?)?
+    func set(_ image: CGImage?, _ error: String?) { lock.lock(); made = (image, error); lock.unlock() }
+    private var now: (image: CGImage?, error: String?)? { lock.lock(); defer { lock.unlock() }; return made }
+    var done: Bool { now != nil }
+    var image: CGImage? { now?.image }
+    var error: String? { now?.error }
+}
 func pause(_ ms: Double) async { try? await Task.sleep(nanoseconds: UInt64(ms * 1_000_000)) }
 Task {
     for turn in 0..<tries {
@@ -55,10 +64,11 @@ Task {
         say(["way": "list", "turn": turn, "ms": listed, "onScreen": window.isOnScreen, "frame": [window.frame.width, window.frame.height]])
         let filter = SCContentFilter(desktopIndependentWindow: window)
         start = now()
-        do {
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config())
-            say(["way": "shot", "turn": turn, "ms": now() - start, "middle": middle(image)])
-        } catch { say(["way": "shot", "turn": turn, "ms": now() - start, "error": error.localizedDescription]) }
+        // (One that never comes is left behind.)
+        let shot = Shot()
+        Task.detached { do { shot.set(try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config()), nil) } catch { shot.set(nil, error.localizedDescription) } }
+        while !shot.done, now() - start < 2500 { await pause(1) }
+        if let image = shot.image { say(["way": "shot", "turn": turn, "ms": now() - start, "middle": middle(image)]) } else { say(["way": "shot", "turn": turn, "error": shot.error ?? "no answer in 2.5 s"]) }
         let output = Output()
         start = now()
         let stream = SCStream(filter: filter, configuration: config(), delegate: nil)

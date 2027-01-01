@@ -102,9 +102,14 @@ func open() {
             for view in [scroll, line, drawn] as [NSView] { ground.addSubview(view) }
         }
         if ms("loading") > 0 {
-            let spinner = NSProgressIndicator(frame: NSRect(x: 300, y: 200, width: 32, height: 32))
-            spinner.style = .spinning
-            spinner.startAnimation(nil)
+            // A bar, or a word, in turn: the two signs the whole list knows.
+            let spinner: NSView
+            if plan["word"] as? Bool == true { spinner = NSTextField(labelWithString: "Loading\u{2026}"); spinner.frame = NSRect(x: 300, y: 200, width: 160, height: 20) } else {
+                let bar = NSProgressIndicator(frame: NSRect(x: 300, y: 200, width: 160, height: 20))
+                bar.style = .bar
+                bar.startAnimation(nil)
+                spinner = bar
+            }
             ground.addSubview(spinner)
             after(ms("loading")) { spinner.removeFromSuperview(); say(["ready": "content"]) }
         }

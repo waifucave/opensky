@@ -13,7 +13,8 @@ const argv = process.argv.slice(2), N = Number(flag(argv, "n", 30)), out = path.
 const only = flag(argv, "only"), wanted = (name) => !only || only.split(",").includes(name);
 mkdirSync(out, { recursive: true });
 const file = (...name) => path.join(out, ...name), pause = (ms) => new Promise((done) => setTimeout(done, ms));
-const wall = () => performance.timeOrigin + performance.now();
+// (The app's own clock: another one drifts from it by tens of milliseconds on a virtual Mac.)
+const wall = () => Date.now();
 const until = async (test, ms = 5000) => { const end = Date.now() + ms; for (;;) { const got = await test(); if (got || Date.now() > end) return got; await pause(5); } };
 const pids = (name) => { try { return execFileSync("pgrep", ["-x", name], { encoding: "utf8" }).split("\n").filter(Boolean).map(Number); } catch { return []; } };
 const ended = async (name) => { for (const pid of pids(name)) { try { process.kill(pid, "SIGKILL"); } catch {} } await until(() => !pids(name).length); await pause(250); };
@@ -268,8 +269,10 @@ if (wanted("strip")) {
     if (!back) return;
     keep(side, "a window on the strip is read: whole", whole);
     keep(side, "a window on the strip is read: of it for pictures", side.replies.reduce((sum, one) => sum + (one.timing?.captureMs ?? 0), 0));
+    side.replies.length = 0;
     const shot = file(`strip-${side.name}-${i}.jpeg`), then = wall(), got = await side.backend.screenshot({ app, path: shot }).catch((error) => ({ error: error.message }));
     keep(side, "its picture right after: whole", wall() - then);
+    for (const [part, of] of [["for the picture", "captureMs"], ["asking the app", "axMs"], ["its own work", "selfMs"]]) keep(side, `its picture right after: of it ${part}`, side.replies.reduce((sum, one) => sum + (one.timing?.[of] ?? 0), 0));
     keep(side, "its picture right after: shows what is there now", got.fileWritten && near(colorOf(shot), color) ? 1 : 0, "share");
     keep(side, "its picture right after: said that it may be old", got.old ? 1 : 0, "share");
   });

@@ -1346,7 +1346,10 @@ func waitForPage(_ root: AXUIElement, _ pid: pid_t, _ bound: Double, empty: Bool
     defer { watch.stop() }
     watch.watch(root, ["AXLoadComplete"])
     let clock = { ProcessInfo.processInfo.systemUptime }
-    let there = waitUntil(bound: bound, poll: 0.12, now: clock, done: { focusedWindow(root).map { hasWebArea($0, 0) } ?? false }, idle: { pump($0) })
+    let from = clock()
+    var looks = 0
+    let there = waitUntil(bound: bound, poll: 0.12, now: clock, done: { looks += 1; return focusedWindow(root).map { hasWebArea($0, 0) } ?? false }, idle: { pump($0) })
+    let found = Int((clock() - from) * 1000)
     var noted = false
     if empty {
         var seen = -1
@@ -1356,7 +1359,7 @@ func waitForPage(_ root: AXUIElement, _ pid: pid_t, _ bound: Double, empty: Bool
             return seen > 0 && (focusedWindow(root).map { pageHasWords($0, 0) } ?? false)
         }, idle: { pump($0) })
     }
-    trace("pageWait", "there=\(there) empty=\(empty) noted=\(noted) notes=\(watch.signal.fired)")
+    trace("pageWait", "there=\(there) looks=\(looks) ms=\(found) empty=\(empty) noted=\(noted) notes=\(watch.signal.fired)")
 }
 
 func pageHasWords(_ element: AXUIElement, _ depth: Int, inPage: Bool = false) -> Bool {

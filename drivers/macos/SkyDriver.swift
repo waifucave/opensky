@@ -4873,12 +4873,68 @@ func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     return jpegEncoded(image)
 }
 
-final class CapturedShot: @unchecked Sendable {
+/// What another task makes, and whoever waits for it: each goes on the moment it is there, or at a limit of their own.
+class Awaited: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var tickets = 0
+    private var over = Set<Int>()
+    private var finished = false
+
+    var done: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    func finish() {
+        lock.lock()
+        finished = true
+        let all = Array(waiting.values)
+        waiting = [:]
+        lock.unlock()
+        for one in all { one.resume() }
+    }
+
+    func wait(_ bound: Double) async {
+        let ticket = draw()
+        let limit = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(bound, 0) * 1_000_000_000))
+            if !Task.isCancelled { self?.leave(ticket) }
+        }
+        await withCheckedContinuation { join(ticket, $0) }
+        limit.cancel()
+    }
+
+    private func draw() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        tickets += 1
+        return tickets
+    }
+
+    private func join(_ ticket: Int, _ one: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        let now = finished || over.remove(ticket) != nil
+        if !now { waiting[ticket] = one }
+        lock.unlock()
+        if now { one.resume() }
+    }
+
+    private func leave(_ ticket: Int) {
+        lock.lock()
+        let one = waiting.removeValue(forKey: ticket)
+        if one == nil && !finished { over.insert(ticket) }
+        lock.unlock()
+        one?.resume()
+    }
+}
+
+final class CapturedShot: Awaited, @unchecked Sendable {
     var data: Data?
     var message: String?
     var width = 0
     var height = 0
-    var done = false
 }
 
 func connectWindowServer() {
@@ -5320,7 +5376,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) async -> (Da
     box.width = axW
     box.height = axH
     Task { @MainActor in
-        defer { box.done = true }
+        defer { box.finish() }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let window = content.windows.first(where: { $0.windowID == wid }) else {
@@ -5423,13 +5479,8 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) async -> (Da
             box.message = appendCaptureError(box.message, captureFailure(error))
         }
     }
-    let deadline = Date().addingTimeInterval(12)
-    while !box.done && Date() < deadline {
-        // Yield so the MainActor capture task runs. A nested run loop inside this command never did.
-        await Task.yield()
-        if box.done { break }
-        try? await Task.sleep(nanoseconds: 4_000_000)
-    }
+    // (The MainActor capture task runs meanwhile. A nested run loop inside this command never let it.)
+    await box.wait(12)
     if !box.done { return (nil, "Screen capture timed out.", axW, axH) }
     return (box.data, box.message, box.width, box.height)
 }
@@ -5444,9 +5495,8 @@ func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String:
     ]
 }
 
-final class ShareBox: @unchecked Sendable {
+final class ShareBox: Awaited, @unchecked Sendable {
     var content: SCShareableContent?
-    var done = false
 }
 
 @MainActor
@@ -5459,7 +5509,7 @@ func kickStageFetch() {
     stageFetch = box
     Task { @MainActor in
         box.content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        box.done = true
+        box.finish()
     }
 }
 
@@ -5467,7 +5517,7 @@ func kickCaptureWarmup(_ window: SCWindow) {
     let box = ShareBox()
     captureWarm = box
     Task { @MainActor in
-        defer { box.done = true }
+        defer { box.finish() }
         // FigVideoQueue setup. The pixels are discarded; getScreenshot reads the size later.
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let config = SCStreamConfiguration()
@@ -5484,16 +5534,7 @@ func kickCaptureWarmup(_ window: SCWindow) {
 }
 
 func awaitShareBox(_ box: ShareBox) async {
-    await spannedAsync(.capture) { await awaitShareBoxBody(box) }
-}
-
-func awaitShareBoxBody(_ box: ShareBox) async {
-    let deadline = Date().addingTimeInterval(3)
-    while !box.done && Date() < deadline {
-        await Task.yield()
-        if box.done { break }
-        try? await Task.sleep(nanoseconds: 4_000_000)
-    }
+    await spannedAsync(.capture) { await box.wait(3) }
 }
 
 struct MotionSample {
@@ -5951,6 +5992,27 @@ func runSelfTest() -> Bool {
     check("a scroll that lands in one step ends one quiet period after it", abs(jump.value - 0.4) < 0.000_001 && jump.at < 0.005 + scrollQuietSeconds + 0.006)
     let stuck = stillSettle([(0, 0)], cap: 0.08)
     check("a scroll that never moves waits the cap", abs(stuck.at - 0.08) < 0.000_001)
+
+    // Waiting for what another task makes. (Off the main thread, which this row holds.)
+    func waited(_ bound: Double, finish: Double?, waiters: Int = 1) -> [Double] {
+        let made = Awaited(), lock = NSLock(), all = DispatchGroup()
+        var took: [Double] = []
+        let from = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<waiters {
+            all.enter()
+            Task.detached {
+                await made.wait(bound)
+                lock.withLock { took.append(ProcessInfo.processInfo.systemUptime - from) }
+                all.leave()
+            }
+        }
+        if let finish { DispatchQueue.global().asyncAfter(deadline: .now() + finish) { made.finish() } }
+        return all.wait(timeout: .now() + 5) == .success ? lock.withLock { took } : []
+    }
+    let joined = waited(4, finish: 0.1, waiters: 3)
+    check("everyone who waits for a picture goes on when it is there, not at their limit", joined.count == 3 && joined.allSatisfy { $0 >= 0.09 && $0 < 2 })
+    let limit = waited(0.1, finish: nil)
+    check("one that never comes ends the wait at its limit", limit.count == 1 && limit[0] >= 0.09 && limit[0] < 2)
 
     // Index resolution on fake elements: an Int id, a role per id (nil = gone).
     struct Ref { var id: Int; var role: String }
@@ -6500,16 +6562,7 @@ func warmAfterUnpark(_ window: AXUIElement) async {
 }
 
 func waitForStageContent() async {
-    await spannedAsync(.capture) { await waitForStageContentBody() }
-}
-
-func waitForStageContentBody() async {
-    let deadline = Date().addingTimeInterval(0.5)
-    while stageFetch != nil && stageFetch?.content == nil && stageFetch?.done != true && Date() < deadline {
-        await Task.yield()
-        if stageFetch?.content != nil || stageFetch?.done == true { break }
-        try? await Task.sleep(nanoseconds: 2_000_000)
-    }
+    await spannedAsync(.capture) { await stageFetch?.wait(0.5) }
 }
 
 @MainActor
@@ -6520,12 +6573,7 @@ func takeStageWindows() async -> SCShareableContent? {
 @MainActor
 func takeStageWindowsBody() async -> SCShareableContent? {
     if let box = stageFetch {
-        let deadline = Date().addingTimeInterval(1.5)
-        while !box.done && Date() < deadline {
-            await Task.yield()
-            if box.done { break }
-            try? await Task.sleep(nanoseconds: 2_000_000)
-        }
+        await box.wait(1.5)
         stageFetch = nil
         if let content = box.content { return content }
     }
@@ -9219,7 +9267,7 @@ private func lockedPicture(_ pid: pid_t, _ wid: CGWindowID, _ stamp: String) asy
     }
     let box = CapturedShot()
     let task = Task { @MainActor in
-        defer { box.done = true }
+        defer { box.finish() }
         guard let content = await prefetchShareableWindows(), !Task.isCancelled,
               let window = content.windows.first(where: { $0.windowID == wid && $0.windowLayer == 0 && $0.owningApplication?.processID == pid }),
               (try? requireLogin(true, stamp)) != nil else { return }
@@ -9310,7 +9358,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let box = ShareBox()
         let started = Date()
         Task { @MainActor in
-            box.done = true
+            box.finish()
         }
         let deadline = Date().addingTimeInterval(2)
         while !box.done && Date() < deadline {

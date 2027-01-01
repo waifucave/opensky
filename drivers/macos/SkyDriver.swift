@@ -576,14 +576,36 @@ func waitUntilReady(_ app: NSRunningApplication, _ query: String, _ deadline: Da
         if let refreshed = firstRunning(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
             current = refreshed
         }
-        if let built = try? buildTree(current), !isLoading(built) { return current }
-        if Thread.isMainThread {
-            spanned(.wait) { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2)) }
-        } else {
-            usleep(200_000)
-        }
+        let built = try? buildTree(current)
+        if let built, !isLoading(built) { return current }
+        let noted = waitWhileLoading(current.processIdentifier, built, min(0.2, max(0, deadline.timeIntervalSinceNow)))
+        trace("readyWait", "noted=\(noted)")
     }
     return current
+}
+
+/// Waits until what showed that the app is loading is gone, which the app says itself, or until the next timed look at all of it. An app that fills its window
+/// says a lot: only its loading signs are looked at on each word, and the whole list, which alone decides, is read again once none of them is left.
+func waitWhileLoading(_ pid: pid_t, _ built: BuiltTree?, _ bound: Double) -> Bool {
+    let signs = built.map { zip($0.snapshot["nodes"] as? [[String: Any]] ?? [], $0.elements).filter { loadingNode($0.0) && looksLoading($0.1) }.map(\.1) } ?? []
+    // Nothing to listen to: no list yet, or a sign that only the whole list shows.
+    guard !signs.isEmpty else { pump(bound); return false }
+    let watch = AxWatch(pid)
+    defer { watch.stop() }
+    for sign in signs.prefix(8) { watch.watch(sign, ["AXUIElementDestroyed", "AXValueChanged", "AXTitleChanged"]) }
+    watch.watch(AXUIElementCreateApplication(pid), ["AXWindowCreated", "AXFocusedWindowChanged", "AXLayoutChanged", "AXTitleChanged"])
+    var seen = -1
+    let from = ProcessInfo.processInfo.systemUptime
+    let gone = waitUntil(bound: bound, poll: bound, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        // (The first look is for what went between the reading and the listening.)
+        if watch.signal.fired == seen { return false }
+        seen = watch.signal.fired
+        return !signs.contains { elementAlive($0) && looksLoading($0) }
+    }, idle: { pump($0) })
+    // An app whose signs come and go isn't read without a pause.
+    let rest = from + 0.02 - ProcessInfo.processInfo.systemUptime
+    if gone && rest > 0 { pump(min(rest, bound)) }
+    return gone
 }
 
 private final class LaunchBox: @unchecked Sendable {
@@ -1321,6 +1343,34 @@ func webTreeEmpty(_ nodes: [[String: Any]]) -> Bool {
     return sawWeb && !sawText
 }
 
+/// Waits for a page in the window, looked for every 120 ms as before, and at once when one says that it has loaded. One that was there without a word in it gets
+/// 200 ms more, or until it says so and has some.
+func waitForPage(_ root: AXUIElement, _ pid: pid_t, _ bound: Double, empty: Bool) {
+    let watch = AxWatch(pid)
+    defer { watch.stop() }
+    watch.watch(root, ["AXLoadComplete"])
+    let clock = { ProcessInfo.processInfo.systemUptime }
+    let there = waitUntil(bound: bound, poll: 0.12, now: clock, done: { focusedWindow(root).map { hasWebArea($0, 0) } ?? false }, idle: { pump($0) })
+    var noted = false
+    if empty {
+        var seen = -1
+        noted = waitUntil(bound: 0.2, poll: 0.2, now: clock, done: {
+            if watch.signal.fired == seen { return false }
+            seen = watch.signal.fired
+            return seen > 0 && (focusedWindow(root).map { pageHasWords($0, 0) } ?? false)
+        }, idle: { pump($0) })
+    }
+    trace("pageWait", "there=\(there) empty=\(empty) noted=\(noted) notes=\(watch.signal.fired)")
+}
+
+func pageHasWords(_ element: AXUIElement, _ depth: Int, inPage: Bool = false) -> Bool {
+    if depth > 20 { return false }
+    let role = roleName(element), page = inPage || role == "AXWebArea"
+    if page, role == "AXStaticText" || role == "AXHeading",
+       !axString(element, AX.title).isEmpty || (axCopy(element, AX.value) as? String)?.isEmpty == false { return true }
+    return children(element).prefix(40).contains { pageHasWords($0, depth + 1, inPage: page) }
+}
+
 func shouldRetryWeb(_ nodes: [[String: Any]], _ app: NSRunningApplication) -> Bool {
     if webTreeEmpty(nodes) { return true }
     let sawWeb = nodes.contains { (text($0["role"]) ?? "") == "AXWebArea" }
@@ -1538,12 +1588,7 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
     if allowRetry && shouldRetryWeb(nodes, app) {
         let asked = webAskedAt[app.processIdentifier] ?? 0
         let opening = asked + webOpensWithin - ProcessInfo.processInfo.systemUptime
-        let deadline = Date().addingTimeInterval(max(0.6, opening))
-        while Date() < deadline {
-            if let window = focusedWindow(root), hasWebArea(window, 0) { break }
-            pump(0.12)
-        }
-        if webTreeEmpty(nodes) { pump(0.2) }
+        waitForPage(root, app.processIdentifier, max(0.6, opening), empty: webTreeEmpty(nodes))
         return try buildTree(app, false)
     }
     return BuiltTree(snapshot: snapshot, elements: elements, window: frame, pid: app.processIdentifier, windowElement: window)
@@ -6996,13 +7041,14 @@ func cheapLoading(_ app: NSRunningApplication) -> Bool {
     return false
 }
 
+func loadingNode(_ node: [String: Any]) -> Bool {
+    let role = (text(node["role"]) ?? "").lowercased()
+    let name = (text(node["name"]) ?? "").lowercased()
+    return role.contains("progress") || name.contains("loading") || name.contains("spinner")
+}
+
 func isLoading(_ tree: BuiltTree) -> Bool {
-    for node in tree.snapshot["nodes"] as? [[String: Any]] ?? [] {
-        let role = (text(node["role"]) ?? "").lowercased()
-        let name = (text(node["name"]) ?? "").lowercased()
-        if role.contains("progress") || name.contains("loading") || name.contains("spinner") { return true }
-    }
-    return false
+    (tree.snapshot["nodes"] as? [[String: Any]] ?? []).contains(where: loadingNode)
 }
 
 func isoDate(_ date: Date) -> String {

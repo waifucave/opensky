@@ -8673,7 +8673,7 @@ func questionOnTop(_ id: CGWindowID, at point: CGPoint) -> Bool {
 func answerQuestion(_ message: [String: Any]) throws -> [String: Any] {
     guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
     guard CGSessionCopyCurrentDictionary().map({ (($0 as? [String: Any])?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false }) == false else { return ["end": "locked"] }
-    let id = CGWindowID(whole(message["id"]) ?? 0), name = text(message["button"]) ?? ""
+    let id = CGWindowID(whole(message["window"]) ?? 0), name = text(message["button"]) ?? ""
     func now() -> SystemQuestion? { systemQuestionRecords().first { cgWindowID($0) == id }.map(readQuestion) }
     guard let question = now() else { return ["end": "gone"] }
     guard sameQuestion(question, message), let button = question.presses.first(where: { $0.title == name })?.element, let frame = axFrame(button) else { return ["end": "changed"] }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { ACCESS_META, QUESTIONS_META, createMemoryAccessHost } from "../src/access.mjs";
+import { createMacosBackend } from "../src/backends/macos.mjs";
 import { createMemoryBackend } from "../src/backends/memory.mjs";
 import { attachMcp, createFrameParser, encodeMessage } from "../src/repl/server.mjs";
 import { Sky } from "../src/sky.mjs";
@@ -119,3 +120,10 @@ test("the host's press for the person's answer: the same question alone, on top,
   assert.deepEqual(presses(), [{ type: "question_press", id: 33, button: "Cancel" }]);
   assert.deepEqual([await look(), await press("Open"), at().state], [false, "gone", "closed"]);
 }));
+
+test("the Mac's driver gets the question's window under a name of its own, beside the request's id", async () => {
+  const sent = [];
+  const backend = createMacosBackend({ client: { request: async (cmd, params) => { sent.push([cmd, params]); return { end: "pressed" }; } } });
+  assert.equal(await backend.answerQuestion({ id: 33, pid: 41, program: "p", words: "w", buttons: ["Open"], button: "Open" }), "pressed");
+  assert.deepEqual(sent, [["answer_question", { window: 33, pid: 41, program: "p", words: "w", buttons: ["Open"], button: "Open" }]]);
+});

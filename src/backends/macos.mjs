@@ -224,8 +224,8 @@ export function createMacosBackend(options = {}) {
     async systemQuestions() {
       return (await client.request("system_questions")).questions ?? [];
     },
-    async answerQuestion(question) {
-      return (await client.request("answer_question", question, 20000)).end;
+    async answerQuestion({ id, ...question }) {
+      return (await client.request("answer_question", { ...question, window: id }, 20000)).end;
     },
     async screenAppAt({ x, y, inWindow }) {
       const said = await client.request("screen_app_at", { x, y, inWindow });

@@ -1,0 +1,35 @@
+name: Background click
+on:
+  push:
+    branches: [lane/astra-background-click]
+    paths: ['scripts/background-click/**', '.github/workflows/background-click.yml']
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-26, xcode-27]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build observers
+        working-directory: scripts/background-click
+        run: |
+          sw_vers
+          node --check ../../docs/research/one-press.mjs
+          clang -dynamiclib -fobjc-arc -framework Cocoa -framework Carbon -framework GameController probe.m -o "$RUNNER_TEMP/probe.dylib"
+          python -m pip install --quiet PySide6-Essentials==6.7.2 pyobjc-framework-Cocoa pyobjc-framework-Quartz
+      - name: Measure only on an isolated hosted runner
+        working-directory: scripts/background-click
+        env:
+          PROBE_HOST: ${{ runner.environment }}
+        run: python -u measure.py

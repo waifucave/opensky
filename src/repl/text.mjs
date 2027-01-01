@@ -141,7 +141,7 @@ A target is an element number from your latest list, or a point \`[x, y]\` in pi
 - \`app.drag(from, to)\`.
 - \`app.scroll(target, direction, pages)\`: "up", "down", "left" or "right"; one page by default.
 - \`app.typeText(text)\` types into the focused element; an element number as second argument is clicked first.
-- \`app.paste(text, { format })\` uses the clipboard and puts it back. Format required: "text", "md" or "html". If it says it may not have pasted, look.
+- \`app.paste(text, { format })\`: "text", "md" or "html". "text" can go straight in; else the clipboard is used and restored. If unsure it pasted, look.
 - \`app.setValue(element, value)\` writes a field directly.
 - \`app.selectText(element, text)\` selects text in a field. \`prefix\` and \`suffix\` pick among matches; \`selectionType\` "cursor_before" or "cursor_after" places the caret instead.
 - \`app.pressKey("Return")\` or a chord like "super+c" (super is Command). No lone modifier.

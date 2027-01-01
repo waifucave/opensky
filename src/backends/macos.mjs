@@ -168,6 +168,9 @@ export function guardGrants(client, { dontLaunch = false, hostName = null } = {}
   return client;
 }
 
+/** A helper of before it knew a request has done nothing. */
+const unknown = (error) => { if (error?.code !== "unknown_command") throw error; return null; };
+
 export function createMacosBackend(options = {}) {
   const client = options.client ?? createMacosClient(options);
   if (options.grants === true && client instanceof SocketClient) {
@@ -319,6 +322,16 @@ export function createMacosBackend(options = {}) {
     },
     async pressKey({ app, key, duration, paste }) {
       return act("press_key", { query: app.id, combo: toMacCombo(key), duration, paste });
+    },
+    /** The text of a plain paste straight into the field with the focus, the clipboard left alone; null where that can't be, with nothing done. */
+    async pasteText({ app, text }) {
+      const done = await act("paste_text", { query: app.id, text }).catch(unknown);
+      return done?.put === true ? done : null;
+    },
+    /** The same in the app in front, in foreground mode. */
+    async screenPasteText(act) {
+      const done = await backend.screenInput({ ...act, kind: "pasteText" }).catch(unknown);
+      return done?.taken === true ? done : null;
     },
     async setValue({ app, elementIndex, value }) {
       return act("set_value", { query: app.id, elementIndex, value });

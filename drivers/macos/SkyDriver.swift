@@ -552,6 +552,7 @@ func resolve(_ query: String, launch: Bool, lockedStamp: String? = nil) throws -
     waitForCallback(box, deadline)
     if let openError = box.error { try fail("launch_failed", openError.localizedDescription) }
     guard let opened = box.app else { try fail("launch_failed", "\(query) did not launch") }
+    trace("launched", "pid=\(opened.processIdentifier)")
     return lockedStamp == nil ? waitUntilReady(opened, query, deadline) : opened
 }
 
@@ -576,14 +577,36 @@ func waitUntilReady(_ app: NSRunningApplication, _ query: String, _ deadline: Da
         if let refreshed = firstRunning(where: { $0.processIdentifier == current.processIdentifier || match($0, query) }) {
             current = refreshed
         }
-        if let built = try? buildTree(current), !isLoading(built) { return current }
-        if Thread.isMainThread {
-            spanned(.wait) { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2)) }
-        } else {
-            usleep(200_000)
-        }
+        let built = try? buildTree(current)
+        if let built, !isLoading(built) { return current }
+        let noted = waitWhileLoading(current.processIdentifier, built, min(0.2, max(0, deadline.timeIntervalSinceNow)))
+        trace("readyWait", "noted=\(noted)")
     }
     return current
+}
+
+/// Waits until what showed that the app is loading is gone, which the app says itself, or until the next timed look at all of it. An app that fills its window
+/// says a lot: only its loading signs are looked at on each word, and the whole list, which alone decides, is read again once none of them is left.
+func waitWhileLoading(_ pid: pid_t, _ built: BuiltTree?, _ bound: Double) -> Bool {
+    let signs = built.map { zip($0.snapshot["nodes"] as? [[String: Any]] ?? [], $0.elements).filter { loadingNode($0.0) && looksLoading($0.1) }.map(\.1) } ?? []
+    // Nothing to listen to: no list yet, or a sign that only the whole list shows.
+    guard !signs.isEmpty else { pump(bound); return false }
+    let watch = AxWatch(pid)
+    defer { watch.stop() }
+    for sign in signs.prefix(8) { watch.watch(sign, ["AXUIElementDestroyed", "AXValueChanged", "AXTitleChanged"]) }
+    watch.watch(AXUIElementCreateApplication(pid), ["AXWindowCreated", "AXFocusedWindowChanged", "AXLayoutChanged", "AXTitleChanged"])
+    var seen = -1
+    let from = ProcessInfo.processInfo.systemUptime
+    let gone = waitUntil(bound: bound, poll: bound, now: { ProcessInfo.processInfo.systemUptime }, done: {
+        // (The first look is for what went between the reading and the listening.)
+        if watch.signal.fired == seen { return false }
+        seen = watch.signal.fired
+        return !signs.contains { elementAlive($0) && looksLoading($0) }
+    }, idle: { pump($0) })
+    // An app whose signs come and go isn't read without a pause.
+    let rest = from + 0.02 - ProcessInfo.processInfo.systemUptime
+    if gone && rest > 0 { pump(min(rest, bound)) }
+    return gone
 }
 
 private final class LaunchBox: @unchecked Sendable {
@@ -1316,6 +1339,37 @@ func webTreeEmpty(_ nodes: [[String: Any]]) -> Bool {
     return sawWeb && !sawText
 }
 
+/// Waits for a page in the window, looked for every 120 ms as before, and at once when one says that it has loaded. One that was there without a word in it gets
+/// 200 ms more, or until it says so and has some.
+func waitForPage(_ root: AXUIElement, _ pid: pid_t, _ bound: Double, empty: Bool) {
+    let watch = AxWatch(pid)
+    defer { watch.stop() }
+    watch.watch(root, ["AXLoadComplete"])
+    let clock = { ProcessInfo.processInfo.systemUptime }
+    let from = clock()
+    var looks = 0
+    let there = waitUntil(bound: bound, poll: 0.12, now: clock, done: { looks += 1; return focusedWindow(root).map { hasWebArea($0, 0) } ?? false }, idle: { pump($0) })
+    let found = Int((clock() - from) * 1000)
+    var noted = false
+    if empty {
+        var seen = -1
+        noted = waitUntil(bound: 0.2, poll: 0.2, now: clock, done: {
+            if watch.signal.fired == seen { return false }
+            seen = watch.signal.fired
+            return seen > 0 && (focusedWindow(root).map { pageHasWords($0, 0) } ?? false)
+        }, idle: { pump($0) })
+    }
+    trace("pageWait", "there=\(there) looks=\(looks) ms=\(found) empty=\(empty) noted=\(noted) notes=\(watch.signal.fired)")
+}
+
+func pageHasWords(_ element: AXUIElement, _ depth: Int, inPage: Bool = false) -> Bool {
+    if depth > 20 { return false }
+    let role = roleName(element), page = inPage || role == "AXWebArea"
+    if page, role == "AXStaticText" || role == "AXHeading",
+       !axString(element, AX.title).isEmpty || (axCopy(element, AX.value) as? String)?.isEmpty == false { return true }
+    return children(element).prefix(40).contains { pageHasWords($0, depth + 1, inPage: page) }
+}
+
 func shouldRetryWeb(_ nodes: [[String: Any]], _ app: NSRunningApplication) -> Bool {
     if webTreeEmpty(nodes) { return true }
     let sawWeb = nodes.contains { (text($0["role"]) ?? "") == "AXWebArea" }
@@ -1533,12 +1587,7 @@ func buildTreeBody(_ app: NSRunningApplication, _ allowRetry: Bool = true) throw
     if allowRetry && shouldRetryWeb(nodes, app) {
         let asked = webAskedAt[app.processIdentifier] ?? 0
         let opening = asked + webOpensWithin - ProcessInfo.processInfo.systemUptime
-        let deadline = Date().addingTimeInterval(max(0.6, opening))
-        while Date() < deadline {
-            if let window = focusedWindow(root), hasWebArea(window, 0) { break }
-            pump(0.12)
-        }
-        if webTreeEmpty(nodes) { pump(0.2) }
+        waitForPage(root, app.processIdentifier, max(0.6, opening), empty: webTreeEmpty(nodes))
         return try buildTree(app, false)
     }
     return BuiltTree(snapshot: snapshot, elements: elements, window: frame, pid: app.processIdentifier, windowElement: window)
@@ -4307,6 +4356,21 @@ func deliverPaste(_ app: NSRunningApplication) throws {
     try fail("type_failed", "Paste did not appear in the focused element")
 }
 
+/// The text of a plain paste, put into the field with the focus as a paste puts it there, with the clipboard left alone. False where the field takes no text
+/// that way: nothing was done then, and the paste goes on over the clipboard. `sure`: only into a text of the app's own, never a page's, and a field that took
+/// nothing is left to the real paste; text that was seen to change in another way is never sent twice.
+func pasteDirectly(_ value: String, _ app: NSRunningApplication, sure: Bool = false) throws -> Bool {
+    try refuseSecureField(focusedBelongsToApp(app))
+    guard !value.isEmpty, let focused = ownedFocusedText(app), !sure || isNativeTextView(focused) else { return false }
+    let before = axCopy(focused, AX.value) as? String
+    // Where the text goes in has to be known, as the real paste knows it.
+    if sure, let before, !before.isEmpty, !selectedRange(focused, (before as NSString).length).read { return false }
+    do { return try insertText(focused, value) } catch let error as DriverError where sure && error.code == "type_failed" {
+        if let before, axCopy(focused, AX.value) as? String == before { return false }
+        throw error
+    }
+}
+
 /// Whether the app in front is there only for the act under way.
 var broughtForward = false
 
@@ -4805,12 +4869,68 @@ func jpegData(_ image: CGImage, _ width: Int, _ height: Int) -> Data? {
     return jpegEncoded(image)
 }
 
-final class CapturedShot: @unchecked Sendable {
+/// What another task makes, and whoever waits for it: each goes on the moment it is there, or at a limit of their own.
+class Awaited: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var tickets = 0
+    private var over = Set<Int>()
+    private var finished = false
+
+    var done: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    func finish() {
+        lock.lock()
+        finished = true
+        let all = Array(waiting.values)
+        waiting = [:]
+        lock.unlock()
+        for one in all { one.resume() }
+    }
+
+    func wait(_ bound: Double) async {
+        let ticket = draw()
+        let limit = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(bound, 0) * 1_000_000_000))
+            if !Task.isCancelled { self?.leave(ticket) }
+        }
+        await withCheckedContinuation { join(ticket, $0) }
+        limit.cancel()
+    }
+
+    private func draw() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        tickets += 1
+        return tickets
+    }
+
+    private func join(_ ticket: Int, _ one: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        let now = finished || over.remove(ticket) != nil
+        if !now { waiting[ticket] = one }
+        lock.unlock()
+        if now { one.resume() }
+    }
+
+    private func leave(_ ticket: Int) {
+        lock.lock()
+        let one = waiting.removeValue(forKey: ticket)
+        if one == nil && !finished { over.insert(ticket) }
+        lock.unlock()
+        one?.resume()
+    }
+}
+
+final class CapturedShot: Awaited, @unchecked Sendable {
     var data: Data?
     var message: String?
     var width = 0
     var height = 0
-    var done = false
 }
 
 func connectWindowServer() {
@@ -5252,7 +5372,7 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) async -> (Da
     box.width = axW
     box.height = axH
     Task { @MainActor in
-        defer { box.done = true }
+        defer { box.finish() }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let window = content.windows.first(where: { $0.windowID == wid }) else {
@@ -5355,13 +5475,8 @@ func captureIndependentWindow(_ wid: CGWindowID, _ axFrame: CGRect) async -> (Da
             box.message = appendCaptureError(box.message, captureFailure(error))
         }
     }
-    let deadline = Date().addingTimeInterval(12)
-    while !box.done && Date() < deadline {
-        // Yield so the MainActor capture task runs. A nested run loop inside this command never did.
-        await Task.yield()
-        if box.done { break }
-        try? await Task.sleep(nanoseconds: 4_000_000)
-    }
+    // (The MainActor capture task runs meanwhile. A nested run loop inside this command never let it.)
+    await box.wait(12)
     if !box.done { return (nil, "Screen capture timed out.", axW, axH) }
     return (box.data, box.message, box.width, box.height)
 }
@@ -5376,9 +5491,8 @@ func screenshotError(_ message: String, _ width: Int, _ height: Int) -> [String:
     ]
 }
 
-final class ShareBox: @unchecked Sendable {
+final class ShareBox: Awaited, @unchecked Sendable {
     var content: SCShareableContent?
-    var done = false
 }
 
 @MainActor
@@ -5391,7 +5505,7 @@ func kickStageFetch() {
     stageFetch = box
     Task { @MainActor in
         box.content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        box.done = true
+        box.finish()
     }
 }
 
@@ -5399,7 +5513,7 @@ func kickCaptureWarmup(_ window: SCWindow) {
     let box = ShareBox()
     captureWarm = box
     Task { @MainActor in
-        defer { box.done = true }
+        defer { box.finish() }
         // FigVideoQueue setup. The pixels are discarded; getScreenshot reads the size later.
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let config = SCStreamConfiguration()
@@ -5416,16 +5530,7 @@ func kickCaptureWarmup(_ window: SCWindow) {
 }
 
 func awaitShareBox(_ box: ShareBox) async {
-    await spannedAsync(.capture) { await awaitShareBoxBody(box) }
-}
-
-func awaitShareBoxBody(_ box: ShareBox) async {
-    let deadline = Date().addingTimeInterval(3)
-    while !box.done && Date() < deadline {
-        await Task.yield()
-        if box.done { break }
-        try? await Task.sleep(nanoseconds: 4_000_000)
-    }
+    await spannedAsync(.capture) { await box.wait(3) }
 }
 
 struct MotionSample {
@@ -5896,6 +6001,35 @@ func runSelfTest() -> Bool {
     check("a scroll that lands in one step ends one quiet period after it", abs(jump.value - 0.4) < 0.000_001 && jump.at < 0.005 + scrollQuietSeconds + 0.006)
     let stuck = stillSettle([(0, 0)], cap: 0.08)
     check("a scroll that never moves waits the cap", abs(stuck.at - 0.08) < 0.000_001)
+
+    let pane = CGRect(x: 100, y: 100, width: 400, height: 300), left = CGRect(x: 0, y: 0, width: 300, height: 500)
+    let right = CGRect(x: 290, y: 90, width: 300, height: 400), apart = CGRect(x: 310, y: 90, width: 300, height: 400)
+    check("two windows that cover a part each leave nothing of it to see", leftToSee([pane], under: [left, right]).isEmpty)
+    check("a gap between them is seen", leftToSee([pane], under: [left, apart]) == [CGRect(x: 300, y: 100, width: 10, height: 300)])
+    var seen: CGFloat = 0
+    for part in leftToSee([pane], under: [CGRect(x: 200, y: 200, width: 50, height: 50)]) { seen += part.width * part.height }
+    check("all around a small window is seen", seen == 117_500)
+
+    // Waiting for what another task makes. (Off the main thread, which this row holds.)
+    func waited(_ bound: Double, finish: Double?, waiters: Int = 1) -> [Double] {
+        let made = Awaited(), lock = NSLock(), all = DispatchGroup()
+        var took: [Double] = []
+        let from = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<waiters {
+            all.enter()
+            Task.detached {
+                await made.wait(bound)
+                lock.withLock { took.append(ProcessInfo.processInfo.systemUptime - from) }
+                all.leave()
+            }
+        }
+        if let finish { DispatchQueue.global().asyncAfter(deadline: .now() + finish) { made.finish() } }
+        return all.wait(timeout: .now() + 5) == .success ? lock.withLock { took } : []
+    }
+    let joined = waited(4, finish: 0.1, waiters: 3)
+    check("everyone who waits for a picture goes on when it is there, not at their limit", joined.count == 3 && joined.allSatisfy { $0 >= 0.09 && $0 < 2 })
+    let limit = waited(0.1, finish: nil)
+    check("one that never comes ends the wait at its limit", limit.count == 1 && limit[0] >= 0.09 && limit[0] < 2)
 
     // Index resolution on fake elements: an Int id, a role per id (nil = gone).
     struct Ref { var id: Int; var role: String }
@@ -6448,6 +6582,8 @@ func waitForStageContent() async {
     await spannedAsync(.capture) { await waitForStageContentBody() }
 }
 
+// (The list of windows is looked for, not waited for as a picture is: its answer left a little sooner then, in the middle of the person's window coming back, and
+// the next request paid for that with more than was won; bench/RESULTS-eyes.md.)
 func waitForStageContentBody() async {
     let deadline = Date().addingTimeInterval(0.5)
     while stageFetch != nil && stageFetch?.content == nil && stageFetch?.done != true && Date() < deadline {
@@ -6560,6 +6696,68 @@ func captureLiveWindowBody(_ window: SCWindow, _ element: AXUIElement, _ wid: CG
             }
         }
         return nil
+    }
+}
+
+/// What is left to see of these places under windows that lie over them.
+func leftToSee(_ places: [CGRect], under covers: [CGRect]) -> [CGRect] {
+    covers.reduce(places.filter { !$0.isEmpty }) { left, cover in
+        left.flatMap { place -> [CGRect] in
+            let over = place.intersection(cover)
+            if over.isNull || over.isEmpty { return [place] }
+            return [
+                CGRect(x: place.minX, y: place.minY, width: place.width, height: over.minY - place.minY),
+                CGRect(x: place.minX, y: over.maxY, width: place.width, height: place.maxY - over.maxY),
+                CGRect(x: place.minX, y: over.minY, width: over.minX - place.minX, height: over.height),
+                CGRect(x: over.maxX, y: over.minY, width: place.maxX - over.maxX, height: over.height),
+            ].filter { $0.width > 0 && $0.height > 0 }
+        }
+    }
+}
+
+/// Whether Chromium draws this app's windows: Chrome and its like, and apps built on Electron.
+func drawnByChromium(_ app: NSRunningApplication) -> Bool {
+    guard let inside = app.bundleURL?.appendingPathComponent("Contents/Frameworks") else { return false }
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: inside.path)) ?? []
+    return names.contains { $0.hasSuffix("Framework.framework") && FileManager.default.fileExists(atPath: inside.appendingPathComponent($0 + "/Resources/resources.pak").path) }
+}
+
+/// Chromium stops to draw a window as soon as others cover all of it: its picture stays what it was then, which macOS gives without a word (bench/eyes.mjs, on
+/// macOS 15 and 26). Safari and apps of AppKit's own go on drawing.
+func stoppedUnseen(_ app: NSRunningApplication, _ wid: CGWindowID) -> Bool {
+    guard drawnByChromium(app), let frame = cgWindowRecord(wid).flatMap({ cgBounds($0[kCGWindowBounds as String]) }),
+          let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], wid) as? [[String: Any]] else { return false }
+    let covers = above.filter { !isIgnoredCover($0, frame) && !pill.numbers.contains(Int(cgWindowID($0))) && (($0[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) >= 1 }
+        .compactMap { cgBounds($0[kCGWindowBounds as String]) }
+    let places = displayFrames().map { $0.intersection(frame) }.filter { !$0.isEmpty }
+    return !places.isEmpty && leftToSee(places, under: covers).isEmpty
+}
+
+/// A window that isn't shown: its app may have stopped to draw it, and macOS makes no new picture of it by itself.
+func restingState(_ app: NSRunningApplication, _ window: AXUIElement, _ wid: CGWindowID) -> String? {
+    if appIsHidden(app) { return "hidden" }
+    if minimizedFlag(window) { return "minimized" }
+    if let record = cgWindowRecord(wid), !cgOnScreen(record) { return "elsewhere" }
+    return nil
+}
+
+let restingWords = ["hidden": "The app is hidden", "minimized": "The window is minimised", "elsewhere": "The window is not on the screen now"]
+/// How long macOS has for the picture of a window that isn't shown. macOS 15 never answers such a request; macOS 26 does, within 0.1 s, with what the window drew last.
+let restingBound = 1.0
+
+@MainActor
+func restingPicture(_ window: SCWindow, _ element: AXUIElement, _ wid: CGWindowID, _ fixed: (Int, Int)) async -> CapturedShot {
+    await spannedMain(.capture) {
+        let box = CapturedShot()
+        Task { @MainActor in
+            defer { box.finish() }
+            guard let frame = try? await captureLiveConfigured(window, element, wid, fixed), !imageIsBlank(frame.image) else { return }
+            box.data = jpegData(frame.image, frame.pointW, frame.pointH)
+            box.width = frame.pointW
+            box.height = frame.pointH
+        }
+        await box.wait(restingBound)
+        return box
     }
 }
 
@@ -6999,13 +7197,14 @@ func cheapLoading(_ app: NSRunningApplication) -> Bool {
     return false
 }
 
+func loadingNode(_ node: [String: Any]) -> Bool {
+    let role = (text(node["role"]) ?? "").lowercased()
+    let name = (text(node["name"]) ?? "").lowercased()
+    return role.contains("progress") || name.contains("loading") || name.contains("spinner")
+}
+
 func isLoading(_ tree: BuiltTree) -> Bool {
-    for node in tree.snapshot["nodes"] as? [[String: Any]] ?? [] {
-        let role = (text(node["role"]) ?? "").lowercased()
-        let name = (text(node["name"]) ?? "").lowercased()
-        if role.contains("progress") || name.contains("loading") || name.contains("spinner") { return true }
-    }
-    return false
+    (tree.snapshot["nodes"] as? [[String: Any]] ?? []).contains(where: loadingNode)
 }
 
 func isoDate(_ date: Date) -> String {
@@ -9013,7 +9212,9 @@ func screenWindowPicture(_ message: [String: Any], _ numbers: [CGWindowID], _ pl
     guard unchanged() else { return ["changed": true] }
     guard let data = jpegEncoded(image) else { return ["error": "Could not encode the picture of the window."] }
     try data.write(to: URL(fileURLWithPath: path))
-    return ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg", "area": true]
+    var reply: [String: Any] = ["path": path, "width": image.width, "height": image.height, "fileWritten": true, "mimeType": "image/jpeg", "area": true]
+    if let pid = windows[0].owningApplication?.processID, let app = NSRunningApplication(processIdentifier: pid), stoppedUnseen(app, numbers[0]) { reply["old"] = "covered" }
+    return reply
 }
 
 func screenInput(_ request: [String: Any]) throws {
@@ -9023,7 +9224,7 @@ func screenInput(_ request: [String: Any]) throws {
     }
     guard AXIsProcessTrusted() else { try fail("permission_missing", "\(helperName) does not have Accessibility yet.") }
     let kind = text(message["kind"]) ?? ""
-    let onKeys = kind == "typeText" || kind == "pressKey"
+    let onKeys = kind == "typeText" || kind == "pressKey" || kind == "pasteText"
     if personIsActiveNow() { try fail("person_active", "The person is using the mouse or keyboard") }
     if onKeys, let question = systemQuestion() { try fail("off_limits", keysHeld(question)) }
     if !onKeys && message["inWindow"] == nil { pill.standClear(of: kind == "drag" ? [CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0), CGPoint(x: number(message["toX"]) ?? 0, y: number(message["toY"]) ?? 0)] : [CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0)]) }
@@ -9046,7 +9247,7 @@ func screenInput(_ request: [String: Any]) throws {
         _ = try aimedInput(message, windowReference(window, frame, wid))
     }
     let (eventFlags, keys) = combo(from: message)
-    if kind == "typeText" || (kind == "pressKey" && writesText(eventFlags, keys)) {
+    if kind == "typeText" || kind == "pasteText" || (kind == "pressKey" && writesText(eventFlags, keys)) {
         let focused = there.flatMap(focusedBelongsToApp)
         try refuseSecureField(focused)
         if focused == nil && IsSecureEventInputEnabled() { try fail("secure_field", "A password field may have the focus") }
@@ -9094,6 +9295,8 @@ func screenInput(_ request: [String: Any]) throws {
         postForeground(event)
     case "typeText":
         foregroundType(text(message["text"]) ?? "")
+    case "pasteText":
+        pasteTaken = try there.map { try pasteDirectly(text(message["text"]) ?? "", $0, sure: true) } ?? false
     case "pressKey":
         let (flags, codes) = try resolvedKeys(message)
         if codes.isEmpty {
@@ -9240,7 +9443,7 @@ private func lockedPicture(_ pid: pid_t, _ wid: CGWindowID, _ stamp: String) asy
     }
     let box = CapturedShot()
     let task = Task { @MainActor in
-        defer { box.done = true }
+        defer { box.finish() }
         guard let content = await prefetchShareableWindows(), !Task.isCancelled,
               let window = content.windows.first(where: { $0.windowID == wid && $0.windowLayer == 0 && $0.owningApplication?.processID == pid }),
               (try? requireLogin(true, stamp)) != nil else { return }
@@ -9331,7 +9534,7 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         let box = ShareBox()
         let started = Date()
         Task { @MainActor in
-            box.done = true
+            box.finish()
         }
         let deadline = Date().addingTimeInterval(2)
         while !box.done && Date() < deadline {
@@ -9598,7 +9801,8 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             }
         }
         if let window = attachedWindow(elementApp(app)), let wid = axWindowID(window) {
-            if restoreShot && windowIsParked(window) {
+            let broughtBack = restoreShot && windowIsParked(window)
+            if broughtBack {
                 _ = restoreMinimizedWindow(window, false)
             }
             let axBox = axFrame(window)
@@ -9607,11 +9811,32 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             let fixed = lockShotSize(wid, Int((axBox?.width ?? 1).rounded()), Int((axBox?.height ?? 1).rounded()))
             trace("handoff", "fresh=1" + msSinceAddToStage())
             let listed = await takeStageWindows()
+            // (One that was brought back a moment ago is on its way to the screen.)
+            if let rests = restingState(app, window, wid), !broughtBack || rests != "elsewhere" {
+                guard CGPreflightScreenCaptureAccess() else { return screenshotError("Screen Recording is not granted to this helper.", fixed.0, fixed.1) }
+                var shot: CapturedShot?
+                if let scWindow = listed.flatMap({ shareableWindow($0, wid) }) { shot = await restingPicture(scWindow, window, wid, fixed) }
+                trace("pictureAge", "rests=\(rests) there=\(shot?.data != nil)")
+                // Shown again meanwhile: what was taken can be from before.
+                if restingState(app, window, wid) == nil, let listed, let scWindow = shareableWindow(listed, wid), let now = await captureLiveWindow(scWindow, window, wid, fixed) {
+                    do { try now.0.write(to: URL(fileURLWithPath: path)) } catch { return screenshotError("Could not write the screenshot.", now.1, now.2) }
+                    return pictureReply(path, now.1, now.2, reference)
+                }
+                guard let shot, let data = shot.data else {
+                    return screenshotError("\(restingWords[rests] ?? ""), and macOS gives no picture of it until it is shown again. Its elements can still be read.", fixed.0, fixed.1)
+                }
+                do { try data.write(to: URL(fileURLWithPath: path)) } catch { return screenshotError("Could not write the screenshot.", shot.width, shot.height) }
+                var reply = pictureReply(path, shot.width, shot.height, reference)
+                reply["old"] = rests
+                return reply
+            }
             if let listed, let scWindow = shareableWindow(listed, wid),
                let shot = await captureLiveWindow(scWindow, window, wid, fixed) {
                 do {
                     try shot.0.write(to: URL(fileURLWithPath: path))
-                    return pictureReply(path, shot.1, shot.2, reference)
+                    var reply = pictureReply(path, shot.1, shot.2, reference)
+                    if stoppedUnseen(app, wid) { reply["old"] = "covered" }
+                    return reply
                 } catch {
                     return screenshotError("Could not write the screenshot.", shot.1, shot.2)
                 }
@@ -9693,6 +9918,11 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
         if message["pointer"] != nil { _ = try? editingTree(message, app) }
         try pressKey(message, app)
         return ["ok": true, "targeted": true]
+    case "paste_text":
+        let app = try resolve(text(message["query"]) ?? "", launch: true)
+        try leaveAppToPerson(app)
+        if message["pointer"] != nil { _ = try? editingTree(message, app) }
+        return ["ok": true, "put": try pasteDirectly(text(message["text"]) ?? "", app)]
     case "set_value":
         let app = try resolve(text(message["query"]) ?? "", launch: true)
         try leaveAppToPerson(app)

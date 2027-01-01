@@ -8874,9 +8874,17 @@ func answerQuestion(_ message: [String: Any]) throws -> [String: Any] {
     guard CGSessionCopyCurrentDictionary().map({ (($0 as? [String: Any])?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false }) == false else { return ["end": "locked"] }
     let id = CGWindowID(whole(message["window"]) ?? 0), name = text(message["button"]) ?? ""
     func now() -> SystemQuestion? { systemQuestionRecords().first { cgWindowID($0) == id }.map(readQuestion) }
-    guard let question = now() else { return ["end": "gone"] }
-    guard sameQuestion(question, message), let button = question.presses.first(where: { $0.title == name })?.element, let frame = axFrame(button) else { return ["end": "changed"] }
-    guard questionOnTop(id, at: CGPoint(x: frame.midX, y: frame.midY)) else { return ["end": "covered"] }
+    // (A question that only just came is still growing to its size, its buttons outside it: it is looked at again for a moment, all of it each time.)
+    let settled = Date().addingTimeInterval(1.5)
+    var pressed: AXUIElement?
+    while pressed == nil {
+        guard let question = now() else { return ["end": "gone"] }
+        guard sameQuestion(question, message), let button = question.presses.first(where: { $0.title == name })?.element, let frame = axFrame(button) else { return ["end": "changed"] }
+        if questionOnTop(id, at: CGPoint(x: frame.midX, y: frame.midY)) { pressed = button; break }
+        if Date() >= settled { return ["end": "covered"] }
+        pump(0.1)
+    }
+    guard let button = pressed else { return ["end": "covered"] }
     _ = AXUIElementSetMessagingTimeout(button, 3)
     _ = AXUIElementPerformAction(button, "AXPress" as CFString)
     let until = Date().addingTimeInterval(4)

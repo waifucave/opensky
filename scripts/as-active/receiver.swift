@@ -15,7 +15,7 @@ func say(_ what: [String: Any]) {
 
 var mode = "plain"
 var window: NSWindow?
-var panel: NSPanel?
+var side: NSPanel?
 
 final class Half: NSView {
     let name: String, strict: Bool
@@ -35,7 +35,7 @@ final class Half: NSView {
         say(at(event).merging(["got": "down", "took": open]) { $1 })
         guard open else { return }
         if mode == "forward" { NSApp.activate(ignoringOtherApps: true) }
-        if mode == "panel" { panel?.makeKeyAndOrderFront(nil) }
+        if mode == "panel" { side?.makeKeyAndOrderFront(nil) }
     }
     override func mouseDragged(with event: NSEvent) { if open { drags += 1 } }
     override func mouseUp(with event: NSEvent) {
@@ -55,9 +55,9 @@ made.contentView?.addSubview(Half("own", NSRect(x: 0, y: 0, width: 200, height: 
 made.contentView?.addSubview(Half("plain", NSRect(x: 200, y: 0, width: 200, height: 300), strict: false))
 window = made
 made.orderFront(nil)
-panel = Panel(contentRect: NSRect(x: 100, y: 100, width: 180, height: 80), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-panel?.title = "Panel"
-panel?.hidesOnDeactivate = false
+side = Panel(contentRect: NSRect(x: 100, y: 100, width: 180, height: 80), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+side?.title = "Panel"
+side?.hidesOnDeactivate = false
 
 NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .keyDown]) { event in
     say(["event": event.type == .keyDown ? "key" : event.type == .leftMouseDown ? "down" : event.type == .leftMouseUp ? "up" : "drag", "window": event.windowNumber])
@@ -76,7 +76,7 @@ Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { _ in
     case "show": made.deminiaturize(nil)
     default:
         mode = wanted
-        panel?.orderOut(nil)
+        side?.orderOut(nil)
     }
     say(["did": wanted])
 }

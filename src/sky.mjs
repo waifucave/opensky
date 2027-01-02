@@ -496,11 +496,16 @@ export class Sky {
     if (!Number.isInteger(count) || count < 1 || count > 10) {
       throw new SkyError("invalid_argument", "click_count must be an integer from 1 to 10");
     }
+    const asActive = this.#asActive(args);
+    if (asActive && (button !== "left" || count !== 1 || args.key)) {
+      throw new SkyError("invalid_argument", "asActive goes with one plain left click: no other button, no double click and no key. Nothing was pressed.");
+    }
     const node = args.element_index == null ? null : this.#node(app, args.element_index);
     const accessibilityOnly = node != null && (menuRole(node.role) || !this.#insideWindow(app, node));
+    if (asActive && accessibilityOnly) throw new SkyError("invalid_argument", "That element has no place in the window to press, which asActive needs. Nothing was pressed.");
     const point = accessibilityOnly ? { screenX: 0, screenY: 0, windowRef: app.windowRef } : this.#point(app, args, true);
     const target = this.#observation(app, point.windowRef, look,
-      ["click", point.x, point.y, args.element_index, button, count, args.key, args.duration]);
+      ["click", point.x, point.y, args.element_index, button, count, args.key, args.duration, ...(asActive ? ["as active"] : [])]);
     const seen = await this.#onElement(node, () => this.backend.click({
       app,
       windowRef: point.windowRef,
@@ -514,18 +519,20 @@ export class Sky {
       duration: durationSeconds(args.duration),
       look: target.look,
       quiet: target.quiet,
+      ...(asActive ? { asActive } : {}),
     }));
     if (Number.isInteger(args.element_index)) this.clickedFocus.set(app.id, args.element_index);
     this.#markAction(app.id);
-    if (look) return this.#answered(app, target.key, seen);
+    if (look || seen?.asActive) return this.#answered(app, target.key, seen);
   }
 
   async drag(args, { look = true } = {}) {
     const app = await this.#app(args?.app, true);
     await this.#guard("drag", args);
+    const asActive = this.#asActive(args);
     const from = this.#windowPoint(app, required(args.from_x, "from_x"), required(args.from_y, "from_y"));
     const to = this.#windowPoint(app, required(args.to_x, "to_x"), required(args.to_y, "to_y"));
-    const target = this.#observation(app, from.windowRef, look, ["drag", from.x, from.y, to.x, to.y]);
+    const target = this.#observation(app, from.windowRef, look, ["drag", from.x, from.y, to.x, to.y, ...(asActive ? ["as active"] : [])]);
     const seen = await this.unlessPerson(() => this.backend.drag({
       app,
       windowRef: from.windowRef,
@@ -535,9 +542,18 @@ export class Sky {
       toY: to.screenY,
       look: target.look,
       quiet: target.quiet,
+      ...(asActive ? { asActive } : {}),
     }));
     this.#markAction(app.id);
-    if (look) return this.#answered(app, target.key, seen);
+    if (look || seen?.asActive) return this.#answered(app, target.key, seen);
+  }
+
+  /** Whether this press goes out as to the active app: only where the caller says so, and never instead of another or after one. */
+  #asActive({ as_active: wanted }) {
+    if (wanted == null || wanted === false) return false;
+    if (wanted !== true) throw new SkyError("invalid_argument", "asActive is true or false. Nothing was pressed.");
+    if (this.backend.asActive !== true) throw new SkyError("as_active_unavailable", "asActive works on a Mac only. Nothing was pressed.");
+    return true;
   }
 
   #observation(app, ref, look, action) {
@@ -547,8 +563,18 @@ export class Sky {
     return { key, look: !known?.has(key), quiet: known?.get(key) };
   }
 
-  /** What came of an act: `changed` where that was seen, and `bare` where nothing the app lists took it, so that it went out as a mouse event alone. */
+  /** What came of an act: `changed` where that was seen, and `bare` where nothing the app lists took it, so that it went out as a mouse event alone. One as to
+   *  the active app says so in any case (`asActive`), and whether the person had to be given something back (`gaveBack`) or went there themselves (`wentThere`). */
   #answered(app, key, seen) {
+    if (seen?.asActive) {
+      const { asActive, changed, gaveBack, wentThere } = seen;
+      this.#seen(app, key, seen);
+      return { asActive, ...(changed === undefined ? {} : { changed }), ...(gaveBack === undefined ? {} : { gaveBack }), ...(wentThere ? { wentThere } : {}) };
+    }
+    return this.#seen(app, key, seen);
+  }
+
+  #seen(app, key, seen) {
     const bare = seen?.bare === true ? { bare: true } : {};
     if (seen?.changed === true || seen?.repainted) this.unanswered.delete(app.id);
     if (seen?.changed !== false) return bare.bare ? { ...bare, ...(seen.changed ? { changed: true } : {}) } : undefined;

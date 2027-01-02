@@ -11,10 +11,10 @@ const attached = new AsyncLocalStorage();
 export function pointerKind(cmd, input) {
   switch (cmd) {
     case "tree": case "screenshot": return "think";
-    case "click": return input.count > 1 ? "double" : "click";
+    case "click": case "click_as_active": return input.count > 1 ? "double" : "click";
     case "secondary": return "click";
     case "type_text": case "paste_text": case "set_value": case "select_text": case "press_key": case "scroll": return "rest";
-    case "drag": return "drag";
+    case "drag": case "drag_as_active": return "drag";
   }
 }
 

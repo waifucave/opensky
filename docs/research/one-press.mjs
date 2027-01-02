@@ -1,4 +1,4 @@
-// Manual only. First read "One press" in background-click.md. No socket retries.
+// Manual only. First read "One ordinary press" in background-click.md. No socket retries.
 import { setTimeout as pause } from "node:timers/promises";
 import { DriverClient } from "../../src/backends/driver-client.mjs";
 import { isOffLimits } from "../../src/app-rules.mjs";

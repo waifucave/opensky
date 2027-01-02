@@ -169,9 +169,9 @@ test("a press that nothing in the list took and that changed nothing names the w
   await drawn([STILL, {}], async ({ open, click, pressed }) => {
     assert.equal(await open(), "");
     const text = await click();
-    assert.match(text, /nothing in its window changed at that place, and the app lists nothing to press there\. It may take presses only from the real mouse\. Check first whether it arrived; before repeating it, attach the window in the foreground: `const win = await cua\.screen\.attach\("Canvas"\)`/);
+    assert.match(text, /nothing in its window changed at that place, and the app lists nothing to press there\. It may take presses only while it is the active app, or only from the real mouse\. Check first whether it arrived\. If not, give the click `\{ asActive: true \}`.* If that misses too, attach the window in the foreground: `const win = await cua\.screen\.attach\("Canvas"\)`/);
     assert.doesNotMatch(text, /failed|did not arrive|does not take/);
-    assert.match(await open(), /^An earlier press in the background changed nothing in Canvas, .*If it didn't arrive, begin in the foreground on its window/);
+    assert.match(await open(), /^An earlier press in the background changed nothing in Canvas, .*If it didn't arrive, press with `\{ asActive: true \}`, or begin in the foreground on its window/);
     assert.equal(await open("two"), "", "another session hears nothing of it");
     assert.deepEqual(pressed, ["background"]);
   });
@@ -184,7 +184,7 @@ test("an app that was seen to take a press in the background stays there", async
     assert.equal(await open(), "");
   });
   await drawn([STILL, SEEN], async ({ open, click }) => {
-    assert.match(await click(), /It may take presses only from the real mouse/);
+    assert.match(await click(), /It may take presses only while it is the active app, or only from the real mouse/);
     assert.equal(await click(40), "");
     assert.equal(await open(), "");
   });

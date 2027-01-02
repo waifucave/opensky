@@ -1,0 +1,55 @@
+name: As to the active app
+
+# A click and a drag that an app gets as if it were the active one, with the helper itself, while a person types in another window (scripts/as-active/run.mjs).
+on:
+  workflow_call:
+  push:
+    branches: ["lane/click-as-active"]
+  pull_request:
+    paths: ["drivers/macos/**", "scripts/as-active/**", ".github/workflows/as-active.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-26, xcode-27]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Qt 6.7.2
+        run: pip install --quiet PySide6-Essentials==6.7.2 pyobjc-framework-Cocoa
+      - name: The helper
+        run: node scripts/build-helper.mjs
+      - name: Helper self-test
+        run: |
+          HELPER="build/OpenSky Helper.app/Contents/MacOS/opensky-helper"
+          OPENSKY_SELF_TEST=1 "$HELPER" > "$RUNNER_TEMP/self.txt" || { grep FAIL "$RUNNER_TEMP/self.txt"; exit 1; }
+          tail -3 "$RUNNER_TEMP/self.txt"
+      - name: Press it each way
+        env:
+          OPENSKY_TRACE_FILE: ${{ runner.temp }}/trace.txt
+        run: node scripts/as-active/run.mjs "$RUNNER_TEMP/as-active" --python "$(which python)"
+      - name: What the guard did
+        if: always()
+        run: |
+          grep -E "keepBehind|keepPersonsPlace|the person is there" "$RUNNER_TEMP/trace.txt" | tail -40
+          grep "req cmd=click_as_active" "$RUNNER_TEMP/trace.txt" | sed -n '20,24p;300,304p'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: as-active-${{ matrix.image }}
+          path: |
+            ${{ runner.temp }}/as-active/*.jsonl
+            ${{ runner.temp }}/trace.txt

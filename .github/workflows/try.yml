@@ -1,14 +1,14 @@
 name: Try
 on:
   push:
-    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/cx-opensky", "lane/request-is-yes", "lane/screen-one-window", "lane/crash-alerts", "lane/prompt-beside", "lane/quicker-eyes", "lane/question-card"]
+    branches: ["lane/astra-speed", "lane/a-runtime-per-session", "lane/step-one-mends", "lane/step-one-whole", "lane/step-two", "lane/while-locked", "lane/pill-and-locked", "lane/windows-first-start", "lane/plain-answers", "lane/cx-sky", "lane/cx-sky-fast", "lane/cx-opensky", "lane/request-is-yes", "lane/screen-one-window", "lane/crash-alerts", "lane/prompt-beside", "lane/quicker-eyes", "lane/question-card", "lane/click-as-active"]
 
 permissions:
   contents: read
 
 jobs:
   locked:
-    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/cx-opensky' || github.ref_name == 'lane/screen-one-window' || github.ref_name == 'lane/crash-alerts' || github.ref_name == 'lane/quicker-eyes'
+    if: github.ref_name == 'lane/while-locked' || github.ref_name == 'lane/pill-and-locked' || github.ref_name == 'lane/windows-first-start' || github.ref_name == 'lane/plain-answers' || github.ref_name == 'lane/cx-sky' || github.ref_name == 'lane/cx-sky-fast' || github.ref_name == 'lane/cx-opensky' || github.ref_name == 'lane/screen-one-window' || github.ref_name == 'lane/crash-alerts' || github.ref_name == 'lane/quicker-eyes' || github.ref_name == 'lane/click-as-active'
     name: Locked apps on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12

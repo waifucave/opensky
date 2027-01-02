@@ -34,18 +34,41 @@ const ASIDE_WAIT_MS = 3_000;
 const ELICIT_UNAVAILABLE = "nodeRepl.createElicitation is unavailable because the MCP client does not support form elicitation";
 
 /** What the agent reads after a click or a drag that went to the app as mouse events and changed nothing in its window. `bare`: the app lists nothing to press
- *  there either, and no such click of this session was seen to change anything in it. Then the other way is the one to take, once the first is known to have missed. */
-export function unansweredAct(what, screen, bare = null) {
+ *  there either, and no such click of this session was seen to change anything in it. Then another way is the one to take, once the first is known to have missed:
+ *  the same press as to the active app, where the system has that (`active`), and then the real mouse. */
+export function unansweredAct(what, screen, bare = null, active = false) {
   if (bare && screen) {
-    return `The ${what} was sent in the background. Within a second, nothing in its window changed at that place, and the app lists nothing to press there. It may take presses only from the real mouse. Check first whether it arrived; before repeating it, attach the window in the foreground: \`const win = await cua.screen.attach(${JSON.stringify(bare)})\`, which uses the person's own mouse and has its own card.`;
+    const said = `The ${what} was sent in the background. Within a second, nothing in its window changed at that place, and the app lists nothing to press there.`;
+    const attach = `attach the window in the foreground: \`const win = await cua.screen.attach(${JSON.stringify(bare)})\`, which uses the person's own mouse and has its own card.`;
+    if (active) return `${said} It may take presses only while it is the active app, or only from the real mouse. Check first whether it arrived. If not, give the ${what} \`{ asActive: true }\`: it goes out as to the active app, with the window still behind. If that misses too, ${attach}`;
+    return `${said} It may take presses only from the real mouse. Check first whether it arrived; before repeating it, ${attach}`;
   }
   return `The ${what} was sent. Within a second, nothing in its window changed enough to confirm the result. Check before repeating it.`
     + (screen ? " If the app needs foreground input, `cua.screen.attach(name)` works in its window with the person's own mouse and its own card." : "");
 }
 
 /** When an app is opened again in which a press in the background changed nothing. */
-export function missedBefore(name) {
-  return `An earlier press in the background changed nothing in ${name}, which lists nothing to press there. If it didn't arrive, begin in the foreground on its window: \`const win = await cua.screen.attach(${JSON.stringify(name)})\`, with the person's own mouse and its own card.`;
+export function missedBefore(name, active = false) {
+  return `An earlier press in the background changed nothing in ${name}, which lists nothing to press there. If it didn't arrive, ${active ? "press with `{ asActive: true }`, or " : ""}begin in the foreground on its window: \`const win = await cua.screen.attach(${JSON.stringify(name)})\`, with the person's own mouse and its own card.`;
+}
+
+/** What the agent reads after a press that went out as to the active app. That it was sent is all the system tells; what the window showed is said beside it. */
+export function asActiveAnswer(what, name, { asActive, changed, gaveBack, wentThere }, screen) {
+  if (asActive === "stopped") return "";
+  const said = asActive === "front" ? [`${name} was in front already, so this was an ordinary ${what}.`] : [`The ${what} was sent as to the active app, with the window of ${name} still behind.`];
+  if (changed === true) said.push("The window changed there.");
+  else if (changed === false) {
+    said.push("Within a second, nothing in the window changed there. That doesn't tell whether it arrived: check before repeating it.");
+    if (screen) said.push(`If it missed, the app may take presses only from the real mouse: \`cua.screen.attach(${JSON.stringify(name)})\`, with the person's own mouse and its own card.`);
+  } else said.push("Whether it arrived can't be told from here: look.");
+  if (wentThere) said.push(`${name} is in front now: the person seems to have gone there themselves.`);
+  return [...said, ...gaveBackWords(name, gaveBack)].join(" ");
+}
+
+function gaveBackWords(name, gaveBack) {
+  if (gaveBack === true) return [`${name} came forward or took the keyboard by itself, and the person was given their window back at once. What they typed in between can have gone to ${name}.`];
+  if (gaveBack === false) return [`${name} came forward or took the keyboard by itself, and the person's window could not be given back. Tell them, and don't press ${name} this way again.`];
+  return [];
 }
 
 const SCREEN_INSTEAD = " `cua.screen.attach(name)` is the other way: it works in the app's window with the person's own mouse and has its own card.";
@@ -600,14 +623,16 @@ export function createDispatch(sky, hooks = {}) {
   function openingNote(query) {
     const app = met.get(String(query));
     if (!app || hooks.host === HOST_CODEX || desktopOperation()?.locked) return [];
-    const text = pressed.get(pressKey(app)) === false && byHand() ? missedBefore(app.displayName) : null;
+    const text = pressed.get(pressKey(app)) === false && byHand() ? missedBefore(app.displayName, sky.backend.asActive === true) : null;
     return text ? [{ type: "text", text: `${text}\n` }] : [];
   }
 
   function answeredAct(what, seen, query) {
-    if (hooks.host === HOST_CODEX) return { value: null };
     const app = met.get(String(query));
-    const says = (text) => ({ value: null, emits: [{ type: "text", text }] });
+    const says = (text) => (text ? { value: null, emits: [{ type: "text", text }] } : { value: null });
+    // That the person had to be given something back is said to every host.
+    if (hooks.host === HOST_CODEX) return says(gaveBackWords(app?.displayName ?? String(query), seen?.gaveBack).join(" "));
+    if (seen?.asActive) return says(asActiveAnswer(what, app?.displayName ?? String(query), seen, byHand()));
     if (app && seen?.bare) {
       // One that was seen to take such a press is never said to take none.
       const key = pressKey(app), took = pressed.get(key) === true || seen.changed === true;
@@ -615,7 +640,7 @@ export function createDispatch(sky, hooks = {}) {
       if (pressed.size > 200) pressed.delete(pressed.keys().next().value);
     }
     const bare = app && seen?.bare && pressed.get(pressKey(app)) === false && byHand() ? app.displayName : null;
-    return seen?.changed === false ? says(unansweredAct(what, accessNow() != null, bare)) : { value: null };
+    return seen?.changed === false ? says(unansweredAct(what, accessNow() != null, bare, sky.backend.asActive === true)) : { value: null };
   }
 
   // The app made something else of the text: said once, with what the field holds, so that nobody types it again.

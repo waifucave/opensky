@@ -60,6 +60,7 @@ test("the answer says how it went out and what the window showed, and never that
   assert.doesNotMatch(answer({ asActive: "behind", changed: false }, false), /cua\.screen/);
   assert.match(answer({ asActive: "behind" }), /Whether it arrived can't be told from here: look\.$/);
   assert.match(answer({ asActive: "front", changed: true }), /^Notes was in front already, so this was an ordinary click\./);
+  assert.match(answer({ asActive: "behind", wentThere: true }), /Notes is in front now: the person seems to have gone there themselves\.$/);
   assert.equal(answer({ asActive: "stopped" }), "");
 });
 
@@ -73,6 +74,15 @@ test("what the person had to be given back is said, to every host, and also wher
     }, { host });
   }
   await using({ asActive: "behind", changed: true }, async ({ click }) => assert.doesNotMatch(said(await click({ as_active: true })), /back/));
+});
+
+test("what the window showed gets to the agent", async () => {
+  for (const [seen, words] of [[{ changed: true }, /The window changed there\.$/], [{ changed: false }, /nothing in the window changed there/], [{ repainted: true }, /can't be told from here: look\.$/]]) {
+    await using({ asActive: "behind", ...seen }, async ({ click, drag }) => {
+      assert.match(said(await click({ as_active: true })), words);
+      assert.match(said(await drag({ as_active: true })), words);
+    });
+  }
 });
 
 test("another button, a double click, a key and a wrong value are refused with nothing sent", async () => {

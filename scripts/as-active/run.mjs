@@ -301,7 +301,7 @@ await part("the person goes to the app meanwhile", async () => {
   await tell(receiver, "state");
   const now = latest(), last = lines(receiver.log).at(-1);
   notes.push(["The person goes to the app meanwhile", { reply, order: arrived(from).map((one) => one.became ?? one.got).filter(Boolean), front: now.front === ready.pid, active: last.active, key: last.key }]);
-  expect(now.front === ready.pid && last.active && last.key && reply.gaveBack === undefined, `the person went there: ${JSON.stringify({ now, last, reply })}`);
+  expect(now.front === ready.pid && last.active && last.key && reply.gaveBack === undefined && reply.wentThere === true, `the person went there: ${JSON.stringify({ now, last, reply })}`);
 });
 
 const names = Object.keys(table[0] ?? {});

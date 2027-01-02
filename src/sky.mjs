@@ -564,11 +564,12 @@ export class Sky {
   }
 
   /** What came of an act: `changed` where that was seen, and `bare` where nothing the app lists took it, so that it went out as a mouse event alone. One as to
-   *  the active app says so in any case (`asActive`), and whether the person had to be given something back (`gaveBack`). */
+   *  the active app says so in any case (`asActive`), and whether the person had to be given something back (`gaveBack`) or went there themselves (`wentThere`). */
   #answered(app, key, seen) {
     if (seen?.asActive) {
-      const { asActive, gaveBack } = seen;
-      return { ...this.#seen(app, key, { ...seen, bare: false }), asActive, ...(gaveBack === undefined ? {} : { gaveBack }) };
+      const { asActive, changed, gaveBack, wentThere } = seen;
+      this.#seen(app, key, seen);
+      return { asActive, ...(changed === undefined ? {} : { changed }), ...(gaveBack === undefined ? {} : { gaveBack }), ...(wentThere ? { wentThere } : {}) };
     }
     return this.#seen(app, key, seen);
   }

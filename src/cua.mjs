@@ -53,7 +53,7 @@ export function missedBefore(name, active = false) {
 }
 
 /** What the agent reads after a press that went out as to the active app. That it was sent is all the system tells; what the window showed is said beside it. */
-export function asActiveAnswer(what, name, { asActive, changed, gaveBack }, screen) {
+export function asActiveAnswer(what, name, { asActive, changed, gaveBack, wentThere }, screen) {
   if (asActive === "stopped") return "";
   const said = asActive === "front" ? [`${name} was in front already, so this was an ordinary ${what}.`] : [`The ${what} was sent as to the active app, with the window of ${name} still behind.`];
   if (changed === true) said.push("The window changed there.");
@@ -61,6 +61,7 @@ export function asActiveAnswer(what, name, { asActive, changed, gaveBack }, scre
     said.push("Within a second, nothing in the window changed there. That doesn't tell whether it arrived: check before repeating it.");
     if (screen) said.push(`If it missed, the app may take presses only from the real mouse: \`cua.screen.attach(${JSON.stringify(name)})\`, with the person's own mouse and its own card.`);
   } else said.push("Whether it arrived can't be told from here: look.");
+  if (wentThere) said.push(`${name} is in front now: the person seems to have gone there themselves.`);
   return [...said, ...gaveBackWords(name, gaveBack)].join(" ");
 }
 

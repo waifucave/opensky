@@ -2631,9 +2631,12 @@ func pressAsActive(_ app: NSRunningApplication, _ address: WindowAddress, _ pres
         _ = notice(true)
         if let window = focusedWindow(elementApp(app)) { _ = AXUIElementPerformAction(window, "AXRaise" as CFString) }
     }
+    if case .failure(let error as DriverError) = done, let back {
+        throw DriverError(code: error.code, message: error.message + (back ? " The person was given their window back." : " The person's window could not be given back."), typing: error.typing)
+    }
     try done.get()
     var said: [String: Any] = ["asActive": pressed ? "behind" : "stopped"]
-    if let back { said["gaveBack"] = back }
+    if let back { said["gaveBack"] = back } else if appIsFrontmost(app) { said["wentThere"] = true }
     return said
 }
 

@@ -2,6 +2,51 @@
 
 **No.** A self-drawn Qt window can take a click while completely covered and the pointer stays elsewhere. Even when the process receives the event, a view may ignore it or its window may move above the person's work. For BlueStacks Air on macOS 27, a dependable Mac-side substitute for the real mouse has **not** been established.
 
+## In the product since 2027-01-02
+
+The caller can have one click or drag go out by route F: `{ asActive: true }` ([README](../../README.md#as-to-the-active-app)). It is off by default, never a fallback and never a second press, so the production decision below still holds for every press that doesn't ask for it. Measured with the helper itself, by [scripts/as-active/run.mjs](../../scripts/as-active/run.mjs):
+
+[Run on 0d46c24](https://github.com/waifucave/opensky/actions/runs/53309363328). A window that draws itself lay behind a person's window, beside it and wholly covered. Its left half takes a press only while its app is active and its window has the keys. A letter was typed into the person's window every 40 ms all the while, in the middle of the presses too. For each system 400 clicks, 100 drags and 20 clicks held for 0.4 s went out as to the active app, and 80 clicks and 20 drags the ordinary way.
+
+| | macOS 26.7.3, ordinary | macOS 26.7.3, as to the active app | macOS 27.0.1, ordinary | macOS 27.0.1, as to the active app |
+|---|---|---|---|---|
+| Arrived | 100 of 100 | 520 of 520 | 100 of 100 | 520 of 520 |
+| Taken by the left half | 0 of 50 | 260 of 260 | 0 of 50 | 260 of 260 |
+| Taken by the right half, a plain view that accepts no first press | 0 of 50 | 0 of 260 | 0 of 50 | 0 of 260 |
+| Told that it is active, pressed, let go, told that it is over, in this order | | 520 of 520 | | 520 of 520 |
+| The person's window lost the front or the keys, the pointer moved | 0 | 0 | 0 | 0 |
+| Letters that reached the person's window, and the app | 286 of 286, 0 | 2,862 of 2,862, 0 | 237 of 237, 0 | 2,891 of 2,891, 0 |
+| The app's window came above the person's | 99 | 0 | 0 | 0 |
+| A click: told active for, and the whole act, middle | | 137 to 149 ms, 336 to 358 ms | | 137 to 150 ms, 342 to 353 ms |
+
+The runners are slow at short waits: the ones asked for add up to 45 ms while it is told active and 160 ms in all. In a Qt window an item that draws itself and a native child view took 30 of 30 each on both systems. The guard: an app that comes to the front when it is pressed had it for up to 111 ms in ten presses on each system, and one that takes the keyboard with a panel for up to 89 ms. All forty were given back, and all forty were told. 0 and 6 letters of the typing went to the app in these. A press that failed its check after the first notice (five on each system), and Stop in a held click and in a drag, all ended with the second notice. A minimized window got nothing.
+
+- **The order matters.** With the second notice sent straight after the release 7 of 260 presses on macOS 27 didn't come in order in [the first run](https://github.com/waifucave/opensky/actions/runs/53303949074): told, pressed, let go, told that it is over. With 20 ms in between all 4,160 of four later runs did, on both systems.
+- **A plain view of macOS is no receiver for it.** One that doesn't accept the first press decides before its window gets the keys, and took none. A view that looks for itself, in AppKit or Qt, finds its app active and its window with the keys.
+- **Scrolling isn't offered.** It was not measured, and a wheel reaches a window without its app being active.
+- **The person goes to the app in the middle of it.** Told that it is no longer active then, it stayed in front without the keys. It isn't told so any more where the person went there.
+- **What it costs the person** in an app that comes forward or takes the keyboard with a panel when it is pressed: with a letter every 40 ms, one letter in some of the presses went to that app before the person had their window back. Keeping those would take reading the person's keys, which OpenSky doesn't do.
+
+### One press on the real app, with the normal tool
+
+Prepared, not run. It takes the owner's yes, and is for an app that draws its own window, such as BlueStacks, with its window open (not minimized, not hidden) behind an ordinary app that is in front. On the app's screen there has to be a place where a press does one harmless thing that is seen at once and stays, such as a button that opens a menu. The agent gets this text:
+
+> In the app BlueStacks, make exactly one press, as follows, and nothing else there. The app has to stay behind the window I am working in.
+> 1. Run `const app = await cua.getApp("BlueStacks"); await app.getScreenshot();` and find the button [the button] in the picture. If it isn't there, or a question, a password or a payment shows, stop and say so.
+> 2. Run this once, with the button's place for X and Y: `await app.click([X, Y], { asActive: true }); await new Promise((done) => setTimeout(done, 1500)); await app.getScreenshot();`
+> 3. Press nothing again, whatever the picture shows. Don't attach the window, and use no other way. Tell me the words that came back for the press, word for word, and whether the button did what it does.
+
+| The words | The picture after it | What it means |
+|---|---|---|
+| "sent as to the active app", with any words after it | the button did it | This app takes presses this way. |
+| "sent as to the active app" | as before | This app didn't take it this way in this state. The real mouse (`cua.screen.attach`) is what is left. |
+| "was in front already" | any | No trial: another app has to be in front. |
+| "came forward or took the keyboard by itself" | any | As above for the press. Besides, this app disturbs the person when it is pressed. |
+| "is in front now" | any | The person clicked it meanwhile: no trial. |
+| "Nothing was pressed", "The window changed", "typing" | as before | No press was made. The words say why. |
+
+One press settles whether this version took that press in that state. It is no measure of how often.
+
 ## Decision by receiver
 
 | Receiver | Judgment | Reason |
@@ -17,7 +62,7 @@
 
 **What most likely differs in Air.** Given the reported failure and the success of ordinary Qt event coordinates, investigate the emulator's native-to-guest handoff first. An active/key check or a separate read of the cursor or button state would explain the symptom. A different native child, viewport mapping, graphics/input backend or guest policy could also explain it. Neither Qt's version nor lack of AX buttons identifies which. No BlueStacks binaries were inspected.
 
-**Production decision.** No fallback added. The existing transport already reaches the unminimized fixture. There is no pre-press signal identifying an app that rejects it but accepts another safe route. An activation notice is not harmless by contract. A silent result cannot distinguish a dropped press from a successful press with no immediate visible effect. A second post could act twice. Any future exception needs receiver evidence for a specific app, version and state, one route chosen before down, symbol checks before use, matched release, and the same person, Stop, permission, password and window checks.
+**Production decision (for a press that doesn't ask for anything else).** No fallback added. The existing transport already reaches the unminimized fixture. There is no pre-press signal identifying an app that rejects it but accepts another safe route. An activation notice is not harmless by contract. A silent result cannot distinguish a dropped press from a successful press with no immediate visible effect. A second post could act twice. Any future exception needs receiver evidence for a specific app, version and state, one route chosen before down, symbol checks before use, matched release, and the same person, Stop, permission, password and window checks.
 
 ## Runner results
 
@@ -147,7 +192,7 @@ The Android guest must be awake with the intended app foremost **inside Android*
 - [Android's ADB guide](https://developer.android.com/tools/adb) distinguishes the host server (normally 5037) from guest endpoints. A local listener can be reached by other local software with socket access, including other accounts where permitted. An authorized host server may accept other local clients. Non-loopback binding or forwarding may expose the endpoint to reachable peers. Connecting to localhost alone does not prove the listener is loopback-only. ADB grants powerful shell, install and data operations. Never expose it to a network, assume authentication, or automate consent. Disable it in the emulator when done. Disconnecting a client alone need not close the listener.
 - The Android SDK emulator uses paired console/ADB ports and emulator serials. Another vendor may use a different bridge. A physical phone has its own display and debugging consent, typically unlocked USB authorization or Android 11+ wireless pairing. [AOSP's wireless design](https://android.googlesource.com/platform/packages/modules/adb/+/HEAD/docs/dev/adb_wifi.md) distinguishes paired TLS from legacy unencrypted TCP. No device, port or setting was queried here.
 
-## One press on the real app, only after the owner's yes
+## One ordinary press on the real app, only after the owner's yes
 
 Use [one-press.mjs](one-press.mjs) with an already authorized, matching OpenSky Helper app executable. No run on the owner's Mac was performed. Have the owner pause other bots and put an inert touch counter or disposable drawing pad in the Android foreground, with BlueStacks behind an ordinary Mac app. Verify one empty target area where **any** tap is harmless, no modal, fields, security or permission UI. Use the exact running bundle ID, process ID, window number and full frame size from the current window record. X and Y are points from the upper left of that **whole window**, including chrome. Do not use Android coordinates here. Without a verified safe pad, stop.
 

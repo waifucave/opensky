@@ -19,15 +19,17 @@ var side: NSPanel?
 
 final class Half: NSView {
     let name: String, strict: Bool
-    var count = 0, drags = 0, open = false
+    var count = 0, drags = 0, open = false, mark = NSPoint(x: -50, y: -50)
     init(_ name: String, _ frame: NSRect, strict: Bool) { (self.name, self.strict) = (name, strict); super.init(frame: frame) }
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { strict }
     override func draw(_ dirty: NSRect) {
-        (count % 2 == 0 ? NSColor.systemTeal : NSColor.systemOrange).set()
+        NSColor.darkGray.set()
         bounds.fill()
-        say(["drew": name, "count": count])
+        // A mark where it was pressed last, in one of two places within it, so that every press that is taken is seen.
+        NSColor.white.set()
+        NSRect(x: mark.x - (count % 2 == 0 ? 10 : 0), y: mark.y - 10, width: 10, height: 20).fill()
     }
     func at(_ event: NSEvent) -> [String: Any] { let p = convert(event.locationInWindow, from: nil); return ["half": name, "x": Int(p.x.rounded()), "y": Int(p.y.rounded())] }
     override func mouseDown(with event: NSEvent) {
@@ -41,7 +43,7 @@ final class Half: NSView {
     override func mouseDragged(with event: NSEvent) { if open { drags += 1 } }
     override func mouseUp(with event: NSEvent) {
         say(at(event).merging(["got": "up", "took": open, "drags": drags]) { $1 })
-        if open { count += 1; needsDisplay = true }
+        if open { count += 1; mark = convert(event.locationInWindow, from: nil); needsDisplay = true }
         open = false
     }
 }

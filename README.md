@@ -188,6 +188,24 @@ On a Mac a covered window is pictured where it is. A picture says so when it may
 
 What is sent from behind is not confirmed by the app: when nothing in its window changed within a second, the agent is told. On a Mac, where the app also lists nothing to press at that place, the answer names `{ asActive: true }` (below) and then `cua.screen.attach` as the ways to take once the press is known to have missed, and the session hears it again when it opens that app; not once a press of that kind was seen to change something there. A picture that moves by itself, as a game's, tells nothing, so then nothing is said, and no press is ever repeated by OpenSky. (BlueStacks takes presses from behind too: a bot that played in it for a day had its clicks answered with the pointer elsewhere, its window being the one in front.) Which windows take a mouse event or message with the pointer elsewhere was measured with `scripts/without-pointer/measure.mjs`: on Linux Mousepad, Thunar and Chrome took none, and an Electron app came to the front and stayed there.
 
+### As to the active app
+
+Some apps that draw their own window take a press only while they are the active app. On a Mac the caller can have one click or drag go out as if it were:
+
+```js
+await app.click([320, 240], { asActive: true })
+await app.drag([320, 400], [320, 160], { asActive: true })   // in sky: as_active
+```
+
+Just before the press the app gets the notice macOS gives it when the person switches to it, and just after it the one for switching away. Nobody else gets either. The window stays behind, the pointer stays where it is, and the person's keys go on to the window they are in. It is off unless the caller asks, goes out once, and is never tried by OpenSky instead of an ordinary press or after one: from outside, a press that did nothing looks like one that was missed.
+
+- It goes with one plain left click, held or not (`durationMs`), and with a drag. Another button, a double click and a key are refused. Scrolling has no such option: a wheel reaches a window without its app being active, and a drag scrolls where a finger would. An app that is in front already gets an ordinary press, and the answer says so.
+- Everything an ordinary press is checked for is checked before the app is told and again right before the press: the window and its sheet, a minimized window, the pause in the person's typing, Stop. Access, password windows and the system's questions are as for any press. If a check fails in between, nothing is pressed, and the app is told that it is no longer active all the same.
+- An app can come to the front because it was pressed, or take the keyboard with a panel. The person gets their window back at once, and the answer says so: what they typed in those moments can have gone to the app. OpenSky never reads or repeats what they type. Where the person went to the app themselves, it stays with them. An app that comes forward later than the answer, within a second, is put back too, without a word of it.
+- What it can't promise: that the app takes the press. An app that goes by the real pointer, by the hardware, or by being really in front sees through it, and so does a plain view of macOS that leaves alone the click which brings its window up. The function that carries the notice is a private one of macOS. Where it is missing, nothing is pressed and the answer says why.
+
+`scripts/as-active/run.mjs` measures it with the helper itself on GitHub's Macs, beside the ordinary press (workflow As to the active app). [docs/research/background-click.md](docs/research/background-click.md) has where it comes from and the numbers.
+
 Run on macOS: TextEdit, Calculator, Finder, Preview, Chrome, Safari, Visual Studio Code, and a small program without a bundle id.
 
 On Linux Chrome is started the ordinary way there, with no flag for accessibility: the driver's first look makes it show its page.

@@ -43,7 +43,9 @@ jobs:
         run: node scripts/as-active/run.mjs "$RUNNER_TEMP/as-active" --python "$(which python)"
       - name: What the guard did
         if: always()
-        run: grep -E "keepBehind|keepPersonsPlace" "$RUNNER_TEMP/trace.txt" | tail -40
+        run: |
+          grep -E "keepBehind|keepPersonsPlace|the person is there" "$RUNNER_TEMP/trace.txt" | tail -40
+          grep "req cmd=click_as_active" "$RUNNER_TEMP/trace.txt" | sed -n '20,24p;300,304p'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

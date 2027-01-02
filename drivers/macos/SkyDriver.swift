@@ -2598,27 +2598,39 @@ func keepPersonsPlace(_ app: NSRunningApplication, _ keysBefore: pid_t?, tookKey
 func pressAsActive(_ app: NSRunningApplication, _ address: WindowAddress, _ press: () -> Void) throws -> [String: Any] {
     let notice = try activeNotice(address, postRecord)
     let keys = keyboardPid()
-    var pressed = false, tookKeys = false
+    var pressed = false, tookKeys = false, wasThere = false
+    func personIsThere() -> Bool { appIsFrontmost(app) && (actBehind?.personThere == true || personSwitched()) }
     let done = Result {
-        try asIfActive(notice: notice, check: {
+        try asIfActive(notice: {
+            // The person went to it meanwhile: it is the active app in truth now, and stays told so.
+            if !$0 && personIsThere() { wasThere = true; trace("activeNotice", "pid=\(address.pid) the person is there"); return true }
+            return notice($0)
+        }, check: {
             try beforeMouseDown(address)
             guard appIsFrontmost(app) else { return }
             if actBehind?.personThere == true || personSwitched() { try fail("person_active", "The person is using this app") }
             keepBehind(app)
             try fail("came_forward", "\(app.localizedName ?? "The app") came to the front by itself. Nothing was pressed.")
         }, stopped: { stoppedActs.now }, wait: {
-            pump($0)
-            // (A panel of an app gives the keyboard back by itself when the app is told that it is no longer active. That it had it is seen here.)
-            if pressed && !tookKeys && keys != address.pid { tookKeys = keyboardPid() == address.pid }
+            // A panel of an app gives the keyboard back by itself when the app is told that it is no longer active. That it had it is seen here, within
+            // the time that is waited anyway.
+            guard pressed, $0 == activePressed, keys != address.pid else { return pump($0) }
+            let end = ProcessInfo.processInfo.systemUptime + $0
+            pump($0 / 2)
+            tookKeys = keyboardPid() == address.pid
+            pump(end - ProcessInfo.processInfo.systemUptime)
         }, press: {
             pressed = true
             press()
         })
-        trace("asActive", "keysBefore=\(keys ?? -1) keysNow=\(keyboardPid() ?? -1) front=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) tookKeys=\(tookKeys)")
     }
+    let wentMeanwhile = !wasThere && appIsFrontmost(app)
     let back = keepPersonsPlace(app, keys, tookKeys: tookKeys, watch: pressed ? placeWatch : 0)
-    // The person went to it meanwhile: it is the active app now, and has just been told that it isn't.
-    if back == nil && appIsFrontmost(app) { _ = notice(true) }
+    // They went there in the very moment of the last notice: it is told again that it is active, and its window gets the keys.
+    if back == nil && wentMeanwhile && appIsFrontmost(app) {
+        _ = notice(true)
+        if let window = focusedWindow(elementApp(app)) { _ = AXUIElementPerformAction(window, "AXRaise" as CFString) }
+    }
     try done.get()
     var said: [String: Any] = ["asActive": pressed ? "behind" : "stopped"]
     if let back { said["gaveBack"] = back }

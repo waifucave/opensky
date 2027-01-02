@@ -146,13 +146,11 @@ await part("what the agent is told", async () => {
   const words = {};
   words.ordinary = said(await act("click", inWindow(0)));
   const from = mark();
-  const drawn = lines(receiver.log).filter((one) => one.drew).length;
   words.asActive = said(await act("click", { ...inWindow(2), as_active: true }));
   await pause(50);
   expect(arrived(from).some((one) => one.got === "down" && one.took), "the agent's press was not taken");
   words.drag = said(await act("drag", { from_x: 30, from_y: 60, to_x: 60, to_y: 90, as_active: true }));
   notes.push(["What the agent is told", words]);
-  console.log("DREW", drawn, lines(receiver.log).filter((one) => one.drew).slice(drawn));
   expect(/sent as to the active app, with the window of receiver still behind/i.test(words.asActive), `the words of the press: ${words.asActive}`);
   if (grants.screenRecording) expect(/The window changed there/.test(words.asActive) && /nothing in its window changed/.test(words.ordinary), `what it saw: ${JSON.stringify(words)}`);
 });

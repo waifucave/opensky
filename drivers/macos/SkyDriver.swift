@@ -2538,8 +2538,8 @@ func activeNotice(_ address: WindowAddress, _ post: PostRecordFn?) throws -> (Bo
     }
 }
 
-/// How long the app has to take the notice before the press, and the press before the other notice. The times that were measured.
-let activeBefore = 0.025, activeAfter = 0.015
+/// How long the app has to take the notice before the press, the press before the other notice, which can overtake the release otherwise, and that one.
+let activeBefore = 0.025, activePressed = 0.02, activeAfter = 0.015
 
 /// The order of such an act. Whatever comes after the first notice, the second one follows it: also when the press is refused or stopped.
 func asIfActive(notice: (Bool) -> Bool, check: () throws -> Void, stopped: () -> Bool, wait: (Double) -> Void, press: () -> Void) throws {
@@ -2554,6 +2554,7 @@ func asIfActive(notice: (Bool) -> Bool, check: () throws -> Void, stopped: () ->
     try check()
     if stopped() { return }
     press()
+    wait(activePressed)
 }
 
 /// The app that has the keyboard, as accessibility tells it. A panel can have it while its app stays behind.
@@ -2567,11 +2568,11 @@ let placeWatch = 0.1
 
 /// An app can come to the front, or take the keyboard with a panel, because it was pressed. The person gets back what they had. nil when nothing was lost, or the
 /// person went there; else whether they have it again.
-func keepPersonsPlace(_ app: NSRunningApplication, _ keysBefore: pid_t?, watch: Double) -> Bool? {
+func keepPersonsPlace(_ app: NSRunningApplication, _ keysBefore: pid_t?, tookKeys: Bool, watch: Double) -> Bool? {
     guard let act = actBehind, act.pid == app.processIdentifier, !act.front.isTerminated, !act.personThere else { return nil }
     func taken() -> Bool { appIsFrontmost(app) || (keysBefore != act.pid && keyboardPid() == act.pid) }
     let end = ProcessInfo.processInfo.systemUptime + watch
-    while actBehind?.gaveBack != true && !taken() {
+    while actBehind?.gaveBack != true && !tookKeys && !taken() {
         if ProcessInfo.processInfo.systemUptime >= end { return nil }
         pump(0.01)
     }
@@ -2588,7 +2589,7 @@ func keepPersonsPlace(_ app: NSRunningApplication, _ keysBefore: pid_t?, watch: 
         tries += 1
         pump($0)
     })
-    trace("keepPersonsPlace", "pid=\(act.pid) back=\(back) tries=\(tries)")
+    trace("keepPersonsPlace", "pid=\(act.pid) tookKeys=\(tookKeys) back=\(back) tries=\(tries)")
     return back
 }
 
@@ -2597,7 +2598,7 @@ func keepPersonsPlace(_ app: NSRunningApplication, _ keysBefore: pid_t?, watch: 
 func pressAsActive(_ app: NSRunningApplication, _ address: WindowAddress, _ press: () -> Void) throws -> [String: Any] {
     let notice = try activeNotice(address, postRecord)
     let keys = keyboardPid()
-    var pressed = false
+    var pressed = false, tookKeys = false
     let done = Result {
         try asIfActive(notice: notice, check: {
             try beforeMouseDown(address)
@@ -2605,12 +2606,17 @@ func pressAsActive(_ app: NSRunningApplication, _ address: WindowAddress, _ pres
             if actBehind?.personThere == true || personSwitched() { try fail("person_active", "The person is using this app") }
             keepBehind(app)
             try fail("came_forward", "\(app.localizedName ?? "The app") came to the front by itself. Nothing was pressed.")
-        }, stopped: { stoppedActs.now }, wait: pump, press: {
+        }, stopped: { stoppedActs.now }, wait: {
+            pump($0)
+            // (A panel of an app gives the keyboard back by itself when the app is told that it is no longer active. That it had it is seen here.)
+            if pressed && !tookKeys && keys != address.pid { tookKeys = keyboardPid() == address.pid }
+        }, press: {
             pressed = true
             press()
         })
+        trace("asActive", "keysBefore=\(keys ?? -1) keysNow=\(keyboardPid() ?? -1) front=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) tookKeys=\(tookKeys)")
     }
-    let back = keepPersonsPlace(app, keys, watch: pressed ? placeWatch : 0)
+    let back = keepPersonsPlace(app, keys, tookKeys: tookKeys, watch: pressed ? placeWatch : 0)
     // The person went to it meanwhile: it is the active app now, and has just been told that it isn't.
     if back == nil && appIsFrontmost(app) { _ = notice(true) }
     try done.get()

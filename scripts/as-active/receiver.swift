@@ -1,7 +1,7 @@
 // A window that draws itself and lists nothing to press, for scripts/as-active/run.mjs. Its left half goes by a rule of its own: it takes a press only while its app
 // is active and its window has the keys. Its right half is a plain view of macOS, which doesn't take the press that would activate its app.
 // Argument 1 gets a line of JSON for every mouse event and key that comes, for every press and drag that is taken, and whenever the app becomes active or stops being
-// it. `<argument 1>.do` holds one command: what the app does when it is pressed or told that it is active ("plain", "forward", "panel", "moves"), or "mini", "show".
+// it. `<argument 1>.do` holds one command: what the app does when it is pressed or told that it is active ("plain", "forward", "panel", "moves"), or "mini", "show", "state".
 import AppKit
 
 guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" else { exit(2) }
@@ -27,6 +27,7 @@ final class Half: NSView {
     override func draw(_ dirty: NSRect) {
         (count % 2 == 0 ? NSColor.systemTeal : NSColor.systemOrange).set()
         bounds.fill()
+        say(["drew": name, "count": count])
     }
     func at(_ event: NSEvent) -> [String: Any] { let p = convert(event.locationInWindow, from: nil); return ["half": name, "x": Int(p.x.rounded()), "y": Int(p.y.rounded())] }
     override func mouseDown(with event: NSEvent) {
@@ -74,6 +75,7 @@ Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { _ in
     switch wanted {
     case "mini": made.miniaturize(nil)
     case "show": made.deminiaturize(nil)
+    case "state": break
     default:
         mode = wanted
         side?.orderOut(nil)

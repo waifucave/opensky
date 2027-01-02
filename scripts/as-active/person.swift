@@ -48,7 +48,9 @@ func obey(_ line: String) {
         window.setFrameTopLeftPoint(NSPoint(x: words[0] == "cover" ? 60 : 560, y: top - 90))
         app.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(box)
+        // Typing goes on behind the last letter, as it does for a person. (A field that is entered anew has all its text selected.)
+        if box.currentEditor() == nil { window.makeFirstResponder(box) }
+        box.currentEditor()?.selectedRange = NSRange(location: box.stringValue.utf16.count, length: 0)
     case "type": typing = true
     case "rest": typing = false
     case "over": over = Int(words[1])!

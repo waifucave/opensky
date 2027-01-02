@@ -86,7 +86,8 @@ async function cell(kind, where, asActive, count) {
   await settle(where);
   const start = latest();
   await tell(person, "type");
-  const sum = { front: 0, keys: 0, pointer: 0, above: 0, sent: 0, typed: 0 }, times = [], all = mark();
+  const sum = { front: 0, keys: 0, pointer: 0, above: 0 }, times = [], spans = [], all = mark();
+  const middle = (every) => Math.round(every.sort((a, b) => a - b)[Math.floor(every.length / 2)]);
   const halves = { own: 0, plain: 0 };
   for (let n = 0; n < count; n += 1) {
     await settle(where);
@@ -103,6 +104,7 @@ async function cell(kind, where, asActive, count) {
     const rows = arrived(from), down = rows.find((one) => one.got === "down"), up = rows.find((one) => one.got === "up");
     const order = rows.map((one) => one.became ?? (one.event === "drag" ? null : one.event)).filter(Boolean).join(" ");
     if (asActive && order !== "active down up inactive") console.log("ORDER", kind, where, n, half, order);
+    if (asActive) spans.push(((rows.find((one) => one.became === "inactive")?.t ?? NaN) - (rows.find((one) => one.became === "active")?.t ?? NaN)) * 1000);
     row.Arrived += rows.filter((one) => one.event === "down").length;
     if (down?.took && up?.took && (kind !== "drag" || up.drags > 5)) row[half === "own" ? "Taken, own rule" : "Taken, plain view"] += 1;
     row["Active and keys"] += Boolean(down?.active && down.key);
@@ -114,7 +116,7 @@ async function cell(kind, where, asActive, count) {
   await tell(person, "rest");
   await pause(150);
   Object.assign(row, { "Front lost": sum.front, "Keys lost": sum.keys, "Pointer moved": sum.pointer, "Came above": sum.above, Letters: `${latest().text - start.text} of ${latest().sent - start.sent}`, "Letters to it": leaked(arrived(all)),
-    "Ms, middle": Math.round(times.sort((a, b) => a - b)[Math.floor(times.length / 2)]) });
+    "Told active for, ms, middle": asActive ? middle(spans) : "", "Whole act, ms, middle": middle(times) });
   table.push(row);
   console.log("ROW", JSON.stringify(row));
   const name = `${kind} ${where}${asActive ? " as to the active app" : ""}`;

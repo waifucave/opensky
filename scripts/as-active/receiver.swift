@@ -29,7 +29,7 @@ final class Half: NSView {
         bounds.fill()
         // A mark where it was pressed last, in one of two places within it, so that every press that is taken is seen.
         NSColor.white.set()
-        NSRect(x: mark.x - (count % 2 == 0 ? 10 : 0), y: mark.y - 10, width: 10, height: 20).fill()
+        NSRect(x: mark.x - (count % 2 == 0 ? 8 : 0), y: mark.y - 4, width: 8, height: 8).fill()
     }
     func at(_ event: NSEvent) -> [String: Any] { let p = convert(event.locationInWindow, from: nil); return ["half": name, "x": Int(p.x.rounded()), "y": Int(p.y.rounded())] }
     override func mouseDown(with event: NSEvent) {

@@ -2509,6 +2509,116 @@ private func dragInApp(_ from: CGPoint, _ to: CGPoint, _ address: WindowAddress,
     }
 }
 
+// MARK: - A click or a drag as to the active app
+
+/// Some apps take a press only while they are the active app. The notice here is the one macOS gives an app when the person switches to it or away from it,
+/// with a window of it as the one that has the keys. Only that app gets it: the app in front stays in front, and the person's keys go on to it. It is
+/// a private function of macOS (docs/research/background-click.md has the record's layout). Where it isn't there, no such press is made.
+typealias PostRecordFn = @convention(c) (UnsafeRawPointer, UnsafeRawPointer) -> Int32
+let postRecord = dlsym(dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW), "SLPSPostEventRecordTo").map { unsafeBitCast($0, to: PostRecordFn.self) }
+
+func activeRecord(_ wid: CGWindowID, _ active: Bool) -> [UInt8] {
+    var record = [UInt8](repeating: 0, count: 248)
+    record[4] = 248
+    record[8] = UInt8(NSEvent.EventType.appKitDefined.rawValue)
+    withUnsafeBytes(of: wid) { record.replaceSubrange(60..<64, with: $0) }
+    record[138] = active ? 1 : 2
+    return record
+}
+
+/// What tells this app that it is the active one (true) or no longer is. Known to be there before anything is sent.
+func activeNotice(_ address: WindowAddress, _ post: PostRecordFn?) throws -> (Bool) -> Bool {
+    guard let post, let serial = processSerial(address.pid) else {
+        try fail("as_active_unavailable", "This macOS doesn't offer what asActive needs. Nothing was pressed.")
+    }
+    return { active in
+        let status = withUnsafeBytes(of: serial) { to in activeRecord(address.wid, active).withUnsafeBytes { post(to.baseAddress!, $0.baseAddress!) } }
+        trace("activeNotice", "pid=\(address.pid) wid=\(address.wid) active=\(active) status=\(status)")
+        return status == 0
+    }
+}
+
+/// How long the app has to take the notice before the press, and the press before the other notice. The times that were measured.
+let activeBefore = 0.025, activeAfter = 0.015
+
+/// The order of such an act. Whatever comes after the first notice, the second one follows it: also when the press is refused or stopped.
+func asIfActive(notice: (Bool) -> Bool, check: () throws -> Void, stopped: () -> Bool, wait: (Double) -> Void, press: () -> Void) throws {
+    try check()
+    if stopped() { return }
+    defer {
+        _ = notice(false)
+        wait(activeAfter)
+    }
+    guard notice(true) else { try fail("as_active_unavailable", "macOS didn't pass on that the app is the active one. Nothing was pressed.") }
+    wait(activeBefore)
+    try check()
+    if stopped() { return }
+    press()
+}
+
+/// The app that has the keyboard, as accessibility tells it. A panel can have it while its app stays behind.
+func keyboardPid() -> pid_t? {
+    axElement(AXUIElementCreateSystemWide(), "AXFocusedApplication").map(elementPid)
+}
+
+/// How long after the press the app in front and the keyboard are watched before the answer goes out. (For a second after the act the app in front is given
+/// back as well, by keepBehind, but then the answer is gone.)
+let placeWatch = 0.1
+
+/// An app can come to the front, or take the keyboard with a panel, because it was pressed. The person gets back what they had. nil when nothing was lost, or the
+/// person went there; else whether they have it again.
+func keepPersonsPlace(_ app: NSRunningApplication, _ keysBefore: pid_t?, watch: Double) -> Bool? {
+    guard let act = actBehind, act.pid == app.processIdentifier, !act.front.isTerminated, !act.personThere else { return nil }
+    func taken() -> Bool { appIsFrontmost(app) || (keysBefore != act.pid && keyboardPid() == act.pid) }
+    let end = ProcessInfo.processInfo.systemUptime + watch
+    while actBehind?.gaveBack != true && !taken() {
+        if ProcessInfo.processInfo.systemUptime >= end { return nil }
+        pump(0.01)
+    }
+    if actBehind?.gaveBack != true && personSwitched() { return nil }
+    let window = focusedWindow(elementApp(act.front))
+    var tries = 0
+    let back = waitUntil(bound: 0.6, poll: 0.02, now: { ProcessInfo.processInfo.systemUptime }, done: { !taken() }, idle: {
+        if tries % 8 == 0 {
+            if appIsFrontmost(app) { keepBehind(app) } else {
+                reactivatePrevious(act.front)
+                if let window { _ = AXUIElementPerformAction(window, "AXRaise" as CFString) }
+            }
+        }
+        tries += 1
+        pump($0)
+    })
+    trace("keepPersonsPlace", "pid=\(act.pid) back=\(back) tries=\(tries)")
+    return back
+}
+
+/// Presses an app that is behind as if it were the active one. Everything a press from behind is checked for is checked here too, twice: before the app is told,
+/// and again right before the press.
+func pressAsActive(_ app: NSRunningApplication, _ address: WindowAddress, _ press: () -> Void) throws -> [String: Any] {
+    let notice = try activeNotice(address, postRecord)
+    let keys = keyboardPid()
+    var pressed = false
+    let done = Result {
+        try asIfActive(notice: notice, check: {
+            try beforeMouseDown(address)
+            guard appIsFrontmost(app) else { return }
+            if actBehind?.personThere == true || personSwitched() { try fail("person_active", "The person is using this app") }
+            keepBehind(app)
+            try fail("came_forward", "\(app.localizedName ?? "The app") came to the front by itself. Nothing was pressed.")
+        }, stopped: { stoppedActs.now }, wait: pump, press: {
+            pressed = true
+            press()
+        })
+    }
+    let back = keepPersonsPlace(app, keys, watch: pressed ? placeWatch : 0)
+    // The person went to it meanwhile: it is the active app now, and has just been told that it isn't.
+    if back == nil && appIsFrontmost(app) { _ = notice(true) }
+    try done.get()
+    var said: [String: Any] = ["asActive": pressed ? "behind" : "stopped"]
+    if let back { said["gaveBack"] = back }
+    return said
+}
+
 /// The smallest element under a point that takes a click is clicked.
 func clickAtPoint(_ tree: BuiltTree, _ point: CGPoint, _ button: String, _ count: Int) throws -> Bool {
     var matches: [(AXUIElement, CGFloat)] = []
@@ -3016,24 +3126,23 @@ func keepStagedWindow() {
     trace("keepStagedWindow", "kept=\(focusedWindow(root).map { CFEqual($0, window) } ?? false)")
 }
 
+/// The number the window server knows a process by.
+func processSerial(_ pid: pid_t) -> (high: UInt32, low: UInt32)? {
+    typealias GetFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32
+    guard let found = dlsym(dlopen(nil, RTLD_NOW), "GetProcessForPID") else { return nil }
+    var serial = (high: UInt32(0), low: UInt32(0))
+    let status = withUnsafeMutablePointer(to: &serial) { unsafeBitCast(found, to: GetFn.self)(pid, UnsafeMutableRawPointer($0)) }
+    return status == 0 ? serial : nil
+}
+
 func reactivatePrevious(_ app: NSRunningApplication) {
     // activateIgnoringOtherApps is NSApplication.ActivationOptions raw value 2.
     // SetFrontProcess does not hop to the main thread, so a capture holding that thread
     // cannot stall the undo for the length of the screenshot.
-    typealias GetFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32
     typealias SetFn = @convention(c) (UnsafeMutableRawPointer) -> Int32
-    if let getSym = dlsym(dlopen(nil, RTLD_NOW), "GetProcessForPID"),
-       let setSym = dlsym(dlopen(nil, RTLD_NOW), "SetFrontProcess") {
-        let getPID = unsafeBitCast(getSym, to: GetFn.self)
+    if let setSym = dlsym(dlopen(nil, RTLD_NOW), "SetFrontProcess"), var serial = processSerial(app.processIdentifier) {
         let setFront = unsafeBitCast(setSym, to: SetFn.self)
-        var psn = (high: UInt32(0), low: UInt32(0))
-        let status = withUnsafeMutablePointer(to: &psn) { pointer -> Int32 in
-            let raw = UnsafeMutableRawPointer(pointer)
-            let found = getPID(app.processIdentifier, raw)
-            if found != 0 { return found }
-            return setFront(raw)
-        }
-        if status == 0 { return }
+        if withUnsafeMutablePointer(to: &serial, { setFront(UnsafeMutableRawPointer($0)) }) == 0 { return }
     }
     _ = app.activate(options: NSApplication.ActivationOptions(rawValue: 2))
 }
@@ -3247,10 +3356,26 @@ func raiseMinimized(_ window: AXUIElement) {
 }
 
 /// Raw mouse events can also return an observation of the window.
-func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree) throws -> [String: Any]? {
+func click(_ message: [String: Any], _ app: NSRunningApplication, _ tree: ActionTree, asActive: Bool = false) throws -> [String: Any]? {
     let window = try tree.keyWindow().element
     let address = try tree.pointerAddress()
     clearRecentCaret()
+    if asActive {
+        // In front it is the active app already.
+        if appIsFrontmost(app) { return (try click(message, app, tree) ?? ["ok": true]).merging(["asActive": "front"]) { $1 } }
+        // The mouse event is the one way this goes: nothing else is tried before or after it.
+        if let index = number(message["elementIndex"]) { _ = try elementAt(tree, Int(index)) }
+        let point = CGPoint(x: number(message["x"]) ?? 0, y: number(message["y"]) ?? 0), duration = number(message["duration"]) ?? 0
+        var said: [String: Any] = [:]
+        let seen = try lookingFor(message, window, point, page: tree.observedPage()) {
+            said = try pressAsActive(app, address) {
+                mouse(.leftMouseDown, point, .left, address)
+                if duration > 0 { hold(duration) }
+                mouse(.leftMouseUp, point, .left, address)
+            }
+        }
+        return (seen ?? ["ok": true]).merging(said) { $1 }
+    }
     if try performedAccessibilityClick(message, tree) { return nil }
     if message["accessibilityOnly"] as? Bool == true {
         try fail("action_failed", "The element did not accept an accessibility press")
@@ -5891,6 +6016,24 @@ func runSelfTest() -> Bool {
         })
         return (ready, clock, checks)
     }
+    // An act as to the active app, with fakes for what it sends and asks.
+    func asActive(told: Bool = true, refusedAt: Int = 0, stoppedAt: Int = 0) -> String {
+        var log: [String] = [], checks = 0, asked = 0
+        do {
+            try asIfActive(notice: { log.append($0 ? "on" : "off"); return told }, check: {
+                checks += 1
+                if checks == refusedAt { try fail("window_changed", changedWindowMessage) }
+            }, stopped: { asked += 1; return asked == stoppedAt }, wait: { _ in }, press: { log.append("press") })
+        } catch { log.append("refused") }
+        return log.joined(separator: " ")
+    }
+    check("the app is told that it is active, pressed, and told that it no longer is", asActive() == "on press off")
+    check("a press that is refused or stopped before the app is told sends nothing", asActive(refusedAt: 1) == "refused" && asActive(stoppedAt: 1) == "")
+    check("one that is refused or stopped after it is no press, and the app is told that it no longer is", asActive(refusedAt: 2) == "on off refused" && asActive(stoppedAt: 2) == "on off")
+    check("a notice that macOS didn't pass on is taken back, and nothing is pressed", asActive(told: false) == "on off refused")
+    let record = activeRecord(0x01020304, true)
+    check("the notice names the window and which of the two it is", record.count == 248 && Array(record[60..<64]) == [4, 3, 2, 1] && record[4] == 248 && record[8] == 13
+        && record[138] == 1 && activeRecord(1, false)[138] == 2 && record.filter { $0 != 0 }.count == 7)
     let blank = WindowLook(width: 400, height: 300, grey: [UInt8](repeating: 40, count: 120_000))
     func painted(_ x: Int, _ y: Int, _ w: Int, _ h: Int) -> WindowLook {
         var look = blank
@@ -8356,17 +8499,30 @@ struct ActBehind {
     var pid: pid_t
     var front: NSRunningApplication
     var until = TimeInterval.infinity
+    /// The app had come forward, and the person's window was given the front back.
+    var gaveBack = false
+    /// The person went to the app themselves while it was acted on. It is theirs then, and nothing is given back.
+    var personThere = false
 }
 var actBehind: ActBehind?
+
+/// Whether a change of the app in front was the person's own doing: a click or a Command key just before.
+func personSwitched() -> Bool {
+    func since(_ type: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type) }
+    return since(.leftMouseDown) < 0.6 || since(.flagsChanged) < 0.3
+}
 
 /// Some apps come to the front by themselves when they are acted on; Safari does when a field of a page gets the focus. The
 /// window the person had in front goes back there, unless the person made the switch with a click or a Command key.
 func keepBehind(_ app: NSRunningApplication) {
     guard let act = actBehind, app.processIdentifier == act.pid, ProcessInfo.processInfo.systemUptime < act.until, !act.front.isTerminated else { return }
-    func since(_ type: CGEventType) -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type) }
-    if since(.leftMouseDown) < 0.6 || since(.flagsChanged) < 0.3 { return }
+    if act.personThere || personSwitched() {
+        actBehind?.personThere = true
+        return
+    }
     if act.until == .infinity { lastActHow = "brief" }
     reactivatePrevious(act.front)
+    actBehind?.gaveBack = true
     trace("keepBehind", "pid=\(act.pid)")
 }
 
@@ -9857,27 +10013,31 @@ func handle(_ message: [String: Any]) async throws -> [String: Any] {
             waitUntilCGMatchesAX(window, wid)
         }
         return ["ok": true]
-    case "click":
+    case "click", "click_as_active":
         let (app, tree, aimed) = try pointerTarget(message)
         let address = try tree.pointerAddress()
         // While typing, show the press only if the app actually took it
         // through accessibility. The initial move can still start at once.
         let deferPress = message["pointer"] != nil && typingPauseMs(address.pid) > 0
         if !deferPress { pointers.show(aimed, address.element, aimed["windowRef"]) }
-        let changed = try click(aimed, app, tree)
+        let changed = try click(aimed, app, tree, asActive: cmd == "click_as_active")
         if deferPress { pointers.show(aimed, address.element, aimed["windowRef"]) }
         return changed ?? ["ok": true]
-    case "drag":
-        let (_, tree, aimed) = try pointerTarget(message)
+    case "drag", "drag_as_active":
+        let (app, tree, aimed) = try pointerTarget(message)
         let address = try tree.pointerAddress()
         let from = CGPoint(x: number(aimed["fromX"]) ?? 0, y: number(aimed["fromY"]) ?? 0)
         let to = CGPoint(x: number(aimed["toX"]) ?? 0, y: number(aimed["toY"]) ?? 0)
+        let asActive = cmd == "drag_as_active", behind = !appIsFrontmost(app)
+        var said: [String: Any] = asActive ? ["asActive": "front"] : [:]
         let changed = try lookingFor(aimed, address.element, to, page: tree.observedPage()) {
-            try beforeMouseDown(address)
-            let pointer = pointers.show(aimed, address.element, aimed["windowRef"])
-            dragInApp(from, to, address, pointer)
+            func send() { dragInApp(from, to, address, pointers.show(aimed, address.element, aimed["windowRef"])) }
+            if asActive && behind { said = try pressAsActive(app, address, send) } else {
+                try beforeMouseDown(address)
+                send()
+            }
         }
-        return changed ?? ["ok": true]
+        return (changed ?? ["ok": true]).merging(said) { $1 }
     case "scroll":
         let (app, tree, input) = try pointerTarget(message)
         let window = try tree.window

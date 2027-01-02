@@ -191,8 +191,14 @@ export function createMacosBackend(options = {}) {
     if (result?.how) backend.lastHow = result.how;
     return result;
   };
+  // A click or a drag as to the active app has a request of its own: a helper that is older than it answers that it doesn't know it, and presses nothing.
+  const press = (cmd, asActive, params) => (asActive !== true ? act(cmd, params) : act(`${cmd}_as_active`, params).catch((error) => {
+    if (error?.code !== "unknown_command") throw error;
+    throw new SkyError("as_active_unavailable", "The OpenSky Helper that is running is older than asActive. Nothing was pressed.");
+  }));
   const backend = {
     platform: "macos",
+    asActive: true,
     lockState() { return client.request("app_lock"); },
     lockedState(query, app, stamp, file, pictureOnly) {
       return client.request("locked_app_state", { query, appId: app.id, pid: app.pid, stamp, path: file, pictureOnly }, 20000);
@@ -296,8 +302,8 @@ export function createMacosBackend(options = {}) {
         restore,
       }, 20000);
     },
-    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, accessibilityOnly, look, quiet }) {
-      return act("click", {
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, accessibilityOnly, look, quiet, asActive }) {
+      return press("click", asActive, {
         query: app.id, windowRef,
         x,
         y,
@@ -311,8 +317,8 @@ export function createMacosBackend(options = {}) {
         quiet,
       });
     },
-    async drag({ app, windowRef, fromX, fromY, toX, toY, look, quiet }) {
-      return act("drag", { query: app.id, windowRef, fromX, fromY, toX, toY, look: look === true, quiet });
+    async drag({ app, windowRef, fromX, fromY, toX, toY, look, quiet, asActive }) {
+      return press("drag", asActive, { query: app.id, windowRef, fromX, fromY, toX, toY, look: look === true, quiet });
     },
     async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
       return act("scroll", { query: app.id, windowRef, x, y, direction, clicks, pages, elementIndex });

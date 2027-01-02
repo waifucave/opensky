@@ -337,14 +337,15 @@ export function createMemoryBackend() {
       return { omitFocus, main: wasMain, front: wasFront, restored, minimized, parked };
     },
     async settleRestored() {},
-    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex }) {
+    asActive: true,
+    async click({ app, windowRef, x, y, button, count, key, duration, elementIndex, asActive }) {
       const found = requireApp(app);
       leaveToPerson(found);
       const { dx, dy } = translation(found, windowRef);
       x += dx;
       y += dy;
       found.focused = true;
-      record("click", { app: found.id, x, y, button, count, key, duration, elementIndex, targeted: true });
+      record("click", { app: found.id, x, y, button, count, key, duration, elementIndex, targeted: true, ...(asActive ? { asActive } : {}) });
       const localX = x - found.window.screenX;
       const localY = y - found.window.screenY;
       const hit = found.nodes.find((node, index) => {
@@ -353,11 +354,11 @@ export function createMemoryBackend() {
       });
       if (hit) found.focusedIndex = found.nodes.indexOf(hit);
     },
-    async drag({ app, windowRef, fromX, fromY, toX, toY }) {
+    async drag({ app, windowRef, fromX, fromY, toX, toY, asActive }) {
       const found = requireApp(app);
       leaveToPerson(found);
       const { dx, dy } = translation(found, windowRef);
-      record("drag", { app: found.id, fromX: fromX + dx, fromY: fromY + dy, toX: toX + dx, toY: toY + dy, targeted: true });
+      record("drag", { app: found.id, fromX: fromX + dx, fromY: fromY + dy, toX: toX + dx, toY: toY + dy, targeted: true, ...(asActive ? { asActive } : {}) });
     },
     async scroll({ app, windowRef, x, y, direction, clicks, pages, elementIndex }) {
       const found = requireApp(app);

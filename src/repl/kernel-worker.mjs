@@ -245,14 +245,14 @@ function makeApp(info) {
     click(target, opts) {
       return gate("click").then(() => callHost("app", { appId, method: "click", payload: clickPayload(target, opts ?? {}) }));
     },
-    drag(from, to) {
+    drag(from, to, opts) {
       return gate("drag").then(() => {
         const start = pair(from, "from");
         const end = pair(to, "to");
         return callHost("app", {
           appId,
           method: "drag",
-          payload: { from_x: start.x, from_y: start.y, to_x: end.x, to_y: end.y },
+          payload: { from_x: start.x, from_y: start.y, to_x: end.x, to_y: end.y, ...(opts?.asActive == null ? {} : { as_active: opts.asActive }) },
         });
       });
     },
@@ -322,6 +322,7 @@ function clickPayload(target, opts) {
   };
   if (opts.key) payload.key = opts.key;
   if (opts.durationMs != null) payload.duration = secondsOf(opts.durationMs);
+  if (opts.asActive != null) payload.as_active = opts.asActive;
   if (typeof target === "number" && Number.isInteger(target)) payload.element_index = target;
   else if (typeof target === "string") throw hostError("elementIndex must be an integer");
   else if (Array.isArray(target) && Number.isFinite(target[0]) && Number.isFinite(target[1])) {
